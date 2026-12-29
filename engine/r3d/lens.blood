@@ -1,0 +1,141 @@
+/// The debug menu and a scene: the factors of `gpu.graphics.live`, the free camera, and the views of the depth, the normals and the shadow
+/// maps. With debug off a frame pays for one test.
+namespace nullblood.r3d
+
+/// The values of the game. They come back after the picture, so a factor never counts two times.
+@derive(Copy)
+struct Own { camera: Camera, exposure: f32, bloom: f32, fog: f32, reach: f32, shadow: bool, contact: f32, touch: f32, shafts: f32, reflections: f32, smooth: bool }
+
+fn Scene.lens(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> Option<Own> {
+    if !gpu.lens.on { return .None }
+    let own = Own {
+        camera: s.camera, exposure: s.exposure, bloom: s.bloom, fog: s.fog.density, reach: s.sun.reach, shadow: s.sun.shadow, contact: s.contact
+        touch: s.touch, shafts: s.shafts, reflections: s.reflections, smooth: s.smooth
+    }
+    let screen = s.screen is .Some(_)
+    let shadow = s.sun.power > 0.0 && s.sun.shadow
+    gpu.lens.mark(nullblood.debug.SCENE | bit(!gpu.caps.sample_shading, nullblood.debug.MSAA) | bit(!gpu.caps.handheld, nullblood.debug.LARGE_SHADOWS) | bit(screen, nullblood.debug.SCREEN) | bit(s.fog.density > 0.0, nullblood.debug.FOG) | bit(shadow, nullblood.debug.SHADOWS)
+        | bit(screen && shadow && s.shafts > 0.0, nullblood.debug.BEAMS) | bit(screen && s.reflections > 0.0, nullblood.debug.MIRRORS)
+        | bit(screen && (s.contact > 0.0 || s.touch > 0.0), nullblood.debug.CONTACT) | bit(s.post.blooms(nullblood.post.Settings { bloom: s.bloom, ..s.grade }), nullblood.debug.BLOOM))
+    let l = gpu.graphics.live
+    s.exposure *= l.exposure
+    s.bloom *= l.bloom
+    s.fog.density *= l.fog
+    s.sun.shadow = s.sun.shadow && l.shadows > 0.0
+    s.sun.reach *= std.f32.max(l.shadows, 0.05)
+    s.shafts *= l.beams
+    s.reflections *= l.mirrors
+    s.smooth = s.smooth && l.smooth
+    if !l.contact { s.contact = 0.0; s.touch = 0.0 }
+    if gpu.lens.fly {
+        s.camera.eye = gpu.lens.eye
+        s.camera.target = gpu.lens.eye.add(gpu.lens.way())
+        s.camera.roll = 0.0
+    } else { gpu.lens.follow(s.camera.eye, s.camera.target) }
+    s.camera.fov = std.f32.min(s.camera.fov * gpu.lens.fov, 2.6)
+    .Some(own)
+}
+
+priv fn bit(on: bool, b: u32) -> u32 { if on { b } else { 0 } }
+
+/// Puts another image on the canvas if the debug menu wants one, and gives the scene its own values.
+fn Scene.unlens(mut s: Scene, mut gpu: nullblood.gfx.Gpu, own: Own) {
+    let image = gpu.lens.image
+    if image > 0 && (image > 2 || s.screen is .Some(_)) { s.show_image(mut gpu, image) }
+    s.camera = own.camera
+    s.exposure = own.exposure
+    s.bloom = own.bloom
+    s.fog.density = own.fog
+    s.sun.reach = own.reach
+    s.sun.shadow = own.shadow
+    s.contact = own.contact
+    s.touch = own.touch
+    s.shafts = own.shafts
+    s.reflections = own.reflections
+    s.smooth = own.smooth
+}
+
+@derive(Copy)
+struct LensPass { pipeline: nullblood.gfx.RenderPipeline, layout: nullblood.gfx.BindLayout, group: nullblood.gfx.BindGroup, data: nullblood.gfx.Buffer, pass: nullblood.gfx.Pass, screen: bool, of: u32 }
+
+/// The pipeline comes with the first look, because most players never open this view.
+priv fn Scene.show_image(mut s: Scene, mut gpu: nullblood.gfx.Gpu, image: u32) {
+    let screen = s.screen is .Some(_)
+    let of = s.targets.depth.id + s.shadow_pass.view.id
+    let frag = nullblood.gfx.STAGE_FRAGMENT
+    let p = if s.lens_pass is .Some(old) && old.screen == screen { old } else {
+        let slots: Vec<nullblood.gfx.Slot> = [nullblood.gfx.Slot.buffer(0, frag, "uniform"), nullblood.gfx.Slot.texture(1, frag, "depth", "2d-array")]
+        if screen {
+            slots.push(nullblood.gfx.Slot.texture(2, frag, "depth"))
+            slots.push(nullblood.gfx.Slot.texture(3, frag, "unfilterable-float"))
+        }
+        let layout = gpu.bind_layout("debug view", move slots)
+        let module = gpu.shader("debug view", if screen { "$LENS_SHADER$LENS_SCREEN" } else { "$LENS_SHADER$LENS_PLAIN" })
+        LensPass {
+            layout, screen, of: 0, group: nullblood.gfx.BindGroup { id: 0 }
+            data: gpu.buffer(nullblood.gfx.BufferDesc { label: "debug view", size: 16, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+            pass: gpu.pass(nullblood.gfx.PassDesc { label: "debug view", color_attachments: [nullblood.gfx.ColorAttachment { view: nullblood.gfx.CANVAS }] })
+            pipeline: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+                label: "debug view", layout: gpu.pipeline_layout([layout])
+                vertex: nullblood.gfx.VertexState { module }
+                fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT }] })
+            })
+        }
+    }
+    if p.of != of {
+        let binds: Vec<nullblood.gfx.Bind> = [nullblood.gfx.Bind.buffer(0, p.data, 0, 16), nullblood.gfx.Bind.view(1, s.shadow_pass.view)]
+        if screen {
+            binds.push(nullblood.gfx.Bind.view(2, s.targets.depth))
+            binds.push(nullblood.gfx.Bind.view(3, s.targets.normal))
+        }
+        p.group = gpu.bind_group("debug view", p.layout, move binds)
+        p.of = of
+    }
+    s.lens_pass = .Some(p)
+    gpu.write_f32(p.data, 0, [image.to_f32(), s.camera.near, gpu.width.to_f32(), gpu.height.to_f32()])
+    gpu.begin(p.pass)
+    gpu.use_render(p.pipeline)
+    gpu.bind(0, p.group)
+    gpu.draw(3)
+    gpu.end()
+}
+
+const LENS_SHADER: str = r"
+struct Lens { image: f32, near: f32, size: vec2f }
+@group(0) @binding(0) var<uniform> lens: Lens;
+@group(0) @binding(1) var shadows: texture_depth_2d_array;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let uv = at.xy / lens.size;
+    if (lens.image > 2.5) {                       // a shadow map is a square: dark is near the sun
+        let side = min(lens.size.x, lens.size.y);
+        let p = (at.xy - 0.5 * (lens.size - side)) / side;
+        if (any(p < vec2f(0.0)) || any(p >= vec2f(1.0))) { return vec4f(0.0, 0.0, 0.0, 1.0); }
+        let layer = min(u32(lens.image - 3.0), textureNumLayers(shadows) - 1u);
+        let d = textureLoad(shadows, vec2u(p * vec2f(textureDimensions(shadows))), layer, 0);
+        return vec4f(vec3f(d * d), 1.0);
+    }
+    return vec4f(from_screen(uv), 1.0);
+}
+"
+const LENS_PLAIN: str = r"
+fn from_screen(uv: vec2f) -> vec3f { return vec3f(uv, 0.0); }
+"
+const LENS_SCREEN: str = r"
+@group(0) @binding(2) var depth: texture_depth_2d;
+@group(0) @binding(3) var normal: texture_2d<f32>;
+fn from_screen(uv: vec2f) -> vec3f {
+    if (lens.image < 1.5) {                       // white is near, black is the sky; each 2 times farther is one step darker
+        let d = textureLoad(depth, vec2u(uv * vec2f(textureDimensions(depth))), 0);
+        if (d <= 0.0) { return vec3f(0.0); }
+        let g = saturate(1.0 - log2(max(lens.near / d, 0.25) * 4.0) / 13.0);
+        return vec3f(g * g);
+    }
+    let e = textureLoad(normal, vec2u(uv * vec2f(textureDimensions(normal))), 0).xy;
+    var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+    if (n.z < 0.0) { n = vec3f((1.0 - abs(n.yx)) * select(vec2f(-1.0), vec2f(1.0), n.xy >= vec2f(0.0)), n.z); }
+    return pow(normalize(n) * 0.5 + 0.5, vec3f(2.2));
+}
+"

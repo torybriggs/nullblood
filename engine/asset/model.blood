@@ -1,0 +1,292 @@
+/// Models from .glb files in a 3D scene.
+///
+///     let models = nullblood.asset.Models.open(mut gpu, mut scene)      // In `View.open`.
+///     let fox = models.body(mut gpu, "fox.glb")                      // `games/<name>/assets/fox.glb`
+///     ...
+///     models.update(mut gpu, mut scene)                              // In each `draw`, before `scene.draw`.
+///     models.show(mut scene, fox, math.Mat4.from_translation(at), "Run", seconds)
+///
+/// A body stays invisible until its file and its pictures are there. A file that is bad stays invisible: `problem` tells why.
+namespace nullblood.asset
+
+pub struct Models {
+    look: nullblood.r3d.Look
+    /// For parts with holes or two sides: the first is for one side, and the second for two.
+    thin: [Option<nullblood.r3d.Look>; 2] = [.None, .None]
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    colors: Shelf
+    data: Shelf
+    files: Vec<File>
+    bodies: Vec<BodyParts>
+    /// What is wrong with a file. It is empty if all is well.
+    pub problem: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct Body { index: u32 }
+
+/// An array of pictures with one size.
+struct Shelf { texture: nullblood.gfx.Texture, side: u32, layers: u32, used: u32 = 0, mips: nullblood.gfx.Mips }
+
+struct File {
+    name: str
+    answer: nullblood.gfx.Readback
+    glb: Option<Glb> = .None
+    /// A material of the scene for each material of the file, and the layers of its pictures for the shader.
+    paints: Vec<ScenePaint> = []
+    waits: Vec<Wait> = []
+    /// The meshes with no skin, which all bodies share: one place for each part of the file.
+    meshes: Vec<Vec<Option<nullblood.r3d.Mesh>>> = []
+}
+
+@derive(Copy)
+struct ScenePaint { material: nullblood.r3d.MaterialId, layers: math.Vec4, holes: bool, two_sided: bool }
+
+@derive(Copy)
+struct Wait { answer: nullblood.gfx.Readback, layer: u32, color: bool }
+
+struct BodyParts { file: u64, draws: Vec<PartDraw>, made: bool }
+
+/// One part of one node.
+@derive(Copy)
+struct PartDraw { node: u64, rig: Option<u32>, mesh: nullblood.r3d.Mesh, group: nullblood.r3d.Group, material: nullblood.r3d.MaterialId, layers: math.Vec4 }
+
+/// `colors` and `data` are the most pictures that all models together can have: color and glow, and roughness and normals.
+/// Each picture gets the size `side`; 0 selects it for the quality.
+pub fn Models.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, colors: u32 = 4, data: u32 = 4, side: u32 = 0) -> Models {
+    assert colors > 0 && colors <= 31 && data > 0 && data <= 31
+    let size = if side > 0 { side } else { gpu.graphics.photo_size }
+    if size == gpu.graphics.photo_size { gpu.lens.uses |= nullblood.debug.DETAIL }
+    let color_shelf = Shelf.open(mut gpu, "rgba8unorm-srgb", size, colors)
+    let data_shelf = Shelf.open(mut gpu, "rgba8unorm", size, data)
+    let pixel = nullblood.gfx.STAGE_FRAGMENT
+    let layout = gpu.bind_layout("models", [
+        nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.texture(1, pixel, "float", "2d-array")
+        nullblood.gfx.Slot.sampler(2, pixel, "filtering")
+    ])
+    let group = gpu.bind_group("models", layout, [
+        nullblood.gfx.Bind.view(0, gpu.view(nullblood.gfx.ViewDesc { texture: color_shelf.texture, dimension: "2d-array" }))
+        nullblood.gfx.Bind.view(1, gpu.view(nullblood.gfx.ViewDesc { texture: data_shelf.texture, dimension: "2d-array" }))
+        nullblood.gfx.Bind.sampler(2, gpu.sampler(nullblood.gfx.SamplerDesc { label: "models", max_anisotropy: 4 }))
+    ])
+    let look = s.look(mut gpu, "${nullblood.r3d.WGSL_BUMP}$MODEL_CODE", false, .Some(layout), .Some(group))
+    Models { look, layout, group, colors: move color_shelf, data: move data_shelf, files: [], bodies: [] }
+}
+
+/// Makes one body of the model in `games/<name>/assets/<file>`. Bodies of one file share all but the skin.
+pub fn Models.body(mut m: Models, mut gpu: nullblood.gfx.Gpu, file: str) -> Body {
+    let at: u64 = 0
+    while at < m.files.len() && m.files[at].name != file { at += 1 }
+    if at == m.files.len() { m.files.push(File { name: file.clone(), answer: gpu.load_file(file) }) }
+    m.bodies.push(BodyParts { file: at, draws: [], made: false })
+    Body { index: m.bodies.len().to_u32() - 1 }
+}
+
+/// Takes the files and the pictures that came. Call it in each `draw`.
+pub fn Models.update(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene) {
+    for i in 0..m.files.len() {
+        if gpu.result(m.files[i].answer) is .Some(words) { m.take(mut gpu, mut s, i, bytes_of(words)) }
+        let k: u64 = 0
+        while k < m.files[i].waits.len() {
+            let w = m.files[i].waits[k]
+            let .Some(words) = gpu.result(w.answer) else { k += 1; continue }
+            let _ = m.files[i].waits.swap_remove(k) catch { NotFound { .. } => w }
+            if words[0] == 0 { m.report(mut gpu, i, "The browser cannot read a picture.") }
+            else if w.color { m.colors.fill(mut gpu, w.layer) } else { m.data.fill(mut gpu, w.layer) }
+        }
+    }
+    for b in 0..m.bodies.len() {
+        if !m.bodies[b].made && m.ready(Body { index: b.to_u32() }) { m.build(mut gpu, mut s, b) }
+    }
+}
+
+/// True if the file and its pictures are there.
+pub fn Models.ready(m: Models, body: Body) -> bool {
+    let f = m.files[m.bodies[body.index.to_u64()].file]
+    f.glb is .Some(_) && f.waits.is_empty()
+}
+
+/// The names of the clips. The list is empty before the file is there.
+pub fn Models.clips(m: Models, body: Body) -> Vec<str> {
+    let names: Vec<str> = []
+    if m.files[m.bodies[body.index.to_u64()].file].glb is .Some(glb) { for c in glb.clips { names.push(c.name.clone()) } }
+    names
+}
+
+/// Shows the body in this frame and the next ones. `place` moves the model to the world. The clip starts again at its end.
+/// With no clip, or a name that is not in the file, the body is at rest.
+pub fn Models.show(mut m: Models, mut s: nullblood.r3d.Scene, body: Body, place: math.Mat4, clip: str = "", seconds: f32 = 0.0) {
+    let .Some(glb) = m.made(body) else { return }
+    m.put(mut s, body, place, glb.pose(glb.clip(clip), seconds))
+}
+
+/// Shows a body that walks and runs, in place of `show`. `speed`: how fast it goes, in meters each second. `dt`: the seconds since the last picture.
+pub fn Models.stride(mut m: Models, mut s: nullblood.r3d.Scene, body: Body, place: math.Mat4, mut stride: Stride, speed: f32, dt: f32) {
+    let .Some(glb) = m.made(body) else { return }
+    m.put(mut s, body, place, glb.stride(mut stride, speed, dt))
+}
+
+/// The file of a body that has its meshes.
+priv fn Models.made(m: Models, body: Body) -> Option<Glb> {
+    let b = m.bodies[body.index.to_u64()]
+    if b.made { m.files[b.file].glb } else { .None }
+}
+
+priv fn Models.put(mut m: Models, mut s: nullblood.r3d.Scene, body: Body, place: math.Mat4, places: [math.Mat4]) {
+    let b = m.bodies[body.index.to_u64()]
+    let .Some(glb) = m.files[b.file].glb else { return }
+    for d in b.draws {
+        // The bones of a skin move it already, and the place of its node has no effect.
+        let to = if d.rig is .Some(r) { s.pose_matrices(d.mesh, glb.skins[r.to_u64()].bones(places)); place } else { place.mul(places[d.node]) }
+        s.fill(d.group, 1) { mut out =>
+            nullblood.r3d.Instance { material: d.material, data: d.layers }.write(mut out, 0)
+            let rows = [to.x_axis.x, to.y_axis.x, to.z_axis.x, to.w_axis.x, to.x_axis.y, to.y_axis.y, to.z_axis.y, to.w_axis.y, to.x_axis.z, to.y_axis.z, to.z_axis.z, to.w_axis.z]
+            for i in 0..rows.len() { out[i] = rows[i] }
+        }
+    }
+}
+
+pub fn Models.hide(mut m: Models, mut s: nullblood.r3d.Scene, body: Body) { for d in m.bodies[body.index.to_u64()].draws { s.set(d.group, []) } }
+
+priv fn Models.report(mut m: Models, mut gpu: nullblood.gfx.Gpu, file: u64, why: str) {
+    m.problem = "${m.files[file].name}: $why"
+    gpu.log(m.problem)
+}
+
+priv fn Models.take(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, file: u64, bytes: [u8]) {
+    let glb = Glb.read(bytes) catch { BadGlb.Bad { why } => { m.report(mut gpu, file, why); return } }
+    for n in glb.notes { gpu.log("${m.files[file].name}: the reader leaves out ${n}.") }
+    // Two materials can use one picture.
+    let layers: Vec<(u32, bool, u32)> = []
+    let paints: Vec<ScenePaint> = []
+    for p in glb.materials {
+        let color = m.layer(mut gpu, file, glb.images, p.color, true, mut layers)
+        let glow = m.layer(mut gpu, file, glb.images, p.glow, true, mut layers)
+        let rough = m.layer(mut gpu, file, glb.images, p.rough, false, mut layers)
+        let normal = m.layer(mut gpu, file, glb.images, p.normal, false, mut layers)
+        let shade: u32 = if p.shade { 1024 } else { 0 }
+        let hole = if color > 0 { (p.cut * 20.0 + 0.5).to_u32() } else { 0 }
+        let layers = math.Vec4 { x: 1.0, y: (color + 32 * glow + 1024 * hole).to_f32(), z: (rough + 32 * normal + shade).to_f32(), w: p.bump }
+        paints.push(ScenePaint { material: s.material(p.material), layers, holes: hole > 0, two_sided: p.two_sided })
+    }
+    m.files[file].paints = move paints
+    m.files[file].glb = .Some(move glb)
+}
+
+/// The layer of a picture + 1, or 0 for no picture. It asks for the picture the first time.
+priv fn Models.layer(mut m: Models, mut gpu: nullblood.gfx.Gpu, file: u64, images: [Picture], image: Option<u32>, color: bool, mut known: Vec<(u32, bool, u32)>) -> u32 {
+    let .Some(index) = image else { return 0 }
+    for (i, c, layer) in known { if i == index && c == color { return layer } }
+    let (texture, used, layers) = if color { (m.colors.texture, m.colors.used, m.colors.layers) } else { (m.data.texture, m.data.used, m.data.layers) }
+    if used == layers {
+        m.report(mut gpu, file, "There is no room for its pictures. `Models.open` sets the number.")
+        return 0
+    }
+    if color { m.colors.used += 1 } else { m.data.used += 1 }
+    let p = images[index.to_u64()]
+    let answer = gpu.load_part(texture, used, m.files[file].name, p.from, p.size)
+    m.files[file].waits.push(Wait { answer, layer: used, color })
+    known.push((index, color, used + 1))
+    used + 1
+}
+
+/// Makes the meshes and the groups of a body.
+priv fn Models.build(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, body: u64) {
+    m.bodies[body].made = true
+    let f = m.bodies[body].file
+    let .Some(glb) = m.files[f].glb else { return }
+    let shared = std.mem.take(mut m.files[f].meshes)
+    let draws: Vec<PartDraw> = []
+    if shared.is_empty() { for parts in glb.meshes { shared.push(Vec.filled<Option<nullblood.r3d.Mesh>>(parts.len(), .None)) } }
+    for i in 0..glb.nodes.len() {
+        let n = glb.nodes[i]
+        let .Some(mesh) = n.mesh else { continue }
+        if !n.shown { continue }
+        let parts = glb.meshes[mesh.to_u64()]
+        for k in 0..parts.len() {
+            let p = parts[k]
+            let rig = if p.holds.is_empty() { Option<u32>.None } else { n.skin }
+            let made = if rig is .Some(_) { s.skin_with(p.shape, p.holds) } else {
+                let one = shared[mesh.to_u64()][k] ?? s.mesh(p.shape)
+                shared[mesh.to_u64()][k] = .Some(one)
+                one
+            }
+            let ScenePaint { material, layers, holes, two_sided } = m.files[f].paints[p.material.to_u64()]
+            if p.dyed { layers.z += if glb.materials[p.material.to_u64()].plain() { 2048.0 } else { 4096.0 } }
+            let look = if holes || two_sided { m.thin_look(mut gpu, mut s, two_sided) } else { m.look }
+            let group = s.group(made, [], look)
+            draws.push(PartDraw { node: i, rig, mesh: made, group, material, layers })
+        }
+    }
+    m.bodies[body].draws = move draws
+    m.files[f].meshes = move shared
+}
+
+/// The look of parts with holes. Light goes through a part with two sides, because that is a leaf or a cloth.
+priv fn Models.thin_look(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, two_sided: bool) -> nullblood.r3d.Look {
+    let k: u64 = if two_sided { 1 } else { 0 }
+    if m.thin[k] is .Some(look) { return look }
+    let through = if two_sided { "fn through() -> f32 { return 0.4; }" } else { "" }
+    let look = s.leaf_look(mut gpu, "${nullblood.r3d.WGSL_BUMP}$MODEL_CODE$MODEL_HOLES$through", 0.0, two_sided, false, .Some(m.layout), .Some(m.group))
+    m.thin[k] = .Some(look)
+    look
+}
+
+priv fn Shelf.open(mut gpu: nullblood.gfx.Gpu, format: str, side: u32, layers: u32) -> Shelf {
+    Shelf { texture: nullblood.r3d.shelf(mut gpu, format, side, layers), side, layers, mips: nullblood.gfx.Mips.open(mut gpu, format) }
+}
+
+priv fn Shelf.fill(s: Shelf, mut gpu: nullblood.gfx.Gpu, layer: u32) { s.mips.fill(mut gpu, s.texture, nullblood.gfx.mip_count(s.side, s.side), layer) }
+
+priv fn bytes_of(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 4)
+    for w in words {
+        out.push((w & 255).to_u8())
+        out.push(((w >> 8) & 255).to_u8())
+        out.push(((w >> 16) & 255).to_u8())
+        out.push((w >> 24).to_u8())
+    }
+    out
+}
+
+/// `data.y` is the color layer and 32 * the glow layer. `data.z` is the roughness layer, 32 * the normal layer, and 1024 if red is
+/// occlusion. 0 is no picture, 1 is the first layer. `data.w` is the strength of the normals. `data.y` also has 1024 * the part of alpha below
+/// which there is a hole, in steps of 1/20. `data.z` has 2048 if the UV and the edge are a color, and 4096 if the edge is darkness.
+const MODEL_CODE: str = r"
+@group(2) @binding(0) var model_colors: texture_2d_array<f32>;
+@group(2) @binding(1) var model_data: texture_2d_array<f32>;
+@group(2) @binding(2) var model_sampler: sampler;
+fn model_color(layer: u32, in: SurfaceIn) -> vec3f { return textureSampleGrad(model_colors, model_sampler, in.uv, layer - 1, in.uv_dx, in.uv_dy).rgb; }
+fn model_value(layer: u32, in: SurfaceIn) -> vec3f { return textureSampleGrad(model_data, model_sampler, in.uv, layer - 1, in.uv_dx, in.uv_dy).rgb; }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let colors = u32(in.data.y);
+    let values = u32(in.data.z);
+    if ((colors & 31) > 0) { (*s).color *= model_color(colors & 31, in); }
+    if (((colors >> 5) & 31) > 0) { (*s).glow *= model_color((colors >> 5) & 31, in); }
+    if ((values & 2048) > 0) { (*s).color *= vec3f(in.uv, in.edge); }
+    if ((values & 4096) > 0) { (*s).color *= 1 - in.edge; }
+    if ((values & 31) > 0) {
+        let v = model_value(values & 31, in);
+        (*s).rough *= v.g;
+        (*s).metal *= v.b;
+        if ((values & 1024) > 0) { (*s).occlusion *= v.r; }
+    }
+    let bump = (values >> 5) & 31;
+    if (bump > 0) {
+        let t = model_value(bump, in) * 2 - 1;
+        (*s).normal = bump_of(in, (*s).normal, in.uv_dx, in.uv_dy, vec3f(t.xy * in.data.w, t.z));
+    }
+}
+"
+
+/// Small pictures of leaves lose their thin parts, so far leaves get wider.
+const MODEL_HOLES: str = r"
+fn cut(in: CutIn) -> f32 {
+    let colors = u32(in.data.y);
+    if ((colors >> 10) == 0) { return 1; }
+    let level = max(log2(max(length(in.uv_dx), length(in.uv_dy)) * f32(textureDimensions(model_colors).x)), 0.0);
+    let alpha = textureSampleGrad(model_colors, model_sampler, in.uv, (colors & 31) - 1, in.uv_dx, in.uv_dy).a;
+    return alpha * (1 + level * 0.15) + 0.5 - f32(colors >> 10) / 20;
+}
+"

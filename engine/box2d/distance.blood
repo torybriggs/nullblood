@@ -1,0 +1,251 @@
+namespace nullblood.box2d
+
+// The distance between two convex cores (GJK), and the first time that two moving cores touch.
+
+@derive(Copy)
+struct Corner { wa: V2 = V2 {}, wb: V2 = V2 {}, w: V2 = V2 {}, a: f64 = 0.0, ia: u64 = 0, ib: u64 = 0 }
+fn Corner.of(a: Core, ma: Xf, ia: u64, b: Core, mb: Xf, ib: u64) -> Corner {
+    let wa = ma.out(a.points[ia])
+    let wb = mb.out(b.points[ib])
+    Corner { wa, wb, w: wb.sub(wa), ia, ib }
+}
+
+/// The corners of the last run: the next run starts there.
+@derive(Copy)
+struct Cache { metric: f64 = 0.0, count: u64 = 0, ia: [u64; 3] = [0; 3], ib: [u64; 3] = [0; 3] }
+
+@derive(Copy)
+struct Simplex { v: [Corner; 3] = [Corner {}; 3], count: u64 = 0 }
+
+fn Core.support(c: Core, d: V2) -> u64 {
+    let best: u64 = 0
+    let far = std.f64.NEG_INFINITY
+    for i in 0..c.count {
+        let value = c.points[i].dot(d)
+        if value > far {
+            best = i
+            far = value
+        }
+    }
+    best
+}
+
+fn Simplex.metric(s: Simplex) -> f64 {
+    if s.count == 2 { return s.v[0].w.dist2(s.v[1].w).sqrt() }
+    if s.count == 3 { return s.v[1].w.sub(s.v[0].w).cross(s.v[2].w.sub(s.v[0].w)) }
+    0.0
+}
+/// Keeps the corners `i` and `j` with their weights.
+fn Simplex.keep_pair(mut s: Simplex, i: u64, wi: f64, j: u64, wj: f64) {
+    let k = 1.0 / (wi + wj)
+    s.v[i].a = wi * k
+    s.v[j].a = wj * k
+    s.count = 2
+}
+fn Simplex.keep_one(mut s: Simplex, i: u64) {
+    s.v[i].a = 1.0
+    s.count = 1
+    s.v[0] = s.v[i]
+}
+fn Simplex.solve2(mut s: Simplex) {
+    let w1 = s.v[0].w
+    let w2 = s.v[1].w
+    let e = w2.sub(w1)
+    let d2 = -w1.dot(e)
+    if d2 <= 0.0 { return s.keep_one(0) }
+    let d1 = w2.dot(e)
+    if d1 <= 0.0 { return s.keep_one(1) }
+    s.keep_pair(0, d1, 1, d2)
+}
+fn Simplex.solve3(mut s: Simplex) {
+    let w1 = s.v[0].w
+    let w2 = s.v[1].w
+    let w3 = s.v[2].w
+    let e12 = w2.sub(w1)
+    let d12_1 = w2.dot(e12)
+    let d12_2 = -w1.dot(e12)
+    let e13 = w3.sub(w1)
+    let d13_1 = w3.dot(e13)
+    let d13_2 = -w1.dot(e13)
+    let e23 = w3.sub(w2)
+    let d23_1 = w3.dot(e23)
+    let d23_2 = -w2.dot(e23)
+    let n = e12.cross(e13)
+    let d1 = n * w2.cross(w3)
+    let d2 = n * w3.cross(w1)
+    let d3 = n * w1.cross(w2)
+    if d12_2 <= 0.0 && d13_2 <= 0.0 { return s.keep_one(0) }
+    if d12_1 > 0.0 && d12_2 > 0.0 && d3 <= 0.0 { return s.keep_pair(0, d12_1, 1, d12_2) }
+    if d13_1 > 0.0 && d13_2 > 0.0 && d2 <= 0.0 {
+        s.keep_pair(0, d13_1, 2, d13_2)
+        s.v[1] = s.v[2]
+        return
+    }
+    if d12_1 <= 0.0 && d23_2 <= 0.0 { return s.keep_one(1) }
+    if d13_1 <= 0.0 && d23_1 <= 0.0 { return s.keep_one(2) }
+    if d23_1 > 0.0 && d23_2 > 0.0 && d1 <= 0.0 {
+        s.keep_pair(1, d23_1, 2, d23_2)
+        s.v[0] = s.v[2]
+        return
+    }
+    let k = 1.0 / (d1 + d2 + d3)
+    s.v[0].a = d1 * k
+    s.v[1].a = d2 * k
+    s.v[2].a = d3 * k
+}
+
+/// The distance without the skins.
+fn distance(mut cache: Cache, a: Core, ma: Xf, b: Core, mb: Xf) -> f64 {
+    let s = Simplex { count: cache.count }
+    for i in 0..s.count { s.v[i] = Corner.of(a, ma, cache.ia[i], b, mb, cache.ib[i]) }
+    if s.count > 1 {
+        let now = s.metric()
+        if now < 0.5 * cache.metric || 2.0 * cache.metric < now || now < EPSILON { s.count = 0 }
+    }
+    if s.count == 0 {
+        s.v[0] = Corner.of(a, ma, 0, b, mb, 0)
+        s.v[0].a = 1.0
+        s.count = 1
+    }
+    for _ in 0..20 {
+        let saved = s
+        if s.count == 2 { s.solve2() }
+        if saved.count == 3 { s.solve3() }
+        if s.count == 3 { break }
+        let w = s.v[0].w
+        let d = w.neg()
+        if s.count == 2 {
+            let e = s.v[1].w.sub(w)
+            d = if -e.cross(w) > 0.0 { V2 { x: -e.y, y: e.x } } else { V2 { x: e.y, y: -e.x } }
+        }
+        if d.len2() < EPSILON * EPSILON { break }
+        let next = Corner.of(a, ma, a.support(ma.q.back(d.neg())), b, mb, b.support(mb.q.back(d)))
+        next.a = s.v[s.count].a
+        s.v[s.count] = next
+        let known = false
+        for i in 0..saved.count {
+            if next.ia == saved.v[i].ia && next.ib == saved.v[i].ib { known = true }
+        }
+        if known { break }
+        s.count += 1
+    }
+    cache.metric = s.metric()
+    cache.count = s.count
+    for i in 0..s.count {
+        cache.ia[i] = s.v[i].ia
+        cache.ib[i] = s.v[i].ib
+    }
+    // With 3 corners the cores overlap, and both nearest points are one point.
+    if s.count == 3 { return 0.0 }
+    if s.count == 1 { return s.v[0].wa.dist2(s.v[0].wb).sqrt() }
+    let pa = mix(s.v[0].a, s.v[0].wa, s.v[1].a, s.v[1].wa)
+    let pb = mix(s.v[0].a, s.v[0].wb, s.v[1].a, s.v[1].wb)
+    pa.dist2(pb).sqrt()
+}
+
+/// The test for sensors: with the skins.
+fn overlap(a: Core, ma: Xf, b: Core, mb: Xf) -> bool {
+    let cache = Cache {}
+    let d = distance(mut cache, a, ma, b, mb)
+    let skins = a.radius + b.radius
+    if d > skins && d > EPSILON { d - skins < 10.0 * EPSILON } else { true }
+}
+
+@derive(Copy, Eq)
+enum AxisKind { Points, FaceA, FaceB }
+/// The axis along which two moving cores come together.
+@derive(Copy)
+struct Axis { kind: AxisKind = .Points, point: V2 = V2 {}, dir: V2 = V2 {}, ia: u64 = 0, ib: u64 = 0 }
+fn Axis.of(cache: Cache, a: Core, ma: Xf, b: Core, mb: Xf) -> Axis {
+    let a0 = a.points[cache.ia[0]]
+    let b0 = b.points[cache.ib[0]]
+    if cache.count == 1 { return Axis { dir: mb.out(b0).sub(ma.out(a0)).unit() } }
+    if cache.ia[0] == cache.ia[1] {
+        let b1 = b.points[cache.ib[1]]
+        let x = Axis { kind: .FaceB, dir: b1.sub(b0).right().unit(), point: mix(0.5, b0, 0.5, b1) }
+        let n = mb.q.turn(x.dir)
+        if ma.out(a0).dot(n) - mb.out(x.point).dot(n) < 0.0 { x.dir = x.dir.neg() }
+        return x
+    }
+    let a1 = a.points[cache.ia[1]]
+    let x = Axis { kind: .FaceA, dir: a1.sub(a0).right().unit(), point: mix(0.5, a0, 0.5, a1) }
+    let n = ma.q.turn(x.dir)
+    if mb.out(b0).dot(n) - ma.out(x.point).dot(n) < 0.0 { x.dir = x.dir.neg() }
+    x
+}
+/// The gap on the axis at time `t`. `find` looks for the nearest corners first.
+fn Axis.gap(mut x: Axis, find: bool, a: Core, sa: Sweep, b: Core, sb: Sweep, t: f64) -> f64 {
+    let ma = sa.xf(t)
+    let mb = sb.xf(t)
+    match x.kind {
+        .Points => {
+            if find {
+                x.ia = a.support(ma.q.back(x.dir))
+                x.ib = b.support(mb.q.back(x.dir.neg()))
+            }
+            mb.out(b.points[x.ib]).dot(x.dir) - ma.out(a.points[x.ia]).dot(x.dir)
+        }
+        .FaceA => {
+            let n = ma.q.turn(x.dir)
+            if find { x.ib = b.support(mb.q.back(n.neg())) }
+            mb.out(b.points[x.ib]).dot(n) - ma.out(x.point).dot(n)
+        }
+        .FaceB => {
+            let n = mb.q.turn(x.dir)
+            if find { x.ia = a.support(ma.q.back(n.neg())) }
+            ma.out(a.points[x.ia]).dot(n) - mb.out(x.point).dot(n)
+        }
+    }
+}
+
+/// The part of the step at which the cores touch, or nothing: they do not touch, they overlap from the start, or it failed.
+fn time_of_impact(a: Core, sweep_a: Sweep, b: Core, sweep_b: Sweep) -> Option<f64> {
+    let sa = sweep_a
+    let sb = sweep_b
+    sa.normalize()
+    sb.normalize()
+    if !sa.is_finite() || !sb.is_finite() { return .None }
+    let target = more(LINEAR_SLOP, a.radius + b.radius - 3.0 * LINEAR_SLOP)
+    let tolerance = 0.25 * LINEAR_SLOP
+    let t1 = 0.0
+    let cache = Cache {}
+    for _ in 0..20 {
+        let ma = sa.xf(t1)
+        let mb = sb.xf(t1)
+        let d = distance(mut cache, a, ma, b, mb)
+        if d <= 0.0 { return .None }
+        if d < target + tolerance { return .Some(t1) }
+        let axis = Axis.of(cache, a, ma, b, mb)
+        let t2 = 1.0
+        for _ in 0..MAX_POINTS {
+            let s2 = axis.gap(true, a, sa, b, sb, t2)
+            if s2 > target + tolerance { return .None }
+            if s2 > target - tolerance {
+                t1 = t2
+                break
+            }
+            let s1 = axis.gap(false, a, sa, b, sb, t1)
+            if s1 < target - tolerance { return .None }
+            if s1 <= target + tolerance { return .Some(t1) }
+            // The root of `gap = target` between a1 and a2: one step of bisection, one step of the secant rule.
+            let a1 = t1
+            let a2 = t2
+            for i in 0..50 {
+                let t = if i % 2 == 1 { a1 + ((target - s1) * (a2 - a1)) / (s2 - s1) } else { 0.5 * (a1 + a2) }
+                let s = axis.gap(false, a, sa, b, sb, t)
+                if (s - target).abs() < tolerance {
+                    t2 = t
+                    break
+                }
+                if s > target {
+                    a1 = t
+                    s1 = s
+                } else {
+                    a2 = t
+                    s2 = s
+                }
+            }
+        }
+    }
+    .None
+}

@@ -1,0 +1,213 @@
+/// Rain, snow and falling leaves around the camera. The vertex shader gives each one its place, so they cost the processor nothing.
+/// A map with the height of the highest thing at each place stops them: nothing falls through a roof.
+namespace nullblood.fx
+
+@derive(Copy, Eq)
+pub enum FallKind { Rain, Snow, Leaves }
+
+@derive(Copy)
+pub struct Fall {
+    pub kind: FallKind = .Rain
+    /// 1 is good weather for a picture: 9,000 drops, 9,000 flakes or 600 leaves.
+    pub amount: f32 = 1.0
+    /// Linear colors, from one to the other from leaf to leaf. Black selects the colors of the kind.
+    pub color: math.Vec3 = math.Vec3.ZERO
+    pub other: math.Vec3 = math.Vec3.ZERO
+}
+
+const FALL_FLOATS: u64 = 24
+const FALL_BYTES: u64 = 288
+/// The numbers of the drops of one kind start at its place in the list times this.
+const FALL_STEP: u32 = 65536
+/// Cells of the map of the heights, a power of two, 0.5 m each. The box with the drops is smaller.
+const TOPS: i32 = 64
+const TOP_STEP: f32 = 0.5
+priv const BOX: f32 = 26.0
+
+struct Weather {
+    list: Vec<Fall> = []
+    pipeline: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    falls: nullblood.gfx.Buffer
+    tops: nullblood.gfx.Texture
+    tops_view: nullblood.gfx.TextureView
+    /// The heights, and the cell of the corner of the map. The map repeats, so a step of the camera makes only new cells.
+    heights: Vec<f32>
+    corner: Option<(i32, i32)> = .None
+    /// The bytes of the last upload. They stay here, so a frame asks for no memory.
+    bits: Vec<u32> = []
+    words: Vec<f32> = []
+}
+
+fn Weather.open(mut gpu: nullblood.gfx.Gpu) -> Weather {
+    let side = TOPS.to_u32()
+    let tops = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "roofs", size: nullblood.gfx.Extent { width: side, height: side }, format: "r32float", usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST
+    })
+    let w = Weather {
+        falls: gpu.buffer(nullblood.gfx.BufferDesc { label: "falls", size: FALL_BYTES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+        tops, tops_view: gpu.view(nullblood.gfx.ViewDesc { texture: tops }), heights: Vec.filled<f32>((side * side).to_u64(), 0.0)
+    }
+    w.write(mut gpu)
+    w
+}
+
+priv fn Weather.write(mut w: Weather, mut gpu: nullblood.gfx.Gpu) {
+    w.bits.clear()
+    for h in w.heights { w.bits.push(h.to_bits()) }
+    gpu.write_texture(w.tops, 0, 0, nullblood.gfx.Extent { width: TOPS.to_u32(), height: TOPS.to_u32() }, TOPS.to_u32() * 4, w.bits)
+}
+
+/// Rain, snow or leaves in this frame, at most three kinds.
+pub fn Effects.fall(mut e: Effects, fall: Fall) { if e.weather.list.len() < 3 { e.weather.list.push(fall) } }
+
+/// Tells the weather how high the highest thing is at each place: the ground, or a roof over it. `top(x, z)` runs only for new places near
+/// the camera, and with `again` for all of them, after a roof moves. With no call the ground is at 0. Call it in each frame after `begin`.
+pub fn Effects.shelter(mut e: Effects, mut gpu: nullblood.gfx.Gpu, top: (f32, f32) -> f32, again: bool = false) {
+    let (cx, cz) = middle(e.eye)
+    let (x0, z0) = ((cx / TOP_STEP).floor().to_i32() - TOPS / 2, (cz / TOP_STEP).floor().to_i32() - TOPS / 2)
+    if e.weather.corner == .Some((x0, z0)) && !again { return }
+    let old = if again { Option<(i32, i32)>.None } else { e.weather.corner }
+    for j in 0..TOPS {
+        for i in 0..TOPS {
+            let (x, z) = (x0 + i, z0 + j)
+            if old is .Some((a, b)) { if x >= a && x < a + TOPS && z >= b && z < b + TOPS { continue } }
+            e.weather.heights[((z & (TOPS - 1)) * TOPS + (x & (TOPS - 1))).to_u64()] = top((x.to_f32() + 0.5) * TOP_STEP, (z.to_f32() + 0.5) * TOP_STEP)
+        }
+    }
+    e.weather.corner = .Some((x0, z0))
+    e.weather.write(mut gpu)
+}
+
+/// The middle of the box with the drops: more of it is in front of the camera.
+priv fn middle(eye: Eye) -> (f32, f32) {
+    let ahead = eye.up.cross(eye.right)
+    let flat = math.Vec3.new(ahead.x, 0.0, ahead.z).normalize_or_zero()
+    (eye.at.x + flat.x * BOX * 0.3, eye.at.z + flat.z * BOX * 0.3)
+}
+
+/// Makes the shaders of the weather, and the first picture waits for them. Call it in `View.open`. Without it the first drop makes them,
+/// and Safari then stops the picture for about 0.5 s.
+pub fn Effects.expect_fall(mut e: Effects, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene) {
+    e.weather.make(mut gpu, mut s, e.layout)
+    gpu.need(e.weather.pipeline)
+}
+
+priv fn Weather.make(mut w: Weather, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, layout: nullblood.gfx.BindLayout) {
+    if w.pipeline.id != 0 { return }
+    let deep = s.depth_copy(mut gpu) is .Some(_)
+    w.pipeline = s.own_look(mut gpu, "falling", "${air_code(deep)}$FALL_CODE", [], .Some(layout), "none", false, true).solid
+}
+
+fn Weather.send(mut w: Weather, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, layout: nullblood.gfx.BindLayout, eye: math.Vec3, now: f32, wind: math.Vec3, blown: math.Vec3, share: f32) -> [u32; 3] {
+    let counts: [u32; 3] = [0; 3]
+    if w.list.is_empty() { return counts }
+    w.make(mut gpu, mut s, layout)
+    let (right, up, _) = s.axes()
+    let (x, z) = middle(Eye { at: eye, right, up })
+    w.words.clear()
+    for i in 0..w.list.len() {
+        let f = w.list[i]
+        let (count, high, down, size, drift, kind) = match f.kind {
+            .Rain => (9000.0f32, 14.0f32, 9.5f32, 0.0042f32, 0.6f32, 0.0f32)
+            .Snow => (9000.0f32, 12.0f32, 1.1f32, 0.026f32, 0.8f32, 1.0f32)
+            .Leaves => (600.0f32, 14.0f32, 0.95f32, 0.066f32, 0.7f32, 2.0f32)
+        }
+        let (one, two) = match f.kind {
+            .Rain => (math.Vec3.new(1.5, 1.65, 1.8), math.Vec3.new(1.5, 1.65, 1.8)), .Snow => (math.Vec3.new(0.9, 0.92, 0.96), math.Vec3.new(0.9, 0.92, 0.96))
+            .Leaves => (math.Vec3.new(0.52, 0.15, 0.03), math.Vec3.new(0.75, 0.42, 0.06))
+        }
+        if f.color != math.Vec3.ZERO { one = f.color; two = if f.other == math.Vec3.ZERO { f.color } else { f.other } }
+        counts[i] = std.f32.clamp(count * f.amount * share, 0.0, 60000.0).to_u32()
+        for v in [x, eye.y + high * 0.12, z, high, wind.x * drift, 0.0 - down, wind.z * drift, size, one.x, one.y, one.z, kind, two.x, two.y, two.z, now, blown.x * drift % BOX, 0.0 - now * down / (high * 20.0) % 1.0, blown.z * drift % BOX, 0.0, 0.0, 0.0, 0.0, 0.0] { w.words.push(v) }
+    }
+    gpu.write_f32(w.falls, 0, w.words)
+    counts
+}
+
+const FALL_CODE: str = r"
+struct Fall { box: vec4f, way: vec4f, one: vec4f, two: vec4f, blown: vec4f, free: vec4f }
+@group(2) @binding(4) var<uniform> falls: array<Fall, 3>;
+@group(2) @binding(5) var tops: texture_2d<f32>;
+const WIDE = 26.0;
+fn some(n: u32) -> vec4f {
+    var x = n * 747796405u + 2891336453u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    let y = x * 1597334677u;
+    let z = (y ^ (y >> 15u)) * 3812015801u;
+    let w = (z ^ (z >> 13u)) * 2798796415u;
+    return vec4f(vec4u(x, y, z, w) >> vec4u(8)) / 16777216.0;
+}
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Air {
+    let f = falls[id >> 16];
+    let kind = f.one.w;
+    let now = f.two.w;
+    // The place comes from the kind and the number, so rain that starts does not move the leaves.
+    let seed = (id & 0xffffu) + (u32(kind) << 16u);
+    let r = some(seed);
+    let q = some(seed + 99991);
+    let c = CORNER[i];
+    let size = vec3f(WIDE, f.box.w, WIDE);
+    // Nine speeds, each a whole number of boxes in one round of `blown.y`: so the drops stay exact after days.
+    let speed = 16 + floor(r.w * 9);
+    let v = f.way.xyz * vec3f(1, speed / 20, 1);
+    // A wind that changes moves a drop only from now on.
+    var at = fract(r.xyz + vec3f(f.blown.x / size.x, f.blown.y * speed, f.blown.z / size.z) - f.box.xyz / size) * size - size * 0.5 + f.box.xyz;
+    if (kind > 0) {
+        let k = vec3f(1.1, 0.7, 0.9) * now * (0.7 + 0.6 * q.x) + q.yzw * 6.28;
+        at += vec3f(sin(k.x) + 0.4 * sin(k.x * 2.7), 0.25 * sin(k.x * 2 + 1), cos(k.z) + 0.4 * cos(k.z * 2.3)) * select(0.14, 0.45, kind > 1);
+    }
+    let top = textureLoad(tops, vec2i(floor(at.xz / 0.5)) & vec2i(63), 0).r;
+    let under = top - at.y;
+    let away = at - frame.eye.xyz;
+    let far = length(away);
+    // The box has no visible side.
+    var alpha = smoothstep(1.0, 0.8, 2 * max(abs(at.x - f.box.x), abs(at.z - f.box.z)) / WIDE);
+    var right: vec3f;
+    var up: vec3f;
+    var page = 0.0;
+    var lit = 1.0;
+    let color = mix(f.one.rgb, f.two.rgb, q.x);
+    if (kind == 0) {
+        // Not thinner than a pixel, so a far drop gets weak and does not flicker.
+        let least = far * 0.6 / frame.size.y;
+        let wide = max(f.way.w, least);
+        alpha *= 0.75 * f.way.w / wide * smoothstep(0.8, 3.0, far);
+        up = v * -0.02;
+        right = unit(cross(v, away)) * wide;
+        page = 1;
+        if (under > 0) {
+            // A ring where the drop hit.
+            let age = under / 1.1;
+            if (age > 1) { alpha = 0; }
+            at.y = top + 0.015;
+            right = vec3f(1, 0, 0) * (0.02 + 0.1 * age);
+            up = vec3f(0, 0, 1) * (0.02 + 0.1 * age);
+            page = 3;
+            alpha *= (1 - age) * 1.3;
+        }
+    } else if (kind == 1) {
+        let wide = f.way.w * (0.5 + 0.8 * q.w);
+        right = frame.right.xyz * max(wide, far * 0.7 / frame.size.y);
+        up = frame.up.xyz * max(wide, far * 0.7 / frame.size.y);
+        page = select(5.0, 0.0, q.z > 0.25);
+        alpha *= saturate(1 - under * 12) * select(0.9, 1.0, page == 5);
+    } else {
+        let wide = f.way.w * (0.7 + 0.6 * q.w);
+        let turn = now * (1.6 + 2.2 * q.y) + q.z * 40;
+        let rest = saturate(under * 4 + 0.5);
+        let still = q.z * 40;
+        let tilt = mix(sin(turn) * 1.2, 0.12 * sin(still), rest);
+        let spin = mix(turn * 0.6, still, rest);
+        right = vec3f(cos(spin) * cos(tilt), sin(tilt), sin(spin) * cos(tilt)) * wide;
+        up = vec3f(-sin(spin), 0.5 * cos(turn * 1.3) * (1 - rest), cos(spin)) * wide;
+        if (under > -0.02) { at.y = top + 0.02 + 0.02 * q.x; }
+        alpha *= saturate(4.5 - under) * 1.0;
+        page = select(6.0, 7.0, q.y > 0.6);
+    }
+    let world = at + right * (c.x * 2 - 1) + up * (c.y * 2 - 1);
+    // A drop that shows nothing has no size.
+    let shown = select(at, world, alpha > 0.003);
+    return Air(frame.clean * vec4f(shown, 1), c, shown, vec4f(color, alpha), vec4f(0, 1, 1, -1), vec4f(0, page, 0, lit), vec2f(-1e5, 0.01), unit(right), unit(up), air_sun(at), air_lamps(at, lit));
+}
+"

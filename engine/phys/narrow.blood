@@ -1,0 +1,162 @@
+namespace nullblood.phys
+
+priv const SKIN: f32 = 0.0005
+
+// Rotated offsets and bounds for the full linear step.
+priv struct Hull {
+    v: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    count: u64 = 1
+    radius: f32 = 0.0
+    spatial: bool = false
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn pose(mut h: Hull, s: Shape, p: math.Vec3, q: math.Quat, travel: math.Vec3) {
+    h.count = s.count
+    h.radius = s.radius
+    h.spatial = s.spatial
+    let lo = q.mul_vec3(s.points[0])
+    let hi = lo
+    h.v[0] = lo
+    for i in 1..s.count {
+        let x = q.mul_vec3(s.points[i])
+        h.v[i] = x
+        lo = lo.min(x)
+        hi = hi.max(x)
+    }
+    let pad = math.Vec3.splat(s.radius + SKIN)
+    h.low = lo.add(p).sub(pad).add(travel.min(math.Vec3.ZERO))
+    h.high = hi.add(p).add(pad).add(travel.max(math.Vec3.ZERO))
+}
+
+@derive(Copy)
+priv struct Gap {
+    distance: f32 = -1.0e30
+    normal: math.Vec3 = math.Vec3.X
+    fraction: f32 = 0.0
+}
+
+@inline
+priv fn project(h: Hull, n: math.Vec3) -> (f32, f32) {
+    let lo = h.v[0].dot(n)
+    let hi = lo
+    for i in 1..h.count {
+        let p = h.v[i].dot(n)
+        if p < lo { lo = p }
+        if p > hi { hi = p }
+    }
+    (lo-h.radius, hi+h.radius)
+}
+
+// Keep the largest signed separation. d runs from centre A to centre B.
+priv fn axis(a: Hull, b: Hull, d: math.Vec3, direction: math.Vec3, mut best: Gap) {
+    let size = direction.length_sq()
+    if size < 1.0e-14 { return }
+    let n = direction.scale(1.0/size.sqrt())
+    let (al, ah) = project(a,n)
+    let (bl, bh) = project(b,n)
+    let offset = d.dot(n)
+    let positive = offset + bl - ah
+    let negative = al - (offset + bh)
+    if positive > best.distance {
+        best.distance = positive
+        best.normal = n
+    }
+    if negative > best.distance {
+        best.distance = negative
+        best.normal = n.neg()
+    }
+}
+
+priv fn face_axes(h: Hull, a: Hull, b: Hull, d: math.Vec3, mut best: Gap) {
+    if h.count < 2 { return }
+    let edges: u64 = if h.count == 2 { 1 } else { h.count }
+    for i in 0..edges {
+        let j = if i+1 == h.count { 0 } else { i+1 }
+        let e = h.v[j].sub(h.v[i])
+        axis(a,b,d,xy(-e.y,e.x),mut best)
+    }
+}
+
+priv fn separation(a: Hull, b: Hull, d: math.Vec3) -> Gap {
+    if a.count == 1 && b.count == 1 {
+        let length = d.length_sq().sqrt()
+        let n = if length > 0.0 { d.scale(1.0/length) } else { math.Vec3.X }
+        return Gap { distance: length - (a.radius+b.radius), normal: n }
+    }
+    if a.spatial { return spatial_gap(a,b,d) }
+    let best = Gap {}
+    face_axes(a,a,b,d,mut best)
+    face_axes(b,a,b,d,mut best)
+    // A rounded corner can separate on a line between vertices.
+    if a.radius+b.radius > 0.0 || a.count < 3 || b.count < 3 {
+        for i in 0..a.count {
+            for j in 0..b.count {
+                axis(a,b,d,d.add(b.v[j]).sub(a.v[i]),mut best)
+            }
+        }
+    }
+    best
+}
+
+// Conservative advancement. The objects cannot touch until they have closed
+// the gap along the current separating axis. Rotation is fixed during a cast.
+priv fn cast(a: Hull, b: Hull, origin: math.Vec3, delta: math.Vec3, skin: f32) -> Option<Gap> {
+    let t: f32 = 0.0
+    for _ in 0..20 {
+        let gap = separation(a,b,origin.add(delta.scale(t)))
+        if gap.distance <= skin {
+            gap.fraction = t
+            return .Some(gap)
+        }
+        let speed = -delta.dot(gap.normal)
+        if speed <= 0.0 { return .None }
+        t += gap.distance/speed
+        if t > 1.000001 { return .None }
+        if t > 1.0 { t = 1.0 }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Patch {
+    points: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    count: u64 = 1
+}
+
+// Project the support edge onto the tangent. Intersect the two intervals.
+priv fn edge_range(h: Hull, n: math.Vec3, tangent: math.Vec3, top: f32) -> (f32,f32) {
+    let lo: f32 = 1.0e30
+    let hi: f32 = -1.0e30
+    for i in 0..h.count {
+        let v = h.v[i]
+        if v.dot(n)+h.radius >= top-0.002 {
+            let t = tangent.dot(v)
+            if t < lo { lo = t }
+            if t > hi { hi = t }
+        }
+    }
+    (lo,hi)
+}
+
+priv fn manifold(a: Hull, b: Hull, d: math.Vec3, n: math.Vec3) -> Patch {
+    if a.spatial { return patch3(a,b,d,n) }
+    let t = xy(-n.y,n.x)
+    let (_, ah) = project(a,n)
+    let (bl, _) = project(b,n)
+    let (amin,amax) = edge_range(a,n,t,ah)
+    let (bmin,bmax) = edge_range(b,n.neg(),t,-bl)
+    let lo = std.f32.max(amin,bmin+d.dot(t))
+    let hi = std.f32.min(amax,bmax+d.dot(t))
+    let mid = n.scale(0.5*(ah+bl+d.dot(n)))
+    let patch = Patch {}
+    if hi-lo > 0.001 {
+        patch.count = 2
+        patch.points[0] = mid.add(t.scale(lo))
+        patch.points[1] = mid.add(t.scale(hi))
+    } else {
+        patch.points[0] = mid.add(t.scale((lo+hi)*0.5))
+    }
+    patch
+}

@@ -1,0 +1,108 @@
+/// Puts the WGSL code of many looks in one shader.
+namespace nullblood.r3d
+
+/// A top-level part of WGSL code: a function, a struct, a constant or a binding.
+struct Part { name: str, is_fn: bool, code: str }
+
+/// Adds the code of look `number`. An equal part comes only once. A part with a name that another look uses for other
+/// code gets its own name.
+fn add_code(mut all: Vec<Part>, move code: str, number: u64) {
+    let text = move code
+    while clash(all, text) is .Some((name, is_fn)) { text = renamed(text, name, "${name}_${number}", is_fn) }
+    for part in declarations(text) {
+        let known = false
+        for old in all { if old.code == part { known = true } }
+        if known { continue }
+        let (name, is_fn) = name_of(part)
+        all.push(Part { name: move name, is_fn, code: part.clone() })
+    }
+}
+
+fn all_code(parts: Vec<Part>) -> str {
+    let out: str = ""
+    for p in parts {
+        out.push(p.code)
+        out.push("\n")
+    }
+    out
+}
+
+/// The first name in `code` that has other code in `all`.
+priv fn clash(all: Vec<Part>, code: str) -> Option<(str, bool)> {
+    for part in declarations(code) {
+        let (name, is_fn) = name_of(part)
+        if name.is_empty() { continue }
+        for old in all { if old.name == name && old.code != part { return .Some((name.clone(), is_fn)) } }
+    }
+    .None
+}
+
+/// The name of a part, and if it is a function. A binding has no name here: its number is its name.
+priv fn name_of(part: str) -> (str, bool) {
+    let text: [u8] = part
+    let from: u64 = 0
+    while from < text.len() {
+        for word in ["fn ", "const ", "struct "] {
+            let key: [u8] = word
+            if from + key.len() >= text.len() || text[from..from + key.len()] != key { continue }
+            let start = from + key.len()
+            let end = start
+            while end < text.len() && in_word(text[end]) { end += 1 }
+            return (part[start..end].clone(), word == "fn ")
+        }
+        while from < text.len() && text[from] != 10 { from += 1 }
+        from += 1
+    }
+    ("", false)
+}
+
+priv fn in_word(c: u8) -> bool { c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// True if the next sign after spaces is `(`.
+priv fn opens(text: [u8], from: u64) -> bool {
+    let at = from
+    while at < text.len() && text[at] == 32 { at += 1 }
+    at < text.len() && text[at] == 40
+}
+
+/// Changes a name. A function changes only at `name(`, so a local value with the same name stays. A field stays too.
+priv fn renamed(code: str, name: str, to: str, is_fn: bool) -> str {
+    let text: [u8] = code
+    let key: [u8] = name
+    let out: str = ""
+    let (from, at): (u64, u64) = (0, 0)
+    while at < text.len() {
+        let end = at + key.len()
+        let first = at == 0 || (!in_word(text[at - 1]) && text[at - 1] != 46)
+        if first && text[at] == key[0] && end < text.len() && text[at..end] == key && !in_word(text[end]) && (!is_fn || opens(text, end)) {
+            out.push(code[from..at])
+            out.push(to)
+            from = end
+            at = end
+        } else { at += 1 }
+    }
+    out.push(code[from..text.len()])
+    out
+}
+
+/// The top-level parts of WGSL code. Looks can have equal helpers, and a shader can have each only once.
+fn declarations(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text: [u8] = code
+    let (from, at, depth): (u64, u64, i32) = (0, 0, 0)
+    while at < text.len() {
+        let c = text[at]
+        if c == 47 && at + 1 < text.len() && text[at + 1] == 47 {
+            while at < text.len() && text[at] != 10 { at += 1 }
+            continue
+        }
+        if c == 40 || c == 123 { depth += 1 }
+        if c == 41 || c == 125 { depth -= 1 }
+        at += 1
+        if depth == 0 && (c == 59 || c == 125) {
+            out.push(code[from..at].trim().clone())
+            from = at
+        }
+    }
+    out
+}

@@ -1,0 +1,196 @@
+/// A 2D level as text: a grid of tiles in layers, with one letter for each kind of tile.
+///
+///     size 1
+///     # stone solid
+///     = plank plank
+///     o drop
+///     layer back
+///     ..........
+///     layer walls
+///     #...o....#
+///     #..===...#
+///     ##########
+///
+/// A line before the first layer gives a letter, its name and what it stops: `solid`, `plank` (only a fall from above) or nothing.
+/// `.` and a space are empty. A person or an agent writes the text by hand, or `tools/tiled` makes it from a map of the editor Tiled.
+/// The text is a constant in a Blood file, so the rules have it with no file to load, and a test reads the same level.
+namespace nullblood.data
+
+@derive(Copy, Eq)
+pub enum Wall { None, Solid, Plank }
+
+/// A kind of tile. Cell `n` of a layer shows `Map.tiles[n - 1]`, and cell 0 is empty, as in `nullblood.r2d.Tiles`.
+pub struct Tile { letter: u32, pub name: str, pub wall: Wall = .None }
+
+/// Row 0 is at the bottom.
+pub struct Layer { pub name: str, pub cells: Vec<u8> }
+
+/// World units, y up. The bottom left corner is (0, 0).
+pub struct Map {
+    pub cols: u32 = 0
+    pub rows: u32 = 0
+    /// The side of a tile.
+    pub size: f32 = 1.0
+    pub tiles: Vec<Tile>
+    /// From the back to the front.
+    pub layers: Vec<Layer>
+    /// What stops a body in each cell, of all layers together.
+    walls: Vec<Wall>
+    /// What is wrong in the text. An unknown letter is empty, so a map with a fault still opens.
+    pub faults: Vec<str>
+}
+
+/// Reads a map. A test of a game says `assert map.faults.is_empty()`.
+pub fn Map.read(text: str) -> Map {
+    let m = Map { tiles: [], layers: [], walls: [], faults: [] }
+    // The first pass finds the size, because row 0 is the last line.
+    let (high, in_rows) = (0u32, false)
+    for line in text.lines() {
+        if line.starts_with("layer ") {
+            m.layers.push(Layer { name: line[6..line.len()].trim().clone(), cells: [] })
+            high = 0
+            in_rows = true
+        } else if in_rows {
+            high += 1
+            let wide: u32 = 0
+            for _ in line.trim_end().chars() { wide += 1 }
+            if wide > 0 {
+                m.rows = std.num.max(m.rows, high)
+                m.cols = std.num.max(m.cols, wide)
+            }
+        } else if !line.trim().is_empty() { m.head(line) }
+    }
+    if m.tiles.len() > 255 { m.faults.push("a map has 255 kinds of tiles at most") }
+    let count = (m.cols * m.rows).to_u64()
+    m.walls = Vec.filled<Wall>(count, .None)
+    for l in mut m.layers { l.cells = Vec.filled<u8>(count, 0) }
+    let (at, down) = (0u64, 0u32)
+    for line in text.lines() {
+        if line.starts_with("layer ") {
+            at += 1
+            down = 0
+        } else if at > 0 {
+            let col: i32 = 0
+            for letter in line.trim_end().chars() {
+                if letter != 46 && letter != 32 {
+                    if m.letter(letter) is .Some(cell) { m.set(at - 1, col, (m.rows - 1 - down).to_i32(), cell) }
+                    else { m.faults.push("layer ${m.layers[at - 1].name}, row ${down + 1}, column ${col + 1}: the letter ${std.text.from_scalar(letter)} has no line above the first layer") }
+                }
+                col += 1
+            }
+            down += 1
+        }
+    }
+    m
+}
+
+/// A line before the first layer.
+priv fn Map.head(mut m: Map, line: str) {
+    let words: Vec<str> = []
+    for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    if words[0] == "size" && words.len() == 2 {
+        m.size = nullblood.number_of(words[1]) ?? 0.0
+        if m.size <= 0.0 {
+            m.size = 1.0
+            m.faults.push("`$line`: the size must be a number larger than 0")
+        }
+        return
+    }
+    let first = std.text.decode_char(words[0], 0)
+    let stops = if words.len() > 2 { words[2].clone() } else { "" }
+    let good = stops == "" || stops == "solid" || stops == "plank"
+    if first.len != words[0].len() || words.len() < 2 || words.len() > 3 || !good || m.letter(first.c) is .Some(_) {
+        m.faults.push("`$line` is not `<new letter> <name> [solid|plank]`")
+        return
+    }
+    m.tiles.push(Tile { letter: first.c, name: words[1].clone(), wall: if stops == "solid" { .Solid } else if stops == "plank" { .Plank } else { .None } })
+}
+
+priv fn Map.letter(m: Map, letter: u32) -> Option<u8> {
+    for i in 0..m.tiles.len() { if m.tiles[i].letter == letter { return .Some((i + 1).to_u8()) } }
+    .None
+}
+
+pub fn Map.has(m: Map, col: i32, row: i32) -> bool { col >= 0 && row >= 0 && col < m.cols.to_i32() && row < m.rows.to_i32() }
+priv fn Map.cell(m: Map, col: i32, row: i32) -> u64 { row.to_u64() * m.cols.to_u64() + col.to_u64() }
+
+/// The number of the tile in a cell. Outside the map it is 0.
+pub fn Map.at(m: Map, layer: u64, col: i32, row: i32) -> u8 { if m.has(col, row) { m.layers[layer].cells[m.cell(col, row)] } else { 0 } }
+
+/// Changes a tile during play: a wall that breaks (0), a door that closes. Outside the map it does nothing.
+pub fn Map.set(mut m: Map, layer: u64, col: i32, row: i32, tile: u8) {
+    if !m.has(col, row) { return }
+    let at = m.cell(col, row)
+    m.layers[layer].cells[at] = tile
+    let wall = Wall.None
+    for l in m.layers {
+        if l.cells[at] == 0 { continue }
+        let w = m.tiles[l.cells[at].to_u64() - 1].wall
+        if w == .Solid || wall == .None { wall = w }
+    }
+    m.walls[at] = wall
+}
+
+/// What a cell stops, of all layers together. Outside the map it is `None`.
+pub fn Map.wall(m: Map, col: i32, row: i32) -> Wall { if m.has(col, row) { m.walls[m.cell(col, row)] } else { .None } }
+
+/// The number of the first tile with this name, for `at` and `set`. A name that the map does not have gives 0.
+pub fn Map.tile(m: Map, name: str) -> u8 {
+    for i in 0..m.tiles.len() { if m.tiles[i].name == name { return (i + 1).to_u8() } }
+    0
+}
+
+/// The middle of each tile with this name in all layers, from the top left: the start, the coins, the enemies.
+pub fn Map.places(m: Map, name: str) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = []
+    for l in m.layers {
+        for i in 0..l.cells.len() {
+            let row = m.rows - 1 - (i / m.cols.to_u64()).to_u32()
+            let col = (i % m.cols.to_u64()).to_u32()
+            let tile = l.cells[(row * m.cols + col).to_u64()]
+            if tile == 0 || m.tiles[tile.to_u64() - 1].name != name { continue }
+            out.push(math.Vec2.new((col.to_f32() + 0.5) * m.size, (row.to_f32() + 0.5) * m.size))
+        }
+    }
+    out
+}
+
+/// True if the walls stop this move. It is the question of `nullblood.feel.Runner.tick`: `{ p => map.stops(p) }`.
+pub fn Map.stops(m: Map, p: nullblood.feel.Probe) -> bool {
+    let (x0, x1) = ((p.to.x0 / m.size).floor().to_i32(), (p.to.x1 / m.size).ceil().to_i32())
+    let (y0, y1) = ((p.to.y0 / m.size).floor().to_i32(), (p.to.y1 / m.size).ceil().to_i32())
+    for row in y0..y1 {
+        for col in x0..x1 {
+            match m.wall(col, row) {
+                .Solid => return true
+                .Plank => if p.from.y0 >= (row + 1).to_f32() * m.size { return true }
+                .None => {}
+            }
+        }
+    }
+    false
+}
+
+/// The solid cells as few large boxes, in world units: bodies for a physics world, or shapes that stop light.
+/// Make them at the start and after a `set`, not in each frame.
+pub fn Map.solids(m: Map) -> Vec<nullblood.feel.Box2> {
+    let out: Vec<nullblood.feel.Box2> = []
+    let done = Vec.filled<bool>(m.walls.len(), false)
+    let wide = m.cols.to_u64()
+    for at in 0..m.walls.len() {
+        if done[at] || m.walls[at] != .Solid { continue }
+        // As far to the right as it goes, then up while the full width is solid.
+        let (col, row) = (at % wide, at / wide)
+        let (right, top) = (col, row)
+        while right < wide && !done[row * wide + right] && m.walls[row * wide + right] == .Solid { right += 1 }
+        loop {
+            for c in col..right { done[top * wide + c] = true }
+            top += 1
+            let free = top < m.rows.to_u64()
+            if free { for c in col..right { free = free && !done[top * wide + c] && m.walls[top * wide + c] == .Solid } }
+            if !free { break }
+        }
+        out.push(nullblood.feel.Box2 { x0: col.to_f32() * m.size, y0: row.to_f32() * m.size, x1: right.to_f32() * m.size, y1: top.to_f32() * m.size })
+    }
+    out
+}

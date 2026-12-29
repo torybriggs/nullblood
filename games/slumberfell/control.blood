@@ -1,0 +1,104 @@
+/// What the player wants in this tick, from keys, a gamepad or two thumbs. Nothing after this file knows about devices.
+namespace slumberfell
+
+@derive(Copy)
+pub struct Wish {
+    /// x right, y to the camera, length 0 to 1.
+    pub stick: math.Vec2 = math.Vec2.ZERO
+    /// The turn of the view in radians: right, down.
+    pub turn: math.Vec2 = math.Vec2.ZERO
+    pub sprint: bool = false
+    pub jump: bool = false
+    pub jump_held: bool = false
+    pub strike: bool = false
+    pub step: bool = false
+    /// Talk, rest, touch. If nothing is near, it sets the lamp down or takes it.
+    pub act: bool = false
+    pub sip: bool = false
+}
+
+/// A short tap of the run key is a dodge too. A hold is only a run.
+@derive(Copy)
+struct Tap { ticks: u32 = 0, alone: bool = false }
+/// Ticks: a longer press is a run.
+const TAP: u32 = 12
+/// One tick. It gives true when the key goes up after a short press with no other new key in it.
+fn Tap.step(mut t: Tap, input: nullblood.Input) -> bool {
+    if input.pressed(.ShiftLeft) { t = Tap { alone: true } } else if input.any_pressed() || input.lost() { t.alone = false }
+    t.ticks += 1
+    let done = t.alone && t.ticks <= TAP && input.released(.ShiftLeft)
+    if input.released(.ShiftLeft) { t.alone = false }
+    done
+}
+
+/// A round button on the glass: its middle in CSS px, and its radius.
+@derive(Copy)
+pub struct Pad { pub x: f32, pub y: f32, pub r: f32 }
+
+pub struct Pads { pub jump: Pad, pub strike: Pad, pub step: Pad, pub act: Pad, pub sip: Pad }
+
+/// The buttons lie on an arc around the right thumb. The corner itself belongs to the page.
+pub fn pads(width: f32, height: f32) -> Pads {
+    let s = std.f32.clamp(std.f32.min(width, height) / 390.0, 0.92, 1.35)
+    let (x, y) = (width - 20.0 * s, height - 34.0 * s)
+    Pads {
+        strike: Pad { x: x - 44.0 * s, y: y - 84.0 * s, r: 37.0 * s }
+        jump: Pad { x: x - 126.0 * s, y: y - 36.0 * s, r: 34.0 * s }
+        step: Pad { x: x - 126.0 * s, y: y - 122.0 * s, r: 28.0 * s }
+        act: Pad { x: x - 44.0 * s, y: y - 168.0 * s, r: 28.0 * s }
+        sip: Pad { x: x - 126.0 * s, y: y - 200.0 * s, r: 26.0 * s }
+    }
+}
+
+priv fn Pad.region(p: Pad, width: f32, height: f32) -> nullblood.Region {
+    nullblood.Region { left: (p.x - p.r) / width, right: (p.x + p.r) / width, top: (p.y - p.r) / height, bottom: (p.y + p.r) / height }
+}
+
+/// The thumb stick is a part of the left half. It goes on to `SPRINT` of its radius: a far push is a sprint.
+pub const STICK: nullblood.Region = nullblood.Region { right: 0.46, top: 0.24 }
+pub const STICK_RADIUS: f32 = 52.0
+const SPRINT: f32 = 1.15
+
+/// One swipe over the right part of the screen turns the view a quarter. A thumb reaches less of a wide screen, so there is a least turn for each px.
+const SWIPE: f32 = 0.44
+fn turn_for_px(width: f32) -> f32 { std.f32.clamp(std.f32.PI * 0.5 / (width * SWIPE), 0.0056, 0.0095) }
+
+pub fn wish(input: nullblood.Input, look: f32) -> Wish {
+    let (wide, high) = (std.f32.max(input.width, 1.0), std.f32.max(input.height, 1.0))
+    let p = pads(wide, high)
+    let thumb = input.stick(STICK, STICK_RADIUS)
+    let x = input.axis("walkX", .KeyA, .KeyD, thumb.x + input.range("padX"))
+    let y = input.axis("walkY", .KeyW, .KeyS, thumb.y + input.range("padY"))
+    let stick = math.Vec2.new(x, y)
+    if stick.length() > 1.0 { stick = stick.normalize_or_zero() }
+    let turn = math.Vec2.new(input.axis("lookX", .ArrowLeft, .ArrowRight, input.range("padRX")) * 2.7 * nullblood.DT, input.axis("lookY", .ArrowUp, .ArrowDown, input.range("padRY")) * 1.7 * nullblood.DT)
+    // The mouse turns the view when the page holds it.
+    turn = turn.add(input.mouse().scale(0.0023))
+    let far = false
+    for q in input.pointers {
+        if STICK.contains(q.start) {
+            let d = math.Vec2.new(q.at.px - q.start.px, q.at.py - q.start.py).length()
+            if d > STICK_RADIUS * SPRINT { far = true }
+        } else if !p.owns(q.start) && !q.pressed {
+            // Each other finger turns the view.
+            turn = turn.add(math.Vec2.new(q.at.px - q.previous.px, (q.at.py - q.previous.py) * 0.75).scale(turn_for_px(wide)))
+        }
+    }
+    let jump = input.action("jump", .Space, p.jump.region(wide, high))
+    let strike = input.action("strike", .KeyJ, p.strike.region(wide, high))
+    let step = input.action("step", .KeyK, p.step.region(wide, high))
+    let act = input.action("act", .KeyE, p.act.region(wide, high))
+    let sip = input.action("sip", .KeyR, p.sip.region(wide, high))
+    Wish {
+        stick, turn: turn.scale(look)
+        sprint: far || input.held(.ShiftLeft) || input.action("sprint", .PadLS, nullblood.NO_TOUCH).held || input.held(.PadR)
+        jump: jump.pressed || input.pressed(.PadA), jump_held: jump.held || input.held(.PadA)
+        strike: strike.pressed || input.pressed(.PadX) || input.pressed(.MouseLeft), step: step.pressed || input.pressed(.PadB) || input.pressed(.MouseRight)
+        act: act.pressed || input.pressed(.PadY), sip: sip.pressed || input.pressed(.PadL)
+    }
+}
+
+priv fn Pads.owns(p: Pads, q: nullblood.Point) -> bool {
+    for b in [p.jump, p.strike, p.step, p.act, p.sip] { if (q.px - b.x).abs() < b.r && (q.py - b.y).abs() < b.r { return true } }
+    false
+}

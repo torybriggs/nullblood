@@ -1,0 +1,133 @@
+namespace nullblood.post
+
+/// One diffuse bounce from visible surfaces. The color input holds radiance
+/// after lighting. Off-screen surfaces contribute only the existing sky light.
+pub struct Bounce {
+    layout: nullblood.gfx.BindLayout
+    filter: Screen
+    raw: nullblood.gfx.Texture
+    overlay: Overlay
+    layer: Layer
+}
+
+fn bounce_inputs(hdr: nullblood.gfx.TextureView, normal: nullblood.gfx.TextureView) -> Vec<nullblood.gfx.Bind> {
+    [nullblood.gfx.Bind.view(3, hdr), nullblood.gfx.Bind.view(4, normal)]
+}
+
+fn smooth_light(mut g: nullblood.gfx.Gpu, mut layer: Layer, inputs: FogInputs, layout: nullblood.gfx.BindLayout,
+                pipeline: nullblood.gfx.RenderPipeline) -> (nullblood.gfx.Texture, Screen) {
+    let raw = image(mut g, "bounce raw", HDR, (inputs.width+3)/4, (inputs.height+3)/4)
+    layer.gather = screen(mut g, "bounce", raw.view, layer.gather.pipe, layer.gather.group)
+    let group = g.bind_group("bounce", layout, [nullblood.gfx.Bind.view(0,raw.view)])
+    (raw.texture,screen(mut g, "bounce", layer.half.view, pipeline, group))
+}
+
+pub fn Bounce.create(mut g: nullblood.gfx.Gpu, frame_wgsl: str, inputs: FogInputs, normal: nullblood.gfx.TextureView) -> Bounce {
+    let o = overlay(mut g, "bounce", frame_wgsl, "$OCT$BOUNCE", [
+        nullblood.gfx.Slot.texture(3, FRAG, "float"), nullblood.gfx.Slot.texture(4, FRAG, "float")
+    ], 4)
+    let layer = o.build(mut g, "bounce", inputs.hdr, inputs.depth, inputs.frame, inputs.frame_bytes,
+                        inputs.width, inputs.height, bounce_inputs(inputs.hdr,normal))
+    let layout = g.bind_layout("bounce", [nullblood.gfx.Slot.texture(0, FRAG, "float")])
+    let module = g.shader("bounce", "$TRIANGLE$DENOISE")
+    let pipeline = fragment(mut g, layout, module, "blurBounce", HDR)
+    let (raw,filter) = smooth_light(mut g, mut layer, inputs, layout, pipeline)
+    Bounce { overlay: move o, layer, layout, raw, filter }
+}
+
+pub fn Bounce.resize(mut b: Bounce, mut g: nullblood.gfx.Gpu, inputs: FogInputs, normal: nullblood.gfx.TextureView) {
+    g.destroy_texture(b.layer.half.texture)
+    g.destroy_texture(b.raw)
+    b.layer = b.overlay.build(mut g, "bounce", inputs.hdr, inputs.depth, inputs.frame, inputs.frame_bytes,
+                               inputs.width, inputs.height, bounce_inputs(inputs.hdr,normal))
+    let (raw,filter) = smooth_light(mut g, mut b.layer, inputs, b.layout, b.filter.pipe)
+    b.raw = raw
+    b.filter = filter
+}
+
+pub fn Bounce.prepare(b: Bounce, mut g: nullblood.gfx.Gpu, radius: f32, strength: f32) {
+    assert radius>0.0
+    g.write_f32(b.overlay.data, 0, [radius,strength,0.0,0.0])
+}
+
+pub fn Bounce.draw(b: Bounce, mut g: nullblood.gfx.Gpu) {
+    b.layer.gather.draw(mut g)
+    b.filter.draw(mut g)
+    b.layer.blend.draw(mut g)
+}
+
+const DENOISE: str = r"
+@group(0) @binding(0) var field: texture_2d<f32>;
+@fragment fn blurBounce(v: Pixel) -> @location(0) vec4f {
+    let p = vec2i(v.pos.xy);
+    let z = textureLoad(field,p,0).a;
+    if (z<=0.0) { return vec4f(0); }
+    var sum = vec3f(0);
+    var total = 0.0;
+    let hi = vec2i(textureDimensions(field))-1;
+    for(var y=-2;y<=2;y++) {
+        for(var x=-2;x<=2;x++) {
+            let tap = textureLoad(field,clamp(p+vec2i(x,y),vec2i(0),hi),0);
+            let k = saturate(1.0-16.0*abs(tap.a-z)/z);
+            let w = k*exp(-0.18*f32(x*x+y*y));
+            sum += w*tap.rgb;
+            total += w;
+        }
+    }
+    return vec4f(sum/max(total,1.0),z);
+}
+"
+
+const BOUNCE: str = r"
+@group(0) @binding(3) var scene: texture_2d<f32>;
+@group(0) @binding(4) var normals: texture_2d<f32>;
+fn receive(_p: vec2i) -> bool { return true; }
+
+fn toView(p: vec2i, z: f32) -> vec3f {
+    let xy = ((vec2f(p)+0.5)*frame.size.zw-frame.jitter.xy-0.5)*vec2f(2,-2);
+    return vec3f(xy*vec2f(frame.right.w,frame.up.w),-1)*frame.eye.w/z;
+}
+
+// Estimate the solid angle of each disk tap. Suppress the singularity at
+// contact, reject back faces and use a short radius to limit light leaks.
+@fragment fn gather_light(v: Pixel) -> @location(0) vec4f {
+    let p = fullPixel(v);
+    let z = textureLoad(zmap,p,0);
+    if (z<=0) { return vec4f(0); }
+    let origin = toView(p,z);
+    let n = octDecode(textureLoad(normals,p,0).xy);
+    let projection = frame.size.y/(2*frame.up.w);
+    let radius = settings.x;
+    let px = min(radius*projection/(-origin.z),0.18*frame.size.y);
+    let seed = fract(52.982*fract(dot(v.pos.xy,vec2f(0.06711,0.005837)))+frame.time.y*frame.tune.w*0.618034);
+    let angle = seed*6.283185;
+    var dir = vec2f(cos(angle),sin(angle));
+    let turn = mat2x2f(vec2f(-0.737369,0.67549),vec2f(-0.67549,-0.737369));
+    var sum = vec3f(0);
+    for (var i=0; i<16; i++) {
+        let f = (f32(i)+0.5)/16;
+        let q = p+vec2i(round(dir*(1+f*px)));
+        dir = turn*dir;
+        if (any(q<vec2i(0)) || any(q>=vec2i(frame.size.xy))) { continue; }
+        let depth = textureLoad(zmap,q,0);
+        if (depth<=0) { continue; }
+        let samplePos = toView(q,depth);
+        let delta = samplePos-origin;
+        let d2 = dot(delta,delta);
+        if (d2>=radius*radius || d2<0.00001) { continue; }
+        let l = delta*inverseSqrt(d2);
+        let other = octDecode(textureLoad(normals,q,0).xy);
+        let radiance = min(textureLoad(scene,q,0).rgb,vec3f(8));
+        let glow = smoothstep(1.0,3.0,max(radiance.x,max(radiance.y,radiance.z)));
+        let facing = saturate(dot(n,l)-0.025)*mix(saturate(dot(other,-l)),0.85,glow);
+        let r = px*(-samplePos.z)/projection;
+        let area = 2*f*r*r/16;
+        let coverage = min(0.24,area/(d2+area));
+        let fade = 1.0-d2/(radius*radius);
+        sum += radiance*facing*coverage*fade*fade;
+    }
+    let local = max(vec3f(0),textureLoad(scene,p,0).rgb);
+    let tint = mix(vec3f(0.4),local/(local+0.1),0.55);
+    return vec4f(settings.y*sum*tint,z);
+}
+"

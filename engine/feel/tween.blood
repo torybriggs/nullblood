@@ -1,0 +1,132 @@
+/// Curves, tweens, number roll-up and flash.
+namespace nullblood.feel
+
+/// `In` starts slow, `Out` ends slow. Use `Out` for things that react and `In` for things that leave.
+@derive(Copy, Eq)
+pub enum Ease {
+    Linear
+    QuadIn, QuadOut, QuadInOut
+    CubicIn, CubicOut, CubicInOut
+    QuartIn, QuartOut, QuartInOut
+    QuintIn, QuintOut, QuintInOut
+    SineIn, SineOut, SineInOut
+    ExpoIn, ExpoOut, ExpoInOut
+    CircIn, CircOut, CircInOut
+    BackIn, BackOut, BackInOut
+    ElasticIn, ElasticOut, ElasticInOut
+    BounceIn, BounceOut, BounceInOut
+}
+
+/// The curve at `t` (0 to 1). It is exactly 0 at 0 and exactly 1 at 1.
+pub fn Ease.at(e: Ease, t: f32) -> f32 {
+    if !(t > 0.0) { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    match e {
+        .Linear => t
+        .QuadIn => t * t
+        .QuadOut => out_of(.QuadIn, t)
+        .QuadInOut => both(.QuadIn, t)
+        .CubicIn => t * t * t
+        .CubicOut => out_of(.CubicIn, t)
+        .CubicInOut => both(.CubicIn, t)
+        .QuartIn => t * t * t * t
+        .QuartOut => out_of(.QuartIn, t)
+        .QuartInOut => both(.QuartIn, t)
+        .QuintIn => t * t * t * t * t
+        .QuintOut => out_of(.QuintIn, t)
+        .QuintInOut => both(.QuintIn, t)
+        .SineIn => 1.0 - std.f32.cos(t * std.f32.HALF_PI)
+        .SineOut => out_of(.SineIn, t)
+        .SineInOut => both(.SineIn, t)
+        .ExpoIn => (std.f32.exp2(10.0 * t) - 1.0) / 1023.0
+        .ExpoOut => out_of(.ExpoIn, t)
+        .ExpoInOut => both(.ExpoIn, t)
+        .CircIn => 1.0 - (1.0 - t * t).sqrt()
+        .CircOut => out_of(.CircIn, t)
+        .CircInOut => both(.CircIn, t)
+        .BackIn => t * t * (2.70158 * t - 1.70158)
+        .BackOut => out_of(.BackIn, t)
+        .BackInOut => both(.BackIn, t)
+        .ElasticIn => out_of(.ElasticOut, t)
+        .ElasticOut => 1.0 + std.f32.exp2(-10.0 * t) * std.f32.sin((t * 10.0 - 0.75) * std.f32.TAU / 3.0)
+        .ElasticInOut => both(.ElasticIn, t)
+        .BounceIn => out_of(.BounceOut, t)
+        .BounceOut => bounce(t)
+        .BounceInOut => both(.BounceIn, t)
+    }
+}
+
+/// The same curve from the other end.
+priv fn out_of(e: Ease, t: f32) -> f32 { 1.0 - e.at(1.0 - t) }
+/// The `In` curve and then the same curve from the other end.
+priv fn both(e: Ease, t: f32) -> f32 {
+    if t < 0.5 { e.at(t * 2.0) * 0.5 } else { 1.0 - e.at(2.0 - t * 2.0) * 0.5 }
+}
+
+priv fn bounce(t: f32) -> f32 {
+    if t < 1.0 / 2.75 { return hop(t, 0.0, 0.0) }
+    if t < 2.0 / 2.75 { return hop(t, 1.5, 0.75) }
+    if t < 2.5 / 2.75 { return hop(t, 2.25, 0.9375) }
+    hop(t, 2.625, 0.984375)
+}
+
+priv fn hop(t: f32, middle: f32, floor: f32) -> f32 {
+    let d = t - middle / 2.75
+    7.5625 * d * d + floor
+}
+
+/// A value that goes from one number to another in a fixed time.
+@derive(Copy)
+pub struct Tween {
+    pub from: f32 = 0.0
+    pub to: f32 = 1.0
+    pub seconds: f32 = 0.2
+    pub ease: Ease = .CubicOut
+    pub age: f32 = 0.0
+}
+
+/// Starts to a new goal from where the value is now.
+pub fn Tween.go(mut t: Tween, to: f32) {
+    t.from = t.value()
+    t.to = to
+    t.age = 0.0
+}
+pub fn Tween.step(mut t: Tween, dt: f32) { t.age = std.f32.min(t.age + dt, t.seconds) }
+pub fn Tween.done(t: Tween) -> bool { t.age >= t.seconds }
+/// Exactly `to` at the end.
+pub fn Tween.value(t: Tween) -> f32 {
+    if t.done() { return t.to }
+    t.from + (t.to - t.from) * t.ease.at(t.age / t.seconds)
+}
+
+/// A score that counts up to its real value. A new goal starts from the number on the screen.
+@derive(Copy)
+pub struct RollUp { pub from: i64 = 0, pub to: i64 = 0, pub seconds: f32 = 0.5, pub age: f32 = 0.5 }
+
+/// Call it in each frame with the real value.
+pub fn RollUp.step(mut r: RollUp, goal: i64, dt: f32) {
+    if goal != r.to {
+        r.from = r.value()
+        r.to = goal
+        r.age = 0.0
+    }
+    r.age = std.f32.min(r.age + dt, r.seconds)
+}
+pub fn RollUp.value(r: RollUp) -> i64 {
+    if r.age >= r.seconds { return r.to }
+    let part = Ease.QuadOut.at(r.age / r.seconds).to_f64()
+    r.from + ((r.to - r.from).to_f64() * part).round().to_i64()
+}
+
+/// A tint of the struck object: full for most of its time, then quickly gone.
+@derive(Copy)
+pub struct Flash { left: f32 = 0.0, total: f32 = 1.0 }
+
+/// 0.07 s is 4 frames. Flash the object, not the screen.
+pub fn Flash.hit(mut f: Flash, seconds: f32) {
+    f.left = seconds
+    f.total = std.f32.max(seconds, 0.001)
+}
+pub fn Flash.step(mut f: Flash, dt: f32) { f.left = std.f32.max(f.left - dt, 0.0) }
+/// 1 (only the tint) to 0 (only the object).
+pub fn Flash.level(f: Flash) -> f32 { std.f32.min(f.left / f.total * 2.0, 1.0) }

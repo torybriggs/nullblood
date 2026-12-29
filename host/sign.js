@@ -1,0 +1,2 @@
+// The sign of Nullblood for the parts that a script makes. index.html has its own copy, because it shows before a script runs. The rules: docs/brand.md.
+export const SIGN = '<svg viewBox="0 0 80 108" aria-hidden="true"><path fill="#FFF1E8" d="M36.0 0.0C40.0 10.2 50.9 20.3 59.7 32.3L6.9 85.1A36 36 0 0 1 0.0 64.0C0.0 36.0 29.0 18.0 36.0 0.0Z"/><path fill="#FFC24A" d="M67.7 40.3C74.5 49.5 80.0 59.8 80.0 72.0A36 36 0 0 1 14.9 93.1Z"/></svg>'

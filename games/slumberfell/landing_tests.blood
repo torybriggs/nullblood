@@ -1,0 +1,240 @@
+namespace slumberfell
+
+/// A hero who comes down on a floor that rises by `slope` for each meter ahead, and its picture. One tick for each call.
+priv struct Fall { brow: f32 = 1000.0, drop: f32 = 9.0, room: nullblood.phys.World, hero: Hero, gait: Gait, feel: Feel, slope: f32, tick: u32 = 0, landed: f32 = 0.0 }
+priv fn Fall.open(high: f32, slope: f32) -> Fall {
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 4)
+    let hero = Hero { walk: nullblood.phys.Walker.open(mut room, Feel {}.walk, math.Vec3.Y.scale(high)), green: false }
+    Fall { room, hero, gait: Gait.new(), feel: Feel {}, slope }
+}
+priv fn Fall.go(mut f: Fall, w: Wish) {
+    let (slope, brow, drop) = (f.slope, f.brow, f.drop)
+    let deed = f.hero.tick(mut f.room, f.feel, w, nullblood.phys.Aim.new(0.0), .None) { _, z => nullblood.land.Spot { y: slope * z - if z > brow { drop } else { 0.0 }, gx: 0.0, gz: slope } }
+    f.landed = deed.step.landed
+    if deed.step.landed > 1.5 { f.gait.land(deed.step.landed) }
+    f.tick += 1
+    let solid = f.hero.walk.floor is .Some(_)
+    let (base, stone) = (f.hero.walk.at.y, stone_below(f.room, f.hero.walk))
+    f.gait.step(f.hero, .None, .None, 1.0, nullblood.DT, f.tick.to_f32() * nullblood.DT) { _, z => if solid { base } else { std.f32.max(slope * z - if z > brow { drop } else { 0.0 }, stone) } }
+}
+/// It glides ahead until the ground is there.
+priv fn Fall.glide(mut f: Fall) {
+    for _ in 0u32..400 { f.go(GLIDES); if f.hero.walk.grounded { break } }
+    assert f.hero.walk.grounded && f.hero.speed() > 7.0
+}
+const GLIDES: Wish = Wish { stick: math.Vec2 { x: 0.0, y: -1.0 }, jump_held: true }
+const RUNS: Wish = Wish { stick: math.Vec2 { x: 0.0, y: -1.0 } }
+
+/// The front foot is on the ground in the tick of the contact. No foot slides, and the hero runs on.
+priv fn runs_on(sink: f32, stop: u32, slope: f32) {
+    let f = Fall.open(std.f32.min(sink * 3.0, 6.0), slope)
+    f.feel.walk.glide_fall = sink
+    f.feel.walk.stop_ticks = stop
+    f.glide()
+    let first = f.gait.feet[f.gait.first].at
+    assert f.gait.poise > 0.5 && (first.y - slope * first.z - ANKLE).abs() < 0.02 && first.z > f.hero.at().z
+    let from = [math.Vec3.ZERO; 2]
+    let down = [false, false]
+    for _ in 0u32..70 {
+        f.go(RUNS)
+        assert f.gait.doing == .Move
+        for i in 0u64..2 {
+            let foot = f.gait.feet[i]
+            if foot.down && !down[i] { from[i] = foot.stand }
+            if foot.down { assert std.f32.hypot(foot.stand.x - from[i].x, foot.stand.z - from[i].z) < 0.03 }
+            down[i] = foot.down
+        }
+    }
+}
+test "a glide lands on one foot and runs on: slow" { runs_on(2.5, 8, 0.0) }
+// As at the end of the warm wind: so slow that the rules give no event for the landing.
+test "a glide lands on one foot and runs on: almost level" { runs_on(0.9, 8, 0.0) }
+test "a glide lands on one foot and runs on: as in the first flight" { runs_on(FLIGHT_SINK, 8, 0.075) }
+test "a glide lands on one foot and runs on: with a long way to slow down" { runs_on(FLIGHT_SINK, 25, 0.0) }
+test "a glide lands on one foot and runs on: up a hill" { runs_on(FLIGHT_SINK, 8, 0.25) }
+test "a glide lands on one foot and runs on: down a hill" { runs_on(FLIGHT_SINK, 8, -0.2) }
+
+test "a hero who ends a sprint and runs on does not brake" {
+    let f = Fall.open(0.0, 0.0)
+    for _ in 0u32..90 { f.go(Wish { sprint: true, ..RUNS }) }
+    for _ in 0u32..40 { f.go(RUNS); assert f.gait.doing == .Move }
+}
+
+test "a hero who wants to go on again leaves the stop" {
+    let f = Fall.open(0.0, 0.0)
+    for _ in 0u32..60 { f.go(RUNS) }
+    // As in the way out of a glide: the speed does not rise when the stick comes back.
+    f.hero.walk.velocity = f.hero.walk.velocity.scale(1.2)
+    for _ in 0u32..60 { f.go(Wish {}); if f.gait.doing == .Halt { break } }
+    assert f.gait.doing == .Halt
+    f.go(RUNS)
+    f.go(RUNS)
+    assert f.gait.doing == .Move
+}
+
+test "with no stick a glide ends in a stop" {
+    let f = Fall.open(6.0, 0.0)
+    f.glide()
+    let brakes = false
+    for _ in 0u32..60 { f.go(Wish {}); brakes = brakes || f.gait.doing == .Halt }
+    assert brakes && f.hero.speed() < 0.01 && f.gait.feet[0].down && f.gait.feet[1].down
+}
+
+test "the legs prepare for a stone above the land" {
+    let f = Fall.open(5.0, 0.0)
+    let _ = f.room.add(nullblood.phys.box3(math.Vec3.new(3.0, 0.75, 6.0), math.Quat.IDENTITY), math.Vec3.new(0.0, 0.75, 9.0), 0.0)
+    f.glide()
+    assert f.hero.at().y > 1.4 && f.gait.poise > 0.5 && (f.gait.feet[f.gait.first].at.y - 1.5 - ANKLE).abs() < 0.04
+}
+
+/// The lowest place of the hips after a fall with no stick. Both feet are on the ground at once, and stay there while the knees take the weight.
+priv fn lowest(high: f32) -> f32 {
+    let f = Fall.open(high, 0.0)
+    for _ in 0u32..200 { f.go(Wish {}); if f.hero.walk.grounded && f.tick > 3 { break } }
+    let low: f32 = 0.0
+    for t in 0u32..12 {
+        if t > 0 { f.go(Wish {}) }
+        for foot in f.gait.feet { assert (foot.at.y - ANKLE).abs() < 0.02 }
+        low = std.f32.min(low, f.gait.pose.hips.y)
+    }
+    low
+}
+test "a hard landing is deeper than a soft one" {
+    let (soft, hard) = (lowest(0.6), lowest(4.0))
+    assert soft < -0.05 && hard < soft - 0.15
+}
+
+test "a button in a landing shows in three ticks" {
+    for wait in 0u32..5 { for button in 0u32..3 {
+        let (a, b) = (Fall.open(6.0, 0.0), Fall.open(6.0, 0.0))
+        a.glide()
+        b.glide()
+        for _ in 0..wait { a.go(RUNS); b.go(RUNS) }
+        for t in 0u32..3 {
+            a.go(RUNS)
+            b.go(Wish { strike: button == 0 && t == 0, step: button == 1 && t == 0, jump: button == 2 && t == 0, jump_held: button == 2, ..RUNS })
+        }
+        assert match button { 0 => b.hero.act == .Strike, 1 => b.hero.act == .Step, _ => !b.hero.walk.grounded }
+        let (one, other) = (a.gait.pose.outline(), b.gait.pose.outline())
+        let most: f32 = 0.0
+        for i in 0u64..10 { most = std.f32.max(most, math.Vec3.new(one[i].x, one[i].y, one[i].z).distance(math.Vec3.new(other[i].x, other[i].y, other[i].z))) }
+        assert most > 0.08
+    } }
+}
+
+/// A hero who runs off a wall of `drop` meters, in the first tick of the air. `wait` moves the wall, so each foot gets its turn.
+priv fn off_wall(drop: f32, wait: u32) -> Fall {
+    let f = Fall.open(0.0, 0.0)
+    f.brow = 6.0 + 0.2 * wait.to_f32()
+    f.drop = drop
+    let old = f.gait.feet
+    for _ in 0u32..200 {
+        f.go(RUNS)
+        // No foot falls down the wall before the body.
+        for i in 0u64..2 { assert f.tick < 3 || old[i].at.y - f.gait.feet[i].at.y < 0.16 }
+        old = f.gait.feet
+        if !f.hero.walk.grounded { break }
+    }
+    assert !f.hero.walk.grounded
+    f
+}
+/// How far the first foot is ahead of the other one.
+priv fn Fall.split(f: Fall) -> f32 { let (a, b) = (f.gait.feet[f.gait.first].at, f.gait.feet[1 - f.gait.first].at); a.z - b.z }
+test "a run off a high edge is a leap, with either foot first" {
+    let led = [0u32; 2]
+    for wait in 0u32..12 {
+        let f = off_wall(9.0, wait)
+        led[f.gait.first] += 1
+        assert f.gait.leap > 0.9
+        for _ in 0u32..12 { f.go(RUNS) }
+        assert f.split() > 0.75 && f.gait.feet[f.gait.first].at.y - f.hero.at().y > 0.35
+    }
+    assert led[0] > 1 && led[1] > 1
+}
+test "a low step is no leap" { for wait in 0u32..6 { assert off_wall(0.9, wait).gait.leap == 0.0 } }
+test "a late jump or a blow after the edge ends the leap" {
+    for blow in [false, true] {
+        let f = off_wall(9.0, 0)
+        if blow { let _ = f.hero.hurt(f.feel, f.hero.at().add(math.Vec3.Z), 10.0) }
+        for t in 0u32..3 { f.go(Wish { jump: !blow && t == 0, jump_held: !blow, ..RUNS }) }
+        assert f.gait.leap == 0.0
+    }
+}
+test "the foot that leaves the wall first also lands first" {
+    for wait in 0u32..6 {
+        let f = off_wall(6.0, wait)
+        for _ in 0u32..100 { f.go(RUNS); if f.hero.walk.grounded { break } }
+        assert f.hero.walk.grounded && f.split() > 0.2
+    }
+}
+
+/// The legs in a glide at 10 m/s after a turn of `ticks` with `turning`: how far to the left at most, how far to the right at most, and at the end.
+priv fn swing_of(turning: f32, ticks: u32) -> (f32, f32, f32) {
+    let h = Hang { flat: 1.0, last: math.Vec3.Z.scale(10.0) }
+    let (left, right): (f32, f32) = (0.0, 0.0)
+    for t in 0u32..400 {
+        h.step(math.Vec3.Z.scale(10.0), math.Vec3.Z, if t < ticks { turning } else { 0.0 }, true, nullblood.DT)
+        left = std.f32.max(left, h.side.x)
+        right = std.f32.max(right, -h.side.x)
+    }
+    (left, right, h.side.x)
+}
+test "in a turn of the glide the legs go to the outside, swing back once, and come to rest" {
+    let (left, right, end) = swing_of(1.0, 45)
+    // A turn to the left.
+    assert right > 0.3 && right < 0.6 && left > 0.03 && left < 0.5 * right && end.abs() < 0.01
+}
+test "a small correction of the way does not swing the legs" { let (left, right, _) = swing_of(0.15, 20); assert left < 0.005 && right < 0.005 }
+test "when the cloak opens the legs go to the front, and in rising air the body hangs" {
+    let h = Hang { flat: 1.0, last: math.Vec3.new(0.0, -9.0, 6.0) }
+    let most: f32 = 0.0
+    for t in 0u32..60 { h.step(math.Vec3.new(0.0, std.f32.min(t.to_f32() - 9.0, -3.0), 6.0), math.Vec3.Z, 0.0, true, nullblood.DT); most = std.f32.max(most, h.fore.x) }
+    assert most > 0.06 && most < 0.3
+    for _ in 0u32..90 { h.step(math.Vec3.new(0.0, 4.0, 6.0), math.Vec3.Z, 0.0, true, nullblood.DT) }
+    assert h.flat < 0.05 && glide_pose(0.0, h.flat, 0.0).chest.x < 20.0
+}
+
+/// As in `Picture.draw`.
+priv fn in_air(mut g: Gait, w: World, t: u32) {
+    let v = w.valley
+    let stone = stone_below(w.room, w.hero.walk)
+    g.step(w.hero, .None, .None, 1.0, nullblood.DT, t.to_f32() * nullblood.DT) { x, z => std.f32.max(v.floor(x, z).y, stone) }
+}
+test "the warm wind ends on the pillar of the first well, with a foot ready" {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.put(math.Vec3.new(WARM.x, WARM.y, WARM.z), std.f32.atan2(LONE.x - WARM.x, LONE.z - WARM.z))
+    let (i, gait) = (nullblood.Input.new(), Gait.new())
+    i.signal("jump", 1.0)
+    w.run(mut i, 2)
+    i.signal("jump", 0.0)
+    for t in 0u32..600 {
+        if w.hero.at().y > LONE.y + 1.6 { i.signal("walkY", -1.0) }
+        w.run(mut i, 1)
+        if w.hero.walk.grounded { break }
+        in_air(mut gait, w, t)
+    }
+    assert w.hero.walk.grounded && (w.hero.at().y - LONE.y).abs() < 0.05
+    assert gait.poise > 0.9 && (gait.feet[gait.first].at.y - LONE.y - ANKLE).abs() < 0.03
+}
+
+/// How far the hand is from the staff that stands on the ground.
+priv fn hand_off_staff(s: slumberfell.models.Stance) -> f32 {
+    let f = slumberfell.models.Frame.of(s)
+    let (grip, (low, turn)) = (f.grip(), f.staff(s))
+    let up = turn.mul_vec3(math.Vec3.Y)
+    let along = std.f32.clamp(grip.sub(low).dot(up), 0.0, slumberfell.models.STAFF_LONG)
+    grip.distance(low.add(up.scale(along)))
+}
+test "a hero who rests on the staff and slides away takes the staff along" {
+    let f = Fall.open(0.0, 0.0)
+    for _ in 0u32..20 { f.go(Wish {}) }
+    for t in 0u32..600 {
+        // As beside the bowl of a well: a push of the body with no step of the feet, and later a turn.
+        if t > 200 && t < 280 { f.hero.walk.at.z += 0.012 }
+        if t > 400 && t < 440 { f.hero.walk.facing += 0.05 }
+        f.gait.step(f.hero, .None, .None, 1.0, nullblood.DT, t.to_f32() * nullblood.DT) { _, _ => 0.0 }
+        assert f.gait.pose.armed < 0.99 || hand_off_staff(f.gait.pose) < 0.02
+        if t == 199 || t == 399 || t == 599 { assert f.gait.pose.prop > 0.98 }
+    }
+}

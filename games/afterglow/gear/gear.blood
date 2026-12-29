@@ -1,0 +1,127 @@
+/// Gear: machines, relays, cells, rails and the finish. It is a picture of the state and can jump to any state.
+///
+/// `kit` makes shapes, `looks` is the shader code, `glow` draws what a frame makes again. `structures`, `hazards` and
+/// `rides` have a `make` and a `show` for each machine. `stations` and `rail` have all else.
+namespace afterglow.gear
+
+pub struct Gear { light: nullblood.r3d.Look, soft: nullblood.r3d.Look, machine: nullblood.r3d.Look, yard: Vec<Yard> = [] }
+
+/// All of one level. `Gear.yard` has 0 or 1 of it.
+priv struct Yard { stage: Stage, rigs: Vec<Rig>, stations: Vec<Station>, tracks: Vec<Track>, finish: Finish, cells: Cells }
+
+/// One time: the looks of all chapters, because a new look makes the shader again.
+pub fn Gear.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Gear {
+    let machine = s.look(mut gpu, MACHINE)
+    let light = s.look(mut gpu, LIGHT, true)
+    let soft = s.look(mut gpu, SOFT_LIGHT, true)
+    Gear { light, soft, machine }
+}
+
+/// A new level. The scene is empty before this call, so all groups, meshes and materials are new.
+pub fn Gear.load(mut p: Gear, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, level: afterglow.ride.Level, palette: afterglow.art.Palette) {
+    let t = Stage.open(mut s, palette, p.light, p.soft, p.machine)
+    let rigs: Vec<Rig> = []
+    for g in level.gadgets { rigs.push(Rig { x: socket(level, g.what).x, parts: make(t, mut s, level, g.what), origin: origin(g.what) }) }
+    let stations: Vec<Station> = []
+    for i in 0..level.relays.len() { stations.push(make_station(t, mut s, level, i, mut rigs)) }
+    let tracks: Vec<Track> = []
+    for g in level.grounds { if g.kind == .Rail { tracks.push(make_track(t, mut s, level, g)) } }
+    let finish = make_finish(t, mut s, level)
+    let cells = make_cells(t, mut s, p.light)
+    p.yard.clear()
+    p.yard.push(Yard { stage: move t, rigs: move rigs, stations: move stations, tracks: move tracks, finish, cells })
+}
+
+/// Each frame, before the scene draws. `s.lights` starts empty: each part adds its own.
+pub fn Gear.step(mut p: Gear, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, level: afterglow.ride.Level, ride: afterglow.ride.State) {
+    for y in mut p.yard { y.step(mut s, f, level, ride) }
+}
+
+priv fn Yard.step(mut y: Yard, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, level: afterglow.ride.Level, ride: afterglow.ride.State) {
+    y.stage.begin()
+    y.stage.time = f.time
+    y.stage.dt = f.dt
+    y.stage.cut = f.cut
+    y.stage.x = s.camera.target.x
+    let last = f.relight.waves.len() - 1
+    for i in 0..y.stations.len() { show_station(y.stations[i], mut y.stage, mut s, f.relight.waves[i].age) }
+    for i in 0..y.rigs.len() {
+        let what = level.gadgets[i].what
+        if i >= ride.gadgets.len() || !y.stage.near(y.rigs[i].x, reach(what)) { continue }
+        let relay = level.gadgets[i].relay
+        let age = if relay < 0 { 9.0 } else { f.relight.waves[relay.to_u64()].age - y.rigs[i].wire / CURRENT_SPEED }
+        let power = if ride.gadgets[i].powered { wake(age) } else { 0.0 }
+        show(mut y.rigs[i], mut y.stage, mut s, level, what, ride.gadgets[i], power)
+    }
+    for k in mut y.tracks { show_track(mut k, mut y.stage, mut s, f, ride) }
+    show_finish(y.finish, mut y.stage, mut s, f.relight.waves[last].age)
+    show_cells(mut y.cells, mut y.stage, mut s, level, ride)
+    y.stage.end(mut s)
+}
+
+/// The place of the part that does not move, as its `make` gives it to `Build`.
+priv fn origin(m: afterglow.ride.Machine) -> math.Vec3 {
+    match m {
+        .Seesaw { pivot, .. } => pivot.at()
+        .Swing { pivot, .. } => pivot.at()
+        .Bridge { a, .. } => a.at()
+        .Platform { path, .. } => path[0].at()
+        .Rotor { center, .. } => center.at()
+        .Swell { at, length, .. } => at.at().add(v3(length.to_f32() * 0.5, 0.0, 0.0))
+        .Net { at, length } => at.at().add(v3(length.to_f32() * 0.5, 0.0, 0.0))
+        .Wind { at, .. } => at.at()
+        .Crate { at, .. } => at.at()
+        .Barrel { at, .. } => at.at()
+        .Faller { at, .. } => at.at()
+        .Booster { at, .. } => at.at()
+        .Launcher { at, .. } => at.at()
+        .Boards { at, .. } => at.at()
+        .LiveFloor { at, .. } => at.at()
+    }
+}
+
+priv fn make(t: Stage, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, m: afterglow.ride.Machine) -> Vec<nullblood.r3d.Group> {
+    match m {
+        .Seesaw { .. } => make_seesaw(t, mut s, level, m)
+        .Bridge { .. } => make_bridge(t, mut s, m)
+        .Platform { .. } => make_platform(t, mut s, level, m)
+        .Rotor { .. } => make_rotor(t, mut s, level, m)
+        .Crate { .. } => make_crate(t, mut s, m)
+        .Barrel { .. } => make_barrel(t, mut s, m)
+        .Faller { .. } => make_faller(t, mut s, level, m)
+        .Booster { .. } => make_booster(t, mut s, m)
+        .Launcher { .. } => make_launcher(t, mut s, m)
+        .Wind { .. } => make_wind(t, mut s, level, m)
+        .Swing { .. } => make_swing(t, mut s, level, m)
+        .Swell { .. } => make_swell(t, mut s, m)
+        .Net { .. } => make_net(t, mut s, m)
+        .Boards { .. } => make_boards(t, mut s, m)
+        .LiveFloor { .. } => make_floor(t, mut s, m)
+    }
+}
+
+priv fn show(mut r: Rig, mut t: Stage, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, m: afterglow.ride.Machine, g: afterglow.ride.GadgetState, power: f32) {
+    match m {
+        .Crate { .. } => { show_free(r, mut t, mut s, m, g); return }
+        .Barrel { .. } => { show_free(r, mut t, mut s, m, g); return }
+        // These two set their own light on the part that does not move.
+        .Wind { .. } => { show_wind(mut r, mut t, mut s, level, m, g, power); return }
+        .LiveFloor { .. } => { show_floor(r, mut t, mut s, m, g); return }
+        _ => {}
+    }
+    r.fixed(mut t, mut s, Drive { power })
+    match m {
+        .Seesaw { .. } => show_seesaw(r, mut t, mut s, m, g, power)
+        .Bridge { .. } => show_bridge(r, mut t, mut s, m, g, power)
+        .Platform { .. } => show_platform(r, mut t, mut s, m, g, power)
+        .Rotor { .. } => show_rotor(r, mut t, mut s, m, g, power)
+        .Faller { .. } => show_faller(r, mut t, mut s, m, g)
+        .Booster { .. } => show_booster(mut t, m, power)
+        .Launcher { .. } => show_launcher(r, mut t, mut s, m, g, power)
+        .Swing { .. } => show_swing(mut r, mut t, mut s, m, g, power)
+        .Swell { .. } => show_swell(r, mut t, mut s, m, g, power)
+        .Net { .. } => show_net(r, mut t, mut s, m, g, power)
+        .Boards { .. } => show_boards(r, mut t, mut s, m, g)
+        _ => {}
+    }
+}

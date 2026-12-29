@@ -1,0 +1,165 @@
+/// The kinds of things that the levels of a game can have. A game names them one time, in `Stage.kinds`:
+///
+///     fn kinds(mut k: nullblood.level.Kinds) {
+///         k.level("yard", YARD)
+///         k.look()                                              // sun, sky, fog and picture
+///         k.one("feel", "How the hero moves")                   // one line in the level, with no place
+///         k.number("speed", 6.0, 1.0, 12.0, "Meters each second")
+///         k.thing("crate", "A box that falls", 1.0, 1.0, 1.0)   // its width, height and depth, for the clicks
+///         k.number("mass", 40.0, 1.0, 200.0)
+///         k.choice("wood", "pine oak ash")
+///     }
+///
+/// A value belongs to the last `thing` or `one` before it. Its first number is the value of a line that does not name it.
+/// The editor makes its lists, its sliders and its boxes from this. The reader takes the names and the limits from it.
+namespace nullblood.level
+
+@derive(std.Json)
+pub struct Kinds { flat: bool = false, list: Vec<Kind>, fields: Vec<Field>, levels: Vec<Source> }
+
+@derive(std.Json)
+struct Source { name: str, text: str }
+
+/// `one`: settings, with no place. `middle`: its place is the middle of the box, not the middle of the bottom.
+@derive(std.Json)
+struct Kind {
+    name: str, note: str, one: bool = false, middle: bool = false
+    width: f32 = 0.0, height: f32 = 0.0, depth: f32 = 0.0
+    first: u64, count: u64 = 0
+}
+
+@derive(Copy, Eq, std.Json)
+enum Sort { Number, Count, Switch, Color, Choice, Link, Word, Path }
+
+@derive(std.Json)
+struct Field { name: str, sort: Sort, start: f32 = 0.0, lo: f32 = 0.0, hi: f32 = 1.0, words: str = "", note: str = "" }
+
+pub fn Kinds.new() -> Kinds { Kinds { list: [], fields: [], levels: [] } }
+
+/// A level with its text. The first one is open when the editor starts. `name` is the name of its file in `levels/`.
+pub fn Kinds.level(mut k: Kinds, name: str, text: str) { k.levels.push(Source { name: name.clone(), text: text.clone() }) }
+
+/// The levels are 2D: `at x y` with y up, `turn` counterclockwise, `scale` with one number or two.
+pub fn Kinds.flat(mut k: Kinds) { k.flat = true }
+
+/// A thing with a place. The size is for scale 1. It stands on its place: `at` is the middle of its bottom.
+pub fn Kinds.thing(mut k: Kinds, name: str, note: str, width: f32, height: f32, depth: f32) {
+    k.list.push(Kind { name: name.clone(), note: note.clone(), width, height, depth, first: k.fields.len() })
+}
+
+/// The last thing hangs around its place: `at` is its middle. A lamp, a coin in the air.
+pub fn Kinds.middle(mut k: Kinds) {
+    let last = k.list.len() - 1
+    k.list[last].middle = true
+}
+
+/// Settings: one line for the level, with no place. They can change during a run (`Stage.adjust`).
+pub fn Kinds.one(mut k: Kinds, name: str, note: str) {
+    k.list.push(Kind { name: name.clone(), note: note.clone(), one: true, first: k.fields.len() })
+}
+
+pub fn Kinds.number(mut k: Kinds, name: str, start: f32, lo: f32, hi: f32, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Number, start, lo, hi, note: note.clone() })
+}
+
+/// A whole number, 0 or more.
+pub fn Kinds.count(mut k: Kinds, name: str, start: u32, lo: u32, hi: u32, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Count, start: start.to_f32(), lo: lo.to_f32(), hi: hi.to_f32(), note: note.clone() })
+}
+
+/// `on` or `off`.
+pub fn Kinds.switch(mut k: Kinds, name: str, start: bool, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Switch, start: if start { 1.0 } else { 0.0 }, words: "off on", note: note.clone() })
+}
+
+/// `0xRRGGBB` here, and `#rrggbb` in the text.
+pub fn Kinds.color(mut k: Kinds, name: str, start: u32, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Color, start: (start & 0xffffff).to_f32(), note: note.clone() })
+}
+
+/// One of some words, with a space between them. The first one is the start value.
+pub fn Kinds.choice(mut k: Kinds, name: str, words: str, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Choice, words: words.clone(), note: note.clone() })
+}
+
+/// The name of another thing: a switch opens a gate. It starts empty.
+pub fn Kinds.link(mut k: Kinds, name: str, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Link, start: -1.0, note: note.clone() })
+}
+
+/// One free word with no space: the name of another level, of a sound, of a text. It starts empty.
+pub fn Kinds.word(mut k: Kinds, name: str, note: str = "") {
+    k.add(Field { name: name.clone(), sort: .Word, note: note.clone() })
+}
+
+/// Corners from the place of the thing, `0,0 4,0 4,-2`: the outline of a rock, a road, the way of a guard.
+/// `start` is what a new thing has. With no `start` it has no corners.
+pub fn Kinds.path(mut k: Kinds, name: str, note: str = "", start: str = "") {
+    k.add(Field { name: name.clone(), sort: .Path, words: start.clone(), note: note.clone() })
+}
+
+priv fn Kinds.add(mut k: Kinds, move f: Field) {
+    let last = k.list.len() - 1                                // a value needs a thing before it
+    k.fields.push(move f)
+    k.list[last].count += 1
+}
+
+fn Kinds.find(k: Kinds, name: str) -> Option<u64> {
+    for i in 0..k.list.len() { if k.list[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn Kinds.field(k: Kinds, kind: Kind, name: str) -> Option<u64> {
+    for i in kind.first..kind.first + kind.count { if k.fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// True for a word that starts a value of this kind. Such a word cannot be a name.
+fn Kinds.knows(k: Kinds, kind: Kind, word: str) -> bool {
+    (!kind.one && (word == "at" || word == "turn" || word == "scale")) || k.field(kind, word) is .Some(_)
+}
+
+/// A thing of this kind with its start values.
+fn Kinds.fresh(k: Kinds, kind: Kind) -> Thing {
+    let values: Vec<Value> = []
+    for i in kind.first..kind.first + kind.count {
+        let f = k.fields[i].clone()
+        let points: Vec<math.Vec2> = []
+        if f.sort == .Path { for word in f.words.split(" ") { if point_of(word) is .Some(p) { points.push(p) } } }
+        values.push(Value { name: f.name.clone(), number: f.start, text: "", points: move points })
+    }
+    Thing { kind: kind.name.clone(), values: move values }
+}
+
+/// The number of a word, or what is wrong with it.
+fn Field.read(f: Field, word: str) -> Result<f32, str> {
+    match f.sort {
+        .Number | .Count => {
+            let .Some(x) = nullblood.number_of(word) else { return .Err("`${f.name}` needs a number, not `$word`") }
+            if f.sort == .Count && x != x.floor() { return .Err("`${f.name}` needs a whole number, not `$word`") }
+            if x < f.lo || x > f.hi { return .Err("`${f.name}` is $word: it goes from ${plain(f.lo)} to ${plain(f.hi)}") }
+            .Ok(x)
+        }
+        .Color => if color_of(word) is .Some(c) { .Ok(c.to_f32()) } else { .Err("`${f.name}` needs a color such as #ffc24a, not `$word`") }
+        .Switch | .Choice => {
+            let i = 0.0f32
+            for w in f.words.split(" ") {
+                if w == word { return .Ok(i) }
+                i += 1.0
+            }
+            .Err("`${f.name}` is one of: ${f.words}")
+        }
+        .Word | .Path => .Ok(0.0)
+        .Link => .Ok(-1.0)                                     // `Level.join` finds the thing
+    }
+}
+
+/// 200 and not 200.0
+priv fn plain(x: f32) -> str { if x == x.floor() { "${x.to_i64()}" } else { "$x" } }
+
+/// The name of a level from its place in the list, for the host.
+pub fn name_of<S: Stage>(which: u32) -> str {
+    let k = Kinds.new()
+    Stage.kinds<S>(mut k)
+    if which.to_u64() < k.levels.len() { k.levels[which].name.clone() } else { "" }
+}

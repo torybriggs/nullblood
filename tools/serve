@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+// Serve dist/ on this machine only: tools/serve [port] [--edit] [--live] [--open PATH]. Tailscale gives it HTTPS, which WebGPU needs.
+// `/` is the gallery page, or a list of the games before tools/gallery makes that page.
+// It adds each `POST /telemetry` record to captures/telemetry/device.jsonl, and keeps the builds that a phone played (`tools/lib/visits.mjs`). `tools/lib/telemetry.mjs` has the records of site/bench.
+// `POST /report` is the flag button of a game: `tools/reports` lists what it sent.
+// `--edit`: the level editor (`?edit`) can read and save level files of this checkout. `tools/lib/levels.mjs` has the limits.
+// `--open`: the browser opens this page, for example `gilt/`. With NO_OPEN=1 it only prints the address.
+// `--live`: a page with `?live` follows the code of this checkout, and stays at the same tick. `tools/lib/live.mjs` tells how.
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { existsSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { extname, join, normalize } from 'node:path'
+import { readPacked } from './lib/compress.mjs'
+import { TYPES } from './lib/files.mjs'
+import { createLevels } from './lib/levels.mjs'
+import { createLive } from './lib/live.mjs'
+import { OPEN } from './lib/os.mjs'
+import { relay } from './lib/relay.mjs'
+import { receiveCode, receiveReport } from './lib/reports.mjs'
+import { dist, readBody, receive } from './lib/telemetry.mjs'
+import { keepSample } from './lib/visits.mjs'
+
+// SERVE_DIST gives a frozen copy, so a merge does not change the files during a phone run.
+// The cross-origin headers give the page a finer clock.
+const HEADERS = {
+  'cache-control': 'no-cache', 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp',
+}
+const at = process.argv.indexOf('--open'), page = at > 0 ? process.argv[at + 1] ?? '' : ''
+const port = Number(process.argv.slice(2).find((a, i) => !a.startsWith('--') && i !== at - 1) ?? 5211)
+const levels = process.argv.includes('--edit') ? createLevels() : undefined
+const live = process.argv.includes('--live') ? createLive() : undefined
+
+const server = createServer(async (request, response) => {
+  let path = ''
+  const send = (status, type, body, more) => response.writeHead(status, { 'content-type': type, ...HEADERS, ...more }).end(body)
+  try {
+    path = normalize(decodeURIComponent(new URL(request.url, 'http://x').pathname)) // A bad address throws, for example `/%`.
+    // A page of another site can look at nothing here, and it must not write or start a build.
+    const site = request.headers['sec-fetch-site'] ?? 'same-origin'
+    if (site !== 'same-origin' && (request.method !== 'GET' || path === '/live')) return send(403, 'text/plain', 'only for pages of this address')
+    if (path === '/telemetry' && request.method === 'POST') {
+      await keepSample(JSON.parse(await readBody(request, 1e6)), request.headers['user-agent'])
+      return send(204, 'text/plain')
+    }
+    if (path === '/report' && request.method === 'POST') return send(200, TYPES['.json'], JSON.stringify(await receiveReport(request)))
+    if (path === '/report/code' && request.method === 'POST') return send(200, TYPES['.json'], JSON.stringify(await receiveCode(request)))
+    if (path.startsWith('/telemetry/bench/') && request.method === 'POST') return send(200, TYPES['.json'], JSON.stringify(await receive(path, request)))
+    if (levels && path.startsWith('/level/')) return send(200, TYPES['.json'], JSON.stringify(await levels(path, request)))
+    if (live && path === '/live') return live(new URL(request.url, 'http://x').searchParams.get('game'), response, HEADERS)
+    if (path === '/' && !existsSync(join(dist, 'index.html'))) {
+      const games = (await readdir(dist, { withFileTypes: true })).filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+      const links = games.map((d) => `<li><a href="${d.name}/">${d.name}</a>`).join('')
+      return send(200, 'text/html', `<!doctype html><meta name="viewport" content="width=device-width"><style>body{font:20px/2.4 system-ui}</style><ul>${links}</ul>`)
+    }
+    const file = path.endsWith('/') ? `${path}index.html` : path
+    const type = TYPES[extname(file)] ?? 'application/octet-stream'
+    // Safari plays a video only from a server that answers a range. A range counts the bytes of the file, so it is not packed.
+    const range = request.headers.range?.match(/^bytes=(\d+)-(\d*)$/)
+    const { bytes, headers } = await readPacked(join(dist, file), range ? '' : request.headers['accept-encoding'])
+    if (!range) return send(200, type, bytes, headers)
+    const from = Number(range[1]), to = Math.min(Number(range[2] || Infinity), bytes.length - 1)
+    if (from > to) return send(416, 'text/plain', '', { 'content-range': `bytes */${bytes.length}` })
+    send(206, type, bytes.subarray(from, to + 1), { 'content-range': `bytes ${from}-${to}/${bytes.length}` })
+  } catch (e) {
+    if (request.method !== 'GET') console.error(path, e.message)
+    send(e.status ?? 404, 'text/plain', e.status ? e.message : 'not found')
+  }
+})
+relay(server) // `/duel`: the messages of two players.
+server.on('error', (e) => {
+  console.error(e.code === 'EADDRINUSE' ? `serve: port ${port} is in use. Give another one.` : e.message)
+  process.exit(1)
+})
+server.listen(port, '127.0.0.1', () => {
+  const address = `http://127.0.0.1:${server.address().port}/${page}`
+  console.log(address)
+  if (page && !process.env.NO_OPEN) spawn(OPEN, [address], { stdio: 'ignore' }).on('error', () => {})
+})

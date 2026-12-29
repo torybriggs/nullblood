@@ -1,0 +1,432 @@
+/// The drowned village: a bell tower and the tops of some roofs stand in the bay before the lily shrine. Lilies with leaves of 5 m lie over its
+/// street in one row to the shrine. In the dark they open, and the windows below them light. The houses under the water are no mesh: the look of
+/// the water follows the bent view and finds them (`BELOW_CODE`).
+namespace slumberfell
+
+pub const BAY: Place = Place { x: 68.5, z: 101.5, y: 0.0 }
+/// The street goes this way: to the shrine. In the numbers below, x goes across it and z along it.
+const BAY_YAW: f32 = 2.142
+/// Meters from the water to the stones of the street.
+const STREET_DEEP: f32 = 6.4
+/// One house: x, z, turn, half of its width, half of its length, the height of its eaves and of its ridge over the water. The ridge is along z.
+/// The first five are below the water, near the leaves. The last three have their roofs above it.
+struct House { x: f32, z: f32, turn: f32, wide: f32, long: f32, eaves: f32, ridge: f32 }
+const HOUSES: [House; 8] = [
+    House { x: -6.7, z: -12.5, turn: 0.08, wide: 3.0, long: 4.3, eaves: -1.9, ridge: -0.35 }
+    House { x: 6.9, z: -6.5, turn: -0.12, wide: 3.2, long: 4.6, eaves: -2.1, ridge: -0.45 }
+    House { x: -6.9, z: 1.5, turn: -0.09, wide: 3.1, long: 4.5, eaves: -2.0, ridge: -0.4 }
+    House { x: 7.0, z: 8.0, turn: 0.14, wide: 3.0, long: 4.3, eaves: -1.9, ridge: -0.35 }
+    House { x: -6.6, z: 14.5, turn: 0.10, wide: 3.1, long: 4.4, eaves: -2.1, ridge: -0.45 }
+    House { x: 16.0, z: -4.0, turn: 0.20, wide: 3.5, long: 4.8, eaves: -2.6, ridge: 1.0 }
+    House { x: -17.0, z: -5.0, turn: -0.25, wide: 3.1, long: 4.4, eaves: -2.4, ridge: 1.15 }
+    House { x: 15.5, z: 13.5, turn: 0.35, wide: 3.1, long: 4.0, eaves: -2.5, ridge: 0.8 }
+]
+/// The bell tower, from the middle of the street, and half of its width. It stands alone, 8 m out of the water, east of the way.
+const TOP_AT: [f32; 2] = [-22.0, 7.0]
+const TOP_WIDE: f32 = 1.9
+const TOP_FLOOR: f32 = 2.4
+const TOP_EAVES: f32 = 5.7
+
+/// The leaves from the south shore to the shrine: x and z.
+const BIG_LEAVES: [[f32; 2]; 10] = [
+    [-1.0, -24.4], [1.2, -19.0], [-1.0, -13.7], [1.6, -8.4], [-0.6, -3.0], [-1.9, 2.4], [0.9, 7.7], [1.9, 13.0], [-0.7, 18.4], [0.5, 24.5]
+]
+const LEAF_WIDE: f32 = 2.6
+const LEAF_HIGH: f32 = 0.22
+
+fn bay_turn() -> math.Quat { math.Quat.from_rotation_y(BAY_YAW) }
+fn in_bay(x: f32, y: f32, z: f32) -> math.Vec3 { BAY.at().add(bay_turn().mul_vec3(math.Vec3.new(x, y, z))) }
+
+/// The place of the flower on leaf `i`, across the street and along it. It stands near the rim, so there is a way over each leaf.
+priv fn flower_at(i: u64) -> (f32, f32) { (BIG_LEAVES[i][0] + if i % 2 == 0 { 1.75 } else { -1.75 }, BIG_LEAVES[i][1] + 0.3) }
+fn flower_stands(i: u64) -> math.Vec3 { let (x, z) = flower_at(i); in_bay(x, LEAF_HIGH, z) }
+/// The petals of one flower in rings: how many, the turn of the first one, and the lean from the ground and the length when it is open.
+/// The rest is the closed flower: each ring stands inside the one before it, and its petals stand side by side. `shut`: the lean. `foot`: meters
+/// from the middle. `small`: the length. `thin`: the part of the width. A ring starts to open at `wait`, and its petals grow wide at the end
+/// (`lag`). With these numbers no petal cuts another one until the flower is more than half open: change them together.
+struct Ring { n: u32, start: f32, lean: f32, long: f32, shut: f32, foot: f32, small: f32, thin: f32, wait: f32, lag: f32 }
+const RINGS: [Ring; 4] = [
+    Ring { n: 5, start: 0.0, lean: 0.08, long: 1.12, shut: 1.206, foot: 0.24, small: 1.114, thin: 0.673, wait: 0.0, lag: 2.6 }
+    Ring { n: 5, start: 0.628, lean: 0.08, long: 1.12, shut: 1.133, foot: 0.09, small: 0.98, thin: 0.52, wait: 0.27, lag: 2.4 }
+    Ring { n: 9, start: 0.33, lean: 0.32, long: 1.0, shut: 1.133, foot: 0.049, small: 0.504, thin: 0.18, wait: 0.40, lag: 3.7 }
+    Ring { n: 7, start: 0.1, lean: 0.66, long: 0.72, shut: 1.138, foot: 0.023, small: 0.191, thin: 0.11, wait: 0.61, lag: 2.7 }
+]
+/// A flower folds when the lamp is this near.
+const FOLDS: f32 = 4.2
+/// `data.w` in the look of the ruins: `LILY_CODE`. `data.y` is 0 for a petal, 1 for a heart and 2 for a leaf.
+const OF_LILY: f32 = 4.0
+
+/// The flowers are closed by day. In the dark they open one after the other, from the shore to the shrine.
+/// While the lamp of the traveller is near, the nearest flower folds, as the lilies in the shrine do.
+pub struct Bay {
+    leaves: nullblood.r3d.Group, petals: nullblood.r3d.Group, hearts: nullblood.r3d.Group
+    /// The traveller holds the lamp.
+    pub lamp: bool = false
+    /// 0 to 1 for the flower on each leaf, and what the scene shows.
+    wide: [f32; 10] = [-1.0; 10], shown: [f32; 10] = [-1.0; 10], last: f32 = 0.0
+}
+/// 0 by day, 1 in the night. The first flower opens when a person who comes from the first well sees the shore: at 20.3 h.
+fn late(hour: f32) -> f32 { std.f32.clamp(if hour > 12.0 { hour - 20.0 } else { (5.4 - hour) / 0.9 }, 0.0, 1.0) }
+fn Bay.open(mut s: nullblood.r3d.Scene, ruin: nullblood.r3d.Look, v: Valley) -> Bay {
+    let all = nullblood.r3d.Shape.new()
+    for h in HOUSES { if h.ridge > 0.0 { add_roof(mut all, h) } }
+    add_top(mut all)
+    let _ = s.place(s.mesh(all), nullblood.r3d.Instance { at: BAY.at(), turn: bay_turn(), data: math.Vec4.new(1.0, 0.0, 0.6, 0.0) }, ruin)
+    let bank = nullblood.r3d.Shape.new()
+    add_bank(mut bank, v)
+    let _ = s.place(s.mesh(bank), nullblood.r3d.Instance { at: BAY.at(), turn: bay_turn(), data: math.Vec4.new(1.0, 0.0, 0.0, 0.0) }, ruin)
+    let bell = nullblood.r3d.lathe([math.Vec2.new(0.62, 0.0), math.Vec2.new(0.56, 0.16), math.Vec2.new(0.42, 0.5), math.Vec2.new(0.34, 0.85), math.Vec2.new(0.12, 1.05), math.Vec2.new(0.0, 1.07)], 20)
+    let _ = s.place(s.mesh(bell), nullblood.r3d.Instance { at: in_bay(TOP_AT[0], TOP_EAVES - 2.25, TOP_AT[1]), turn: bay_turn(), scale: math.Vec3.ONE.scale(2.1), data: math.Vec4.new(1.0, 1.0, 0.0, OF_BRONZE) }, ruin)
+    let none: Vec<nullblood.r3d.Instance> = []
+    // They lie on dark water, so they need no place in the shadow maps.
+    Bay { leaves: s.group(s.mesh(models.great_leaf(LEAF_WIDE)), none, ruin, false), petals: s.group(s.mesh(models.great_petal()), none, ruin, false), hearts: s.group(s.mesh(models.great_heart()), none, ruin, false) }
+}
+/// `hero`: the place of the traveller. `cut`: the hour jumped, so the flowers do too. The result is for `Vale.fold`: the number of the nearest
+/// flower, and how far it is open after the point.
+fn Bay.step(mut b: Bay, mut s: nullblood.r3d.Scene, late: f32, hero: math.Vec3, seconds: f32, cut: bool) -> f32 {
+    let step = std.f32.clamp(seconds - b.last, 0.0, 0.1) * 1.3
+    b.last = seconds
+    let moved = false
+    let near = 1u64
+    for i in 2u64..BIG_LEAVES.len() - 1 { if flower_stands(i).distance(hero) < flower_stands(near).distance(hero) { near = i } }
+    for i in 0u64..BIG_LEAVES.len() {
+        // The first and the last leaf have no flower.
+        let goal = if i == 0 || i + 1 == BIG_LEAVES.len() || b.lamp && i == near && flower_stands(i).distance(hero) < FOLDS { 0.0 } else { std.f32.clamp((late - 0.055 * i.to_f32()) / 0.45, 0.0, 1.0) }
+        let old = b.wide[i]
+        b.wide[i] = if old < 0.0 || cut { goal } else { old + std.f32.clamp(goal - old, -step, step) }
+        moved = moved || (b.wide[i] - b.shown[i]).abs() > 0.002
+    }
+    let fold = near.to_f32() + 0.99 * std.f32.smoothstep(0.0, 1.0, b.wide[near])
+    if !moved { return fold }
+    b.shown = b.wide
+    let leaves: Vec<nullblood.r3d.Instance> = []
+    let petals: Vec<nullblood.r3d.Instance> = []
+    let hearts: Vec<nullblood.r3d.Instance> = []
+    for i in 0u64..BIG_LEAVES.len() {
+        let k = i.to_f32()
+        let (x, z) = flower_at(i)
+        let open = std.f32.smoothstep(0.0, 1.0, b.wide[i])
+        let turn = k * 2.4
+        let to_flower = BAY_YAW + std.f32.atan2(x - BIG_LEAVES[i][0], z - BIG_LEAVES[i][1]) - turn
+        leaves.push(nullblood.r3d.Instance { at: in_bay(BIG_LEAVES[i][0], LEAF_HIGH, BIG_LEAVES[i][1]), turn: math.Quat.from_rotation_y(turn), data: math.Vec4.new(open, 2.0, to_flower, OF_LILY) })
+        if i == 0 || i + 1 == BIG_LEAVES.len() { continue }
+        let at = in_bay(x, LEAF_HIGH + 0.04, z)
+        hearts.push(nullblood.r3d.Instance { at, scale: math.Vec3.ONE.scale(0.35 + 1.05 * open), data: math.Vec4.new(open, 1.0, 0.0, OF_LILY) })
+        for r in RINGS { for j in 0..r.n {
+            let own = (j.to_f32() * 2.7 + k).sin()
+            let part = std.f32.smoothstep(r.wait, 1.0, open)
+            let around = math.Quat.from_rotation_y(k * 1.9 + r.start + j.to_f32() / r.n.to_f32() * std.f32.TAU)
+            let lean = r.shut + (r.lean - r.shut) * part + 0.06 * own * part * part
+            let long = r.small + (r.long - r.small) * part
+            let foot = around.mul_vec3(math.Vec3.Z.scale(r.foot * (1.0 - part)))
+            let size = math.Vec3.new(long * (r.thin + (1.0 - r.thin) * part.pow(r.lag)), long, long * (1.0 + 0.05 * own * part))
+            petals.push(nullblood.r3d.Instance { at: at.add(foot), turn: around.mul(math.Quat.from_rotation_x(-lean)), scale: size, data: math.Vec4.new(open, 0.0, own, OF_LILY) })
+        } }
+    }
+    b.show(mut s, b.leaves, leaves)
+    b.show(mut s, b.petals, petals)
+    b.show(mut s, b.hearts, hearts)
+    fold
+}
+priv fn Bay.show(b: Bay, mut s: nullblood.r3d.Scene, group: nullblood.r3d.Group, copies: [nullblood.r3d.Instance]) {
+    s.fill(group, copies.len().to_u32()) { mut out => for i in 0..copies.len() { copies[i].write(mut out, i.to_u32()) } }
+}
+/// The light of an open flower: strong at its heart, and weak at the points of the petals and on its leaf.
+const LILY_CODE: str = r"
+fn lily(in: SurfaceIn, s: ptr<function, Surface>) {
+    let open = in.data.x;
+    let t = in.uv.y;
+    let fine = textureSampleLevel(air_noise, around_it, in.world / 0.9, 0);
+    let pixel = length(in.uv_dx) + length(in.uv_dy);
+    (*s).normal = in.normal;
+    (*s).metal = 0;
+    (*s).occlusion = 1;
+    (*s).air = vale_air(in.world);
+    if (in.data.y > 1.5) {
+        // Veins go out from the middle, and each one becomes two.
+        let far = max(t, 0.05);
+        let one = abs(fract(in.uv.x * 7.0) - 0.5) * far;
+        let two = abs(abs(fract(in.uv.x * 7.0) - 0.5) - 0.26 * smoothstep(0.30, 1.0, t)) * far;
+        let vein = (1 - smoothstep(0.012, 0.030 + pixel * 3.0, min(two, one + 0.5 * step(0.30, t)))) * smoothstep(0.96, 0.90, t);
+        let rim = smoothstep(0.935, 0.985, t);
+        var c = mix(vec3f(0.060, 0.125, 0.045), vec3f(0.115, 0.170, 0.050), fine.g) * (0.75 + 0.45 * t);
+        c = mix(c, vec3f(0.20, 0.25, 0.085), 0.75 * vein);
+        c = mix(c, vec3f(0.24, 0.085, 0.060), 0.8 * rim);
+        (*s).color = c;
+        (*s).rough = mix(0.48, 0.70, fine.a) - 0.15 * vale.wet.x;
+        let a = in.uv.x * 3.04;
+        let off = vec2f(sin(a), cos(a)) * t * 2.6 - vec2f(sin(in.data.z), cos(in.data.z)) * 1.78;
+        (*s).glow = c * vec3f(1.0, 0.60, 0.26) * open * 4.5 * exp(-0.55 * dot(off, off));
+        return;
+    }
+    if (in.data.y > 0.5) {
+        (*s).color = vec3f(0.75, 0.42, 0.06);
+        (*s).rough = 0.5;
+        (*s).glow = vec3f(1.0, 0.50, 0.09) * (0.05 + 3.2 * open);
+        return;
+    }
+    // Fine lines go along the petal. By day it is white at its foot and red at its point, and an open one is white.
+    let line = 0.5 + 0.5 * sin(in.uv.x * 26.0);
+    let lines = line * (1 - smoothstep(0.02, 0.12, pixel));
+    let point = smoothstep(0.25, 1.0, t + 0.10 * abs(in.uv.x));
+    let c = mix(vec3f(0.80, 0.74, 0.64), vec3f(0.70, 0.27, 0.25), (0.85 - 0.70 * open) * point) * (0.90 + 0.10 * lines);
+    (*s).color = c;
+    (*s).rough = 0.55;
+    // The day goes through a petal, and the heart lights it from inside: gold at its foot, pale at its thin edge.
+    let thin = 0.55 + 0.45 * abs(in.uv.x) - 0.18 * lines;
+    (*s).glow = c * vale.sunlight.rgb * 0.035 + open * (vec3f(1.0, 0.37, 0.05) * 1.0 * pow(saturate(1.0 - t), 1.3) + vec3f(1.0, 0.71, 0.44) * 0.17 * thin);
+}
+"
+
+/// The street of the village goes into the lake: some worn steps at the edge of the water, and the feet of a gate.
+priv fn add_bank(mut all: nullblood.r3d.Shape, v: Valley) {
+    for i in 0u32..4 {
+        let z = -25.4 - i.to_f32() * 0.95
+        for side in [-1.0f32, 1.0] {
+            let wide = 1.75 - 0.22 * (i.to_f32() * 2.1 + side).sin().abs()
+            let x = side * wide * 0.5 + 0.1 * (i.to_f32() * 1.7).sin()
+            let at = in_bay(x, 0.0, z)
+            all.add(models.hewn(wide - 0.04, 0.42, 0.88, 0.07, i.to_f32() * 1.9 + side, 0.22), math.Vec3.new(x, std.f32.max(v.height(at.x, at.z), -0.22) - 0.07, z), math.Quat.from_rotation_y(0.05 * (i.to_f32() * 3.1 + side).sin()))
+        }
+    }
+    for (x, high) in BAY_POSTS {
+        let y = v.height(in_bay(x, 0.0, POSTS_AT).x, in_bay(x, 0.0, POSTS_AT).z) - 0.4
+        let foot = y
+        for row in 0u32..5 {
+            if y > foot + high { break }
+            all.add(models.hewn(1.02 - 0.05 * row.to_f32(), 0.78, 1.02 - 0.05 * row.to_f32(), 0.08, x + row.to_f32() * 2.7, 0.24), math.Vec3.new(x, y + 0.39, POSTS_AT), math.Quat.from_rotation_y(0.07 * (x + row.to_f32() * 1.9).sin()))
+            y += 0.76
+        }
+    }
+}
+/// The two posts of the gate: x and height. The low one stands on the side of the tower.
+const BAY_POSTS: [(f32, f32); 2] = [(-3.3, 0.7), (3.4, 2.9)]
+const POSTS_AT: f32 = -27.4
+
+/// The stones below each end of a roof, from the ridge down to the water: the height and the width of one row.
+priv fn House.row(h: House, row: u32) -> Option<(f32, f32)> {
+    let y = h.ridge - 0.52 - row.to_f32() * 0.46
+    if y < -1.0 { .None } else { .Some((y, 2.0 * h.wide * (h.ridge - y - 0.22) / (h.ridge - h.eaves))) }
+}
+/// Rows of stone plates on both sides, down to 1 m below the water.
+priv fn add_roof(mut all: nullblood.r3d.Shape, h: House) {
+    let turn = math.Quat.from_rotation_y(h.turn)
+    let rise = h.ridge - h.eaves
+    let long = std.f32.hypot(h.wide, rise)
+    for side in [-1.0f32, 1.0] {
+        let lean = turn.mul(math.Quat.from_rotation_z(side * -std.f32.atan2(rise, h.wide)))
+        for row in 0u32..6 {
+            let down = (row.to_f32() + 0.5) * 0.62
+            if down > long || h.ridge - down * rise / long < -1.2 { break }
+            for i in 0u32..7 {
+                let seed = row.to_f32() * 3.7 + i.to_f32() * 1.3 + h.x
+                // Some plates are gone.
+                if (seed * 7.1).sin() > 0.93 { continue }
+                let wide = h.long * 2.0 / 7.0
+                let z = (i.to_f32() + if row % 2 == 0 { 0.5 } else { 0.62 }) * wide - h.long
+                let at = math.Vec3.new(side * down * h.wide / long, h.ridge - down * rise / long + 0.03 * (seed * 3.1).sin(), z)
+                all.add(models.hewn(0.74, 0.11, wide - 0.05, 0.03, seed, 0.1), math.Vec3.new(h.x, 0.0, h.z).add(turn.mul_vec3(at)), lean.mul(math.Quat.from_rotation_z(side * 0.06)))
+            }
+        }
+    }
+    // Under the plates: closed boards, and walls of stone below the ends of the roof.
+    for side in [-1.0f32, 1.0] {
+        let deep = std.f32.min(long, (h.ridge + 1.0) * long / rise)
+        all.add(models.hewn(deep, 0.10, h.long * 2.0 - 0.5, 0.02, h.x, 0.0), math.Vec3.new(h.x, 0.0, h.z).add(turn.mul_vec3(math.Vec3.new(side * deep * 0.5 * h.wide / long, h.ridge - 0.12 - deep * 0.5 * rise / long, 0.0))), turn.mul(math.Quat.from_rotation_z(side * -std.f32.atan2(rise, h.wide))))
+        for row in 0u32..5 { if h.row(row) is .Some((y, wide)) {
+            all.add(models.hewn(wide, 0.45, 0.42, 0.05, row.to_f32() * 1.7 + h.z, 0.1), math.Vec3.new(h.x, 0.0, h.z).add(turn.mul_vec3(math.Vec3.new(0.0, y, side * (h.long - 0.45)))), turn)
+        } }
+    }
+    all.add(models.hewn(0.32, 0.26, h.long * 2.0 + 0.3, 0.07, h.x, 0.1), math.Vec3.new(h.x, h.ridge + 0.06, h.z), turn)
+}
+/// The top of the tower: a shaft, four posts, and a roof of four sides with a stone point.
+priv fn add_top(mut all: nullblood.r3d.Shape) {
+    let mid = math.Vec3.new(TOP_AT[0], 0.0, TOP_AT[1])
+    for row in 0u32..5 {
+        let y = row.to_f32() * 0.72 - 1.0
+        for i in 0u32..4 {
+            let turn = math.Quat.from_rotation_y(i.to_f32() * std.f32.PI * 0.5)
+            for k in 0u32..3 {
+                let x = (k.to_f32() - 1.0) * 1.13 + if row % 2 == 0 { 0.12 } else { -0.12 }
+                all.add(models.hewn(1.10, 0.70, 0.55, 0.06, row.to_f32() * 2.3 + i.to_f32() * 1.7 + k.to_f32(), 0.16), mid.add(turn.mul_vec3(math.Vec3.new(x, y, TOP_WIDE - 0.27))), turn)
+            }
+        }
+    }
+    all.add(models.hewn(TOP_WIDE * 2.0 + 0.5, 0.28, TOP_WIDE * 2.0 + 0.5, 0.07, 3.1, 0.1), mid.add(math.Vec3.new(0.0, TOP_FLOOR - 0.12, 0.0)))
+    for x in [-1.0f32, 1.0] { for z in [-1.0f32, 1.0] { all.add(models.hewn(0.62, TOP_EAVES - TOP_FLOOR, 0.62, 0.07, x * 2.0 + z, 0.14), mid.add(math.Vec3.new(x * (TOP_WIDE - 0.31), (TOP_FLOOR + TOP_EAVES) * 0.5, z * (TOP_WIDE - 0.31)))) } }
+    all.add(models.hewn(TOP_WIDE * 2.0 + 0.7, 0.30, TOP_WIDE * 2.0 + 0.7, 0.08, 5.7, 0.1), mid.add(math.Vec3.new(0.0, TOP_EAVES + 0.12, 0.0)))
+    // Steps of plates to the point.
+    for row in 0u32..6 {
+        let k = row.to_f32()
+        let wide = (TOP_WIDE * 2.0 + 0.5) * (1.0 - k / 6.2)
+        all.add(models.hewn(wide, 0.40, wide, 0.09, k * 2.9, 0.1), mid.add(math.Vec3.new(0.0, TOP_EAVES + 0.42 + k * 0.33, 0.0)))
+    }
+    all.add(models.hewn(0.26, 1.0, 0.26, 0.07, 1.9, 0.1), mid.add(math.Vec3.new(0.0, TOP_EAVES + 2.7, 0.0)))
+}
+
+fn solid_bay(mut room: nullblood.phys.World, v: Valley) {
+    let turn = bay_turn()
+    for (x, high) in BAY_POSTS {
+        let at = in_bay(x, 0.0, POSTS_AT)
+        let _ = room.add(nullblood.phys.box3(math.Vec3.new(0.5, high * 0.5 + 0.3, 0.5), turn), at.add(math.Vec3.Y.scale(v.height(at.x, at.z) + high * 0.5 - 0.1)), 0.0)
+    }
+    for l in BIG_LEAVES { rounded(mut room, Block { form: .Isle, at: in_bay(l[0], LEAF_HIGH - 0.25, l[1]), half: math.Vec3.new(LEAF_WIDE, 0.25, LEAF_WIDE), turn: BAY_YAW }) }
+    for h in HOUSES {
+        if h.ridge < 0.0 { continue }
+        let rise = h.ridge - h.eaves
+        for side in [-1.0f32, 1.0] {
+            let one = turn.mul(math.Quat.from_rotation_y(h.turn))
+            for row in 0u32..5 { if h.row(row) is .Some((y, wide)) {
+                let _ = room.add(nullblood.phys.box3(math.Vec3.new(wide * 0.5, 0.23, 0.21), one), in_bay(h.x, 0.0, h.z).add(one.mul_vec3(math.Vec3.new(0.0, y, side * (h.long - 0.45)))), 0.0)
+            } }
+            let lean = one.mul(math.Quat.from_rotation_z(side * -std.f32.atan2(rise, h.wide)))
+            let _ = room.add(nullblood.phys.box3(math.Vec3.new(std.f32.hypot(h.wide, rise) * 0.5, 0.12, h.long), lean), in_bay(h.x, 0.0, h.z).add(one.mul_vec3(math.Vec3.new(side * h.wide * 0.5, (h.ridge + h.eaves) * 0.5, 0.0))), 0.0)
+        }
+    }
+    let _ = room.add(nullblood.phys.box3(math.Vec3.new(TOP_WIDE, 2.5, TOP_WIDE), turn), in_bay(TOP_AT[0], TOP_FLOOR - 2.5, TOP_AT[1]), 0.0)
+    let _ = room.add(nullblood.phys.box3(math.Vec3.new(TOP_WIDE + 0.3, 1.1, TOP_WIDE + 0.3), turn), in_bay(TOP_AT[0], TOP_EAVES + 1.1, TOP_AT[1]), 0.0)
+}
+
+/// The houses as numbers of the shader, and `below`, which the look of the water calls.
+fn below_code() -> str {
+    let list: str = ""
+    let number = 0u32
+    for h in HOUSES {
+        let at = bay_turn().mul_vec3(math.Vec3.new(h.x, 0.0, h.z))
+        let (sin, cos) = (BAY_YAW + h.turn).sin_cos()
+        list = "${list}    see_house(${number}, vec4f(${at.x}, ${at.z}, ${sin}, ${cos}), vec4f(${h.wide}, ${h.long}, ${h.eaves}, ${h.ridge}), q, d, s);\n"
+        number += 1
+    }
+    let at = bay_turn().mul_vec3(math.Vec3.new(TOP_AT[0], 0.0, TOP_AT[1]))
+    let (sin, cos) = BAY_YAW.sin_cos()
+    // The shaft of the tower has no roof below the water.
+    list = "${list}    see_house(${number}, vec4f(${at.x}, ${at.z}, ${sin}, ${cos}), vec4f(${TOP_WIDE}, ${TOP_WIDE}, 90, 99), q, d, s);\n"
+    let flowers: str = ""
+    for i in 1u64..BIG_LEAVES.len() - 1 {
+        let (x, z) = flower_at(i)
+        let to = bay_turn().mul_vec3(math.Vec3.new(x, 0.0, z))
+        flowers = "${flowers} case ${i}: { return vec2f(${to.x}, ${to.z}); }"
+    }
+    "const FLOWER_COUNT = ${BIG_LEAVES.len() - 2};\nconst FLOWER_ONE: f32 = ${flower_at(1).1};\nconst FLOWER_STEP: f32 = ${BIG_LEAVES[2][1] - BIG_LEAVES[1][1]};\nconst BAY_AT = vec2f(${BAY.x}, ${BAY.z});\nconst BAY_WAY = vec2f(${sin}, ${cos});\nconst STREET_DEEP: f32 = ${STREET_DEEP};\nfn flower_of(k: i32) -> vec2f { switch (k) {$flowers default: { return vec2f(0); } } }\nfn see_houses(q: vec2f, d: vec3f, s: ptr<function, Seen>) {\n$list}\n${BELOW_CODE}"
+}
+const BELOW_CODE: str = r"
+fn quiet(p: vec2f) -> f32 { return mix(0.20, 1.0, smoothstep(25.0, 38.0, length(p - BAY_AT))); }
+/// How far the flower at `k` steps of the leaves is open.
+fn opened(k: f32) -> f32 { return smoothstep(0.0, 0.45, vale.horizon.w - 0.055 * k); }
+/// What the bent view finds: the way to it, the house or -1, its side, the point in the house, and the numbers of the house.
+struct Seen { t: f32, house: i32, side: i32, spot: vec3f, at: vec4f, size: vec4f }
+/// One house. `at`: x, z, and the turn. `size`: half of its width, half of its length, its eaves and its ridge. The calls come from
+/// `below_code`: they need no list with a changing index.
+fn see_house(i: i32, at: vec4f, size: vec4f, q: vec2f, d: vec3f, s: ptr<function, Seen>) {
+    let o = q - at.xy;
+    // The way of the view in the water is short, so most houses are too far from it.
+    let middle = o + d.xz * (*s).t * 0.5;
+    let reach = 5.9 + 0.5 * (*s).t * length(d.xz);
+    if (dot(middle, middle) > reach * reach) { return; }
+    // Into the house: x goes across it, z along its ridge.
+    let a = vec3f(o.x * at.w - o.y * at.z, 0, o.x * at.z + o.y * at.w);
+    let b = vec3f(d.x * at.w - d.z * at.z, d.y, d.x * at.z + d.z * at.w);
+    let slope = (size.w - size.z) / size.x;
+    let ix = 1 / select(b.x, 1e-4, abs(b.x) < 1e-4); let iz = 1 / select(b.z, 1e-4, abs(b.z) < 1e-4);
+    let mx = abs(ix) * size.x; let mz = abs(iz) * size.y;
+    let near_x = -a.x * ix - mx; let near_z = -a.z * iz - mz;
+    var near = max(max(near_x, near_z), 0.0);
+    var far = min(min(-a.x * ix + mx, -a.z * iz + mz), (*s).t);
+    if (near >= far) { return; }
+    var face = select(2, 1, near_x > near_z);
+    for (var k = 0; k < 2; k++) {
+        // One side of the roof: y + s x = ridge.
+        let lean = select(slope, -slope, k == 1);
+        let before = lean * a.x - size.w; let along = b.y + lean * b.x;
+        let even = abs(along) < 1e-4;
+        let cut = -before / select(along, 1e-4, even);
+        if (along < 0 && !even) { if (cut > near) { near = cut; face = 3; } } else { far = min(far, cut); }
+    }
+    if (near < far && near > 0) { *s = Seen(near, i, face, a + b * near, at, size); }
+}
+/// The color of the water at `p` where the village is below it. `body` is the deep water with no village, `light` is the light on the bed.
+fn below(p: vec3f, view: vec3f, n: vec3f, deep: f32, body: vec3f, light: vec3f, own: ptr<function, vec3f>) -> vec3f {
+    let q = p.xz - BAY_AT;
+    let edge = smoothstep(36.0, 26.0, length(q)) * smoothstep(0.6, 1.8, deep);
+    if (edge <= 0) { return body; }
+    // Small waves bend the view a little.
+    let d = refract(view, normalize(vec3f(n.x * 0.6, 1, n.z * 0.6)), 0.75);
+    var see = Seen(STREET_DEEP / max(-d.y, 0.05), -1, 0, vec3f(0), vec4f(0), vec4f(0));
+    see_houses(q, d, &see);
+    let t = see.t; let hit = see.house; let side = see.side; let spot = see.spot;
+    var c = vec3f(0.150, 0.128, 0.095);
+    var lit = vec3f(0);
+    // The windows of a house light when the flower beside it opens.
+    var dark = 0.0;
+    if (hit < 0) {
+        // The street between the houses, and mud beside it.
+        let w = q + d.xz * t;
+        let across = w.x * BAY_WAY.y - w.y * BAY_WAY.x; let along = w.x * BAY_WAY.x + w.y * BAY_WAY.y;
+        let stone = abs(fract(vec2f(across / 1.1 + 0.5 * step(0.5, fract(along / 1.8)), along / 0.9)) - 0.5);
+        let paved = smoothstep(4.6, 3.4, abs(across) + 0.8 * grain(w / 3.0));
+        c = mix(c * (0.5 + 0.5 * grain(w / 5.0)), vec3f(0.24, 0.23, 0.20) * (0.55 + 0.45 * smoothstep(0.48, 0.38, max(stone.x, stone.y))), paved);
+        // The windows shine on it.
+        lit = vec3f(0.75, 0.50, 0.20) * 0.045 * smoothstep(2.4, 0.4, abs(abs(across) - 4.4)) * smoothstep(26.0, 16.0, abs(along));
+        dark = opened((along - FLOWER_ONE) / FLOWER_STEP + 1);
+    } else {
+        let h = see.size;
+        let o = see.at.xy;
+        dark = opened((o.x * BAY_WAY.x + o.y * BAY_WAY.y - FLOWER_ONE) / FLOWER_STEP + 1);
+        if (side == 3) {
+            // Plates of stone in rows, with weed on them.
+            let row = abs(spot.x) * 1.7;
+            let plate = abs(fract(vec2f(spot.z / 1.1 + 0.5 * step(0.5, fract(row * 0.5)), row)) - 0.5);
+            c = vec3f(0.150, 0.170, 0.170) * (0.40 + 0.80 * fract(row)) * (0.65 + 0.35 * smoothstep(0.49, 0.42, plate.x));
+            c = mix(c, vec3f(0.060, 0.115, 0.050), 0.5 * smoothstep(0.45, 0.65, grain(spot.xz / 2.1 + f32(hit))));
+            // The ridge and the eaves are clear lines, so that a person reads a roof.
+            let rim = max(smoothstep(0.30, 0.14, abs(spot.x)), smoothstep(h.x - 0.32, h.x - 0.16, abs(spot.x)));
+            c = mix(c, vec3f(0.30, 0.32, 0.30), 0.7 * max(rim, smoothstep(h.y - 0.36, h.y - 0.20, abs(spot.z))));
+        } else {
+            // A wall of stones in rows, with moss, and two windows. Each window has a cross.
+            let x = select(spot.x, spot.z, side == 1);
+            let half = select(h.x, h.y, side == 1);
+            let w = vec2f(abs(x) - half * 0.46, spot.y - (min(h.z, 0.0) - 1.35));
+            let box = max(abs(w.x) - 0.62, abs(w.y) - 0.80);
+            let bars = min(abs(w.x), abs(w.y));
+            let home = step(2.0, h.x);
+            let row = spot.y / 0.46;
+            let block = vec2f(x / 0.95 + 0.5 * step(0.5, fract(row * 0.5)), row);
+            let joint = abs(fract(block) - 0.5);
+            let old = grain(vec2f(x, spot.y) / 2.3 + f32(hit) * 0.37);
+            c = vec3f(0.150, 0.160, 0.135) * (0.55 + 0.9 * fract(sin(dot(floor(block), vec2f(12.9, 78.2))) * 43.7)) * (0.35 + 0.65 * smoothstep(0.49, 0.41, max(joint.x, joint.y)));
+            c = mix(c, vec3f(0.050, 0.095, 0.035), 0.75 * smoothstep(0.42, 0.62, old));
+            // Dark boards below the edge of the roof and at the corners: a person reads a house from its lines.
+            let roof = select(h.w - (h.w - h.z) / h.x * abs(x), h.z, side == 1) - spot.y;
+            let wood = vec3f(0.040, 0.034, 0.022);
+            c = mix(c, wood, home * max(smoothstep(0.42, 0.34, roof), smoothstep(half - 0.30, half - 0.22, abs(x))));
+            // A frame, and a dark room behind it.
+            c = mix(c, vec3f(0.23, 0.22, 0.17), home * smoothstep(0.20, 0.14, box));
+            c = mix(c, vec3f(0.003, 0.005, 0.006), home * smoothstep(0.03, -0.03, box) * smoothstep(0.03, 0.09, bars));
+            // The foot stands in the mud, and the mud has no edge.
+            c = mix(c * select(1.0, 0.7, side == 1), vec3f(0.100, 0.086, 0.064), smoothstep(1.9, 0.1, spot.y + STREET_DEEP));
+            lit = vec3f(1.0, 0.40, 0.08) * (1.0 * smoothstep(0.06, -0.06, box) * smoothstep(0.03, 0.09, bars) + 0.11 * exp(-max(box, 0.0) * 2.4)) * home;
+        }
+    }
+    // Lines of light move on the bed by day.
+    let w = q + d.xz * t;
+    let ripple = abs(grain(w / 2.6 + vale.drift.w * 0.05) + grain(w / 1.7 - vale.drift.w * 0.04) - 1.0);
+    let day = smoothstep(0.05, 0.3, vale.sun.y) * (1 - vale.zenith.w);
+    if (hit < 0 || side == 3) { c *= 1.0 + 0.8 * smoothstep(0.07, 0.0, ripple) * day; }
+    // At night they are wide and soft, and they go over the walls too.
+    let soft = pow(saturate(1.0 - ripple * 2.6), 3.0);
+    // An open flower lights the water around it.
+    let k = clamp(i32(round((q.x * BAY_WAY.x + q.y * BAY_WAY.y - FLOWER_ONE) / FLOWER_STEP)) + 1, 1, FLOWER_COUNT);
+    let bloom = flower_of(k);
+    let off = q - bloom;
+    // The lamp of the traveller folds the nearest flower: `Bay.step`.
+    let wide = select(opened(f32(k)), fract(vale.sunlight.w), i32(vale.sunlight.w) == k);
+    let pool = vec3f(0.56, 0.50, 0.22) * (0.008 + 0.17 * c) * wide * exp(-0.22 * dot(off, off));
+    let gone = exp(-t * vec3f(0.20, 0.070, 0.060));
+    let glow = lit * dark * exp(-t * vec3f(0.060, 0.070, 0.10));
+    // At night the moon goes down into the water, and the forms stay: blue-green, and darker with the way of the light.
+    let veil = 1 - exp(-t * 0.085);
+    let moon = (c * vec3f(0.030, 0.150, 0.185) * (0.75 + 1.3 * soft) * gone + vec3f(0.0006, 0.0105, 0.0150) * veil) * vale.zenith.w;
+    *own = (glow + pool + moon) * edge;
+    return mix(body, c * light * gone + vec3f(0.006, 0.046, 0.054) * light * (1 - gone), edge);
+}
+"

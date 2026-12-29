@@ -1,0 +1,161 @@
+/// Dark, soft things between the camera and the road. They pass the lens at more than the speed of the road.
+/// The rule: a thing never covers the bike or the road. So its height comes from the camera, not from the ground:
+/// it stands on the lower side of the picture, and it goes down when the road comes near it.
+namespace afterglow.land
+
+@derive(Copy)
+struct Thing { x: f32, z: f32, kind: f32, tall: f32, wide: f32, seed: f32, down: f32 = 1.0 }
+
+pub struct Near { look: nullblood.r3d.Look, group: Option<nullblood.r3d.Group> = .None, list: Vec<Thing> = [], shown: Vec<math.Vec4> = [], wide: Vec<(math.Vec4, f32)> = [] }
+
+/// Free room between a thing and the road, as a part of half of the picture.
+const ROOM: f32 = 0.09
+const MOST: u64 = 8
+/// Width divided by height of the widest picture.
+const WIDEST: f32 = 2.4
+
+fn Near.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Near { Near { look: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${painted(NEAR_WGSL)}", true) } }
+
+/// `tall` and `wide` are parts of half of the height of the picture.
+priv fn things(theme: afterglow.ride.Theme) -> [Thing; 3] {
+    let t: fn(f32, f32, f32) -> Thing = { kind, tall, wide => Thing { x: 0.0, z: 0.0, kind, tall, wide, seed: 0.0 } }
+    match theme {
+        .Dusk => [t(0.0, 0.46, 0.8), t(0.0, 0.3, 1.1), t(0.0, 0.38, 0.7)]
+        .Quarry => [t(1.0, 0.2, 1.1), t(0.0, 0.34, 0.6), t(1.0, 0.15, 1.5)]
+        .City => [t(2.0, 0.27, 1.5), t(2.0, 0.2, 1.1), t(2.0, 0.24, 1.0)]
+        .Summit => [t(1.0, 0.15, 1.7), t(0.0, 0.38, 0.7), t(1.0, 0.13, 1.2)]
+    }
+}
+
+fn Near.load(mut n: Near, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, line: Line, quality: u32) {
+    n.list.clear()
+    n.group = .None
+    if quality == 0 { return }
+    let r = Rng.of(level, 7)
+    let kinds = things(level.theme)
+    let x = line.x0 - 10.0
+    let i: u64 = 0
+    while x < line.x1 + 10.0 {
+        let t = kinds[i % 3]
+        let size = r.range(0.75, 1.0)
+        n.list.push(Thing { x, z: r.range(5.6, 7.6), kind: t.kind, tall: t.tall * size, wide: t.wide * r.range(0.85, 1.15), seed: r.next() })
+        i += 1
+        x += r.range(4.0, 10.0)
+    }
+    n.group = .Some(s.group(s.mesh(sheet()), [], n.look, false))
+}
+
+/// The camera as numbers: half of the picture at 1 meter, and the three axes.
+struct Lens { eye: math.Vec3, right: math.Vec3, up: math.Vec3, ahead: math.Vec3, tan: f32 }
+
+/// Height in the picture: -1 is the lower side, 1 is the upper side.
+priv fn Lens.high(l: Lens, at: math.Vec3) -> f32 {
+    let d = at.sub(l.eye)
+    d.dot(l.up) / std.f32.max(d.dot(l.ahead) * l.tan, 0.01)
+}
+
+fn Near.step(mut n: Near, mut s: nullblood.r3d.Scene, line: Line, ride: afterglow.ride.State, hide: bool, dt: f32, cut: bool) {
+    let .Some(group) = n.group else { return }
+    let (right, up, ahead) = s.axes()
+    let l = Lens { eye: s.camera.eye, right, up, ahead, tan: (s.camera.fov * 0.5).tan() }
+    let bike = math.Vec3.new(ride.chassis.x.to_f32(), ride.chassis.y.to_f32() - 0.7, LIP)
+    let blur = std.f32.min(ride.vx.to_f32().abs() / 22.0, 1.0)
+    n.shown.clear()
+    n.wide.clear()
+    for t in mut n.list {
+        if hide || n.shown.len() >= MOST { break }
+        // The place on the lower side of the picture where x and z are those of the thing.
+        let e = l.ahead.sub(l.up.scale(l.tan))
+        let (dx, dz) = (t.x - l.eye.x, t.z - l.eye.z)
+        let det = e.x * l.right.z - e.z * l.right.x
+        if det.abs() < 1.0e-5 { continue }
+        let far = (dx * l.right.z - dz * l.right.x) / det
+        let side = (e.x * dz - e.z * dx) / det
+        if far < 2.0 { continue }
+        let half = far * l.tan
+        let across = side / half
+        if across.abs() > WIDEST + t.wide { t.down = 1.0; continue }
+        // The lowest road over and beside the thing. All widths are at the depth of the road.
+        let road = (l.eye.z - LIP) / (0.0 - l.ahead.z)
+        let middle = l.eye.x + (l.ahead.x + l.right.x * across * l.tan) * road
+        let low = l.high(bike)
+        for i in 0..=12 {
+            let x = middle + (i.to_f32() / 6.0 - 1.0) * (t.wide * 0.5 + 0.3) * road * l.tan
+            let y = line.any(x)
+            if y > GAP { low = std.f32.min(low, l.high(math.Vec3.new(x, y, LIP))) }
+        }
+        let want = std.f32.clamp((-1.0 + t.tall + ROOM - low) / t.tall, 0.0, 1.0)
+        // Down at once, up slowly.
+        t.down = if cut || want > t.down { want } else { t.down + (want - t.down) * std.f32.min(1.0, dt * 2.5) }
+        if t.down > 0.97 { continue }
+        let at = l.eye.add(l.ahead.scale(far)).add(l.right.scale(side)).sub(l.up.scale(half * (1.0 + t.tall * (t.down - 0.5))))
+        n.shown.push(math.Vec4.new(at.x, at.y, at.z, half))
+        n.wide.push((math.Vec4.new(t.kind + t.seed * 0.99, t.wide / t.tall, blur, 0.0), t.tall))
+    }
+    let turn = math.Quat.IDENTITY
+    s.fill(group, n.shown.len().to_u32()) { mut out =>
+        for i in 0..n.shown.len() {
+            let (p, d) = (n.shown[i], n.wide[i])
+            nullblood.r3d.Instance { at: math.Vec3.new(p.x, p.y, p.z), turn, scale: math.Vec3.new(p.w * d.1 * d.0.y, p.w * d.1, 1.0), data: d.0 }.write(mut out, i.to_u32())
+        }
+    }
+}
+
+const NEAR_WGSL: str = r"
+/// 1 in the shape, 0 outside: `d` is a distance. The lens does not focus here, and speed smears the shape.
+fn near_soft(d: f32, soft: f32) -> f32 { return smoothstep(soft, -soft, d); }
+/// Data: kind and seed, width divided by height, speed.
+fn glow(in: SurfaceIn) -> vec4f {
+  let kind = i32(floor(in.data.x));
+  let seed = fract(in.data.x);
+  let wide = in.data.y;
+  let soft = 0.022 + 0.05 * in.data.z;
+  let time = frame.time.x;
+  // One unit is the height of the thing. The foot is at y = 0.
+  let p = vec2f(in.uv.x * wide * 0.5, in.uv.y * 0.5 + 0.5);
+  var a = 0.0;
+  var light = 0.0;
+  if (kind == 0) {
+    // Broad leaves with a few heavy seed heads, in one dark clump.
+    for (var i = 0; i < 9; i++) {
+      let r = hash21(vec2f(f32(i), floor(seed * 90.0)));
+      let foot = (f32(i) / 8.0 - 0.5) * wide * 0.5;
+      let head_on = r > 0.6;
+      let long = select(0.45 + 0.6 * r, 0.96, head_on);
+      let bend = (f32(i) / 8.0 - 0.5) * 0.7 + (r - 0.4) * 0.3 + 0.05 * sin(time * 1.7 + r * 9.0) - 0.16 * in.data.z;
+      let y = p.y / long;
+      let x = p.x - foot - bend * y * y;
+      let leaf = max(abs(x) - select(0.055 * (1.05 - y), 0.018, head_on), p.y - long);
+      var k = near_soft(leaf, soft * 0.6);
+      if (head_on) {
+        let head = length(vec2f(x, (y - 0.84) * 0.36)) - 0.052;
+        k = max(k, near_soft(head, soft * 0.8));
+        light = max(light, near_soft(head + 0.02, soft) * smoothstep(-0.01, 0.05, x));
+      }
+      light = max(light, 0.7 * k * smoothstep(-0.005, 0.03, x) * smoothstep(0.3, 0.9, y));
+      a = max(a, k);
+    }
+    a = max(a, near_soft(p.y - 0.2 * sqrt(max(1.0 - 5.0 * p.x * p.x / (wide * wide), 0.0)), soft * 2.0));
+  } else if (kind == 1) {
+    // A bank of snow or stone.
+    let hill = 0.86 * sqrt(max(1.0 - 4.6 * p.x * p.x / (wide * wide), 0.0)) * (0.62 + 0.75 * soft_noise(vec2f(p.x * 1.1 + seed * 50.0, 5.0)) * 0.6 + 0.12 * soft_noise(vec2f(p.x * 5.0 + seed * 50.0, 9.0)));
+    a = near_soft(p.y - hill, soft * 1.3) * smoothstep(0.0, 0.05, hill);
+    light = 0.35 * smoothstep(0.2, 0.0, hill - p.y);
+  } else {
+    let rail = min(abs(p.y - 0.86) - 0.035, abs(p.y - 0.14) - 0.02);
+    let cell = p.x / 0.22;
+    let bars = max(abs(fract(cell) - 0.5) * 0.22 - 0.013, p.y - 0.86);
+    a = max(near_soft(rail, soft), near_soft(bars, soft) * (1.0 - 0.45 * in.data.z));
+    light = near_soft(abs(p.y - 0.88) - 0.012, soft * 0.6);
+  }
+  let side = smoothstep(1.0, 0.9, abs(in.uv.x));
+  a *= side * 0.94;
+  let lit = relit(in.world.xz);
+  let snow = select(0.0, 1.0, t.snow > 0.5 && kind == 1);
+  let rim = mix(mix(t.low, t.sun, 0.4), t.lamp, 0.6 * lit);
+  // Only the low sun of dusk makes a bright line on each leaf.
+  let sun = select(0.22, 0.8, t.moon + t.snow < 0.5 || kind == 2);
+  let c = mix(t.ground * 0.1, t.mist * 0.55, snow) + rim * light * sun;
+  return vec4f(c, a);
+}
+"

@@ -1,0 +1,443 @@
+/// A mesher for distance functions: surface nets on a sparse grid. The result is one closed surface with
+/// shared vertices. Each cell that the surface crosses has one vertex. Each grid edge that it crosses has one quad.
+namespace nullblood.model
+
+/// A mesh with shared vertices. Front faces are counterclockwise.
+pub struct Net {
+    pub at: Vec<math.Vec3>
+    pub normal: Vec<math.Vec3>
+    pub indices: Vec<u32>
+}
+
+/// One smooth skin around a distance field, for bodies, rocks and cloth: `field(p)` is the distance to the surface in meters, below 0
+/// inside. The box from `low` to `high` must hold the full form: the grid goes on past `high` to a full block of 4 cells, and cuts there. `cell` is the size of the triangles. Half the cell gives four times as many.
+///
+///     nullblood.model.solid(low, high, 0.02) { p => nullblood.model.join(nullblood.model.rod(p, a, b, 0.1, 0.06), nullblood.model.ball(p, c, 0.12), 0.05) }
+pub fn solid(low: math.Vec3, high: math.Vec3, cell: f32, field: math.Vec3 -> f32) -> nullblood.r3d.Shape {
+    if cell <= 0.0 { return nullblood.r3d.Shape.new() }
+    let size = high.sub(low)
+    let g = Grid { low, step: cell, blocks: [blocks_of(cell, size.x), blocks_of(cell, size.y), blocks_of(cell, size.z)], focus: low, near: 1.0, lens: 0.0001 }
+    carve(g) { p, _ => field(p) }.shape()
+}
+
+priv fn blocks_of(cell: f32, x: f32) -> u32 { std.num.max((x / (cell * 4.0)).ceil().to_u32(), 1) }
+
+/// The distance to a ball.
+pub fn ball(p: math.Vec3, at: math.Vec3, radius: f32) -> f32 { p.distance(at) - radius }
+
+/// The distance to an egg with three radii. It is near to correct.
+pub fn egg(p: math.Vec3, at: math.Vec3, radius: math.Vec3) -> f32 {
+    let radius = radius.max(math.Vec3.splat(0.0001))
+    let q = p.sub(at)
+    let (a, b) = (q.div(radius), q.div(radius.mul(radius)))
+    let (k, m) = (a.length(), b.length())
+    if m < 0.0001 { return 0.0 - std.f32.min(radius.x, std.f32.min(radius.y, radius.z)) }
+    k * (k - 1.0) / m
+}
+
+/// The distance to a round bar from `a` to `b` with a radius at each end: a limb.
+pub fn rod(p: math.Vec3, a: math.Vec3, b: math.Vec3, first: f32, second: f32) -> f32 {
+    let (q, way) = (p.sub(a), b.sub(a))
+    if way.length_sq() < 0.000001 { return q.length() - std.f32.max(first, second) }
+    let t = std.f32.clamp(q.dot(way) / way.length_sq(), 0.0, 1.0)
+    q.sub(way.scale(t)).length() - nullblood.r3d.mix(first, second, t)
+}
+
+/// Joins two distances with a round seam of about `soft` meters. 0 gives a sharp seam.
+pub fn join(a: f32, b: f32, soft: f32) -> f32 {
+    if soft <= 0.0 { return std.f32.min(a, b) }
+    let h = std.f32.max(soft - (a - b).abs(), 0.0) / soft
+    std.f32.min(a, b) - h * h * soft * 0.25
+}
+
+/// Cuts `b` out of `a`, with a round edge.
+pub fn cut(a: f32, b: f32, soft: f32) -> f32 { 0.0 - join(0.0 - a, b, soft) }
+
+/// The grid has blocks of 4 x 4 x 4 points. A lens around `focus` makes the cells `near` times as large there.
+@derive(Copy)
+pub struct Grid {
+    pub low: math.Vec3
+    pub step: f32
+    pub blocks: [u32; 3]
+    pub focus: math.Vec3
+    pub near: f32
+    pub lens: f32
+}
+
+/// Block entries at or above this value have no points: the block is fully outside or fully inside.
+const OUT: u32 = 0xffff_ffff
+const IN: u32 = 0xffff_fffe
+const NONE: u32 = 0xffff_ffff
+/// The distance can change this much faster than the way in the grid. A cube has no surface in it if the distance
+/// at its center is more than half of its diagonal times this.
+const SLOPE: f32 = 4.5
+const HALF_DIAGONAL: f32 = 0.8660254
+
+/// The place of a grid point in the world, the size of a cell there, and the largest stretch of the lens.
+@inline
+priv fn Grid.world(g: Grid, x: f32, y: f32, z: f32) -> (math.Vec3, f32, f32) {
+    let dx = g.low.x + x * g.step - g.focus.x
+    let dy = g.low.y + y * g.step - g.focus.y
+    let dz = g.low.z + z * g.step - g.focus.z
+    let r = (dx * dx + dy * dy + dz * dz).sqrt() / g.lens
+    if r >= 1.0 { return (math.Vec3.new(g.focus.x + dx, g.focus.y + dy, g.focus.z + dz), g.step, 1.0) }
+    let k = g.near + (1.0 - g.near) * r * r * (3.0 - 2.0 * r)
+    let stretch = g.near + (1.0 - g.near) * r * r * (9.0 - 8.0 * r)
+    (math.Vec3.new(g.focus.x + dx * k, g.focus.y + dy * k, g.focus.z + dz * k), g.step * k, stretch)
+}
+
+@inline
+priv fn Grid.block(g: Grid, x: u32, y: u32, z: u32) -> u64 { (x + g.blocks[0] * (y + g.blocks[1] * z)).to_u64() }
+
+/// `field(point, cell)` is the distance to the surface, below 0 inside. It leaves out detail smaller than `cell`.
+pub fn carve(g: Grid, field: (math.Vec3, f32) -> f32) -> Net {
+    let c = Carving.new(g)
+    while !c.step(4294967296, field) {}
+    c.net
+}
+
+/// The same as `carve`, a part in each frame, so that a large form does not stop the picture:
+///
+///     let ready = w.carving.step(4000) { p, cell => field(p) }        // Then `w.carving.net` has the mesh.
+pub struct Carving {
+    pub net: Net
+    grid: Grid
+    table: Vec<u32>
+    places: Vec<[u32; 3]>
+    values: Vec<f32>
+    ids: Vec<u32>
+    phase: Phase = .Find
+    /// The next large cube of `Find`, or the next block of `Corners`.
+    next: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Find, Repair, Corners, Faces, Polish, Ready }
+
+pub fn Carving.new(g: Grid) -> Carving {
+    Carving { grid: g, net: Net { at: [], normal: [], indices: [] }, table: Vec.filled<u32>((g.blocks[0] * g.blocks[1] * g.blocks[2]).to_u64(), OUT), places: [], values: [], ids: [] }
+}
+
+/// Asks the field about `count` times, or does one of the short parts between. The smallest part is one cube of 16 cells, at most 4700 times.
+/// True if the net is ready.
+pub fn Carving.step(mut c: Carving, count: u64, field: (math.Vec3, f32) -> f32) -> bool {
+    match c.phase {
+        .Find => {
+            let b = c.grid.blocks
+            let (nx, ny, nz) = (((b[0] + 3) / 4).to_u64(), ((b[1] + 3) / 4).to_u64(), ((b[2] + 3) / 4).to_u64())
+            let asked: u64 = 0
+            while c.next < nx * ny * nz && asked <= count {
+                let at = [(c.next % nx).to_u32(), (c.next / nx % ny).to_u32(), (c.next / (nx * ny)).to_u32()]
+                asked += find(c.grid, field, at, mut c.table, mut c.places, mut c.values)
+                c.next += 1
+            }
+            if c.next == nx * ny * nz { c.phase = .Repair }
+        }
+        .Repair => {
+            repair(c.grid, c.table, c.places, mut c.values)
+            c.ids = Vec.filled<u32>(c.values.len(), NONE)
+            c.next = 0
+            c.phase = .Corners
+        }
+        .Corners => {
+            let end = c.net.at.len() + count / 4
+            while c.next < c.places.len() && c.net.at.len() <= end {
+                vertices(c.grid, field, c.next, c.table, c.places, c.values, mut c.ids, mut c.net)
+                c.next += 1
+            }
+            if c.next == c.places.len() { c.phase = .Faces }
+        }
+        .Faces => {
+            faces(c.grid, c.table, c.places, c.values, c.ids, mut c.net)
+            c.phase = .Polish
+        }
+        .Polish => {
+            for _ in 0..2 { c.net.polish() }
+            c.phase = .Ready
+        }
+        .Ready => {}
+    }
+    c.phase == .Ready
+}
+
+/// The distance at the center of a cube of cells, and how near the surface is if the cube has a part of it.
+@inline
+priv fn Grid.probe(g: Grid, field: (math.Vec3, f32) -> f32, x: f32, y: f32, z: f32, size: f32) -> (f32, f32) {
+    let (center, cell, stretch) = g.world(x + size * 0.5, y + size * 0.5, z + size * 0.5)
+    // A large cube can be in and out of the lens.
+    let steep = if size > 4.0 { 1.6 } else { std.f32.max(stretch, 0.32) }
+    (field(center, cell), size * HALF_DIAGONAL * SLOPE * g.step * steep)
+}
+
+/// Finds the blocks near the surface in one cube of 16 cells and evaluates their points: first the cube, then blocks, then cubes
+/// of 2 cells. Points that are not near the surface get the distance at the center of their cube. Gives how often it asked the field, at most.
+priv fn find(g: Grid, field: (math.Vec3, f32) -> f32, at: [u32; 3], mut table: Vec<u32>, mut places: Vec<[u32; 3]>, mut values: Vec<f32>) -> u64 {
+    let asked: u64 = 1
+    let (cx, cy, cz) = (at[0], at[1], at[2])
+    let (d, reach) = g.probe(field, (cx * 16).to_f32(), (cy * 16).to_f32(), (cz * 16).to_f32(), 16.0)
+    if d > reach { return asked }
+    for bz in cz * 4..std.num.min(cz * 4 + 4, g.blocks[2]) {
+        for by in cy * 4..std.num.min(cy * 4 + 4, g.blocks[1]) {
+            for bx in cx * 4..std.num.min(cx * 4 + 4, g.blocks[0]) {
+                asked += 1
+                let (x, y, z) = ((bx * 4).to_f32(), (by * 4).to_f32(), (bz * 4).to_f32())
+                let (d, reach) = g.probe(field, x, y, z, 4.0)
+                if d > reach { continue }
+                if d < 0.0 - reach {
+                    table[g.block(bx, by, bz)] = IN
+                    continue
+                }
+                table[g.block(bx, by, bz)] = places.len().to_u32()
+                places.push([bx, by, bz])
+                fill(g, field, x, y, z, mut values)
+                asked += 72
+            }
+        }
+    }
+    asked
+}
+
+/// Adds the 64 points of a block.
+priv fn fill(g: Grid, field: (math.Vec3, f32) -> f32, x: f32, y: f32, z: f32, mut values: Vec<f32>) {
+    let points: [f32; 64] = [0.0; 64]
+    for c in 0u64..8 {
+        let (i, j, k) = ((c & 1) * 2, ((c >> 1) & 1) * 2, (c >> 2) * 2)
+        let (d, reach) = g.probe(field, x + i.to_f32(), y + j.to_f32(), z + k.to_f32(), 2.0)
+        for n in 0u64..8 {
+            let (a, b, e) = (i + (n & 1), j + ((n >> 1) & 1), k + (n >> 2))
+            points[a + b * 4 + e * 16] = if d.abs() > reach { d } else {
+                let (p, cell, _) = g.world(x + a.to_f32(), y + b.to_f32(), z + e.to_f32())
+                field(p, cell)
+            }
+        }
+    }
+    for v in points { values.push(v) }
+}
+
+/// The table entries of the 8 blocks from `at - back` to `at - back + 1`.
+priv fn around(g: Grid, table: [u32], at: [u32; 3], back: u32) -> [u32; 8] {
+    let out: [u32; 8] = [OUT; 8]
+    for n in 0u32..8 {
+        let x = at[0] + (n & 1)
+        let y = at[1] + ((n >> 1) & 1)
+        let z = at[2] + (n >> 2)
+        if x < back || y < back || z < back || x - back >= g.blocks[0] || y - back >= g.blocks[1] || z - back >= g.blocks[2] { continue }
+        out[n.to_u64()] = table[g.block(x - back, y - back, z - back)]
+    }
+    out
+}
+
+/// The 5 x 5 x 5 points of a block and of its next neighbors.
+priv fn gather(slots: [u32; 8], values: [f32], mut out: [f32]) {
+    let n: u64 = 0
+    for k in 0u64..5 {
+        for j in 0u64..5 {
+            for i in 0u64..5 {
+                let slot = slots[(i >> 2) + (j >> 2) * 2 + (k >> 2) * 4]
+                out[n] = if slot == OUT { 1.0 } else if slot == IN { -1.0 } else { values[slot.to_u64() * 64 + (i & 3) + (j & 3) * 4 + (k & 3) * 16] }
+                n += 1
+            }
+        }
+    }
+}
+
+/// The corners of a cell that are inside, one bit each: x is 1, y is 2, z is 4.
+@inline
+priv fn corners(v: [f32], n: u64) -> u32 {
+    let m: u32 = 0
+    if v[n] < 0.0 { m |= 1 }
+    if v[n + 1] < 0.0 { m |= 2 }
+    if v[n + 5] < 0.0 { m |= 4 }
+    if v[n + 6] < 0.0 { m |= 8 }
+    if v[n + 25] < 0.0 { m |= 16 }
+    if v[n + 26] < 0.0 { m |= 32 }
+    if v[n + 30] < 0.0 { m |= 64 }
+    if v[n + 31] < 0.0 { m |= 128 }
+    m
+}
+
+/// True if edges of the cell connect all corners in `set`.
+priv fn one_piece(set: u32) -> bool {
+    let found = set & ((set ^ 255) + 1)
+    for _ in 0..6 {
+        let x = ((found & 0x55) << 1) | ((found >> 1) & 0x55)
+        let y = ((found & 0x33) << 2) | ((found >> 2) & 0x33)
+        let z = ((found & 0x0f) << 4) | (found >> 4)
+        found = (found | x | y | z) & set
+    }
+    found == set
+}
+
+/// Two parts of the surface in one cell would share a vertex. Such a cell becomes solid.
+priv fn repair(g: Grid, table: [u32], places: [[u32; 3]], mut values: Vec<f32>) {
+    let near: [f32; 125] = [0.0; 125]
+    for _ in 0..12 {
+        let changed = false
+        for at in places {
+            let slots = around(g, table, at, 0)
+            gather(slots, values, mut near)
+            for k in 0u64..4 {
+                for j in 0u64..4 {
+                    for i in 0u64..4 {
+                        let set = corners(near, i + j * 5 + k * 25)
+                        if set == 0 || set == 255 || (one_piece(set) && one_piece(set ^ 255)) { continue }
+                        for c in 0u64..8 {
+                            if (set >> c.to_u32()) & 1 == 1 { continue }
+                            let (x, y, z) = (i + (c & 1), j + ((c >> 1) & 1), k + (c >> 2))
+                            let slot = slots[(x >> 2) + (y >> 2) * 2 + (z >> 2) * 4]
+                            if slot >= IN { continue }
+                            values[slot.to_u64() * 64 + (x & 3) + (y & 3) * 4 + (z & 3) * 16] = g.step * -0.25
+                            near[x + y * 5 + z * 25] = g.step * -0.25
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { return }
+    }
+}
+
+/// The two corners of each edge of a cell.
+const EDGES: [[u32; 2]; 12] = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]]
+
+/// Adds the vertices of one block.
+priv fn vertices(g: Grid, field: (math.Vec3, f32) -> f32, b: u64, table: [u32], places: [[u32; 3]], values: [f32], mut ids: [u32], mut net: Net) {
+    let near: [f32; 125] = [0.0; 125]
+    let v: [f32; 8] = [0.0; 8]
+    let at = places[b]
+    gather(around(g, table, at, 0), values, mut near)
+    for k in 0u64..4 {
+        for j in 0u64..4 {
+            for i in 0u64..4 {
+                let n = i + j * 5 + k * 25
+                let set = corners(near, n)
+                if set == 0 || set == 255 { continue }
+                for c in 0u64..8 { v[c] = near[n + (c & 1) + ((c >> 1) & 1) * 5 + (c >> 2) * 25] }
+                let (x, y, z, hits) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                for e in EDGES {
+                    let (p, q) = (v[e[0].to_u64()], v[e[1].to_u64()])
+                    if (p < 0.0) == (q < 0.0) { continue }
+                    let t = p / (p - q)
+                    let step = e[0] ^ e[1]
+                    x += (e[0] & 1).to_f32() + (step & 1).to_f32() * t
+                    y += ((e[0] >> 1) & 1).to_f32() + ((step >> 1) & 1).to_f32() * t
+                    z += (e[0] >> 2).to_f32() + (step >> 2).to_f32() * t
+                    hits += 1.0
+                }
+                let (p, cell, _) = g.world(
+                    (at[0] * 4).to_f32() + i.to_f32() + std.f32.clamp(x / hits, 0.1, 0.9)
+                    (at[1] * 4).to_f32() + j.to_f32() + std.f32.clamp(y / hits, 0.1, 0.9)
+                    (at[2] * 4).to_f32() + k.to_f32() + std.f32.clamp(z / hits, 0.1, 0.9)
+                )
+                ids[b * 64 + i + j * 4 + k * 16] = net.at.len().to_u32()
+                settle(field, p, cell, mut net)
+            }
+        }
+    }
+}
+
+/// Adds a vertex: four samples around `p` give the gradient, and then the vertex moves to the surface.
+priv fn settle(field: (math.Vec3, f32) -> f32, p: math.Vec3, cell: f32, mut net: Net) {
+    let e = cell * 0.4
+    let a = field(math.Vec3.new(p.x + e, p.y - e, p.z - e), cell)
+    let b = field(math.Vec3.new(p.x - e, p.y - e, p.z + e), cell)
+    let c = field(math.Vec3.new(p.x - e, p.y + e, p.z - e), cell)
+    let d = field(math.Vec3.new(p.x + e, p.y + e, p.z + e), cell)
+    let slope = math.Vec3.new(a - b - c + d, c + d - a - b, b + d - a - c).scale(0.25 / e)
+    let steep = std.f32.max(slope.length(), 0.2)
+    let normal = slope.normalize_or_zero()
+    let off = std.f32.clamp((a + b + c + d) * 0.25 / steep, cell * -0.3, cell * 0.3)
+    net.at.push(p.sub(normal.scale(off)))
+    net.normal.push(normal)
+}
+
+/// The vertices of the cells from -1 to 3 on each axis of a block.
+priv fn gather_ids(slots: [u32; 8], ids: [u32], mut out: [u32]) {
+    let n: u64 = 0
+    for k in 3u64..8 {
+        for j in 3u64..8 {
+            for i in 3u64..8 {
+                let slot = slots[(i >> 2) + (j >> 2) * 2 + (k >> 2) * 4]
+                out[n] = if slot >= IN { NONE } else { ids[slot.to_u64() * 64 + (i & 3) + (j & 3) * 4 + (k & 3) * 16] }
+                n += 1
+            }
+        }
+    }
+}
+
+priv fn faces(g: Grid, table: [u32], places: [[u32; 3]], values: [f32], ids: [u32], mut net: Net) {
+    let near: [f32; 125] = [0.0; 125]
+    let own: [u32; 125] = [NONE; 125]
+    // Steps along the axis of the edge, and along the two axes around it.
+    let axes: [[u64; 3]; 3] = [[1, 5, 25], [5, 25, 1], [25, 1, 5]]
+    for at in places {
+        gather(around(g, table, at, 0), values, mut near)
+        gather_ids(around(g, table, at, 1), ids, mut own)
+        for k in 0u64..4 {
+            for j in 0u64..4 {
+                for i in 0u64..4 {
+                    let n = i + j * 5 + k * 25
+                    let inside = near[n] < 0.0
+                    for a in axes {
+                        if (near[n + a[0]] < 0.0) == inside { continue }
+                        // Cell (i, j, k) is at n + 31 in `own`.
+                        let c = own[n + 31]
+                        let b = own[n + 31 - a[2]]
+                        let d = own[n + 31 - a[1]]
+                        let o = own[n + 31 - a[1] - a[2]]
+                        if c == NONE || b == NONE || d == NONE || o == NONE { continue }
+                        if inside { net.quad(o, b, c, d) } else { net.quad(o, d, c, b) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Moves each vertex halfway to the middle of its neighbors. It removes the steps of the grid.
+priv fn Net.polish(mut n: Net) {
+    let count = n.at.len()
+    let at: Vec<math.Vec3> = Vec.filled<math.Vec3>(count, math.Vec3.ZERO)
+    let normal: Vec<math.Vec3> = Vec.filled<math.Vec3>(count, math.Vec3.ZERO)
+    let edges: Vec<f32> = Vec.filled<f32>(count, 0.0)
+    let t: u64 = 0
+    while t < n.indices.len() {
+        for k in 0u64..3 {
+            // Each edge has two triangles with opposite directions, so each neighbor counts one time.
+            let (a, b) = (n.indices[t + k].to_u64(), n.indices[t + (k + 1) % 3].to_u64())
+            at[a] = at[a].add(n.at[b])
+            normal[a] = normal[a].add(n.normal[b])
+            edges[a] += 1.0
+        }
+        t += 3
+    }
+    for i in 0..count {
+        if edges[i] == 0.0 { continue }
+        let k = 0.5 / edges[i]
+        n.at[i] = n.at[i].scale(0.5).add(at[i].scale(k))
+        n.normal[i] = n.normal[i].scale(0.5).add(normal[i].scale(k)).normalize_or_zero()
+    }
+}
+
+/// Two triangles for `a b c d`, with the shorter diagonal.
+priv fn Net.quad(mut n: Net, a: u32, b: u32, c: u32, d: u32) {
+    let ac = n.at[a.to_u64()].sub(n.at[c.to_u64()]).length_sq()
+    let bd = n.at[b.to_u64()].sub(n.at[d.to_u64()]).length_sq()
+    if ac <= bd {
+        for x in [a, b, c, a, c, d] { n.indices.push(x) }
+    } else {
+        for x in [a, b, d, b, c, d] { n.indices.push(x) }
+    }
+}
+
+pub fn Net.shape(n: Net) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for i in 0..n.at.len() { let _ = s.vertex(n.at[i], n.normal[i], n.at[i].x, n.at[i].y) }
+    let t: u64 = 0
+    while t < n.indices.len() {
+        s.triangle(n.indices[t], n.indices[t + 1], n.indices[t + 2])
+        t += 3
+    }
+    s
+}

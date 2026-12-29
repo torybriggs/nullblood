@@ -1,0 +1,87 @@
+#!/usr/bin/env node
+// Test the page site/engine/ on each device size: tools/engine-check [picture directory].
+// It needs only site/. It checks errors, width, links of the pictures, weight, the touch line, and that each fact has its source file.
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { extname, join } from 'node:path'
+import { openChrome } from './lib/browser.mjs'
+import { DEVICES, TYPES, root } from './lib/files.mjs'
+import { fill } from './lib/parts.mjs'
+
+const out = process.argv[2] ?? join(root, '.build/engine-page')
+mkdirSync(out, { recursive: true })
+let bad = 0
+const check = (ok, text) => { if (!ok) { bad++; console.error(`FAILED ${text}`) } }
+
+const folder = join(root, 'site/engine')
+const { facts, page: content } = JSON.parse(readFileSync(join(folder, 'facts.json')))
+for (const [id, f] of Object.entries(facts)) {
+  check(existsSync(join(root, f.source)), `${id}: there is no ${f.source}`)
+  check(['measured', 'provisional', 'unverified'].includes(f.state), `${id}: the state is ${f.state}`)
+}
+const all = JSON.stringify(content)
+for (const id of Object.keys(facts)) check(all.includes(`{${id}}`) || all.includes(`"${id}"`) || all.includes(`"${id.replace(/\.p(50|99)$/, '')}"`), `${id}: the page does not use this fact`)
+// Bars of one chart that come from `tools/score` must come from the same file: two different days do not compare.
+// `holds` has pairs of facts: the first must be smaller, because the sentence of the chart says so.
+for (const { name, bars, holds = [] } of content.speed.parts.flatMap((p) => p.charts)) {
+  for (const [less, more] of holds) check(facts[less].value < facts[more].value, `${name}: ${less} is not smaller than ${more}. Correct the sentence`)
+  const files = new Set(bars.flatMap(([, id]) => [id, `${id}.p50`, `${id}.p99`]).filter((id) => facts[id]?.from?.scene && facts[id].unit === 'ms').map((id) => facts[id].source))
+  check(files.size < 2, `${name}: the bars come from ${[...files].join(' and ')}`)
+}
+// A clip loads only when a person comes to it or starts it, so it has its own limit.
+const sizes = readdirSync(folder, { recursive: true }).map((f) => [f, statSync(join(folder, f)).size])
+const sum = (list) => list.reduce((n, [, size]) => n + size, 0)
+const clips = sizes.filter(([f]) => f.endsWith('.mp4')), weight = sum(sizes) - sum(clips)
+check(weight < 3e6, `the page has ${weight} bytes`)
+for (const [f, size] of clips) check(size < 5e6, `${f} has ${size} bytes`)
+console.log(`${Object.keys(facts).length} facts, ${(weight / 1e6).toFixed(2)} MB, and clips of ${(sum(clips) / 1e6).toFixed(2)} MB`)
+
+const browser = await openChrome()
+async function device(name) {
+  const [width, height, scale] = DEVICES[name]
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: scale > 1 ? 2 : 1, hasTouch: scale > 1 })
+  page.on('pageerror', (e) => check(false, `${name}: ${e.message}`))
+  // The page sees the same places as in dist/. Live scenes are not in this test.
+  await page.route('http://localhost/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace(/\/$/, '/index.html')
+    const file = join(root, path.startsWith('/engine/') ? `site${path}` : path)
+    if (!existsSync(file)) { check(false, `${name}: no ${path}`); return route.fulfill({ status: 404 }) }
+    await route.fulfill({ body: file.endsWith('.html') ? fill(await readFile(file, 'utf8')) : await readFile(file), contentType: TYPES[extname(file)] })
+  })
+  await page.goto('http://localhost/engine/', { waitUntil: 'networkidle' })
+  await page.waitForTimeout(2000)
+  await page.screenshot({ path: join(out, `${name}.png`) })
+  check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name}: the page is wider than the screen`)
+  const small = await page.evaluate(() => [...document.querySelectorAll('.open, .bar a, summary, footer a')].filter((a) => a.offsetParent && a.getBoundingClientRect().height < 44).length)
+  check(!small, `${name}: ${small} links are lower than 44 px`)
+
+  if (scale > 1) {
+    await page.locator('.drag + .wide .pair').scrollIntoViewIfNeeded()
+    const box = await page.locator('.drag + .wide .pair').boundingBox(), top = await page.evaluate(() => scrollY)
+    const cdp = await page.context().newCDPSession(page)
+    const touch = async (points) => {
+      for (const [i, [x, y]] of points.entries()) await cdp.send('Input.dispatchTouchEvent', { type: i ? 'touchMove' : 'touchStart', touchPoints: [{ x, y }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await page.waitForTimeout(400)
+    }
+    const line = () => page.evaluate(() => parseFloat(getComputedStyle(document.querySelector('.drag + .wide .pair')).getPropertyValue('--x')))
+    const y = Math.min(height - 20, box.y + box.height / 2), to = (part) => box.x + box.width * part
+    await touch([0.5, 0.55, 0.6, 0.7, 0.8].map((p) => [to(p), y]))
+    check(Math.abs(await line() - 80) < 3, `${name}: a drag to 80% puts the line at ${await line()}%`)
+    const before = await line()
+    await touch([0, 30, 60, 100, 140].map((d) => [to(0.3), y - d]))
+    check(await page.evaluate(() => scrollY) > top + 40, `${name}: a drag up on a picture does not scroll`)
+    check(await line() === before, `${name}: a scroll moves the line`)
+  }
+  await page.evaluate(async () => {
+    document.querySelectorAll('img').forEach((i) => { i.loading = 'eager' })
+    await Promise.allSettled([...document.images].map((i) => i.decode()))
+    scrollTo(0, 0)
+  })
+  await page.screenshot({ path: join(out, `${name}-full.png`), fullPage: true })
+  await page.close()
+}
+await Promise.all(['phone', 'phone-land', 'phone-large', 'phone-large-land', 'desktop'].map(device))
+await browser.close()
+console.log(bad ? `${bad} faults` : `The page is correct. Pictures: ${out}`)
+process.exit(bad ? 1 : 0)

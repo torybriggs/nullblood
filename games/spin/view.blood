@@ -1,0 +1,176 @@
+namespace spin
+
+const RINGS: u32 = 192
+const SIDES: u32 = 24
+const TAU: f32 = 6.2831853
+
+/// Per-frame uniforms, in the order of `Frame` in the shader.
+const FRAME_BYTES: u64 = 144
+
+pub struct Picture {
+    frame: nullblood.gfx.Buffer
+    vertices: nullblood.gfx.Buffer
+    indices: nullblood.gfx.Buffer
+    index_count: u32
+    group: nullblood.gfx.BindGroup
+    pipeline: nullblood.gfx.RenderPipeline
+    depth: nullblood.gfx.Texture
+    pass: nullblood.gfx.Pass
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_world: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let (points, triangles) = knot()
+        let frame = gpu.buffer(nullblood.gfx.BufferDesc {
+            label: "frame", size: FRAME_BYTES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST
+        })
+        let vertices = gpu.buffer(nullblood.gfx.BufferDesc {
+            label: "knot vertices", size: points.len() * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST
+        })
+        let indices = gpu.buffer(nullblood.gfx.BufferDesc {
+            label: "knot indices", size: triangles.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST
+        })
+        gpu.write_f32(vertices, 0, points)
+        gpu.write_u32(indices, 0, triangles)
+
+        let layout = gpu.bind_layout("frame", [
+            nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT, "uniform")
+        ])
+        let group = gpu.bind_group("frame", layout, [nullblood.gfx.Bind.buffer(0, frame, 0, FRAME_BYTES)])
+        let module = gpu.shader("knot", SHADER.clone())
+        let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "knot"
+            primitive: nullblood.gfx.Primitive { cull_mode: "back" }
+            layout: gpu.pipeline_layout([layout])
+            vertex: nullblood.gfx.VertexState {
+                module
+                buffers: [nullblood.gfx.VertexBuffer {
+                    array_stride: 24
+                    attributes: [
+                        nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x3" }
+                        nullblood.gfx.Attribute { shader_location: 1, offset: 12, format: "float32x3" }
+                    ]
+                }]
+            }
+            fragment: .Some(nullblood.gfx.FragmentState {
+                module, targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT }]
+            })
+            depth_stencil: .Some(nullblood.gfx.DepthState {})
+        })
+        let (depth, pass) = targets(mut gpu)
+        Picture { frame, vertices, indices, index_count: triangles.len().to_u32(), group, pipeline, depth, pass }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        gpu.destroy_texture(p.depth)
+        let (depth, pass) = targets(mut gpu)
+        p.depth = depth
+        p.pass = pass
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let eye = math.Vec3.new(0.0, 1.6, 7.0)
+        let aspect = gpu.width.to_f32() / gpu.height.to_f32()
+        let view = math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Y)
+        let projection = math.Mat4.perspective_infinite_reverse_rh(0.8, aspect, 0.1)
+        let turn = math.Quat.from_rotation_y((w.angle + alpha * nullblood.DT) * 0.9).mul(math.Quat.from_rotation_x(w.angle * 0.5))
+        let model = math.Mat4.from_rotation_translation(turn, math.Vec3.new(w.x + w.speed * alpha * nullblood.DT, 0.0, 0.0))
+
+        gpu.stage(p.frame, 0, 36) { mut data =>
+            put_mat4(mut data, 0, projection.mul(view))
+            put_mat4(mut data, 16, model)
+            data[32] = eye.x
+            data[33] = eye.y
+            data[34] = eye.z
+            data[35] = w.heat
+        }
+
+        gpu.begin(p.pass)
+        gpu.use_render(p.pipeline)
+        gpu.bind(0, p.group)
+        gpu.vertex_buffer(0, p.vertices)
+        gpu.index_buffer(p.indices, true)
+        gpu.draw_indexed(p.index_count)
+        gpu.end()
+    }
+}
+
+/// The objects that depend on the canvas size.
+priv fn targets(mut gpu: nullblood.gfx.Gpu) -> (nullblood.gfx.Texture, nullblood.gfx.Pass) {
+    let depth = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "depth", size: nullblood.gfx.Extent { width: gpu.width, height: gpu.height }
+        format: "depth32float", usage: nullblood.gfx.TEXTURE_TARGET
+    })
+    let pass = gpu.pass(nullblood.gfx.PassDesc {
+        label: "main"
+        color_attachments: [nullblood.gfx.ColorAttachment { view: nullblood.gfx.CANVAS, clear_value: [0.012, 0.014, 0.022, 1.0] }]
+        depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: gpu.view(nullblood.gfx.ViewDesc { texture: depth }), depth_store_op: "discard" })
+    })
+    (depth, pass)
+}
+
+priv fn put_mat4(mut out: [f32], offset: u64, m: math.Mat4) {
+    let i = offset
+    for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] {
+        out[i] = c.x
+        out[i + 1] = c.y
+        out[i + 2] = c.z
+        out[i + 3] = c.w
+        i += 4
+    }
+}
+
+/// A (2, 3) torus knot as position and normal pairs, and its triangles.
+priv fn knot() -> (Vec<f32>, Vec<u32>) {
+    let points: Vec<f32> = []
+    let triangles: Vec<u32> = []
+    for i in 0..RINGS {
+        let t = i.to_f32() / RINGS.to_f32() * TAU
+        let here = knot_at(t)
+        let along = knot_at(t + 0.01).sub(here).normalize_or_zero()
+        let side = along.cross(here).normalize_or_zero()
+        let up = side.cross(along)
+        for j in 0..SIDES {
+            let (s, c) = (j.to_f32() / SIDES.to_f32() * TAU).sin_cos()
+            let normal = side.scale(c).add(up.scale(s))
+            let at = here.add(normal.scale(0.36))
+            for x in [at.x, at.y, at.z, normal.x, normal.y, normal.z] { points.push(x) }
+            let a = i * SIDES + j
+            let b = i * SIDES + (j + 1) % SIDES
+            let c = (i + 1) % RINGS * SIDES + j
+            let d = (i + 1) % RINGS * SIDES + (j + 1) % SIDES
+            for x in [a, c, b, b, c, d] { triangles.push(x) }
+        }
+    }
+    (move points, move triangles)
+}
+
+priv fn knot_at(t: f32) -> math.Vec3 {
+    let r = 1.3 + 0.55 * (t * 3.0).cos()
+    math.Vec3.new(r * (t * 2.0).cos(), r * (t * 2.0).sin(), 0.75 * (t * 3.0).sin())
+}
+
+const SHADER: str = r"
+struct Frame { clip: mat4x4f, model: mat4x4f, eye: vec3f, heat: f32 }
+@group(0) @binding(0) var<uniform> frame: Frame;
+
+struct Varying { @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f }
+
+@vertex fn vs(@location(0) position: vec3f, @location(1) normal: vec3f) -> Varying {
+    let world = frame.model * vec4f(position, 1);
+    return Varying(frame.clip * world, world.xyz, (frame.model * vec4f(normal, 0)).xyz);
+}
+
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let n = normalize(v.normal);
+    let e = normalize(frame.eye - v.world);
+    let l = normalize(vec3f(0.5, 0.9, 0.6));
+    let h = normalize(l + e);
+    let base = mix(vec3f(0.05, 0.22, 0.42), vec3f(0.75, 0.13, 0.02), frame.heat);
+    let sky = mix(vec3f(0.02, 0.02, 0.03), vec3f(0.12, 0.16, 0.22), n.y * 0.5 + 0.5);
+    let rim = pow(1 - max(dot(n, e), 0), 4) * vec3f(0.3, 0.45, 0.7);
+    let light = max(dot(n, l), 0) * 1.6;
+    let shine = pow(max(dot(n, h), 0), 90) * 1.4;
+    return vec4f(base * (light + sky * 4) + shine + rim, 1);
+}
+"

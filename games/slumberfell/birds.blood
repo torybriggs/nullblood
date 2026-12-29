@@ -1,0 +1,132 @@
+/// White birds in small flocks beside the way. They eat until the hero comes near. Then they fly up, turn above the place, and
+/// come down when it is quiet again. Only the picture knows them: the rules do not.
+namespace slumberfell
+
+const FLOCKS: [[f32; 2]; 10] = [
+    [-326.0, 268.0], [-206.0, 158.0], [-78.0, 216.0], [46.0, 188.0], [178.0, 184.0], [246.0, 78.0], [120.0, -118.0], [-120.0, 78.0], [30.0, 296.0], [34.0, 160.0]
+]
+const EACH: u64 = 8
+/// They fly up when a person is this near, and they come back after `QUIET` seconds with nobody near.
+const SHY: f32 = 13.0
+const QUIET: f32 = 14.0
+/// They hear the bell from this far.
+const LOUD: f32 = 130.0
+
+@derive(Copy)
+struct Flock { home: math.Vec3 = math.Vec3.ZERO, up: f32 = 0.0, alone: f32 = 99.0 }
+
+pub struct Birds {
+    body: nullblood.r3d.Group
+    left: nullblood.r3d.Group
+    right: nullblood.r3d.Group
+    white: nullblood.r3d.MaterialId
+    flocks: [Flock; 10] = [Flock {}; 10]
+    lists: [Vec<nullblood.r3d.Instance>; 3] = [[], [], []]
+    /// Where a flock flew up. The sound takes it.
+    rose: Option<math.Vec3> = .None
+}
+
+pub fn Birds.open(mut s: nullblood.r3d.Scene, v: Valley) -> Birds {
+    let white = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xece4d6), second: nullblood.r3d.rgb(0x8d8478), mottle: 0.25, rough: 0.85 })
+    let none: [nullblood.r3d.Instance; 80] = [nullblood.r3d.Instance { material: white }; 80]
+    let b = Birds { body: s.group(s.mesh(bird_body()), none), left: s.group(s.mesh(wing(-1.0)), none), right: s.group(s.mesh(wing(1.0)), none), white }
+    for i in 0..FLOCKS.len() {
+        let (x, z) = (FLOCKS[i][0], FLOCKS[i][1])
+        b.flocks[i].home = math.Vec3.new(x, v.height(x, z), z)
+    }
+    for k in 0..3 { b.lists[k] = Vec.with_capacity<nullblood.r3d.Instance>(80) }
+    b
+}
+
+/// A bird looks along +z. It is 0.6 m long.
+priv fn bird_body() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.capsule(0.10, 0.26, 12)
+    s.warp({ p => math.Vec3.new(p.x, p.z * 0.9, p.y) })
+    // A thin tail, and a neck that goes up to a small head.
+    s.warp({ p =>
+        let thin = 1.0 - 0.75 * std.f32.smoothstep(0.02, 0.24, -p.z)
+        math.Vec3.new(p.x * thin, p.y * thin + 0.02 * std.f32.smoothstep(0.0, 0.2, -p.z), if p.z < 0.0 { p.z * 1.25 } else { p.z })
+    })
+    s.add(nullblood.r3d.capsule(0.040, 0.14, 8), math.Vec3.new(0.0, 0.10, 0.24), math.Quat.from_rotation_x(0.7))
+    s.add(nullblood.r3d.sphere(0.055, 10), math.Vec3.new(0.0, 0.17, 0.30))
+    s.add(nullblood.r3d.cylinder(0.018, 0.11, 0.002, 0.0, 6), math.Vec3.new(0.0, 0.165, 0.385), math.Quat.from_rotation_x(std.f32.PI * 0.5))
+    s
+}
+
+/// A flat wing from the shoulder to the tip, 0.72 m.
+priv fn wing(side: f32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let edge = [(0.0f32, 0.13f32, -0.15f32), (0.26, 0.17, -0.13), (0.50, 0.10, -0.12), (0.72, -0.06, -0.12)]
+    for up in [1.0f32, -1.0] {
+        let first = s.count()
+        for (x, front, back) in edge {
+            let _ = s.vertex(math.Vec3.new(x * side, 0.004 * up, front), math.Vec3.new(0.0, up, 0.0))
+            let _ = s.vertex(math.Vec3.new(x * side, 0.004 * up, back), math.Vec3.new(0.0, up, 0.0))
+        }
+        for k in 0u32..3 {
+            let a = first + k * 2
+            if up * side > 0.0 { s.quad(a, a + 2, a + 3, a + 1) } else { s.quad(a, a + 1, a + 3, a + 2) }
+        }
+    }
+    s
+}
+
+priv fn chance(i: u64, k: u64) -> f32 { ((i * 37 + k * 101).to_f32() * 12.9898).sin().abs() * 43758.547 % 1.0 }
+
+/// The place of bird `k` at a time, when the flock is `up` in the air.
+priv fn Flock.at(f: Flock, i: u64, k: u64, up: f32, time: f32) -> math.Vec3 {
+    let (a, b, c) = (chance(i, k), chance(i, k + 40), chance(i, k + 80))
+    let turn = a * std.f32.TAU
+    let ground = f.home.add(math.Vec3.new(turn.cos() * (1.0 + 4.0 * b), 0.12, turn.sin() * (1.0 + 4.0 * b)))
+    let ring = time * (0.30 + 0.04 * b) + k.to_f32() * 0.34 + i.to_f32()
+    let wide = 20.0 + 8.0 * b
+    let air = f.home.add(math.Vec3.new(ring.cos() * wide, 20.0 + 6.0 * c + 2.0 * (time * 0.6 + a * 6.0).sin(), ring.sin() * wide))
+    // They do not all start at the same time.
+    let t = std.f32.smoothstep(0.0, 1.0, std.f32.clamp(up * 1.35 - 0.35 * a, 0.0, 1.0))
+    ground.add(air.sub(ground).scale(t))
+}
+
+/// A loud sound: all flocks that hear it fly up.
+pub fn Birds.scare(mut b: Birds, at: math.Vec3) {
+    for i in 0..FLOCKS.len() {
+        if b.flocks[i].home.distance(at) > LOUD { continue }
+        if b.flocks[i].up < 0.5 { b.rose = .Some(b.flocks[i].home) }
+        b.flocks[i].alone = 0.0
+    }
+}
+pub fn Birds.step(mut b: Birds, mut s: nullblood.r3d.Scene, hero: math.Vec3, eye: math.Vec3, dt: f32, time: f32) {
+    for k in 0..3 { b.lists[k].clear() }
+    for i in 0..FLOCKS.len() {
+        let f = b.flocks[i]
+        let near = f.home.distance(hero) < SHY
+        if near && f.alone > QUIET && f.up < 0.5 { b.rose = .Some(f.home) }
+        f.alone = if near { 0.0 } else { f.alone + dt }
+        f.up = std.f32.clamp(f.up + (if f.alone < QUIET { dt / 3.2 } else { -dt / 7.0 }), 0.0, 1.0)
+        b.flocks[i] = f
+        if f.home.distance(eye) > 260.0 { continue }
+        for k in 0..EACH {
+            let at = f.at(i, k, f.up, time)
+            let next = f.at(i, k, f.up, time + 0.06)
+            let way = next.sub(at)
+            let flies = std.f32.smoothstep(0.15, 0.8, at.y - f.home.y)
+            // On the ground it looks around, and it puts its head down to eat.
+            let look = chance(i, k) * 6.28 + (time * 0.23 + k.to_f32()).sin() * 0.9
+            let eats = std.f32.smoothstep(0.55, 0.85, (time * 1.1 + chance(i, k + 9) * 20.0).sin()) * (1.0 - flies)
+            let climb = std.f32.clamp(way.y * 9.0, -0.4, 0.6) * flies
+            let yaw = if flies > 0.02 { std.f32.atan2(way.x, way.z) } else { look }
+            let turn = math.Quat.from_rotation_y(yaw).mul(math.Quat.from_rotation_x(eats * 0.7 - climb))
+            // Quick strokes in a climb, and long still wings between some strokes.
+            let work = std.f32.max(1.0 - f.up, std.f32.smoothstep(0.2, 0.6, (time * 0.7 + chance(i, k + 17) * 9.0).sin()))
+            let beat = 0.12 + (time * (11.0 + 2.0 * chance(i, k + 5)) + k.to_f32()).sin() * (0.10 + 0.75 * work)
+            b.lists[0].push(nullblood.r3d.Instance { at, turn, material: b.white })
+            for (n, side) in [(1u64, -1.0f32), (2, 1.0)] {
+                let lift = math.Quat.from_rotation_z(side * (beat * flies - 0.35 * (1.0 - flies)))
+                let fold = math.Vec3.new(0.30 + 0.70 * flies, 1.0, 1.0)
+                b.lists[n].push(nullblood.r3d.Instance { at: at.add(turn.mul_vec3(math.Vec3.new(side * 0.05, 0.05, 0.02))), turn: turn.mul(lift), scale: fold, material: b.white })
+            }
+        }
+    }
+    s.set(b.body, b.lists[0])
+    s.set(b.left, b.lists[1])
+    s.set(b.right, b.lists[2])
+}

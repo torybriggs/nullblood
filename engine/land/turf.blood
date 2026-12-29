@@ -1,0 +1,321 @@
+/// Grass on the land of a `Vale`. No blade is stored: the vertex shader makes each blade from the number of its cell and its
+/// own number, so a blade is always at the same place in the world. The CPU sends only the list of cells of 4 m in view.
+///
+/// The blades of a cell are in an order in which each first part covers the cell evenly. Thus a far cell draws
+/// fewer blades of the same list, and a blade that must go away gets short first. The other blades get wider.
+namespace nullblood.land
+
+pub struct Turf {
+    pipes: Solid
+    indices: nullblood.gfx.Buffer
+    cells: nullblood.gfx.Buffer
+    /// The first index of each shape of a blade: 5, 3 and 1 triangles.
+    starts: [u32; 3]
+    /// The most blades of a cell.
+    most: u32
+    blades: u32
+    reach: f32
+    /// Multiplies `TUFT_DENSITY`, so that the view has `blades` blades. 0 before the first frame.
+    density: f32 = 0.0
+    lists: [Vec<f32>; 4]
+    values: Vec<f32> = []
+    draws: [Tuft; 4] = [Tuft {}; 4]
+    /// The blades in the draws of this frame.
+    pub drawn: u32 = 0
+}
+
+@derive(Copy)
+struct Tuft { cells: u32 = 0, blades: u32 = 0, first: u32 = 0 }
+
+const PATCH: f32 = 4.0
+const PATCH_FLOATS: u64 = 6
+/// Room for the cells of all rings: a camera high over the land can see the full circle of 190 m.
+const PATCHES: u64 = 8192
+/// The end of each ring, a part of `reach`, and its blades for each square meter at `density` 1. Also in `BLADE_SHAPE`.
+const TUFT_ENDS: [f32; 4] = [0.10, 0.23, 0.47, 1.0]
+const TUFT_DENSITY: [f32; 4] = [320.0, 140.0, 50.0, 13.0]
+/// Which shape a ring uses.
+const TUFT_SHAPES: [u32; 4] = [0, 1, 2, 2]
+
+pub fn Turf.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale: Vale, blades: u32) -> Turf {
+    gpu.lens.uses |= nullblood.debug.GRASS
+    let reach: f32 = if blades < 200000 { 50.0 } else { 190.0 }
+    let usual = blades.to_f32() / 500000.0 * (190.0 / reach) * (190.0 / reach)
+    let most = (usual * 1.6 * TUFT_DENSITY[0] * PATCH * PATCH).to_u32()
+    // A blade has room for 8 vertices: pairs from the root up, and 6 is the tip.
+    let list: Vec<u32> = []
+    let starts: [u32; 3] = [0; 3]
+    for shape in 0..3 {
+        starts[shape] = list.len().to_u32()
+        for i in 0..most {
+            let k = i * 8
+            if shape == 0 { for v in [0u32, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5, 4, 5, 6] { list.push(k + v) } }
+            else if shape == 1 { for v in [0u32, 1, 2, 2, 1, 3, 2, 3, 6] { list.push(k + v) } }
+            else { for v in [0u32, 1, 6] { list.push(k + v) } }
+        }
+    }
+    let lists: [Vec<f32>; 4] = [[], [], [], []]
+    for l in mut lists { l.reserve(PATCHES * 2) }
+    let indices = gpu.buffer(nullblood.gfx.BufferDesc { label: "blades", size: list.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_u32(indices, 0, list)
+    Turf {
+        pipes: solid(mut s, mut gpu, "grass", join([VALE, BLADE_SHAPE]), BLADE_DARK, join([VALE_LIGHT, BLADE_LIGHT]), [nullblood.gfx.VertexBuffer {
+            array_stride: PATCH_FLOATS * 4, step_mode: "instance"
+            attributes: [nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x4" }, nullblood.gfx.Attribute { shader_location: 1, offset: 16, format: "float32x2" }]
+        }], [vale.layout], false, "none", "", true, false)
+        indices, starts, most, blades, reach
+        cells: gpu.buffer(nullblood.gfx.BufferDesc { label: "grass cells", size: PATCHES * PATCH_FLOATS * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+        lists: move lists, values: Vec.with_capacity<f32>(PATCHES * PATCH_FLOATS)
+    }
+}
+
+/// Finds the cells in view and sends them. Call it after the camera has its place, before the draw of the scene. `ground`: the height of the land
+/// below the camera.
+pub fn Turf.prepare(mut g: Turf, mut gpu: nullblood.gfx.Gpu, s: nullblood.r3d.Scene, ground: f32) {
+    let eye = s.camera.eye
+    let (right, _, ahead) = s.axes()
+    // Half of the diagonal of a cell, and the lean of a blade.
+    let margin = PATCH * 0.71 + 1.0
+    let wide = (s.camera.fov * 0.5).tan() * gpu.width.to_f32() / gpu.height.to_f32()
+    let slant = margin * (1.0 + wide * wide).sqrt()
+    // How much deeper in the picture the land is than its place on a flat map: the camera looks down on it. Land in front can be some meters lower.
+    let down = std.f32.max((eye.y - ground) * (0.0 - ahead.y) + 1.5, 3.0)
+    for list in mut g.lists { list.clear() }
+    let l = gpu.graphics.live
+    let reach = g.reach * l.grass_far
+    let half = (reach / PATCH).ceil().to_i32() + 1
+    let (cx, cz) = ((eye.x / PATCH).floor().to_i32(), (eye.z / PATCH).floor().to_i32())
+    for z in cz - half..cz + half + 1 {
+        for x in cx - half..cx + half + 1 {
+            let (dx, dz) = ((x.to_f32() + 0.5) * PATCH - eye.x, (z.to_f32() + 0.5) * PATCH - eye.z)
+            let along = dx * ahead.x + dz * ahead.z + down
+            if along < 0.0 - margin || (dx * right.x + dz * right.z).abs() > std.f32.max(along, 0.0) * wide + slant { continue }
+            let near = (dx * dx + dz * dz).sqrt() - margin
+            if near > reach { continue }
+            let k: u64 = if near < reach * TUFT_ENDS[0] { 0 } else if near < reach * TUFT_ENDS[1] { 1 } else if near < reach * TUFT_ENDS[2] { 2 } else { 3 }
+            g.lists[k].push(x.to_f32() * PATCH)
+            g.lists[k].push(z.to_f32() * PATCH)
+        }
+    }
+    let area: f32 = 0.0
+    for k in 0..4 { area += (g.lists[k].len() / 2).to_f32() * PATCH * PATCH * TUFT_DENSITY[k] }
+    let wanted = g.blades.to_f32() / std.f32.max(area, 1.0)
+    let top = g.most.to_f32() / (TUFT_DENSITY[0] * PATCH * PATCH)
+    // It changes slowly, so no blade jumps when a cell comes into view.
+    g.density = std.f32.min(if g.density == 0.0 { wanted } else { std.f32.lerp(g.density, wanted, 0.04) }, top)
+    let density = g.density * l.grass
+    g.values.clear()
+    g.drawn = 0
+    let first: u32 = 0
+    for k in 0..4 {
+        let cells = std.num.min(g.lists[k].len() / 2, PATCHES - first.to_u64())
+        for i in 0..cells {
+            for v in [g.lists[k][i * 2], g.lists[k][i * 2 + 1], density, reach, TUFT_SHAPES[k].to_f32(), 0.0] { g.values.push(v) }
+        }
+        let blades = std.num.min((density * TUFT_DENSITY[k] * PATCH * PATCH).ceil().to_u32(), g.most)
+        g.draws[k] = Tuft { cells: cells.to_u32(), blades, first }
+        g.drawn += cells.to_u32() * blades
+        first += cells.to_u32()
+    }
+    if first > 0 { gpu.write_f32(g.cells, 0, g.values) }
+}
+
+/// In the prepass and in the light, near cells first. Draw it before the land: then the land costs less.
+fn Turf.draw(g: Turf, mut gpu: nullblood.gfx.Gpu, lit: bool) {
+    gpu.use_render(if lit { g.pipes.light } else { g.pipes.depth })
+    gpu.vertex_buffer(0, g.cells)
+    gpu.index_buffer(g.indices, true)
+    for k in 0..4 {
+        let r = g.draws[k]
+        let shape = TUFT_SHAPES[k]
+        if r.cells > 0 { gpu.draw_indexed(r.blades * [15u32, 9, 3][shape.to_u64()], r.cells, g.starts[shape.to_u64()], 0, r.first) }
+    }
+}
+
+const BLADE_SHAPE: str = r"
+struct Blade { world: vec3f, normal: vec3f, up: vec3f, grow: vec4f, kind: vec4f, lush: f32, own: f32 }   // grow: height on the blade, far, gust, random. kind: seeds, thin, noise of 6 m, cover.
+fn tufts(d: f32) -> f32 {
+    return mix(mix(mix(320.0, 140.0, smoothstep(0.075, 0.10, d)), 50.0, smoothstep(0.17, 0.23, d)), 13.0, smoothstep(0.36, 0.47, d));
+}
+/// Meters from tuft to tuft, in the mean.
+const TUFT = 0.42;
+/// `size`: from 0 to 1, and most are small. `rank`: from 0 to 1, the tufts of a low rank stay where the grass is thin.
+struct Tuft { middle: vec2f, mark: vec2f, size: f32, rank: f32 }
+/// The tuft that owns a place: the nearest of 4 middles that are free in their squares, and a large tuft takes more land. So there are no rows.
+fn tuft_at(p: vec2f) -> Tuft {
+    let q = p / TUFT;
+    let first = floor(q - 0.5);
+    var best = 1e9;
+    var t: Tuft;
+    for (var i = 0; i < 4; i++) {
+        let square = first + vec2f(f32(i & 1), f32(i >> 1));
+        let mark = vec2f(hash21(square + 0.5), hash21(square.yx + 31.5));
+        let one = fract(mark.x * 57.3 + mark.y * 23.9);
+        let size = one * one;
+        let far = distance(q, square + mark) - 0.45 * size;
+        if (far < best) { best = far; t = Tuft((square + mark) * TUFT, mark, size, fract(mark.x * 19.7 + mark.y * 71.3)); }
+    }
+    return t;
+}
+fn air_at(p: vec2f) -> f32 { return textureSampleLevel(air_noise, around_it, vec3f(p, 0.37), 0).a; }
+/// A blade that does not grow: all its corners are one point.
+fn none(p: vec2f) -> Blade { return Blade(vec3f(p.x, 0, p.y), vec3f(0, 1, 0), vec3f(0, 1, 0), vec4f(0), vec4f(0), 0, 0); }
+fn blade(index: u32, cell: vec4f, kind: vec2f) -> Blade {
+    let number = index / 8;
+    let v = index % 8;
+    let row = v / 2;
+    let edge = select(f32(v & 1) * 2 - 1, 0.0, v == 6);
+    let id = f32(number);
+    // A series that fills a square evenly (M. Roberts, R2), with another start for each cell.
+    let start = vec2f(hash21(cell.xy * 0.25 + 0.5), hash21(cell.yx * 0.25 + 17.5));
+    let r = vec4f(hash21(vec2f(id, start.x * 91)), hash21(vec2f(id + 0.5, start.y * 57)), hash21(vec2f(start.y * 33, id)), hash21(vec2f(start.x * 71, id + 0.5)));
+    let free = cell.xy + (fract(start + id * vec2f(0.7548776662, 0.5698402910)) + (r.xy - 0.5) * 0.03) * 4;
+    // A far cell draws the first part of its list. The rest of the blades have no size, and they stop here.
+    let part = distance(free, frame.eye.xz) / cell.w;
+    let here = tufts(part) * cell.z * 16;
+    let alive = saturate((here - id) / (here * 0.2)) * (1 - smoothstep(0.62, 1.0, part));
+    if (alive <= 0) { return none(free); }
+    // All blades of a tuft grow or stay away together, so the maps are read at its middle.
+    let tuft = tuft_at(free);
+    let mark = tuft.mark;
+    let m = land_map(tuft.middle);
+    let up = land_normal(m);
+    let clump = air_at(tuft.middle / 17);
+    let fine = air_at(tuft.middle / 6.3);
+    let wide = air_at(tuft.middle / 61 + 0.3);
+    let crowns = textureSampleLevel(canopy_map, clamped, map_uv(tuft.middle), 0).rg;
+    let cover = crowns.g;
+    let stand = sward(clump, fine);
+    // Alone, a tuft is a narrow bunch. In a stand it touches the next ones.
+    let out = (free - tuft.middle) / TUFT;
+    let p = tuft.middle + out * TUFT * mix(mix(0.24, 0.62, tuft.size), 0.74, stand);
+    let to = p - frame.eye.xz;
+    let d = length(to);
+    // The blades of a tuft have one lean together.
+    let shared_lean = vec2f(cos(mark.x * 6.2831853), sin(mark.x * 6.2831853)) * (0.12 + 0.26 * mark.y);
+    let y = land_near(p);
+    let verge = beside_road(m.w, clump, fine);
+    let bank = over_water(y, clump, fine);
+    let lush = lushness(clump, fine, verge, bank, cover);
+    // No grass on rock, on a road, near the water, and little below the trees.
+    let free_land = smoothstep(0.30, 0.20, 1 - up.y + (clump - 0.5) * 0.15) * smoothstep(-0.55, 0.40, verge) * smoothstep(-0.20, 0.70, bank);
+    // The part of the tufts that grow. At an edge they get fewer and smaller, and some stand alone far out.
+    let part_up = free_land * mix(0.26, 1.0, stand)
+        * mix(1.0, 1.15 * smoothstep(0.30, 0.50, clump), smoothstep(0.08, 0.40, cover))
+        // Below a very tall crown its leaves cover the ground.
+        * (1 - 0.94 * smoothstep(0.62, 0.92, crowns.r));
+    let full = smoothstep(0.0, 0.30, part_up - 0.72 * tuft.rank);
+    // A tuft as low as a crumb does not grow.
+    let grows = full * step(0.22, full) * (1 - (1 - stand) * smoothstep(0.16, 0.34, part));
+    if (grows <= 0) { return none(free); }
+    // Tall grass with seeds stands in some places only, and never at a road.
+    let wild = smoothstep(0.56, 0.66, wide + (clump - 0.5) * 0.25) * smoothstep(3.0, 7.0, m.w);
+    let seeds = r.w > mix(1.01, 0.86, max(wild, smoothstep(0.82, 1.1, lush * (0.6 + 0.6 * tuft.size))));
+    let tall = mix(0.13, 0.38, lush) * mix(0.72, 1.45, tuft.size) * mix(0.75, 1.15, r.z) * (1 + 0.9 * wild)
+        // Feet keep it low on a road.
+        * mix(0.40, 1.0, smoothstep(-0.10, 0.45, verge))
+        // The long blades are in the middle.
+        * (1.12 - 0.34 * min(dot(out, out), 1.0));
+    // The hero pushes the grass to the side.
+    let away = p - vale.hero.xz;
+    let near = 1 - smoothstep(vale.hero.w * 0.4, vale.hero.w * 1.9, length(away));
+    let push = normalize(away + 1e-4) * near * smoothstep(1.2, 0.2, abs(vale.hero.y - y));
+    let flat = min(length(push), 1.0);
+    let high = tall * select(0.95, 1.75, seeds) * alive * grows * (1 - 0.6 * flat)
+        // A blade at the camera would fill the picture.
+        * smoothstep(0.7, 2.4, distance(frame.eye.xyz, vec3f(p.x, y + 0.3, p.y)));
+
+    let wind = vale.wet.zw;
+    let wind_way = wind / max(length(wind), 0.01);
+    let time = vale.drift.w;
+    let force = min(vale.drift.z / 5, 1.6);
+    let q = p - vale.drift.xy * 1.9;
+    let gust = smoothstep(0.34, 0.68, air_at(q / 34)) * force;
+    let shake = sin(time * (4 + r.x * 4) + r.y * 6.28) * (0.03 + 0.08 * gust);
+    let turn = r.x * 6.2831853;
+    let own = vec2f(cos(turn), sin(turn));
+    let lean = shared_lean * (1 + 1.2 * wild) + out * mix(1.25, 0.95, stand) + own * 0.16 + wind_way * (0.14 + 0.60 * gust + shake) * (1 - flat) + push * 1.6;
+    let bend = min(length(lean), 1.25);
+    let way = lean / max(length(lean), 0.001);
+
+    var t = array<f32, 4>(0.0, 0.42, 0.76, 1.0)[row];
+    var w = array<f32, 4>(0.45, 0.90, 0.56, 0.0)[row];
+    if (kind.x > 0.5) { t = array<f32, 4>(0.0, 0.62, 1.0, 1.0)[row]; w = array<f32, 4>(0.6, 0.80, 0.0, 0.0)[row]; }
+    if (seeds && kind.x < 1.5) {
+        t = array<f32, 4>(0.0, 0.70, 0.85, 1.0)[row]; w = array<f32, 4>(0.26, 0.24, 1.25, 0.0)[row];
+        if (kind.x > 0.5) { t = array<f32, 4>(0.0, 0.80, 1.0, 1.0)[row]; w = array<f32, 4>(0.4, 1.0, 0.0, 0.0)[row]; }
+    }
+    if (kind.x > 1.5) {
+        w = select(0.0, 1.25, row == 0);
+    }
+    let pixel = d * 2 * frame.up.w * frame.size.w;
+    let half = max(0.0080 * pow(320 / (tufts(part) * cell.z), 0.42), pixel * 1.05) * (0.7 + 0.6 * r.z) * step(0.02, high);
+    let across = vec2f(-to.y, to.x) / max(d, 0.01);
+    let face = vec2f(-own.y, own.x);
+    let side = normalize(mix(face * select(-1.0, 1.0, dot(face, across) > 0), across, 0.35 + 0.5 * smoothstep(6.0, 60.0, d)));
+    let out_at = high * bend * 0.75 * t * t;
+    let up_at = high * t * (1 - 0.30 * bend * bend * t);
+    let world = vec3f(p.x, y - 0.02, p.y) + vec3f(way.x * out_at, up_at, way.y * out_at) + vec3f(side.x, 0, side.y) * (half * w * edge);
+    let stem = vec3f(way.x * bend * 1.5 * t, 1 - 0.6 * bend * bend * t, way.y * bend * 1.5 * t);
+    var n = normalize(cross(vec3f(side.x, 0, side.y), stem));
+    n *= select(1.0, -1.0, dot(n, world - frame.eye.xyz) > 0);
+    return Blade(world, normalize(n + vec3f(side.x, 0, side.y) * edge * 0.5), up, vec4f(t, part, gust, r.y), vec4f(select(0.0, 1.0, seeds), 1 - stand, fine, cover), lush, fract(mark.x * 41.3 + mark.y * 7.7));
+}
+"
+const BLADE_DARK: str = r"
+@vertex fn vs_depth(@builtin(vertex_index) index: u32, @location(0) cell: vec4f, @location(1) kind: vec2f) -> Deep {
+    let b = blade(index, cell, kind);
+    // The normal of the ground: a blade is too thin for the dark of corners.
+    return deep(b.world, b.world, b.up, vec4f(0));
+}
+@vertex fn vs_shadow(@location(0) cell: vec4f) -> Shade { return Shade(to_shadow(vec3f(cell.x, 0, cell.y)), vec4f(0)); }
+"
+const BLADE_LIGHT: str = r"
+struct Out {
+    @builtin(position) @invariant clip: vec4f, @location(0) @interpolate(perspective, centroid) world: vec3f, @location(1) normal: vec3f, @location(2) up: vec3f, @location(3) grow: vec4f,
+    @location(4) @interpolate(flat) kind: vec4f, @location(5) @interpolate(flat) field: vec3f,
+}
+@vertex fn vs(@builtin(vertex_index) index: u32, @location(0) cell: vec4f, @location(1) kind: vec2f) -> Out {
+    let b = blade(index, cell, kind);
+    // The color of the ground at this distance. The blades go to it, so a far field is one calm shape.
+    let part = air_at(b.world.xz / 47); let wide = air_at(b.world.xz / 340 + 0.21);
+    // On a lawn a tuft stands alone: its foot has the color of the ground there, with the dry leaves of `terrain`.
+    let blown = b.kind.y * 0.75 * smoothstep(0.47, 0.74, b.kind.z + (part - 0.5) * 0.5);
+    return Out(frame.clip * vec4f(b.world, 1), b.world, b.normal, b.up, b.grow, vec4f(b.kind.xy, blown, b.kind.w), meadow(b.kind.z, part, wide, b.world.y, b.lush) * MEADOW_FAR * mix(mix(vec3f(0.80, 0.86, 0.90), vec3f(1.16, 1.08, 0.94), b.own), vec3f(1), smoothstep(0.03, 0.40, b.grow.y)));
+}
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+    var v = in;
+    // With 4 samples, a pixel at the edge of a blade can be below its foot.
+    v.grow.x = saturate(v.grow.x);
+    let view = normalize(v.world - frame.eye.xyz);
+    let l = frame.sun.xyz;
+    // One blade beside another is noise when a blade is as thin as a pixel: then all blades have the light of the field.
+    let calm = smoothstep(0.03, 0.40, v.grow.y);
+    let n = normalize(mix(normalize(v.normal), v.up, 0.75 * calm));
+    v.grow.w = mix(0.5, v.grow.w, 0.75 - 0.6 * calm);
+    let sun = vale_sun(v.world, normalize(v.up), v.clip.xy);
+    let toward = saturate(dot(view, l));
+    // The root has the color of the ground between the blades, and the tip is a little lighter than the field.
+    let foot = mix(v.field * mix(0.44, 0.52, v.kind.y), BLOWN, v.kind.z) * mix(vec3f(1), wood_floor(v.kind.w), 0.5);
+    var c = mix(foot, v.field * (0.96 + 0.20 * v.grow.w), smoothstep(0.0, 0.9, v.grow.x));
+    if (v.kind.x > 0.5) { c = mix(c, v.field * vec3f(1.05, 0.97, 0.90), smoothstep(0.62, 0.75, v.grow.x) * (1 - calm)); }
+    // Crowns take light from the full blade, and most from its foot.
+    c = dusk(mix(c, v.field, calm), 0.40) * mix(vec3f(1), wood_floor(v.kind.w), 0.85);
+    // Blades make shade for each other. A low sun gets only to their tops.
+    let open = mix(mix(mix(mix(0.16, 0.36, saturate(2 * l.y)), 0.80, calm), 0.90, v.kind.y), 1.06, pow(v.grow.x, 1.6));
+    let front = saturate(dot(n, l) * 0.8 + 0.2);
+    let back = saturate(0.35 - 0.65 * dot(n, l));
+    let through = back * (0.35 + 1.7 * pow(toward, 5)) * mix(0.5, 1.3, v.grow.x);
+    // Wet grass shines, and dry grass does not: a line of light on each blade is noise.
+    let shine = pow(saturate(dot(n, normalize(l - view))), 16) * 0.10 * vale.wet.x * v.grow.x * (1 - calm);
+    let warm = vec3f(1.08, 0.94, 0.82);
+    var light = frame.sunlight.rgb * (c * (front * 0.62 + warm * through) / PI + shine) * sun * open * (0.85 + 0.45 * v.grow.z);
+    // The light between the blades is green and gold, not the blue of the sky.
+    light = moonlit(light + c * vec3f(1.06, 1.02, 0.72) * mix(SHADE, vec3f(1), saturate(sun)) * vale_around(normalize(v.up + n * 0.5)) * mix(mix(0.62, 0.90, calm), 1.10, v.grow.x));
+    let vein = vein_at(v.world.xz);
+    light += VEIN * vein.z * vein.y * c * 6 * (1.2 - v.grow.x);
+    // The light of a lamp comes from the side and through the blades, so all of them take it.
+    light += c * lamps_at(v.world, normalize(v.up), 0.5, v.clip.xy) * mix(0.35, 1.3, v.grow.x);
+    return vec4f(min(aired(light * contact(v.world), v.world), vec3f(frame.jitter.w)), 1);
+}
+"

@@ -1,0 +1,300 @@
+#!/usr/bin/env node
+// Test the pack as a visitor gets it: tools/pack, then tools/gpu --share tools/pack-check
+// The server is `python3 -m http.server`: a subfolder, no cross-origin headers, no compression, no ranges.
+// `tools/pack-check chrome` runs one part: chrome, safari, editor (the level editor) or offline (the copy without a network). Default: all, at the same time.
+// `--at http://127.0.0.1:8000/folder/` tests a server that runs already and gives the same copy, with all parts but `offline`.
+// Chrome plays each game live and Safari plays 60 ticks of each game. Pictures: .build/pack-check/.
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { createServer as createSite } from 'node:http'
+import { extname, join } from 'node:path'
+import { chromium, webkit } from 'playwright-core'
+import { args } from './lib/args.mjs'
+import { CHROME_FLAGS, openChrome } from './lib/browser.mjs'
+import { DEVICES, gamesOf, root, TYPES } from './lib/files.mjs'
+import { checkEditor, checkEditorInSafari } from './lib/pack-editor.mjs'
+import { CHROME } from './lib/os.mjs'
+import { withSafari } from './lib/safari.mjs'
+
+const { values: { at }, positionals: names } = args(import.meta.url, { allowPositionals: true, options: { at: { type: 'string' } } })
+const top = join(root, '.build/pack'), out = join(root, '.build/pack-check')
+mkdirSync(out, { recursive: true })
+const shown = gamesOf(readFileSync(join(top, 'nullblood/index.html'), 'utf8')), games = shown.map((g) => g.id)
+
+let base = at, server, log = ''
+if (!at) {
+  const port = await new Promise((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)) }) })
+  server = spawn('python3', ['-m', 'http.server', port, '--bind', '127.0.0.1', '--directory', top], { stdio: ['ignore', 'ignore', 'pipe'] })
+  server.stderr.on('data', (d) => { log += d })
+  base = `http://127.0.0.1:${port}/nullblood/`
+}
+for (let i = 0; !(await fetch(base).then((r) => r.ok, () => false)); i++) {
+  if (i > 50) { console.error(at ? `${at} does not answer` : 'python3 -m http.server does not start'); process.exit(1) }
+  await new Promise((r) => setTimeout(r, 100))
+}
+
+/** Runs in the gallery: the games of `list` that the page does not show. Without WebGPU a card has a name and no link. */
+const absent = (list) => list.filter(({ id, name }) => navigator.gpu ? ![...document.links].some((a) => a.getAttribute('href').split('?')[0] === `${id}/`)
+  : ![...document.querySelectorAll('.card, a')].some((el) => el.textContent.includes(name))).map(({ id }) => id).join(', ')
+
+let bad = 0
+const check = (ok, text) => { if (!ok) { bad++; console.error(`FAILED ${text}`) } }
+const save = (name, url) => writeFileSync(join(out, `${name}.png`), Buffer.from(url.split(',')[1], 'base64'))
+
+/** Runs in the page: the mean light of a picture, 0 to 255. A black scene gives no GPU error, so the two browsers are compared. */
+const light = async (url) => {
+  const image = new Image()
+  image.src = url
+  await image.decode()
+  const c = Object.assign(document.createElement('canvas'), { width: 64, height: 64 }).getContext('2d')
+  c.drawImage(image, 0, 0, 64, 64)
+  return c.getImageData(0, 0, 64, 64).data.reduce((sum, v, i) => i % 4 === 3 ? sum : sum + v, 0) / (64 * 64 * 3)
+}
+const seen = { chrome: {}, safari: {} }
+
+/** `?rewind=1`: a drag on the bar goes back, and a release plays from there. */
+async function rewind(page) {
+  await page.goto(`${base}${games[0]}/?rewind=1`)
+  await page.waitForFunction(() => document.body.dataset.state === 'play' && nullblood.perf().ticks > 120, null, { timeout: 30_000 })
+  const { x, y, width, height } = await page.locator('.past').boundingBox()
+  const ticks = () => page.evaluate(() => nullblood.perf().ticks)
+  await page.mouse.move(x + width - 5, y + height / 2)
+  await page.mouse.down()
+  const from = await ticks()
+  await page.mouse.move(x + width * 0.3, y + height / 2, { steps: 5 })
+  await page.waitForTimeout(300)
+  const back = await ticks()
+  await page.screenshot({ path: join(out, 'rewind.png') })
+  await page.mouse.up()
+  await page.waitForTimeout(500)
+  const again = await ticks()
+  check(back < from && again > back, `rewind: tick ${from}, back to ${back}, then ${again}`)
+  check(await page.evaluate(() => nullblood.errors.length === 0), 'rewind: the game has an error')
+}
+
+/** A page can make its links and pictures in code, so `tools/pack` does not see them. The listener of the page reports an answer that is not good. */
+const links = (page) => page.evaluate((base) => Promise.all([...new Set([...document.links].map((a) => a.href).concat([...document.images].map((i) => i.src)))]
+  .filter((url) => url.startsWith(base)).map((url) => fetch(url))).then(() => {}), base)
+
+async function chrome() {
+  // No flag for WebGPU: a visitor has none.
+  const browser = await openChrome()
+  const open = async (device, name) => {
+    const [width, height, scale] = DEVICES[device]
+    const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: scale > 1 })
+    const page = await context.newPage()
+    page.on('pageerror', (e) => check(/ViewTransition/.test(e.message), `${name}: ${e.message}`))
+    page.on('response', (r) => check(r.ok() || r.status() === 304, `${name}: ${r.status()} ${r.url()}`))
+    page.on('request', (r) => check(/^(data|blob):/.test(r.url()) || (r.url().startsWith(base) && r.method() === 'GET'), `${name}: a request leaves the pack: ${r.method()} ${r.url()}`))
+    return page
+  }
+  try {
+    const gallery = await open('phone', 'gallery')
+    await gallery.goto(base)
+    await gallery.waitForTimeout(1500)
+    const lost = await gallery.evaluate(absent, shown)
+    check(!lost, `the gallery has no link to ${lost}`)
+    check(await gallery.locator('#drop canvas:visible').count() === 1 && await gallery.locator('#drop img:visible').count() === 0, 'the drop in the gallery is not live')
+    await gallery.screenshot({ path: join(out, 'gallery.png') })
+    for (const piece of ['leap', 'head', 'full']) {
+      await gallery.locator(`#${piece}`).scrollIntoViewIfNeeded()
+      await gallery.waitForSelector(`#${piece} canvas:visible`, { timeout: 15_000 }).catch(() => check(false, `the live piece #${piece} in the gallery is not live`))
+    }
+    await links(gallery)
+    // As a visitor does: from the card to the game.
+    await gallery.locator('.card').first().click()
+    await gallery.waitForFunction(() => document.body.dataset.state === 'play')
+    check(gallery.url() === `${base}${games[0]}/`, `the first card opens ${gallery.url()}`)
+    // A game gives its GPU back when the visitor leaves it. It must start again after a return.
+    await gallery.goBack()
+    await gallery.goForward()
+    await gallery.waitForFunction(() => document.body.dataset.state === 'play' && nullblood.perf().frames > 5).catch(() => check(false, 'a game does not start again after a return'))
+    check(await gallery.evaluate(() => nullblood.errors.length === 0), 'a game has an error after a return')
+
+    const list = [...games]
+    await Promise.all([1, 2, 3].map(async () => {
+      for (let game; (game = list.shift());) {
+        const page = await open('phone-large-land', game)
+        await page.goto(`${base}${game}/`)
+        await page.waitForFunction(() => document.body.dataset.state === 'play', null, { timeout: 30_000 }).catch(() => check(false, `${game} does not start in Chrome`))
+        await page.mouse.click(400, 300) // The first touch starts the sound.
+        await page.waitForTimeout(1500)
+        const { url, ticks, errors, audio, partner, gpu } = await page.evaluate(async () => ({ url: await nullblood.capture(), ticks: nullblood.perf().ticks, errors: nullblood.errors, audio: nullblood.audio.state(), partner: !!document.querySelector('.partner'), gpu: Object.keys(nullblood.perf().gpuMs) }))
+        check(errors.length === 0, `${game}: ${errors.join(' ')}`)
+        check(ticks > 30, `${game} ran ${ticks} ticks only`)
+        check(gpu.length === 0, `${game} measures the GPU: a public copy must not read its times back`)
+        check(!partner, `${game} offers a match, but a public copy has no relay`)
+        check(audio === 'running', `${game}: the sound is ${audio}`)
+        save(`chrome-${game}`, url)
+        seen.chrome[game] = await page.evaluate(light, url)
+        await page.context().close()
+      }
+    }))
+
+    const about = await open('laptop', 'engine')
+    await about.goto(`${base}engine/`)
+    await about.waitForTimeout(1500)
+    await about.screenshot({ path: join(out, 'engine.png') })
+    await links(about)
+    await rewind(await open('phone-large', 'rewind'))
+
+    for (const [name, path] of [['none-gallery', ''], ['none-game', `${games[0]}/`]]) {
+      const page = await open('phone', name)
+      await page.addInitScript(() => { delete Navigator.prototype.gpu })
+      await page.goto(base + path)
+      await page.waitForTimeout(1500)
+      check(/Chrome/.test(await page.locator('body').innerText()), `${name}: the page does not name a browser to use`)
+      if (!path) check(await page.locator('#drop img:visible').count() === 1, `${name}: the picture of the drop does not show`)
+      await page.screenshot({ path: join(out, `${name}.png`) })
+    }
+  } finally { await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 5000))]) }
+}
+
+const safari = () => withSafari(async ({ open, run }) => {
+  await open(base)
+  const lost = await run(`await new Promise((r) => setTimeout(r, 1000)); return (${absent})(${JSON.stringify(shown)})`)
+  check(!lost, `the gallery in Safari has no link to ${lost}`)
+  check(await run(`return !!document.querySelector('#drop canvas')`), 'the drop in the gallery is not live in Safari')
+  for (const game of games) {
+    await open(`${base}${game}/`)
+    const { url, errors, mean } = await run(`
+      while (!window.ready) await new Promise((r) => setTimeout(r, 5))
+      await window.ready
+      for (let i = 0; i < 60; i++) { nullblood.step(1); nullblood.draw() }
+      const url = await nullblood.capture()
+      return { url, errors: nullblood.errors, mean: await (${light})(url) }`)
+    check(errors.length === 0, `${game} in Safari: ${errors.join(' ')}`)
+    save(`safari-${game}`, url)
+    seen.safari[game] = mean
+  }
+  await open(base)
+  await run('setTimeout(() => history.back(), 50)')
+  // The game loads itself again after the return. That ends a script in the page, so ask with short ones.
+  let again
+  for (let i = 0; i < 40 && !again; i++) {
+    await new Promise((r) => setTimeout(r, 250))
+    again = await run(`if (!window.nullblood) return null
+      nullblood.step(1); await nullblood.capture(); return nullblood.errors`).catch(() => null)
+  }
+  check(again?.length === 0, `a return to a game in Safari: ${again ? again.join(' ') : 'it does not start again'}`)
+}, 150)
+
+/** A server for the copy that can go away and come back, and that can have other files. The copy is in a folder, and `/` is the page of another person. */
+async function network() {
+  const site = join(top, 'nullblood'), changed = new Map()
+  const read = (path) => changed.get(path) ?? readFileSync(join(site, path))
+  const server = createSite((request, response) => {
+    let path = request.url.split('?')[0].slice(1)
+    if (!path) return response.writeHead(200, { 'content-type': 'text/html' }).end('<link rel="icon" href="data:,">the page of another person')
+    check(path.startsWith('nullblood/') && request.method === 'GET', `offline: ${request.method} /${path} is not in the folder of the copy`)
+    path = path.slice('nullblood/'.length)
+    if (!path || path.endsWith('/')) path += 'index.html'
+    if (!changed.has(path) && !existsSync(join(site, path))) return response.writeHead(404).end()
+    response.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream' }).end(read(path))
+  })
+  const { port } = await new Promise((done) => server.listen(0, '127.0.0.1', () => done(server.address())))
+  const on = () => new Promise((done) => server.listen(port, '127.0.0.1', done))
+  const off = () => new Promise((done) => { server.close(done); server.closeAllConnections() })
+  return { on, off, read, changed, site, home: `http://127.0.0.1:${port}/nullblood/` }
+}
+
+/** Runs in the gallery: waits until the worker has nothing more to do. */
+const settled = async () => {
+  const r = await navigator.serviceWorker.register('sw.js')
+  await r.update().catch(() => {})
+  while (r.installing || r.waiting || r.active?.state !== 'activated') await new Promise((done) => setTimeout(done, 50))
+}
+
+/**
+ * The copy without a network: the first visit, no network, a new version, a new version with a file that is not complete,
+ * and the removal. The test window of Safari cannot save files, so the WebKit of Playwright takes its place. It has no WebGPU.
+ */
+const offline = () => Promise.all([
+  copy('Chrome', chromium, { ...CHROME, args: CHROME_FLAGS }), copy('WebKit', webkit, {}),
+])
+
+async function copy(name, engine, options) {
+  const good = (ok, text) => check(ok, `${name}, ${text}`)
+  const gpu = engine === chromium
+  const { on, off, read, changed, site, home } = await network()
+  const files = JSON.parse(`${read('sw.js')}`.match(/const FILES = (.*)/)[1])
+  /** A new version: another title of the first game. `whole` is false if the server does not have the new file yet. */
+  const release = (title, whole) => {
+    const page = `${games[0]}/index.html`, next = `${readFileSync(join(site, page))}`.replace(/<title>.*?<\/title>/, `<title>${title}</title>`)
+    const hash = createHash('sha256').update(next).digest('hex')
+    changed.set('sw.js', readFileSync(join(site, 'sw.js'), 'utf8').replace(`"${games[0]}/":"${files[`${games[0]}/`]}"`, `"${games[0]}/":"${hash}"`).replace(/VERSION = '.*'/, `VERSION = '${title}'`))
+    if (whole) changed.set(page, next)
+  }
+  const browser = await engine.launch(options)
+  try {
+    const page = await (await browser.newContext()).newPage()
+    const others = ['ichor-other', 'nullblood-/-1', 'nullblood-/other/-1', 'the-page'] // The copies of other folders and pages of this server. They stay.
+    const keys = () => page.evaluate(async (others) => (await caches.keys()).filter((key) => !others.includes(key)), others)
+    const title = async () => { await page.goto(`${home}${games[0]}/?quality=low`); return page.title() }
+    const visit = async () => { await page.goto(home); await page.evaluate(settled) }
+    await page.goto(new URL('/', home).href)
+    await page.evaluate(() => { localStorage['the-page'] = 'mine'; sessionStorage['the-page'] = 'mine' })
+    await visit()
+    await off()
+    await page.goto(home)
+    const lost = await page.evaluate(absent, shown)
+    good(!lost, `offline: the gallery does not have ${lost}`)
+    const missing = await page.evaluate(async (paths) => {
+      const all = await Promise.all(paths.map((p) => fetch(p).then((r) => r.ok, () => false)))
+      return paths.filter((_, i) => !all[i])
+    }, Object.keys(files))
+    good(!missing.length, `offline: no ${missing.join(', ')}`)
+    const first = await title()
+    if (gpu) {
+      await page.waitForFunction(() => document.body.dataset.state === 'play' && nullblood.perf().ticks > 30, null, { timeout: 15_000 }).catch(() => good(false, 'offline: the first game does not play'))
+      good(await page.evaluate(() => nullblood.errors.length === 0), 'offline: the first game has an error')
+      await page.screenshot({ path: join(out, 'offline.png') })
+      if (games.includes('lablevel')) {
+        await page.goto(`${home}lablevel/?edit`)
+        await page.waitForFunction(() => window.nullblood?.edit?.pictures.size === 8, null, { timeout: 20_000 }).catch(() => good(false, 'offline: the level editor does not open'))
+      }
+    }
+
+    // A copy with the name from before 2026-12-29 goes away too. The WebKit of Playwright empties a cache that no page holds, so one page stays.
+    const holder = await page.context().newPage()
+    await holder.goto(home)
+    await holder.evaluate(async (all) => {
+      window.held = await Promise.all(all.map(async ([key, url]) => { const cache = await caches.open(key); await cache.put(url, new Response('a copy')); return cache }))
+    }, [['ichor-0', home], ...others.map((key) => [key, home + 'other/'])])
+    release('second', true)
+    await on()
+    good(await title() === 'second', 'a new version does not come at once with a network')
+    await visit()
+    await off()
+    good(await title() === 'second', `offline after a new version: ${await page.title()}, and ${first} before it`)
+    good((await keys()).join() === 'nullblood-/nullblood/-second', `old copies stay: ${await keys()}`)
+
+    release('third', false)
+    await on()
+    await visit()
+    await off()
+    good(await title() === 'second' && (await keys()).join() === 'nullblood-/nullblood/-second', 'a version that is not complete replaces the good copy')
+
+    changed.set('sw.js', readFileSync(join(root, 'tools/lib/online.js'), 'utf8'))
+    await on()
+    await page.goto(`${home}${games[0]}/?quality=low`)
+    await page.waitForFunction(async (others) => (await caches.keys()).sort().join() === others.join() && !(await navigator.serviceWorker.getRegistration()), others, { timeout: 5000 })
+      .catch(() => good(false, 'the worker of `--online` does not remove the copy'))
+    good(await page.evaluate(() => localStorage['the-page'] === 'mine' && sessionStorage['the-page'] === 'mine' && Object.keys(localStorage).every((key) => /^(nullblood[/.]|the-page$)/.test(key))), 'the storage of another page is not as before, or a key of ours has no name of ours')
+  } finally { off(); await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 5000))]) }
+}
+
+async function editor() {
+  const more = { base, out, check, without: 'heartstitch' }
+  await Promise.all([checkEditor(more), checkEditorInSafari(more)])
+}
+
+const parts = [chrome, safari, editor, offline].filter((part) => names.length ? names.includes(part.name) : !at || part !== offline)
+try { await Promise.all(parts.map((run) => run().catch((e) => check(false, e.stack)))) } finally { server?.kill() }
+// Safari stops at tick 60 and Chrome runs on. The door of labglow opens in that time, so its light is not comparable.
+for (const [game, mean] of Object.entries(seen.safari)) check(game === 'labglow' || !seen.chrome[game] || mean > seen.chrome[game] / 2, `${game} is too dark in Safari: ${mean.toFixed(1)}, and ${seen.chrome[game]?.toFixed(1)} in Chrome`)
+check(!/POST/.test(log), 'a page sent a session report') // Requests to another host fail above.
+console.log(bad ? `${bad} faults` : `ok: ${parts.map((part) => part.name).join(', ')} with ${games.length} games from ${at ?? 'a plain server'}. Pictures: .build/pack-check/`)
+process.exit(bad ? 1 : 0)

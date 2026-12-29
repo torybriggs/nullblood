@@ -1,0 +1,144 @@
+namespace calls
+
+// What an upload costs: one more submit for each upload after a pass, and the time to pack instances.
+
+const SIDE: u32 = 1536
+const ITEMS: u64 = 100000
+const WORDS: u64 = 16
+
+pub struct Load {
+    gpu: nullblood.gfx.Gpu
+    pass: nullblood.gfx.Pass
+    group: nullblood.gfx.BindGroup
+    pipeline: nullblood.gfx.RenderPipeline
+    uniforms: nullblood.gfx.Buffer
+    instances: nullblood.gfx.Buffer
+    /// 16 columns of `ITEMS` floats.
+    columns: Vec<Vec<f32>>
+    packed: Vec<f32>
+}
+
+@export("calls_load_open")
+pub fn calls_load_open() -> u64 needs { nullblood.host.Host } {
+    let g = nullblood.gfx.Gpu.new(SIDE, SIDE, 0)
+    let uniforms = g.buffer(nullblood.gfx.BufferDesc { label: "u", size: 65536, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let bytes = ITEMS * WORDS * 4
+    let instances = g.buffer(nullblood.gfx.BufferDesc { label: "instances", size: bytes, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+    let layout = g.bind_layout("u", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_FRAGMENT, "uniform", true)])
+    let group = g.bind_group("u", layout, [nullblood.gfx.Bind.buffer(0, uniforms, 0, 256)])
+    let module = g.shader("fill", FILL.clone())
+    let pipeline = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "fill", layout: g.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
+    })
+    let target = g.texture(nullblood.gfx.TextureDesc {
+        label: "t", size: nullblood.gfx.Extent { width: SIDE, height: SIDE }, format: "rgba8unorm", usage: nullblood.gfx.TEXTURE_TARGET
+    })
+    let view = g.view(nullblood.gfx.ViewDesc { texture: target })
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "fill", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+    nullblood.host.Host.submit(g.words, g.staging_view())
+    g.clear()
+    let columns: Vec<Vec<f32>> = []
+    for k in 0..WORDS { columns.push(Vec.filled<f32>(ITEMS, k.to_f32() * 0.01 + 0.1)) }
+    std.hot.box_new<Load>(Load {
+        gpu: move g, pass, group, pipeline, uniforms, instances, columns: move columns
+        packed: Vec.filled<f32>(ITEMS * WORDS, 0.5)
+    })
+}
+
+/// `passes` passes that fill the target, and `uploads` small uploads: all of them first, or spread between the passes.
+@export("calls_load_frame")
+pub fn calls_load_frame(load: u64, passes: u32, uploads: u32, spread: u32) needs { nullblood.host.Host } {
+    let s = std.hot.box_take<Load>(load)
+    let every = passes / uploads
+    if spread == 0 { for i in 0..uploads { s.gpu.write_f32(s.uniforms, i * 256, [1.0, 0.5, 0.25, 1.0]) } }
+    for i in 0..passes {
+        if spread == 1 && i % every == 0 { s.gpu.write_f32(s.uniforms, i / every * 256, [1.0, 0.5, 0.25, 1.0]) }
+        s.gpu.begin(s.pass)
+        s.gpu.use_render(s.pipeline)
+        s.gpu.bind_at(0, s.group, i / every * 256)
+        s.gpu.draw(3)
+        s.gpu.end()
+    }
+    nullblood.host.Host.submit(s.gpu.words, s.gpu.staging_view())
+    s.gpu.clear()
+    std.hot.box_put<Load>(load, move s)
+}
+
+/// Uploads 100,000 instances of 16 words. `how` selects how the words get into the upload memory.
+@export("calls_load_pack")
+pub fn calls_load_pack(load: u64, how: u32) needs { nullblood.host.Host } {
+    let s = std.hot.box_take<Load>(load)
+    let c = s.columns.view_of()
+    if how == 0 { s.gpu.write_f32(s.instances, 0, s.packed) }
+    if how == 1 { s.gpu.stage(s.instances, 0, ITEMS * WORDS) { mut out => pack_columns(mut out, c) } }
+    if how == 2 {
+        s.gpu.stage(s.instances, 0, ITEMS * WORDS) { mut out =>
+            pack_poses(mut out, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11])
+        }
+    }
+    if how == 3 {
+        let words: Vec<f32> = []
+        for i in 0..ITEMS { for k in 0..WORDS { words.push(c[k][i]) } }
+        s.gpu.write_f32(s.instances, 0, words)
+    }
+    nullblood.host.Host.submit(s.gpu.words, s.gpu.staging_view())
+    s.gpu.clear()
+    std.hot.box_put<Load>(load, move s)
+}
+
+/// 16 columns to 16 words for each item.
+fn pack_columns(mut out: [f32], c: [Vec<f32>]) {
+    for k in 0..WORDS { pack_column(mut out, c[k], k) }
+}
+
+fn pack_column(mut out: [f32], from: [f32], k: u64) {
+    for i in 0..from.len() { out[i * WORDS + k] = from[i] }
+}
+
+/// Position, quaternion, scale and color to three matrix rows and a color.
+fn pack_poses(mut out: [f32], x: [f32], y: [f32], z: [f32], qx: [f32], qy: [f32], qz: [f32], qw: [f32], size: [f32],
+              r: [f32], g: [f32], b: [f32], a: [f32]) {
+    for i in 0..x.len() {
+        let s = size[i]
+        let xx = qx[i] * qx[i]
+        let yy = qy[i] * qy[i]
+        let zz = qz[i] * qz[i]
+        let xy = qx[i] * qy[i]
+        let xz = qx[i] * qz[i]
+        let yz = qy[i] * qz[i]
+        let wx = qw[i] * qx[i]
+        let wy = qw[i] * qy[i]
+        let wz = qw[i] * qz[i]
+        let at = i * WORDS
+        out[at] = s * (1.0 - 2.0 * (yy + zz))
+        out[at + 1] = s * 2.0 * (xy - wz)
+        out[at + 2] = s * 2.0 * (xz + wy)
+        out[at + 3] = x[i]
+        out[at + 4] = s * 2.0 * (xy + wz)
+        out[at + 5] = s * (1.0 - 2.0 * (xx + zz))
+        out[at + 6] = s * 2.0 * (yz - wx)
+        out[at + 7] = y[i]
+        out[at + 8] = s * 2.0 * (xz - wy)
+        out[at + 9] = s * 2.0 * (yz + wx)
+        out[at + 10] = s * (1.0 - 2.0 * (xx + yy))
+        out[at + 11] = z[i]
+        out[at + 12] = r[i]
+        out[at + 13] = g[i]
+        out[at + 14] = b[i]
+        out[at + 15] = a[i]
+    }
+}
+
+const FILL: str = r"
+@group(0) @binding(0) var<uniform> tint: vec4f;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i & 1) * 4 - 1, f32(i >> 1) * 4 - 1, 0, 1);
+}
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    var v = at.xy * 0.01;
+    for (var i = 0; i < 12; i++) { v = sin(v.yx * 1.7 + v); }
+    return tint * vec4f(v, v.x * v.y, 1);
+}
+"

@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+// Build once, run each sample in a fresh Chrome process, then compare matching cases.
+import { cpus, loadavg } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, readdirSync, mkdirSync, renameSync, writeFileSync, existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { brotliCompressSync } from 'node:zlib'
+import { parseArgs } from 'node:util'
+import { root } from './lib/files.mjs'
+import { gpuLock } from './lib/os.mjs'
+import { checkModules, rivals } from '../bench/rivals/paired.mjs'
+import { holds, scenes } from '../bench/scenes/index.mjs'
+import { clang, compile } from '../bench/scenes/clang.mjs'
+import { gaps } from './harness/targets.mjs'
+import { phone, key, show, latest, summary } from './harness/board.mjs'
+import { advance, nodeGame, build } from './harness/run.mjs'
+import { inputs, uint } from './harness/script.mjs'
+
+process.chdir(root)
+const run = (cmd, ...args) => execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 8 << 20 }).trim()
+const git = (...args) => run('git', ...args)
+const { values: o, positionals } = parseArgs({ allowPositionals: true, options: {
+  labs: { type: 'boolean' }, final: { type: 'boolean' }, gaps: { type: 'boolean' }, html: { type: 'boolean' }, phone: { type: 'boolean' }, show: { type: 'boolean' }, n: { type: 'string' }, runs: { type: 'string', default: '3' }, help: { type: 'boolean' },
+}})
+if (o.help) {
+  console.log('tools/score [GAME|S0..S8 ...] [--final|--labs] [--n COUNT] [--runs 1|3] | --phone | --show | --gaps | --html')
+  process.exit()
+}
+const roots = [resolve('captures/telemetry'), resolve(git('rev-parse', '--git-common-dir'), '../captures/telemetry')]
+if (o.labs && (o.final || o.phone)) throw Error('use --labs separately')
+if (o.phone) {
+  phone(roots)
+  process.exit()
+}
+
+const count = uint(o.runs, 'runs', 1, 10)
+const commit = git('rev-parse', 'HEAD')
+const changed = () => git('status', '--porcelain', '--', 'engine', 'host', 'games', 'tools', 'bench/scenes', 'bench/rivals') !== ''
+const dirty = changed()
+const start = new Date().toISOString()
+const full = o.final && !positionals.length && count >= 3
+const dir = 'bench/results'
+mkdirSync(dir, { recursive: true })
+const file = join(dir, commit + '.json')
+const history = readdirSync(dir).filter(n => /^[a-f0-9]{40}\.json$/.test(n)).map(n => join(dir, n))
+  .map(n => JSON.parse(readFileSync(n, 'utf8')).filter(r => r.gpuExclusive === true || r.game === 'physics' || r.status !== 'ok'))
+  .filter(batch => batch.length)
+  .sort((a, b) => b.at(-1).time.localeCompare(a.at(-1).time))
+async function emit(rows) {
+  const report = summary(rows, history, roots)
+  if (o.show || o.final || !(o.gaps || o.html)) show(report)
+  if (o.gaps || o.final) gaps(report.groups)
+  if (o.html || o.final) {
+    mkdirSync('dist/score', { recursive: true })
+    const { html } = await import('./harness/report.mjs')
+    writeFileSync('dist/score/index.html', html(report))
+    console.log('dist/score/index.html')
+  }
+}
+if (o.show || o.gaps || o.html) {
+  if (o.final) throw Error('run --final separately')
+  const labGames = new Set(scenes([], undefined, 'labs').map(c => c.game))
+  const data = o.labs ? history.map(batch => batch.filter(r => labGames.has(r.game) && (r.variant === 'lab' || r.game === 'physics'))) : history
+  await emit(latest(data))
+  process.exit()
+}
+const jobs = scenes(positionals, o.n && uint(o.n, 'count', 1), o.labs ? 'labs' : o.final ? 'final' : 'all')
+if (o.final && jobs.some(c => rivals(c).length)) checkModules()
+if (full && dirty) throw Error('a full final run needs a clean build')
+const lock = gpuLock()
+if (process.env.ICHOR_GPU_PID && existsSync(join(lock, 'share', process.env.ICHOR_GPU_PID))) {
+  console.error('score needs an exclusive GPU lock. Run tools/score directly.')
+  process.exit(2)
+}
+const rows = []
+const meta = (c, browser) => ({
+  loadAvg: loadavg(), cores: cpus().length, busy: !full || loadavg()[0] >= cpus().length,
+  schema: 1, source: 'headless', commit, dirty, time: new Date().toISOString(), game: c.game, scene: c.scene,
+  variant: c.variant, n: c.n, seed: c.seed, status: 'ok', smoke: count < 3,
+  env: { machine: cpus()[0].model, browser, width: c.width, height: c.height, scale: c.scale, quality: c.quality },
+})
+
+function size(game, files) {
+  let brotliBytes = 0, wasmBrotliBytes = 0
+  for (const f of new Set(files)) {
+    const bytes = brotliCompressSync(readFileSync(join('dist', game, f))).length
+    brotliBytes += bytes
+    if (f.endsWith('.wasm')) wasmBrotliBytes += bytes
+  }
+  if (!wasmBrotliBytes) throw Error('no wasm resource in the first frame')
+  const synth = join('dist', game, 'synth.wasm')
+  const audioBrotliBytes = !files.includes('synth.wasm') && existsSync(synth) ? brotliCompressSync(readFileSync(synth)).length : 0
+  return { brotliBytes, wasmBrotliBytes, audioBrotliBytes, totalBrotliBytes: brotliBytes + audioBrotliBytes }
+}
+
+async function headless(c, ticks, stateHash) {
+  const sim = await nodeGame({ ...c, device: 'desktop' })
+  const result = advance({ start: 0, stop: ticks, events: inputs(c).filter(e => e[0] < ticks) }, sim)
+  if (result.hash !== stateHash) throw Error(`tick ${ticks}, Node ${result.hash}, Chrome ${stateHash}`)
+  const start = performance.now()
+  let n = 0
+  do { sim.step(128); n += 128 } while (performance.now() - start < 200 && n < 1000000)
+  return Math.round(n * 1000 / (performance.now() - start))
+}
+
+// The fixed game case uses the same input and a fresh wasm instance each time.
+async function repeat(c) {
+  const events = inputs(c)
+  const result = { ticks: 10000, runs: 100, same: 0 }
+  for (let i = 0; i < result.runs; i++) {
+    const sim = await nodeGame({ ...c, device: 'desktop' })
+    const { hash } = advance({ start: 0, stop: result.ticks, events }, sim)
+    result.hash ??= hash
+    if (hash === result.hash) result.same++
+  }
+  if (result.same !== result.runs) process.exitCode = 1
+  return result
+}
+
+const built = new Set()
+const sizes = new Map()
+async function browser(c) {
+  if (!built.has(c.game)) build(c.game)
+  built.add(c.game)
+  if (c.bench) c = { ...c, rules: { ...c.rules, c: clang ? compile(c.rules.c, `.build/${c.scene}.wasm`) : undefined } }
+  const determinism = c.variant === 'game' && count >= 3 ? await repeat(c) : undefined
+  let i = 0
+  while (i < count) {
+    const extraStarts = c.scene === 'S0' && count >= 3 && !i ? Math.max(0, 5 - count) : 0
+    const output = run(process.execPath, 'tools/harness/measure.mjs', JSON.stringify({ ...c, extraStarts, runs: count - i, final: o.final, separateTimers: true, full, round: i }))
+    for (const { adapter, timerStepMs, browser, files, alive, first, state, gpuMemory, ...sample } of JSON.parse(output)) {
+      if (!sample.gpuExclusive) throw Error('missing exclusive GPU lock')
+      if (sample.renderScale !== 1) throw Error(`the 3D picture had scale ${sample.renderScale}, not 1`)
+      if (c.game === 'bench3d' && c.variant !== 'lab' && (state.n !== c.n || state.instanced !== (c.scene === 'S4'))) throw Error('incorrect cube grid')
+      if (c.scene === 'S1' && (state.scene !== 'Swarm' || (state.sprites ?? c.n) !== c.n)) throw Error('sprite mode did not start')
+      if (c.bench) {
+        if (!holds(c, state, first)) throw Error('the worst moment did not hold')
+        const { cells, moved, animals, grass, made } = state
+        Object.assign(sample, { load: { cells, moved, animals, grass, made }, gpuPeakBytes: gpuMemory.peak })
+      }
+      const id = c.game + '/' + files.sort().join(',')
+      if (!sizes.has(id)) sizes.set(id, size(c.game, files))
+      const code = sizes.get(id)
+      for (const [name, peer] of Object.entries(sample.rivals ?? {})) {
+        if (peer.status === 'ok' && (peer.adapter !== adapter || peer.browser !== browser || !peer.gpuExclusive)) throw Error('unmatched browser or GPU')
+        console.error(name, c.n, peer.status === 'ok' ? `serial p99 ${peer.serialMs.p99} ms, n=${peer.serialMs.n}` : peer.error)
+        if (peer.status !== 'ok' && !/fewer than 20 frames|case limit of/.test(peer.error)) process.exitCode = 1
+      }
+      const row = meta(c, 'Chrome ' + browser)
+      Object.assign(row.env, { adapter, timerStepMs })
+      const stepsPerSecond = await headless(c, sample.ticks, sample.stateHash)
+      rows.push({ ...row, ...sample, ...code, determinism, n: c.variant === 'lab' ? alive ?? c.n : c.n, stepsPerSecond })
+      console.error(`${c.game} ${c.scene} ${c.n} ${++i}/${count} serial p99 ${sample.serialMs.p99} ms, n=${sample.serialMs.n}, hash ${sample.stateHash}`)
+    }
+  }
+}
+
+function physics(c) {
+  run('bench/kernels/stacks')
+  const module = new WebAssembly.Module(readFileSync('bench/kernels/out/stacks.wasm'))
+  for (const n of [2000, 1000]) {
+    for (let i = 0; i < count; i++) {
+      const e = new WebAssembly.Instance(module).exports
+      e.__wasm_call_ctors?.()
+      const handle = e.phys_open(n), times = []
+      let pairs
+      for (let j = 0; j < 720; j++) {
+        const start = performance.now()
+        pairs = e.phys_tick(handle)
+        if (j >= 120) times.push(performance.now() - start)
+      }
+      if (e.phys_min(handle) < 7.4 || pairs < n * .95) throw Error('unstable stack')
+      times.sort((a, b) => a - b)
+      const cpuMs = { p50: times[300], p99: times[594], n: 600 }
+      const stepsPerSecond = Math.round(600000 / times.reduce((a, b) => a + b, 0))
+      rows.push({ ...meta({ ...c, variant: n === 1000 ? '3D stack' : '2D stack', n, width: 0, height: 0 }, 'Node ' + process.version), gpuExclusive: null, cpuMs, stepsPerSecond })
+    }
+  }
+}
+
+// A fault in a stretch game shows in the report, but the engine scenes stay a valid final set.
+let failed = false
+
+/** A stretch game can be absent. Then it gets a row, and the set goes on. */
+const missing = c => c.bench && [join('games', c.game, 'package.blood'), c.rules.js].find(f => !existsSync(f))
+
+for (const c of jobs) {
+  if (full && (git('rev-parse', 'HEAD') !== commit || changed())) throw Error('source changed during final run')
+  const { game } = c
+  try {
+    if (missing(c)) {
+      console.error(c.scene, 'not available: no', missing(c))
+      rows.push({ ...meta(c, 'none'), status: 'absent', gpuExclusive: null, error: 'not available: no ' + missing(c) })
+    } else if (game === 'physics') physics(c)
+    else await browser(c)
+  } catch (e) {
+    const error = (e.stderr || e.message).toString().slice(-700)
+    console.error(game, error)
+    rows.push({ ...meta(c, 'unknown'), status: 'dnf', gpuExclusive: null, error })
+    process.exitCode = 1
+    failed ||= !c.bench
+  }
+  // A later smoke check must not destroy the full run at this revision.
+  const finished = full && c === jobs.at(-1) && !failed
+  if (finished) {
+    if (git('rev-parse', 'HEAD') !== commit || changed()) throw Error('source changed during final run')
+    for (const row of rows) row.finalSet = start
+  }
+  // Another score process may have completed a different scene while this one waited for the GPU.
+  const prior = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : []
+  const keep = rows.filter(r => !prior.some(old => key(old) === key(r) && !old.smoke && !old.dirty && old.status === 'ok' && (r.smoke || r.dirty || r.status !== 'ok' || (old.finalSet && !finished))))
+  const combined = [...prior.filter(old => !keep.some(r => key(old) === key(r))), ...keep]
+  const tmp = file + '.' + process.pid + '.tmp'
+  writeFileSync(tmp, '[\n' + combined.map(r => JSON.stringify(r)).join(',\n') + '\n]\n')
+  renameSync(tmp, file)
+}
+await emit(rows)
+console.log(file, '· elapsed', Math.ceil((Date.now() - Date.parse(start)) / 1000), 's')

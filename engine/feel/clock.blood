@@ -1,0 +1,100 @@
+/// Hit stop, slow motion and game speed, separate for each layer.
+///
+/// The step size never changes. A slow layer runs fewer ticks, so its rules stay exact:
+/// `if w.clock.world.steps { move everything }`.
+/// A view must blend two steps with `Track.alpha`, and a camera must move in each tick. Without
+/// this, slow motion looks like lost frames.
+namespace nullblood.feel
+
+/// Full speed. Speeds are parts of 256, so that they add up without a rounding error.
+pub const FULL: u32 = 256
+
+@derive(Copy)
+pub struct Track {
+    /// True if this layer runs in this tick.
+    pub steps: bool = true
+    /// The speed setting, 0 to `FULL`. An assist option can make it lower.
+    pub speed: u32 = FULL
+    /// The time of this layer in parts of a tick (1/256).
+    pub time: u64 = 0
+    freeze: u32 = 0
+    slow: u32 = FULL
+    hold: u32 = 0
+    ease: u32 = 0
+    eased: u32 = 0
+    part: u32 = 0
+}
+
+/// Stops the layer for `ticks`. A longer stop wins; stops do not add up.
+/// Light hit 3, hit 6, heavy hit 10, kill 12 to 20.
+pub fn Track.stop(mut t: Track, ticks: u32) { if ticks > t.freeze { t.freeze = ticks } }
+
+/// Slow motion: speed `slow` (of 256) for `hold` ticks, and then back to full speed in `ease` ticks.
+pub fn Track.slow_motion(mut t: Track, slow: u32, hold: u32, ease: u32) {
+    t.slow = slow
+    t.hold = hold
+    t.ease = ease
+    t.eased = ease
+}
+
+pub fn Track.stopped(t: Track) -> bool { t.freeze > 0 }
+
+/// The speed of the next tick, 0 to 256.
+pub fn Track.rate(t: Track) -> u32 {
+    if t.freeze > 0 { return 0 }
+    let now = if t.hold > 0 || t.ease == 0 { t.slow } else { FULL - (FULL - t.slow) * t.eased / t.ease }
+    t.speed * now / FULL
+}
+
+pub fn Track.tick(mut t: Track) {
+    let rate = t.rate()
+    if t.freeze > 0 { t.freeze -= 1 }
+    else if t.hold > 0 { t.hold -= 1 }
+    else if t.eased > 0 { t.eased -= 1 }
+    if t.hold == 0 && t.eased == 0 && t.freeze == 0 {
+        t.slow = FULL
+        t.ease = 0
+    }
+    t.time += rate.to_u64()
+    t.part += rate
+    t.steps = t.part >= FULL
+    if t.steps { t.part -= FULL }
+}
+
+/// The part of the next step of this layer that has passed. Use it in `draw` in place of `alpha`.
+pub fn Track.alpha(t: Track, alpha: f32) -> f32 {
+    (t.part.to_f32() + alpha * t.rate().to_f32()) / FULL.to_f32()
+}
+
+/// `Track.alpha` for a picture that shows the contact: in a stop it is 1, so the picture stands at the tick that called `stop`, and not one tick before it.
+pub fn Track.shown(t: Track, alpha: f32) -> f32 {
+    if t.freeze > 0 || !t.steps && t.rate() == FULL { return 1.0 }
+    std.f32.min(t.alpha(alpha), 1.0)
+}
+
+/// The time of this layer in seconds, for `ViewTime.advance`.
+pub fn Track.seconds(t: Track, alpha: f32) -> f64 {
+    (t.time.to_f64() + (alpha * t.rate().to_f32()).to_f64()) / (FULL * nullblood.TICK_RATE).to_f64()
+}
+
+/// The four layers. A hit stops `world`, and shake and sparks go on in `fx`.
+@derive(Copy)
+pub struct Clock {
+    pub world: Track = Track {}
+    pub camera: Track = Track {}
+    pub fx: Track = Track {}
+    pub ui: Track = Track {}
+}
+
+/// The clock of a new run in the same picture: full speed and no stop, and the time goes on.
+pub fn Clock.fresh(c: Clock) -> Clock {
+    Clock { world: Track { time: c.world.time }, camera: Track { time: c.camera.time }, fx: Track { time: c.fx.time }, ui: Track { time: c.ui.time } }
+}
+
+/// Call once at the start of `Sim.tick`. Call `stop` and `slow_motion` after it.
+pub fn Clock.tick(mut c: Clock) {
+    c.world.tick()
+    c.camera.tick()
+    c.fx.tick()
+    c.ui.tick()
+}

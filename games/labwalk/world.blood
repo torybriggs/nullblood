@@ -1,0 +1,242 @@
+namespace labwalk
+
+const LEFT: nullblood.Region = nullblood.Region { right: 0.5, top: 0.12 }
+/// The jump button of a phone, and the part above it that turns the view.
+const JUMP: nullblood.Region = nullblood.Region { left: 0.6, top: 0.56 }
+const TURN: nullblood.Region = nullblood.Region { left: 0.5, top: 0.1, bottom: 0.56 }
+
+/// What the picture and the sound show one time. Each holds the tick of the last one.
+@derive(Copy, std.Json)
+struct Marks { step: u32 = 0, jump: u32 = 0, land: u32 = 0, hard: f32 = 0.0, seed: u32 = 0, fell: u32 = 0, catch: u32 = 0, on: Ground = .Grass }
+
+@derive(Copy, Eq, std.Json)
+enum Ground { Grass, Stone, Wood }
+
+/// Seven golden seeds in a garden. Nobody can lose: a fall ends at the last safe place.
+pub struct World {
+    seed: u32
+    t: u32 = 0
+    room: nullblood.phys.World
+    hero: nullblood.phys.Walker
+    config: nullblood.phys.WalkerConfig
+    aim: nullblood.phys.Aim = nullblood.phys.Aim.new(0.0, 0.28)
+    look: nullblood.phys.AimConfig = nullblood.phys.AimConfig {}
+    boom: nullblood.phys.BoomConfig = nullblood.phys.BoomConfig { distance: 5.2, height: 1.2 }
+    figure: nullblood.act.Actor
+    /// The gardener on the lawn.
+    friend: nullblood.act.Actor
+    /// The villagers, how many, and the first of their bodies.
+    folk: Vec<Villager> = []
+    crowd: u32 = VILLAGERS
+    guests: u64
+    greeted: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// The first body of the moving parts, of the toys, and of the hill.
+    movers: u64
+    toys: u64
+    /// Bit `i` is seed `i`.
+    found: u32 = 0
+    count: u32 = 0
+    done: u32 = 0
+    safe: [math.Vec3; 2] = [START; 2]
+    marks: Marks = Marks {}
+    /// The player used the glass, and the player moved.
+    touch: bool = false
+    /// The left thumb: where it came down, and the stick. For the picture.
+    thumb: Option<(math.Vec2, math.Vec2)> = .None
+    moved: u32 = 0
+}
+
+priv fn build(mut room: nullblood.phys.World) -> (u64, u64) {
+    let flat = math.Quat.IDENTITY
+    for i in ISLES {
+        // Eight long boxes make a round floor with 16 sides.
+        let turn = std.f32.PI / 16.0
+        for k in 0u32..8 {
+            let half = v(i.radius * std.f32.cos(turn), 0.5, i.radius * std.f32.sin(turn))
+            let _ = room.add(nullblood.phys.box3(half, math.Quat.from_rotation_y(k.to_f32() * turn * 2.0)), i.at.sub(v(0.0, 0.5, 0.0)), 0.0)
+        }
+    }
+    for b in blocks() { let _ = room.add(nullblood.phys.box3(b.size.scale(0.5), math.Quat.from_rotation_y(b.turn)), b.at, 0.0) }
+    for at in columns() { let _ = room.add(nullblood.phys.box3(v(0.25, 1.7, 0.25), flat), at.add(v(0.0, 1.7, 0.0)), 0.0) }
+    let points: Vec<math.Vec3> = []
+    let corners: Vec<u32> = []
+    let side = HILL_CELLS + 1
+    for j in 0..side { for i in 0..side {
+        let x = (i.to_f32() / HILL_CELLS.to_f32() - 0.5) * HILL_SIDE
+        let z = (j.to_f32() / HILL_CELLS.to_f32() - 0.5) * HILL_SIDE
+        points.push(HILL.add(v(x, hill(x, z), z)))
+        if i > 0 && j > 0 {
+            let a = j * side + i
+            for k in [a - side - 1, a - 1, a - side, a - side, a - 1, a] { corners.push(k) }
+        }
+    } }
+    let _ = room.mesh(points, corners)
+    let movers = room.bodies.len()
+    for size in SIZES { let _ = room.add(nullblood.phys.box3(size.scale(0.5), flat), math.Vec3.ZERO, 0.0) }
+    let first = room.bodies.len()
+    for toy in toys() {
+        let id = if toy.ball { room.add(nullblood.phys.sphere(toy.size * 0.5), toy.at, 6.0) } else { room.add(nullblood.phys.box3(math.Vec3.splat(toy.size * 0.5), flat), toy.at, 14.0) }
+        room.bodies[id].friction = 0.6
+        room.bodies[id].bounce = if toy.ball { 0.35 } else { 0.0 }
+        room.bodies[id].angular_damping = if toy.ball { 0.5 } else { 0.1 }
+    }
+    (movers, first)
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World {
+        let room = nullblood.phys.World.new(v(0.0, -14.0, 0.0), 512)
+        let (movers, toys) = build(mut room)
+        let guests = add_guests(mut room)
+        let config = nullblood.phys.WalkerConfig { climb: 1.35 }
+        let hero = nullblood.phys.Walker.open(mut room, config, START)
+        let w = World { seed, room: move room, hero, config, movers, toys, guests, figure: nullblood.act.Actor.new(3, START), friend: nullblood.act.Actor.new(8, v(2.4, 0.0, -1.6), std.f32.PI, nullblood.act.Build {}.sized(1.12)) }
+        w.carry_parts()
+        w.walk_folk()
+        w
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.t += 1
+        if !input.pointers.is_empty() { w.touch = true } else if input.any_pressed() { w.touch = false }
+        let stick = input.stick(LEFT, 52.0)
+        w.thumb = .None
+        for p in input.pointers { if p.held && LEFT.contains(p.start) { w.thumb = .Some((math.Vec2.new(p.start.px, p.start.py), stick)); break } }
+        let (walk, view) = input.sticks()
+        let x = input.axis("x", .KeyA, .KeyD, stick.x) + input.axis("turn", .ArrowLeft, .ArrowRight, walk.x)
+        let y = input.axis("y", .KeyW, .KeyS, stick.y) + input.axis("go", .ArrowUp, .ArrowDown, walk.y)
+        let drag = input.drag(TURN)
+        let jump = input.action("jump", .Space, JUMP)
+        let pad = input.action("jump", .PadA, nullblood.NO_TOUCH)
+
+        w.carry_parts()
+        w.walk_folk()
+        w.aim.turn(w.look, drag.x * 0.007 + (input.axis("look", .KeyQ, .KeyE, 0.0) + view.x) * 0.045, drag.y * 0.005 + view.y * 0.03)
+        w.aim.follow(w.look, w.hero)
+        let way = w.aim.way(math.Vec2.new(std.num.clamp(x, -1.0, 1.0), std.num.clamp(y, -1.0, 1.0)))
+        if way != math.Vec3.ZERO { w.moved += 1 }
+        let step = w.hero.tick(mut w.room, w.config, nullblood.phys.WalkerInput { way, jump_pressed: jump.pressed || pad.pressed, jump_held: jump.held || pad.held })
+        w.room.step(nullblood.DT)
+        w.animate(step)
+        w.collect()
+        w.keep_safe()
+    }
+
+    /// The bodies of the garden and the hero. The rest follows from them.
+    fn state(w: World) -> str {
+        let text = ""
+        text.push("{\"t\":${w.t},\"found\":${w.found},\"count\":${w.count},\"done\":${w.done},\"moved\":${w.moved},")
+        text.push("\"at\":[${w.hero.at.x},${w.hero.at.y},${w.hero.at.z}],\"facing\":${w.hero.facing},\"yaw\":${w.aim.yaw},\"grounded\":${w.hero.grounded},\"speed\":${w.hero.velocity.length()},")
+        text.push("\"marks\":${std.json.encode(w.marks)},\"phase\":${w.figure.now.phase},\"toys\":[")
+        for i in w.toys..w.toys + 7 {
+            let p = w.room.bodies[i].position
+            text.push("${p.x},${p.y},${p.z}")
+            text.push(if i < w.toys + 6 { "," } else { "]}" })
+        }
+        text
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) { w.config.knobs(mut k); w.boom.knobs(mut k); k.count("crowd", mut w.crowd, 0, 400) }
+}
+
+/// The lift, the raft and the bridge go to their places of this tick.
+priv fn World.carry_parts(mut w: World) {
+    let now = moves(w.t.to_f32())
+    for i in 0u64..3 {
+        w.room.bodies[w.movers + i].position = now[i].at
+        w.room.bodies[w.movers + i].rotation = math.Quat.from_rotation_y(now[i].turn)
+    }
+}
+
+/// The height below a foot: it looks a little up and down from the place of the hero.
+priv fn floor_at(room: nullblood.phys.World, p: math.Vec3, near: f32, skip: u64) -> f32 {
+    let from = math.Vec3.new(p.x, near + 0.5, p.z)
+    if room.block(nullblood.phys.sphere(0.02), from, from.sub(v(0.0, 1.1, 0.0)), skip) is .Some(hit) { hit.point.y - 0.02 } else { near }
+}
+
+priv fn World.animate(mut w: World, step: nullblood.phys.WalkerStep) {
+    let motion = nullblood.act.Motion { at: w.hero.at.add(v(0.0, w.hero.ease, 0.0)), facing: w.hero.facing, velocity: w.hero.velocity, grounded: w.hero.grounded, ride: w.hero.carry.scale(nullblood.DT), turned: step.turned }
+    if w.hero.climbed > 0.0 {
+        // Both hands are on the edge until the body is over it.
+        motion.velocity = v(0.0, 3.0 * (1.0 - w.hero.climbed), 0.0)
+        let side = nullblood.phys.way_of(w.hero.facing + std.f32.PI * 0.5).scale(0.2)
+        if w.hero.climbed < 0.75 { w.figure.hold(0, w.hero.edge.add(side)); w.figure.hold(1, w.hero.edge.sub(side)) }
+    }
+    let near = w.hero.at.y
+    let figure = w.figure
+    let feet = figure.tick(motion) { p => floor_at(w.room, p, near, w.hero.body) }
+    w.figure = figure
+    if feet.any() && step.landed == 0.0 && w.hero.grounded { w.marks.step = w.t }
+    if step.jumped { w.marks.jump = w.t }
+    if step.caught { w.marks.catch = w.t }
+    if step.landed > 0.0 { w.marks.land = w.t; w.marks.hard = step.landed }
+    if step.pushed is .Some(_) && w.hero.grounded { w.figure.act(.Push, 10) }
+    if w.hero.floor is .Some(id) {
+        w.marks.on = if id >= w.toys { .Wood } else if id < 24 || (id > 60 && id < w.movers) { .Grass } else { .Stone }
+    }
+    // It looks at the nearest seed that is close.
+    let best: f32 = 6.0
+    w.figure.look_ahead()
+    let all = seeds()
+    for i in 0u32..SEEDS {
+        let far = all[i.to_u64()].distance(w.hero.at)
+        if w.found & (1 << i) == 0 && far < best { best = far; w.figure.look_at(all[i.to_u64()].add(v(0.0, 0.7, 0.0))) }
+    }
+
+    // The gardener turns to the hero, waves one time, and talks when the hero is near.
+    let way = w.hero.at.sub(w.friend.now.at)
+    let far = way.length()
+    let facing = w.friend.now.facing
+    w.greeted.tick()
+    if far < 7.0 {
+        let turn = nullblood.feel.wrap_angle(std.f32.atan2(way.x, way.z) - facing)
+        if turn.abs() > 0.7 || w.friend.now.pace > 0.0 { facing += std.f32.clamp(turn, -0.05, 0.05) }
+        w.friend.look_at(w.hero.at.add(v(0.0, 1.0, 0.0)))
+        if !w.greeted.live() && w.t > 40 { w.friend.act(.Wave, 100); w.greeted.start(1500) }
+        // The hero looks back and waves too, also on the run.
+        if far < 4.5 { w.figure.look_at(w.friend.now.at.add(v(0.0, 1.1, 0.0))) }
+        if w.greeted.left == 1450 && w.hero.grounded { w.figure.act(.Wave, 70) }
+        if far < 3.0 { w.friend.act(.Talk, 20) }
+        w.friend.feel(0.8, 0.3)
+    } else {
+        w.friend.look_ahead()
+        w.friend.feel(0.3, 0.0)
+    }
+    let _ = w.friend.tick(nullblood.act.Motion { at: v(2.4, 0.0, -1.6), facing }) { _ => 0.0 }
+}
+
+priv fn World.collect(mut w: World) {
+    let all = seeds()
+    for i in 0u32..SEEDS {
+        let way = all[i.to_u64()].sub(w.hero.at)
+        if w.found & (1 << i) != 0 || std.f32.hypot(way.x, way.z) > 0.8 || way.y.abs() > 1.3 { continue }
+        w.found |= 1 << i
+        w.count += 1
+        w.marks.seed = w.t
+        w.figure.feel(1.0, 0.6)
+        if w.count == SEEDS { w.done = w.t; w.figure.act(.Cheer, 150); w.friend.act(.Cheer, 220) }
+    }
+    if w.t > w.marks.seed + 70 { w.figure.feel(if w.done > 0 { 0.9 } else { 0.35 }, 0.0) }
+    if !w.hero.grounded && w.hero.velocity.y < -11.0 { w.figure.feel(-0.6, 1.0) }
+}
+
+/// After a fall the hero comes back to a place where it stood some time before.
+priv fn World.keep_safe(mut w: World) {
+    if w.hero.at.y < -8.0 {
+        w.marks.fell = w.t
+        w.hero.place(mut w.room, w.config, w.safe[1], w.hero.facing)
+        w.safe[0] = w.safe[1]
+        w.figure.stand(w.hero.at, w.hero.facing)
+    } else if w.t % 40 == 0 && w.hero.grounded {
+        let fixed = w.hero.floor is .Some(id) && id < w.movers
+        if fixed { w.safe[1] = w.safe[0]; w.safe[0] = w.hero.at }
+    }
+    let first = toys()
+    for i in 0u64..7 {
+        let id = w.toys + i
+        if w.room.bodies[id].position.y > -10.0 { continue }
+        w.room.bodies[id].position = first[i].at.add(v(0.0, 2.0, 0.0))
+        w.room.bodies[id].velocity = math.Vec3.ZERO
+        w.room.bodies[id].angular_velocity = math.Vec3.ZERO
+    }
+}

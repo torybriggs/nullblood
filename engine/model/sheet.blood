@@ -1,0 +1,183 @@
+/// The picture that `tools/model` takes: a model from four sides, with a measuring rod. The tool makes the game around it.
+namespace nullblood.model
+
+pub const VIEWS: [str; 4] = ["THREE QUARTERS", "FRONT", "SIDE", "ABOVE"]
+
+pub struct Sheet {
+    s: nullblood.r3d.Scene
+    c: nullblood.r2d.Canvas
+    /// A file in place of a model from code.
+    file: Option<(nullblood.asset.Models, nullblood.asset.Body)> = .None
+    low: math.Vec3
+    high: math.Vec3
+    words: str
+    band: str
+    night: bool
+    view: u32 = 99
+    /// The floor and the rod. `turn` takes them away.
+    around: Vec<nullblood.r3d.Group>
+    turned: Turn = Turn {}
+}
+
+/// One side of a model for a comparison with a concept (`tools/model --turn`): no floor, a level camera and a lens so long that it shows no perspective.
+@derive(Copy, Eq)
+pub struct Turn {
+    /// Degrees. 0 is the front. At 90 the camera is at +X, so the front of the model points to the left of the picture.
+    pub angle: f32 = 0.0
+    /// The height of the middle of the picture, and the meters above it.
+    pub middle: f32 = 0.0
+    pub half: f32 = 1.0
+    /// Only the outline: a black model on a plain light color.
+    pub flat: bool = false
+}
+
+/// What the tool prints and what the sheet says.
+pub fn Model.report(m: Model) -> str {
+    let (low, high) = m.bounds()
+    let size = high.sub(low)
+    "${short(size.x)} X ${short(size.y)} X ${short(size.z)} M   ${m.triangles()} TRIANGLES   ${m.draws()} DRAWS"
+}
+
+/// The low and the high corner as JSON, for the tool.
+pub fn Model.box(m: Model) -> str {
+    let (a, b) = m.bounds()
+    "[[${a.x},${a.y},${a.z}],[${b.x},${b.y},${b.z}]]"
+}
+
+/// A number with two digits after the point.
+priv fn short(x: f32) -> str {
+    let n = (x * 100.0).round().to_u32()
+    "${n / 100}.${n / 10 % 10}${n % 10}"
+}
+
+pub fn Sheet.of(mut gpu: nullblood.gfx.Gpu, m: Model, night: bool) -> Sheet {
+    let (low, high) = m.bounds()
+    let sheet = Sheet.open(mut gpu, low, high, m.report(), night)
+    let look = if m.code.is_empty() { nullblood.r3d.STANDARD } else { sheet.s.look(mut gpu, m.code) }
+    let prop = m.open(mut sheet.s, look)
+    prop.show(mut sheet.s, [nullblood.r3d.Instance {}])
+    sheet
+}
+
+/// A `.glb` file of the game. `low`, `high` and `words` come from the report of the file.
+pub fn Sheet.of_file(mut gpu: nullblood.gfx.Gpu, file: str, low: math.Vec3, high: math.Vec3, words: str, night: bool) -> Sheet {
+    let sheet = Sheet.open(mut gpu, low, high, words.clone(), night)
+    let models = nullblood.asset.Models.open(mut gpu, mut sheet.s, 16, 16)
+    let body = models.body(mut gpu, file)
+    sheet.file = .Some((move models, body))
+    sheet
+}
+
+priv fn Sheet.open(mut gpu: nullblood.gfx.Gpu, low: math.Vec3, high: math.Vec3, words: str, night: bool) -> Sheet {
+    let s = nullblood.r3d.Scene.open(mut gpu)
+    let size = high.sub(low).length()
+    s.sun = nullblood.r3d.Sun { to: math.Vec3.new(-0.78, 0.55, 0.42), power: if night { 0.0 } else { 6.5 }, width: 0.02, reach: size * 4.0 }
+    s.sky = nullblood.r3d.Sky {
+        gradient: true, top: nullblood.r3d.rgb(if night { 0x0A1622 } else { 0x9DB4C8 }), horizon: nullblood.r3d.rgb(if night { 0x16303A } else { 0xE6E2DA })
+        ground: nullblood.r3d.rgb(if night { 0x0A1014 } else { 0x8A857C })
+    }
+    s.sky.ambient = if night { 1.6 } else { 0.7 }
+    s.contact = std.f32.clamp(size * 0.3, 0.05, 1.0)
+    s.touch = std.f32.clamp(size * 0.1, 0.02, 0.35)
+    if night {
+        // One warm lamp, as in a game at night.
+        let reach = size * 0.9
+        s.lights.push(nullblood.r3d.Light { at: math.Vec3.new(low.x - reach * 0.45, low.y + reach * 0.75, high.z + reach * 0.55), color: nullblood.r3d.rgb(0xFFB45E), power: reach * reach * 7.0, range: reach * 4.0 })
+    }
+    let floor = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { let q = abs(fract(in.uv / in.data.y + 0.5) - 0.5) * in.data.y; let w = in.distance * 0.0012; (*s).color *= mix(0.55, 1.0, smoothstep(w * 0.5, w * 1.5, min(q.x, q.y))); }")
+    let ground = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(if night { 0x6A6F70 } else { 0xB9B5AD }), rough: 0.85 })
+    let foot = std.f32.min(low.y, 0.0)
+    let (tall, band) = ruler(high.y - foot)
+    let ground = s.place(s.mesh(nullblood.r3d.plane(size * 60.0, size * 60.0)), nullblood.r3d.Instance { at: math.Vec3.new(0.0, foot - 0.0005, 0.0), material: ground, data: math.Vec4 { x: 1.0, y: band, z: 0.0, w: 0.0 } }, floor)
+    // The rod stands behind the left corner, so it is beside the model in the front and in the side view.
+    let red = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xC8452E), rough: 0.6 })
+    let white = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xEDEAE2), rough: 0.6 })
+    let thick = tall * 0.012
+    let piece = s.mesh(nullblood.r3d.cylinder(thick, band, -1.0, 0.001, 16))
+    let bands: Vec<nullblood.r3d.Instance> = []
+    let k: f32 = 0.0
+    while (k + 0.5) * band < tall {
+        bands.push(nullblood.r3d.Instance { at: math.Vec3.new(low.x - size * 0.08, foot + (k + 0.5) * band, low.z - size * 0.08), material: if k.to_u32() % 2 == 0 { red } else { white } })
+        k += 1.0
+    }
+    let rod = s.group(piece, bands)
+    let c = nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64), true)
+    Sheet { s: move s, c: move c, low, high, words: words.clone(), band: "1 BAND = ${(band * 100.0).round().to_u32()} CM", night, around: [ground, rod] }
+}
+
+/// The height of the rod and of one band, for a model with this height.
+priv fn ruler(height: f32) -> (f32, f32) {
+    let band: f32 = 0.01
+    for b in [0.02f32, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0] { if height / band > 9.0 { band = b } }
+    ((height / band).ceil() * band, band)
+}
+
+pub fn Sheet.resize(mut a: Sheet, mut gpu: nullblood.gfx.Gpu) {
+    a.s.resize(mut gpu)
+    a.c.resize(mut gpu)
+}
+
+/// Draws one of the `VIEWS`. A file moves its first clip to `seconds`.
+pub fn Sheet.draw(mut a: Sheet, mut gpu: nullblood.gfx.Gpu, view: u32, clip: str = "", seconds: f32 = 0.0) {
+    let ways = [math.Vec3.new(-0.62, 0.42, 0.78), math.Vec3.new(0.0, 0.06, 1.0), math.Vec3.new(1.0, 0.06, 0.0), math.Vec3.new(0.0, 1.0, 0.02)]
+    let way = ways[(view % 4).to_u64()].normalize_or_zero()
+    let (middle, half) = (a.low.add(a.high).scale(0.5), a.high.sub(a.low).scale(0.5))
+    // A long lens, as far away as the box needs: its corners fill the picture.
+    let fov: f32 = 0.36
+    let right = way.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(way)
+    let wide = right.abs().dot(half) * gpu.height.to_f32() / gpu.width.to_f32()
+    let away = std.f32.max(wide, up.abs().dot(half)) * 1.16 / (fov * 0.5).tan() + way.abs().dot(half)
+    a.s.cut = view != a.view
+    a.view = view
+    a.s.camera = nullblood.r3d.Camera { eye: middle.add(way.scale(away)), target: middle, fov, near: 0.02 }
+    a.shoot(mut gpu, clip, seconds)
+    a.c.begin(gpu, nullblood.r2d.Camera {})
+    a.c.hud()
+    let (_, tall) = a.c.hud_size()
+    let ink = nullblood.r2d.Style.of(nullblood.r2d.Color.hex(if a.night { 0xE8E2D4 } else { 0x23282C }))
+    let _ = a.c.text(VIEWS[(view % 4).to_u64()], 18.0, 32.0, nullblood.r2d.Type { size: 19.0, weight: 0.12, look: ink })
+    if view % 4 == 0 { let _ = a.c.text(a.words, 18.0, tall - 18.0, nullblood.r2d.Type { size: 17.0, look: ink }) }
+    if view % 4 == 1 { let _ = a.c.text(a.band, 18.0, tall - 18.0, nullblood.r2d.Type { size: 17.0, look: ink }) }
+    a.c.end_over(mut gpu)
+}
+
+/// Draws one side with no floor, no rod and no words. The light is always at the upper left of the camera.
+pub fn Sheet.turn(mut a: Sheet, mut gpu: nullblood.gfx.Gpu, t: Turn) {
+    for g in a.around { a.s.set(g, []) }
+    a.around.clear()
+    let angle = t.angle * 3.14159265 / 180.0
+    let way = math.Vec3.new(angle.sin(), 0.0, angle.cos())
+    let right = math.Vec3.new(angle.cos(), 0.0, 0.0 - angle.sin())
+    let fov: f32 = 0.05
+    let away = t.half / (fov * 0.5).tan()
+    let middle = math.Vec3.new(0.0, t.middle, 0.0)
+    let deep = std.f32.max(a.high.sub(a.low).length(), t.half) * 2.0
+    a.s.cut = t != a.turned
+    a.turned = t
+    a.s.camera = nullblood.r3d.Camera { eye: middle.add(way.scale(away)), target: middle, fov, near: std.f32.max(away - deep, away * 0.1) }
+    a.s.sun.to = way.scale(0.75).sub(right.scale(0.55)).add(math.Vec3.new(0.0, 0.6, 0.0))
+    a.s.sun.reach = away + deep
+    a.s.sun.power = if t.flat { 0.0 } else { 2.4 }
+    let plain = if t.flat { math.Vec3.new(0.0, 1.0, 0.0) } else { nullblood.r3d.rgb(0xC9C9C9) }
+    a.s.sky.top = plain
+    a.s.sky.horizon = plain
+    a.s.sky.ground = plain
+    a.s.sky.ambient = if t.flat { 0.0 } else { 0.75 }
+    a.s.lights.clear()
+    a.shoot(mut gpu, "", 0.0)
+}
+
+priv fn Sheet.shoot(mut a: Sheet, mut gpu: nullblood.gfx.Gpu, clip: str, seconds: f32) {
+    let extra = a.file is .Some(_)
+    if a.file is .Some(_) {
+        let taken = std.mem.take(mut a.file)
+        if taken is .Some(f) {
+            let (models, body) = move f
+            models.update(mut gpu, mut a.s)
+            models.show(mut a.s, body, math.Mat4.IDENTITY, clip, seconds)
+            a.file = .Some((move models, body))
+        }
+    }
+    if extra { a.s.draw_extra(mut gpu, nullblood.r3d.skin_part) } else { a.s.draw(mut gpu) }
+}

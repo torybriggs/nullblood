@@ -1,0 +1,95 @@
+#!/usr/bin/env node
+// Make one file of short recordings for a game: tools/cuts <game> <folder of the recordings>
+// It reads games/<game>/assets/cuts.txt. Each line is one take: <set> <file in the folder> [from=s] [to=s] [gain=dB] [note=MIDI note of a pitched take] [af=filters of ffmpeg]
+// A line `loop <name> <file> from=s to=s [fade=s] [gain=dB] [af=...]` is a loop with no seam: wind, water, a crowd. It becomes assets/<name>.m4a in stereo.
+// It trims each take, gives all takes the same level, and writes assets/cuts.m4a and the table games/<game>/sound_cuts.blood.
+// tools/cuts --band <folder of the recordings> does the same for the band of the engine: engine/audio/band.txt -> band.m4a and band_cuts.blood.
+// The recordings stay out of the repository. Their source and license go into assets/LICENSE.md: only CC0 or our own.
+import { execFileSync } from 'node:child_process'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { root } from './lib/files.mjs'
+import { needMac } from './lib/os.mjs'
+
+needMac('tools/cuts')
+
+const RATE = 48000, GAP = 0.03, LEVEL = 0.25, LOOP = 0.1 // The loudest 30 ms of each take has the level LEVEL. The mean of a loop is LOOP.
+const [game, folder] = process.argv.slice(2)
+if (!game || !folder) { console.error('Usage: tools/cuts <game> <folder of the recordings>'); process.exit(2) }
+const band = game === '--band', home = band ? join(root, 'engine/audio') : join(root, 'games', game)
+const [list, file, table, space, type] = band ? ['band.txt', 'band.m4a', 'band_cuts.blood', 'nullblood.audio', 'Cut'] : ['assets/cuts.txt', 'assets/cuts.m4a', 'sound_cuts.blood', game, 'nullblood.audio.Cut']
+
+/** The level of each millisecond, over `ms` milliseconds. */
+function levels(x, ms) {
+  const step = RATE / 1000, out = new Float32Array(Math.max(1, Math.floor(x.length / step)))
+  for (let i = 0; i < out.length; i++) {
+    let sum = 0
+    const to = Math.min(x.length, (i + ms) * step)
+    for (let j = i * step; j < to; j++) sum += x[j] * x[j]
+    out[i] = Math.sqrt(sum / (ms * step))
+  }
+  return out
+}
+
+const options = (rest) => Object.fromEntries(rest.map((r) => [r.slice(0, r.indexOf('=')), r.slice(r.indexOf('=') + 1)]))
+
+function samples(file, o, channels) {
+  const raw = execFileSync('ffmpeg', ['-v', 'error', ...(o.from ? ['-ss', o.from] : []), ...(o.to ? ['-to', o.to] : []), '-i', join(folder, file),
+    ...(o.af ? ['-af', o.af] : []), '-ac', String(channels), '-ar', String(RATE), '-f', 'f32le', '-'], { maxBuffer: 2 ** 28 })
+  return new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + (raw.length & ~3)))
+}
+
+/** The end goes over into the start with equal power. A second of the loop comes before it and after it, so the silence of an encoder has no effect. */
+function loop(line) {
+  const [, name, file, ...rest] = line.split(/\s+/), o = options(rest), x = samples(file, o, 2)
+  const fade = Math.round(Number(o.fade ?? 2) * RATE), n = (x.length >> 1) - fade, y = new Float32Array(n * 2)
+  if (n < 2 * RATE) throw Error(`a loop needs more than 2 s and its fade: ${line}`)
+  let sum = 0, high = 0
+  for (let i = 0; i < n * 2; i++) {
+    const k = Math.min(1, (i >> 1) / fade) * Math.PI / 2
+    y[i] = (i >> 1) < fade ? x[i] * Math.sin(k) + x[i + n * 2] * Math.cos(k) : x[i]
+    sum += y[i] ** 2; high = Math.max(high, Math.abs(y[i]))
+  }
+  const scale = Math.min(LOOP / Math.sqrt(sum / y.length), 0.89 / high) * 10 ** (Number(o.gain ?? 0) / 20), out = new Int16Array((n + 2 * RATE) * 2)
+  for (let i = 0; i < out.length; i++) out[i] = Math.round(Math.max(-1, Math.min(1, y[(i + (n - RATE % n) * 2) % (n * 2)] * scale)) * 32767)
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 's16le', '-ar', String(RATE), '-ac', '2', '-i', '-', '-c:a', 'aac', '-b:a', '96k', join(home, `assets/${name}.m4a`)], { input: Buffer.from(out.buffer) })
+  console.log(`${name}.m4a: audio.file("${name}.m4a", 1.0, ${(1 + n / RATE).toFixed(5)})`)
+}
+
+function take(line) {
+  const [set, file, ...rest] = line.split(/\s+/), o = options(rest)
+  let x = samples(file, o, 1)
+  const fine = levels(x, 2), top = Math.max(...fine)
+  const first = Math.max(0, fine.findIndex((v) => v > top * 0.04) - 2), last = fine.findLastIndex((v) => v > top * 0.012) + 4
+  x = x.slice(first * RATE / 1000, last * RATE / 1000)
+  let high = 0
+  for (const v of x) high = Math.max(high, Math.abs(v))
+  const scale = Math.min(LEVEL / Math.max(...levels(x, 30)), 0.89 / high) * 10 ** (Number(o.gain ?? 0) / 20), fade = Math.min(480, x.length >> 2)
+  for (let i = 0; i < x.length; i++) x[i] *= scale * Math.min(1, (x.length - i) / fade)
+  if (!(high > 0.0001)) throw Error(`no sound in this take: ${line}`)
+  const loud = levels(x, 5)
+  return { set, x, note: o.note, peak: loud.indexOf(Math.max(...loud)) / 1000 }
+}
+
+const lines = readFileSync(join(home, list), 'utf8').split('\n').map((l) => l.replace(/#.*/, '').trim()).filter(Boolean)
+lines.filter((l) => l.startsWith('loop ')).forEach(loop)
+const takes = lines.filter((l) => !l.startsWith('loop ')).map(take)
+if (!takes.length) process.exit()
+const sets = {}, parts = []
+let at = GAP
+for (const t of takes) {
+  (sets[t.set] ??= []).push(`Cut { from: ${at.toFixed(4)}, long: ${(t.x.length / RATE).toFixed(3)}, peak: ${t.peak.toFixed(3)}${t.note ? `, midi: ${Number(t.note).toFixed(2)}` : ''} }`.replace(/(\d\.\d*?)0+(?=[,\s])/g, (m, d) => (d.endsWith('.') ? d + '0' : d)))
+  parts.push([Math.round(at * RATE), t.x])
+  at = (Math.ceil((at + t.x.length / RATE + GAP) * 1000)) / 1000
+}
+const all = new Int16Array(Math.round(at * RATE))
+for (const [from, x] of parts) for (let i = 0; i < x.length; i++) all[from + i] = Math.round(Math.max(-1, Math.min(1, x[i])) * 32767)
+// AAC from the encoder of macOS: browsers give it back with the same first sample as FLAC. Short blows get 128 kbit/s, and long notes 48.
+const pcm = join(tmpdir(), `nullblood-cuts-${process.pid}.wav`)
+execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', '-', pcm], { input: Buffer.from(all.buffer) })
+execFileSync('afconvert', ['-f', 'm4af', '-d', 'aac', '-b', band ? '48000' : '128000', '-q', '127', pcm, join(home, file)])
+rmSync(pcm)
+writeFileSync(join(home, table), `/// Where each take is in \`${file}\`. \`tools/cuts\` makes this file from \`${list}\`: do not edit it.\nnamespace ${space}\n\n${
+  Object.entries(sets).map(([set, cuts]) => `const CUT_${set.toUpperCase()}: [${type}; ${cuts.length}] = [\n    ${cuts.map((c) => type.replace('Cut', c)).join('\n    ')}\n]`).join('\n\n')}\n`)
+console.log(`${takes.length} takes, ${at.toFixed(1)} s: ${Object.entries(sets).map(([k, v]) => `${k} ${v.length}`).join(', ')}`)

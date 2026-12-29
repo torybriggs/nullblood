@@ -1,0 +1,70 @@
+namespace labpost
+
+@derive(Copy)
+struct Surface {
+    texture: nullblood.gfx.Texture
+    view: nullblood.gfx.TextureView
+}
+
+fn make(mut g: nullblood.gfx.Gpu, format: str) -> Surface {
+    let texture = g.texture(nullblood.gfx.TextureDesc {
+        label: "lake", size: nullblood.gfx.Extent { width: g.width, height: g.height }
+        format: format.clone(), usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+    Surface { texture, view: g.view(nullblood.gfx.ViewDesc { texture }) }
+}
+
+@derive(Copy)
+struct Targets {
+    sky: Surface
+    normal: Surface
+    motion: Surface
+    depth: Surface
+    hdr: Surface
+    pass: nullblood.gfx.Pass
+    light: nullblood.gfx.Pass
+}
+
+fn targets(mut g: nullblood.gfx.Gpu) -> Targets {
+    let sky = make(mut g, nullblood.post.HDR)
+    let normal = make(mut g, "rg16float")
+    let motion = make(mut g, "rg16float")
+    let depth = make(mut g, "depth32float")
+    let hdr = make(mut g, nullblood.post.HDR)
+    let pass = g.pass(nullblood.gfx.PassDesc {
+        label: "lake", color_attachments: [
+            nullblood.gfx.ColorAttachment { view: sky.view }
+            nullblood.gfx.ColorAttachment { view: normal.view }
+            nullblood.gfx.ColorAttachment { view: motion.view }
+        ]
+        depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: depth.view })
+    })
+    let light = g.pass(nullblood.gfx.PassDesc {
+        label: "indirect", color_attachments: [nullblood.gfx.ColorAttachment { view: hdr.view }]
+    })
+    Targets { sky, normal, motion, depth, hdr, pass, light }
+}
+
+fn Targets.destroy(t: Targets, mut g: nullblood.gfx.Gpu) {
+    for s in [t.sky, t.normal, t.motion, t.depth, t.hdr] { g.destroy_texture(s.texture) }
+}
+
+fn lighting(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, t: Targets, ao: nullblood.post.Ao, sampler: nullblood.gfx.Sampler) -> nullblood.gfx.BindGroup {
+    g.bind_group("lake indirect", layout, [
+        nullblood.gfx.Bind.view(0, t.sky.view), nullblood.gfx.Bind.view(1, ao.view), nullblood.gfx.Bind.sampler(2, sampler)
+    ])
+}
+
+const LIGHT: str = r"
+@group(0) @binding(0) var sky: texture_2d<f32>;
+@group(0) @binding(1) var ao: texture_2d<f32>;
+@group(0) @binding(2) var lin: sampler;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i],0,1);
+}
+@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
+    let color = textureLoad(sky,vec2i(p.xy),0);
+    let vis = textureSampleLevel(ao,lin,p.xy/vec2f(textureDimensions(sky)),0).r;
+    return vec4f(color.rgb*mix(1.0,vis,color.a),0);
+}
+"

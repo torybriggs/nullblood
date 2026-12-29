@@ -1,0 +1,72 @@
+/// Test one physical key per tick, including .Unbound for idle. A failing run returns the
+/// reduced list. Use the same seed for the world and the tape to reproduce the run.
+namespace nullblood
+
+priv fn violates<S: Sim + std.Storable>(seed: u32, keys: [Key], choices: [u64], safe: S -> bool) -> bool {
+    let w = Sim.open<S>(seed)
+    let input = Input.new()
+    let held: Key = .Unbound
+    for i in choices {
+        let key = keys[i]
+        if key != held {
+            input.key(held, false)
+            input.key(key, true)
+            held = key
+        }
+        Sim.tick<S>(mut w, input)
+        if !safe(w) { return true }
+        input.end_tick()
+    }
+    false
+}
+
+pub fn counterexample<S: Sim + std.Storable>(seed: u32, keys: [Key], ticks: u32, safe: S -> bool) -> Option<Vec<Key>> {
+    assert keys.len() > 0
+    let tape = std.tape.fresh(seed.to_u64())
+    for _ in 0..ticks { let _ = tape.pick(keys.len()) }
+    if !violates<S>(seed, keys, tape.draws, safe) { return .None }
+    let search = std.tape.ShrinkCursor.new(move tape, 512)
+    loop {
+        let .Some(candidate) = search.next_candidate() else { break }
+        if violates<S>(seed, keys, candidate.draws, safe) {
+            let _ = search.record_tape(move candidate)
+        } else { search.record_reject() }
+    }
+    let witness: Vec<Key> = []
+    for i in search.best().draws { witness.push(keys[i]) }
+    .Some(move witness)
+}
+
+/// Exhaust a finite model of a level in breadth-first order. Return the shortest key sequence.
+/// State equality must include all facts that can affect the next move. Use only finite spaces.
+pub fn shortest_path<S: std.Copy + std.Storable + std.Eq + std.Hash>(
+    start: S, keys: [Key], step: (S, Key) -> S, goal: S -> bool
+) -> Option<Vec<Key>> {
+    let seen: Set<S> = Set.new()
+    let _ = seen.insert(start.clone())
+    let states: Vec<S> = [start.clone()]
+    let parents: Vec<(u64, Key)> = [(0, Key.Unbound)]
+    let at: u64 = 0
+    while at < states.len() {
+        let state = states[at].clone()
+        if goal(state) {
+            let path: Vec<Key> = []
+            while at > 0 {
+                let (parent, key) = parents[at]
+                path.push(key)
+                at = parent
+            }
+            path.reverse()
+            return .Some(move path)
+        }
+        for key in keys {
+            let next = step(state, key)
+            if seen.insert(next.clone()) {
+                states.push(move next)
+                parents.push((at, key))
+            }
+        }
+        at += 1
+    }
+    .None
+}

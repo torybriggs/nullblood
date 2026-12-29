@@ -1,0 +1,212 @@
+namespace labshelter
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    canvas: nullblood.r2d.Canvas
+    green: nullblood.plant.Plants
+    fx: nullblood.fx.Effects
+    stone: nullblood.r3d.Group
+    gold: nullblood.r3d.MaterialId
+    bird: nullblood.r3d.Group
+    moth: nullblood.fx.Cell
+    /// The last tap that the picture showed.
+    seen: u32 = 0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn ry(a: f32) -> math.Quat { math.Quat.from_rotation_y(a) }
+priv fn rz(a: f32) -> math.Quat { math.Quat.from_rotation_z(a) }
+
+/// The way of the small light around the shelter.
+priv fn course(t: f32) -> math.Vec3 { v(3.6 * (t * 0.9).cos(), 2.1 + 0.8 * (t * 1.7).sin(), 3.3 * (t * 0.9).sin() + 0.4) }
+
+/// The look of the pond: the sky and small waves.
+const POND_LOOK: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let t = frame.time.x;
+    let p = in.world.xz * 3.0;
+    let slope = vec2f(sin(p.x * 1.7 + t * 1.6 + sin(p.y * 1.3)), sin(p.y * 1.9 - t * 1.3 + sin(p.x * 1.1))) * 0.025;
+    (*s).normal = normalize(vec3f(slope.x, 1, slope.y));
+}
+"
+
+/// The roof over the fire: four posts, beams and two sides with boards.
+priv fn shelter() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let post = nullblood.r3d.box(0.17, 2.0, 0.17, 0.02, 2)
+    for x in [-1.75f32, 1.75f32] { for z in [-1.75f32, 1.75f32] { s.add(post, v(x, 1.0, z)) } }
+    let beam = nullblood.r3d.box(0.14, 0.16, 4.3, 0.02, 2)
+    let across = nullblood.r3d.box(3.9, 0.14, 0.12, 0.02, 2)
+    let strut = nullblood.r3d.box(0.09, 0.75, 0.09, 0.015, 1)
+    for x in [-1.75f32, 1.75f32] {
+        s.add(beam, v(x, 2.06, 0.0))
+        for z in [-1.75f32, 1.75f32] { s.add(strut, v(x * 0.86, 1.72, z), rz(if x > 0.0 { 0.75 } else { -0.75 })) }
+    }
+    for z in [-1.75f32, 1.75f32] {
+        s.add(across, v(0.0, 2.12, z))
+        s.add(nullblood.r3d.box(0.12, 1.1, 0.12, 0.02, 1), v(0.0, 2.7, z))
+    }
+    s.add(beam, v(0.0, 3.2, 0.0))
+    s
+}
+
+priv fn shingles() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let r = nullblood.feel.Rand.stream(3, 5)
+    for side in [-1.0f32, 1.0f32] {
+        for row in 0u32..7 {
+            for k in 0u32..13 {
+                let along = -2.3 + (k.to_f32() + if row % 2 == 0 { 0.5 } else { 0.0 }) * 0.365
+                let down = 0.2 + row.to_f32() * 0.37
+                let turn = rz(side * (-0.555 + 0.02 * r.spread())).mul(ry(0.03 * r.spread()))
+                s.add(nullblood.r3d.box(0.44, 0.045, 0.35, 0.012, 1), v(side * down * 0.85, 3.42 - down * 0.527 + 0.012 * r.spread(), along), turn)
+            }
+        }
+    }
+    s
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let green = nullblood.plant.Plants.open(mut gpu, mut s)
+        let earth = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x4A4030), second: nullblood.r3d.rgb(0x5E5A34), mottle: 0.8, rough: 0.95, finish: .Stone, size: 1.4, relief: 0.6 })
+        let wood = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x6E4E34), second: nullblood.r3d.rgb(0x3E2A1C), mottle: 0.6, rough: 0.8, finish: .Brushed, size: 0.5 })
+        let slate = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5A5048), second: nullblood.r3d.rgb(0x3A3C40), mottle: 0.7, rough: 0.6, finish: .Stone, size: 0.6 })
+        let rock = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x7B766C), second: nullblood.r3d.rgb(0x4E4B45), mottle: 0.7, rough: 0.9, finish: .Stone, size: 0.8 })
+        let water = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x14242A), rough: 0.06, relief: 0.0, grain: 0.0 })
+        let coal = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x1A1210), glow: v(0.9, 0.2, 0.012), rough: 1.0 })
+        let crystal = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x8FE8D8), glow: v(0.5, 1.7, 1.4), rough: 0.2 })
+        let gold = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xFFE0A0), glow: v(9.0, 6.0, 2.4), rough: 0.5 })
+        let _ = s.place(s.mesh(nullblood.r3d.heightfield(100.0, 100.0, 160, 160, land)), nullblood.r3d.Instance { material: earth }, nullblood.r3d.STANDARD, false)
+        let _ = s.place(s.mesh(nullblood.r3d.cylinder(POND_WIDE, 0.02)), nullblood.r3d.Instance { at: POND, material: water }, s.look(mut gpu, POND_LOOK), false)
+        let _ = s.place(s.mesh(shelter()), nullblood.r3d.Instance { material: wood })
+        let _ = s.place(s.mesh(shingles()), nullblood.r3d.Instance { material: slate })
+
+        // The stones: a floor, a ring around the fire, the border of the pond, and four at the spell.
+        let stones: Vec<nullblood.r3d.Instance> = []
+        let r = nullblood.feel.Rand.stream(5, 2)
+        for i in 0u32..9 {
+            let a = i.to_f32() * 0.698
+            stones.push(nullblood.r3d.Instance { at: v(a.cos() * 0.62, 0.05, a.sin() * 0.62), turn: ry(r.range(0.0, 6.0)), scale: v(0.17, 0.13, 0.14).scale(r.range(0.85, 1.2)), material: rock })
+        }
+        for i in 0u32..26 {
+            let a = i.to_f32() * 0.2417 + r.spread() * 0.06
+            let far = POND_WIDE + 0.12 + r.spread() * 0.12
+            stones.push(nullblood.r3d.Instance { at: v(POND.x + a.cos() * far, -0.06, POND.z + a.sin() * far), turn: ry(r.range(0.0, 6.0)), scale: v(0.3, 0.17, 0.24).scale(r.range(0.7, 1.3)), material: rock })
+        }
+        for i in 0u32..5 {
+            let a = i.to_f32() * 1.2566 + 0.5
+            stones.push(nullblood.r3d.Instance { at: SPELL.add(v(a.cos() * 0.95, 0.35, a.sin() * 0.95)), turn: ry(0.0 - a).mul(rz(-0.14)), scale: v(0.17, r.range(0.55, 0.85), 0.26), material: rock })
+        }
+        let stone = s.group(s.mesh(nullblood.r3d.sphere(1.0, 14)), stones)
+        for i in 0u32..5 {
+            let a = i.to_f32() * 1.2566
+            let _ = s.place(s.mesh(nullblood.r3d.cylinder(0.055, 0.6, 0.055, 0.01, 10)), nullblood.r3d.Instance { at: v(a.cos() * 0.14, 0.17, a.sin() * 0.14), turn: ry(0.0 - a).mul(rz(1.0)), material: if i % 2 == 0 { coal } else { wood } })
+        }
+        // A bench on each side of the fire, and the board with the name.
+        for z in [-1.25f32, 1.25f32] { let _ = s.place(s.mesh(nullblood.r3d.box(1.7, 0.09, 0.36, 0.02, 2)), nullblood.r3d.Instance { at: v(0.0, 0.42, z * 1.02), material: wood }) }
+        for x in [-0.7f32, 0.7f32] { for z in [-1.27f32, 1.27f32] { let _ = s.place(s.mesh(nullblood.r3d.box(0.1, 0.42, 0.3, 0.02, 1)), nullblood.r3d.Instance { at: v(x, 0.2, z), material: wood }) } }
+        let _ = s.place(s.mesh(nullblood.r3d.box(1.9, 0.42, 0.06, 0.02, 2)), nullblood.r3d.Instance { at: v(0.0, 1.8, 1.86), material: wood })
+        let _ = s.place(s.mesh(nullblood.r3d.lathe([math.Vec2.new(0.0, -0.34), math.Vec2.new(0.17, 0.0), math.Vec2.new(0.0, 0.34)], 6)), nullblood.r3d.Instance { at: SPELL.add(v(0.0, 1.05, 0.0)), material: crystal })
+        let bird = s.group(s.mesh(nullblood.r3d.sphere(0.05, 12)), [])
+
+        // The wood around the place.
+        let pine = green.tree(mut s, nullblood.plant.Tree { kind: .Pine, seed: 4 })
+        let maple = green.tree(mut s, nullblood.plant.Tree { kind: .Maple, seed: 9, leaf: nullblood.r3d.rgb(0xA8481C), other: nullblood.r3d.rgb(0xDB8A2C) })
+        let (dark, warm): (Vec<nullblood.plant.Spot>, Vec<nullblood.plant.Spot>) = ([], [])
+        for i in 0u32..230 {
+            let (a, far) = (i.to_f32() * 2.39996, 9.5 + 30.0 * (i.to_f32() / 230.0).sqrt())
+            let (x, z) = (a.cos() * far + r.spread(), a.sin() * far + r.spread())
+            // The camera needs a free way from the front.
+            if z > 5.0 && x.abs() < 7.0 + z * 0.3 { continue }
+            let spot = nullblood.plant.Spot { at: v(x, land(x, z) - 0.08, z), turn: r.range(0.0, 6.28), size: r.range(0.7, 1.15) }
+            if r.unit() < 0.3 { warm.push(spot) } else { dark.push(spot) }
+        }
+        let _ = green.put(mut s, pine, dark)
+        let _ = green.put(mut s, maple, warm)
+        let _ = green.meadow(mut s, nullblood.plant.Meadow { wide: 36.0, deep: 36.0, tall: 0.3, color: nullblood.r3d.rgb(0x3A4420), other: nullblood.r3d.rgb(0x7E7434), flowers: 0.01 }) { x, z =>
+            let place = std.f32.max(x.abs(), z.abs())
+            let pond = v(x - POND.x, 0.0, z - POND.z).length()
+            let spell = v(x - SPELL.x, 0.0, z - SPELL.z).length()
+            nullblood.plant.Ground { y: land(x, z), grass: std.f32.smoothstep(2.2, 3.2, place) * std.f32.smoothstep(2.3, 2.9, pond) * std.f32.smoothstep(1.0, 1.5, spell) }
+        }
+
+        s.sun = nullblood.r3d.Sun { to: v(-0.62, 0.42, -0.5), color: v(1.0, 0.8, 0.68), power: 3.6, reach: 40.0 }
+        s.sky = nullblood.r3d.Sky { top: nullblood.r3d.rgb(0x4A66A8), horizon: nullblood.r3d.rgb(0xD8B4AC), ground: nullblood.r3d.rgb(0x5A5648), clouds: 0.8, ambient: 1.25 }
+        s.fog = nullblood.r3d.Fog { density: 0.011, falloff: 0.1, color: nullblood.r3d.rgb(0x9AA6CC), glow: 0.45 }
+        s.exposure = 1.3
+        s.bloom = 0.09
+        let fx = nullblood.fx.Effects.open(mut gpu, mut s, 1, 256)
+        let moth = fx.picture(mut gpu, "moth.png", 4, 2)
+        Picture { canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(), true), scene: move s, green: move green, fx: move fx, stone, gold, bird, moth }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = (w.tick.to_f32() + alpha) * nullblood.DT
+        let wind = v(0.9, 0.0, 0.35).scale(0.7 + 0.5 * (time * 0.4).sin())
+        let (eye, target) = w.eye(gpu.width < gpu.height)
+        p.scene.camera = nullblood.r3d.Camera { eye, target, fov: VIEW }
+        p.scene.time = time
+        p.canvas.begin(gpu, nullblood.r2d.Camera {})
+
+        let on = w.tune.fx > 0.5
+        let fire = v(0.0, 0.1, 0.0)
+        p.fx.begin(p.scene, time, wind)
+        p.scene.lights.clear()
+        p.scene.lights.push(nullblood.r3d.Light { at: fire.add(v(0.03 * (time * 11.0).sin(), 0.75, 0.0)), color: v(1.0, 0.56, 0.2), power: 7.0 * p.fx.flicker(), range: 11.0, radius: 0.3 })
+        p.scene.lights.push(nullblood.r3d.Light { at: SPELL.add(v(0.0, 1.05, 0.0)), color: v(0.35, 1.0, 0.85), power: 2.6 + 0.4 * (time * 2.6).sin(), range: 6.0, radius: 0.2 })
+        let at = course(time)
+        p.scene.lights.push(nullblood.r3d.Light { at, color: v(1.0, 0.75, 0.35), power: 1.2, range: 4.0 })
+        p.scene.set(p.bird, [nullblood.r3d.Instance { at, material: p.gold }])
+        if on {
+            p.fx.fire(fire, 1.0)
+            p.fx.magic(SPELL.add(v(0.0, 1.0, 0.0)), 1.1)
+            p.fx.mist(v(0.0, 0.0, -9.0), 11.0, 1.5, 0.9, v(0.55, 0.6, 0.72))
+            p.fx.trail(1, at, nullblood.fx.Ribbon { wide: 0.12, color: math.Vec4 { x: 7.0, y: 4.0, z: 1.2, w: 0.9 }, end: math.Vec4 { x: 3.0, y: 0.6, z: 0.2, w: 0.0 }, life: 0.9, shine: 1.0 })
+            p.fx.flow(nullblood.fx.Puff { speed: 0.1, wide: 1.0, lift: -0.5, swirl: 0.08, life: 1.2, ..nullblood.fx.embers() }, nullblood.fx.Source { at }, 24.0)
+            p.fx.words(mut gpu, mut p.canvas, "The Dry Fire", nullblood.fx.Sign { at: v(0.0, 1.8, 1.9), size: 0.27, color: math.Vec4 { x: 1.0, y: 0.74, z: 0.36, w: 1.0 }, turn: .Some(math.Quat.IDENTITY), weight: 0.12 })
+            p.moths(time)
+            p.weather(mut gpu, w, time)
+            for t in w.taps { if t.number > p.seen { p.hit(t) } }
+        }
+        p.seen = w.count
+        let air = p.fx.ready(mut gpu, mut p.scene)
+        p.scene.draw_extra(mut gpu, { mut _s, mut gpu, m => air.part(mut gpu, m) })
+        p.canvas.end_over(mut gpu)
+    }
+}
+
+/// Moths like the light of the fire. Each one goes around it on its own way.
+priv fn Picture.moths(mut p: Picture, time: f32) {
+    for i in 0u32..7 {
+        let k = i.to_f32() * 1.7
+        let (a, b) = (time * (0.7 + 0.11 * k % 0.4) + k * 2.1, time * 2.3 + k * 5.0)
+        let far = 0.75 + 0.35 * (time * 0.6 + k).sin()
+        let at = v(a.cos() * far, 1.15 + 0.4 * (a * 1.3 + k).sin() + 0.06 * b.sin(), a.sin() * far)
+        p.fx.sprite(nullblood.fx.Sprite { cell: p.moth, at, size: 0.13, frame: (time * 5.0 + k) % 1.0 * 7.0, turn: 0.9 * b.sin(), lit: 1.0, color: math.Vec4 { x: 1.6, y: 1.5, z: 1.4, w: 1.0 } })
+    }
+}
+
+/// Rain, snow and leaves, 12 seconds each, and the change takes 2 seconds.
+priv fn Picture.weather(mut p: Picture, mut gpu: nullblood.gfx.Gpu, w: World, time: f32) {
+    p.fx.shelter(mut gpu, top)
+    let kinds = [nullblood.fx.FallKind.Rain, nullblood.fx.FallKind.Snow, nullblood.fx.FallKind.Leaves]
+    let chosen = w.tune.weather.round().to_u32()
+    for i in 0u32..3 {
+        let own = (time - i.to_f32() * 12.0 + 36.0) % 36.0
+        let amount = if chosen == 0 { std.f32.smoothstep(-1.0, 1.0, own) * std.f32.smoothstep(13.0, 11.0, own) } else if chosen == i + 1 { 1.0 } else { 0.0 }
+        if amount > 0.0 { p.fx.fall(nullblood.fx.Fall { kind: kinds[i.to_u64()], amount: amount * w.tune.amount }) }
+    }
+}
+
+priv fn Picture.hit(mut p: Picture, t: Tap) {
+    match t.hit {
+        .Splash => p.fx.splash(t.at, 1.0)
+        .Sparks => p.fx.sparks(t.at.add(math.Vec3.Y.scale(0.05)), math.Vec3.Y, 1.0, t.at.y)
+        .Leaves => { p.fx.leaves(t.at, 1.2); p.fx.dust(t.at, 1.0) }
+        .Blast => p.fx.blast(t.at.add(math.Vec3.Y.scale(0.9)), 0.8, t.at.y)
+    }
+}

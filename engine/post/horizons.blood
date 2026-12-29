@@ -1,0 +1,112 @@
+namespace nullblood.post
+const OCT: str = r"
+// Signed coordinates for rg16float. Input must be nonzero.
+// Give zero a positive sign so the lower pole does not map to the upper pole.
+fn octFold(p: vec2f) -> vec2f {
+    return (1.0 - abs(p.yx)) * select(vec2f(-1), vec2f(1), p >= vec2f(0));
+}
+
+fn octEncode(n: vec3f) -> vec2f {
+    let p = n.xy / dot(abs(n), vec3f(1));
+    return select(p, octFold(p), n.z < 0.0);
+}
+
+fn octDecode(p: vec2f) -> vec3f {
+    let z = 1.0 - dot(abs(p), vec2f(1));
+    return normalize(vec3f(select(p, octFold(p), z < 0.0), z));
+}
+"
+const HORIZONS: str = r"
+// Two slices. Four taps per side. Visibility is 1 for an open surface.
+// Based on Jimenez et al., Practical Real-Time Strategies for Accurate Indirect
+// Occlusion, algorithm 1. Use view-space normals and infinite reversed depth.
+fn aoPoint(pixel: vec2f, depth: f32, center: vec2f, lens: vec3f) -> vec3f {
+    let ray = (pixel - center) * vec2f(1, -1) / lens.xy;
+    return vec3f(ray, -1) * (lens.z / depth);
+}
+
+// pixel is an integer coordinate in the full depth image. center is the optical
+// center in pixels, including jitter. lens = (fx, fy, near). radius is in meters.
+// Use square pixels. angle is in radians. Use 0 for a deterministic first test.
+fn gtao(depth: texture_depth_2d, pixel: vec2i, normal: vec3f, center: vec2f,
+        lens: vec3f, radius: f32, angle: f32) -> f32 {
+    let z = textureLoad(depth, pixel, 0);
+    if (z <= 0.0 || radius <= 0.0) { return 1.0; }
+    let pos = aoPoint(vec2f(pixel) + 0.5, z, center, lens);
+    let view = normalize(-pos);
+    let size = vec2i(textureDimensions(depth, 0));
+    let reach = clamp(lens.x * radius / -pos.z, 4.0, 64.0);
+    var visible = 0.0;
+    for (var i = 0; i < 2; i++) {
+        let azimuth = angle + f32(i) * 1.57079633;
+        let stepDir = vec2f(cos(azimuth), sin(azimuth));
+        let axis = vec3f(stepDir.x, -stepDir.y, 0);
+        let tangent = normalize(axis - dot(axis, view) * view);
+        let projected = vec2f(dot(normal, view), dot(normal, tangent));
+        let weight = length(projected);
+        if (weight < 1e-5) { continue; }
+        let tilt = atan2(projected.y, projected.x);
+        for (var side = -1; side <= 1; side += 2) {
+            let signDir = f32(side);
+            var horizon = -1.0;
+            for (var tap = 1; tap <= 4; tap++) {
+                let t = f32(tap) * 0.25;
+                let offset = signDir * stepDir * max(1.0, reach * t * t);
+                let q = pixel + vec2i(round(offset));
+                if (any(q < vec2i(0)) || any(q >= size)) { continue; }
+                let d = textureLoad(depth, q, 0);
+                if (d <= 0.0) { continue; }
+                let delta = aoPoint(vec2f(q) + 0.5, d, center, lens) - pos;
+                let distance = length(delta);
+                let fade = smoothstep(0.65 * radius, radius, distance);
+                let c = dot(delta, view) / max(distance, 1e-6);
+                horizon = max(horizon, mix(c, -1.0, fade));
+            }
+            let h = clamp(signDir * acos(clamp(horizon, -1.0, 1.0)),
+                          tilt - 1.57079633, tilt + 1.57079633);
+            visible += projected.x + 2.0 * h * projected.y - weight * cos(2.0 * h - tilt);
+        }
+    }
+    return saturate(visible * 0.125);
+}
+
+struct ViewData { lens: vec4f, options: vec4f }
+@group(0) @binding(0) var zmap: texture_depth_2d;
+@group(0) @binding(1) var normals: texture_2d<f32>;
+@group(0) @binding(2) var visibility: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> data: ViewData;
+
+fn full(p: vec2i) -> vec2i {
+    return min(p*2+1,vec2i(textureDimensions(zmap,0))-1);
+}
+
+@fragment fn integrate(v: Pixel) -> @location(0) f32 {
+    let size = vec2f(textureDimensions(zmap,0));
+    let xy = full(vec2i(v.pos.xy));
+    let n = octDecode(textureLoad(normals,xy,0).xy);
+    let focal = size.y*0.5/data.lens.y;
+    let phi = 1.5707963*fract(52.982*fract(dot(v.pos.xy,vec2f(0.06711,0.005837))));
+    return gtao(zmap,xy,n,size*(0.5+data.lens.zw),vec3f(focal,focal,data.lens.x),data.options.x,phi);
+}
+
+@fragment fn bilateral(v: Pixel) -> @location(0) f32 {
+    let p = vec2i(v.pos.xy);
+    let z = textureLoad(zmap,full(p),0);
+    if (z == 0) { return 1.0; }
+    let n = octDecode(textureLoad(normals,full(p),0).xy);
+    var sum = 0.0;
+    var weight = 0.0;
+    for (var j=-1; j<=1; j++) {
+        for (var i=-1; i<=1; i++) {
+            let q = clamp(p+vec2i(i,j),vec2i(0),vec2i(textureDimensions(visibility,0))-1);
+            let nz = textureLoad(zmap,full(q),0);
+            let nn = octDecode(textureLoad(normals,full(q),0).xy);
+            let edge = saturate(1.0-abs(nz-z)*24.0/z)*saturate(6.0*dot(n,nn)-5.0);
+            let w = edge * f32((2-abs(i))*(2-abs(j)));
+            sum += w*textureLoad(visibility,q,0).r;
+            weight += w;
+        }
+    }
+    return sum / max(weight,0.0001);
+}
+"

@@ -1,0 +1,145 @@
+/// The small cairns: loose stones that ember holds together. They sleep as a heap, wake in a group, and hit with one arm.
+/// Each strike starts with ember light and a lifted arm, so a person can learn it.
+namespace slumberfell
+
+@derive(Copy, Eq)
+pub enum Mood { Heap, Rise, Hunt, Lift, Slam, Tired, Reel, Fallen }
+
+@derive(Copy)
+pub struct Shard {
+    pub at: math.Vec3
+    pub home: math.Vec3
+    pub group: u32
+    pub facing: f32 = 0.0
+    pub mood: Mood = .Heap
+    pub since: u32 = 0
+    pub health: f32 = 58.0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// Ticks until it can strike again. A heap does not wake before that.
+    pub wait: u32 = 0
+    /// It goes around the hero to this side while another one strikes.
+    pub side: f32 = 1.0
+    pub walked: f32 = 0.0
+    /// The way of the last blow that it took.
+    pub blow: math.Vec3 = math.Vec3.ZERO
+    /// It is for practice: it does not strike.
+    pub tame: bool = false
+    /// It stands up again after its end.
+    pub again: bool = false
+}
+
+const WAKE: f32 = 13.0
+/// It goes home if the hero is this far from its nest.
+const LEASH: f32 = 46.0
+const REACH: f32 = 2.5
+/// The ticks of a strike: the arm goes up, it falls, and the cairn is open to a hit.
+pub const LIFT: u32 = 40
+pub const SLAM: u32 = 9
+pub const TIRED: u32 = 46
+/// The ticks after a blow that it took.
+pub const REEL: u32 = 34
+pub const SHARD_HEALTH: f32 = 58.0
+
+pub fn shards(nests: [Nest]) -> Vec<Shard> {
+    let out = Vec.with_capacity<Shard>(nests.len())
+    for i in 0..nests.len() {
+        let at = nests[i].at
+        out.push(Shard { at, home: at, group: nests[i].group, facing: i.to_f32() * 1.9, side: if i % 2 == 0 { 1.0 } else { -1.0 } })
+    }
+    out
+}
+
+/// The way back for one that is for practice.
+fn go_home(home: math.Vec3, at: math.Vec3) -> math.Vec3 {
+    let to = math.Vec3.new(home.x - at.x, 0.0, home.z - at.z)
+    to.scale(std.f32.min(1.6, 1.8 / std.f32.max(to.length(), 0.01)))
+}
+
+pub fn Shard.awake(s: Shard) -> bool { s.mood != .Heap && s.mood != .Fallen }
+priv fn Shard.enter(mut s: Shard, mood: Mood) {
+    s.mood = mood
+    s.since = 0
+}
+
+/// What happened, for the events.
+@derive(Copy, Eq)
+pub enum ShardDeed { None, Woke, Lifted, Slammed }
+
+/// One tick of one cairn. `busy`: another one of its group strikes now.
+pub fn Shard.tick(mut s: Shard, v: Valley, hero: math.Vec3, seen: bool, busy: bool) -> ShardDeed {
+    s.since += 1
+    if s.wait > 0 { s.wait -= 1 }
+    let deed: ShardDeed = .None
+    let to = math.Vec3.new(hero.x - s.at.x, 0.0, hero.z - s.at.z)
+    let far = to.length()
+    let ahead = to.normalize_or_zero()
+    let goal = math.Vec3.ZERO
+    let turn: f32 = 0.0
+    match s.mood {
+        .Heap => if seen && far < WAKE && s.wait == 0 { s.enter(.Rise); deed = .Woke }
+        .Rise => { turn = 3.0; if s.since >= 42 { s.enter(.Hunt); s.wait = 24 } }
+        .Hunt => {
+            turn = 5.0
+            let from_home = std.f32.hypot(hero.x - s.home.x, hero.z - s.home.z)
+            if s.tame { goal = go_home(s.home, s.at) }
+            else if !seen || from_home > LEASH {
+                let back = math.Vec3.new(s.home.x - s.at.x, 0.0, s.home.z - s.at.z)
+                if back.length() < 1.0 { s.enter(.Heap); s.health = SHARD_HEALTH; s.blow = math.Vec3.ZERO } else { goal = back.normalize_or_zero().scale(3.4); ahead = goal }
+            } else if far < REACH && s.wait == 0 && !busy {
+                s.enter(.Lift)
+                deed = .Lifted
+            } else if far > REACH * 0.85 && !busy { goal = ahead.scale(if far > 6.0 { 4.7 } else { 3.6 }) }
+            else {
+                // It waits its turn on a circle.
+                let want: f32 = if busy { 4.6 } else { 2.2 }
+                let across = math.Vec3.new(-ahead.z, 0.0, ahead.x).scale(s.side * 1.7)
+                goal = across.add(ahead.scale(std.f32.clamp((far - want) * 1.6, -2.4, 3.6)))
+            }
+        }
+        // It follows the hero with the arm up, and in the last part it cannot turn any more.
+        .Lift => { turn = if s.since < LIFT - 13 { 4.2 } else { 0.0 }; if s.since >= LIFT { s.enter(.Slam) } }
+        .Slam => {
+            goal = nullblood.phys.way_of(s.facing).scale(if s.since < 6 { 7.5 } else { 0.0 })
+            if s.since == 6 { deed = .Slammed }
+            if s.since >= SLAM { s.enter(.Tired) }
+        }
+        .Tired => if s.since >= TIRED { s.enter(.Hunt); s.wait = 26 }
+        .Reel => if s.since >= REEL { s.enter(.Hunt); s.wait = 12 }
+        .Fallen => { s.velocity = math.Vec3.ZERO; if s.again && s.since > 80 { s.health = SHARD_HEALTH; s.at = s.home; s.enter(.Rise) }; return .None }
+    }
+    if turn > 0.0 && ahead != math.Vec3.ZERO {
+        let miss = nullblood.feel.wrap_angle(std.f32.atan2(ahead.x, ahead.z) - s.facing)
+        s.facing = nullblood.feel.wrap_angle(s.facing + std.f32.clamp(miss, -turn * nullblood.DT, turn * nullblood.DT))
+    }
+    let soft: f32 = if s.mood == .Slam { 0.6 } else if s.mood == .Reel { 0.045 } else { 0.14 }
+    s.velocity = s.velocity.lerp(goal, soft)
+    // A blow does not throw it down a cliff or up a wall.
+    if s.mood == .Reel && (v.height(s.at.x + s.velocity.x * 0.1, s.at.z + s.velocity.z * 0.1) - s.at.y).abs() > s.velocity.length() * 0.13 + 0.05 { s.velocity = math.Vec3.ZERO }
+    s.at.x += s.velocity.x * nullblood.DT
+    s.at.z += s.velocity.z * nullblood.DT
+    s.walked += s.velocity.length() * nullblood.DT
+    s.at = beside_bronze(beside_needle(s.at))
+    s.at.y = v.height(s.at.x, s.at.z)
+    deed
+}
+
+/// Is a point in the way of the falling arm?
+pub fn Shard.hits(s: Shard, hero: math.Vec3) -> bool {
+    let to = math.Vec3.new(hero.x - s.at.x, 0.0, hero.z - s.at.z)
+    let far = to.length()
+    if far > REACH + 0.7 || (hero.y - s.at.y).abs() > 1.6 { return false }
+    far < 0.9 || to.scale(1.0 / far).dot(nullblood.phys.way_of(s.facing)) > 0.6
+}
+
+/// It flies along `way`, and its own strike is over. True if this hit ends it.
+pub fn Shard.hit(mut s: Shard, way: math.Vec3, damage: f32, throw: f32) -> bool {
+    s.health -= damage
+    s.blow = way
+    s.velocity = way.scale(throw)
+    // The picture goes from the last place to this one, so in the stop it does not jump back.
+    s.at.x += s.velocity.x * nullblood.DT
+    s.at.z += s.velocity.z * nullblood.DT
+    if s.health <= 0.0 { s.enter(.Fallen); return true }
+    s.enter(.Reel)
+    false
+}

@@ -1,0 +1,476 @@
+/// A ruined observatory in the desert at the end of the day. The color plan: gold light, teal shade,
+/// and a few red things. The large machine in the middle is the only bright and polished object.
+namespace lab3d
+
+const TAU: f32 = 6.2831853
+const PI: f32 = 3.14159265
+/// The columns and the floor are in this circle.
+const COURT: f32 = 17.0
+const COLUMNS: u32 = 14
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    rings: Vec<nullblood.r3d.Group>
+    core: nullblood.r3d.Group
+    sparks: nullblood.r3d.Group
+    strider: Strider
+    metal: nullblood.r3d.MaterialId
+    spark: nullblood.r3d.MaterialId
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let brass = s.material(nullblood.r3d.Material {
+            color: nullblood.r3d.rgb(0xD9A441), second: nullblood.r3d.rgb(0x6E4A22), mottle: 0.45, metal: 1.0, rough: 0.27
+            finish: .Metal, size: 1.6, relief: 0.35, grain: 0.7, wear: 0.35, worn: nullblood.r3d.rgb(0xFFE2A8)
+        })
+        let fire = s.material(nullblood.r3d.Material { color: math.Vec3.ZERO, glow: nullblood.r3d.rgb(0xFF7A22).scale(9.0) })
+        let spark = s.material(nullblood.r3d.Material { color: math.Vec3.ZERO, glow: nullblood.r3d.rgb(0x30D0F0).scale(14.0) })
+        let marks = ground(mut s, mut gpu)
+        court(mut s, brass, marks)
+        horizon(mut s)
+        lanterns(mut s, brass)
+
+        // The machine: rings that turn in each other around a small star.
+        let rings: Vec<nullblood.r3d.Group> = []
+        for i in 0..4 {
+            let ring = s.mesh(ring_shape(4.3 - i.to_f32() * 0.78, 0.30 - i.to_f32() * 0.035, 0.42 - i.to_f32() * 0.05))
+            rings.push(s.place(ring, nullblood.r3d.Instance { material: brass }))
+        }
+        let plasma = s.look(mut gpu, STAR)
+        let core = s.place(s.mesh(nullblood.r3d.sphere(0.62, 48)), nullblood.r3d.Instance { at: CENTER, material: fire }, plasma, false)
+        let sparks = s.group(s.mesh(nullblood.r3d.sphere(0.055, 12)), [], nullblood.r3d.STANDARD, false)
+
+        let strider = Strider.open(mut s)
+        let p = Picture { scene: move s, rings: move rings, core, sparks, strider: move strider, metal: brass, spark }
+        p.pose(w, w.seconds)
+        p
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        p.pose(w, w.seconds + alpha * nullblood.DT)
+        p.scene.draw_extra(mut gpu, nullblood.r3d.skin_part)
+    }
+}
+
+const CENTER: math.Vec3 = math.Vec3 { x: 0.0, y: 6.1, z: 0.0 }
+
+/// The direction of the moon around the Y axis: behind the machine at the start.
+const MOON: f32 = -2.62
+
+/// Moves the camera, the machine and the lamps to time `t`.
+priv fn Picture.pose(mut p: Picture, w: World, t: f32) {
+    let k = w.tune
+    p.scene.time = t
+    // First the sun goes below the horizon. Then the moon comes up on the other side.
+    let set = std.f32.smoothstep(0.0, 0.55, w.night)
+    let rise = std.f32.smoothstep(0.5, 1.0, w.night)
+    let day = -1.47 + k.sun_turn
+    p.scene.sun = if w.night < 0.52 {
+        nullblood.r3d.Sun { to: math.Vec3.new(day.sin(), std.f32.lerp(k.sun_height, -0.10, set), day.cos()), power: k.sun_power, width: 0.010, reach: 90.0, shadow: k.sun_shadow }
+    } else {
+        nullblood.r3d.Sun { to: math.Vec3.new(MOON.sin(), std.f32.lerp(-0.10, 0.36, rise), MOON.cos()), color: math.Vec3.new(0.62, 0.78, 1.0), power: 3.2, width: 0.016, reach: 90.0, shadow: k.sun_shadow }
+    }
+    p.scene.sky = nullblood.r3d.Sky { haze: k.haze, clouds: k.clouds, stars: rise * 0.9, ground: nullblood.r3d.rgb(0x9A6C42), bright: k.sky, ambient: k.ambient }
+    p.scene.fog = nullblood.r3d.Fog { density: k.fog, falloff: 0.035, base: 0.0, glow: k.glow }
+    p.scene.exposure = k.exposure * std.f32.lerp(1.0, 3.4, std.f32.smoothstep(0.2, 0.8, w.night))
+    p.scene.grade = nullblood.post.Settings { contrast: std.f32.lerp(k.contrast, 1.12, rise), saturation: k.saturation, warmth: k.warmth, vignette: 0.25 }
+    p.scene.bloom = k.bloom
+    p.scene.contact = k.contact
+    p.scene.touch = k.touch
+    p.scene.smooth = k.smooth
+    p.scene.shafts = k.shafts
+    p.scene.reflections = k.reflections
+    let orbit = k.orbit + t * 0.045
+    let far = 13.2 + (t * 0.11).sin() * 0.8
+    p.scene.camera = nullblood.r3d.Camera {
+        eye: math.Vec3.new(orbit.sin() * far, 1.9 + (t * 0.09).sin() * 0.4, orbit.cos() * far)
+        target: math.Vec3.new(0.0, 4.7, 0.0), fov: 0.92
+    }
+    for i in 0..p.rings.len() {
+        let k = i.to_f32()
+        let turn = math.Quat.from_rotation_y(0.5 + k * 0.6 + t * (0.10 + k * 0.05)).mul(math.Quat.from_rotation_x(0.35 + k * 0.75 + t * (0.16 + k * 0.09)))
+        p.scene.set(p.rings[i], [nullblood.r3d.Instance { at: CENTER, turn, material: p.metal }])
+    }
+    p.strider.pose(mut p.scene, t)
+    p.scene.lights.clear()
+    p.scene.lights.push(nullblood.r3d.Light { at: CENTER, color: nullblood.r3d.rgb(0xFF9A48), power: 70.0, range: 17.0, radius: 0.6 })
+    for i in 0..LANTERNS {
+        let a = (i.to_f32() + 0.7) / LANTERNS.to_f32() * TAU
+        let flicker = 1.0 + 0.10 * (t * 7.0 + i.to_f32() * 2.3).sin() * (t * 4.3 + i.to_f32()).sin()
+        p.scene.lights.push(nullblood.r3d.Light {
+            at: math.Vec3.new(a.cos() * 8.3, 1.72, a.sin() * 8.3), color: nullblood.r3d.rgb(0xFF7030), power: 9.0 * flicker, range: 8.0, radius: 0.16
+        })
+    }
+    // Small lamps that fly around the machine. Teal, against the gold.
+    let spark = p.spark
+    p.scene.fill(p.sparks, SPARKS) { mut out =>
+        for i in 0..SPARKS { nullblood.r3d.Instance { at: spark_place(i, t), material: spark }.write(mut out, i) }
+    }
+    for i in 0..SPARKS { p.scene.lights.push(nullblood.r3d.Light { at: spark_place(i, t), color: nullblood.r3d.rgb(0x48D8E8), power: 3.4, range: 5.0, radius: 0.05 }) }
+}
+
+const SPARKS: u32 = 18
+
+priv fn spark_place(i: u32, t: f32) -> math.Vec3 {
+    let k = i.to_f32()
+    let a = k * 2.399 + t * (0.25 + 0.02 * k)
+    let r = 6.0 + 3.6 * (k * 1.7 + t * 0.2).sin()
+    math.Vec3.new(a.cos() * r, 2.6 + 2.0 * (k * 0.9 + t * 0.35).sin(), a.sin() * r)
+}
+
+/// A flat metal ring with teeth marks: a square section with round edges.
+priv fn ring_shape(radius: f32, thick: f32, wide: f32) -> nullblood.r3d.Shape {
+    let (a, b, h, c) = (radius - thick * 0.5, radius + thick * 0.5, wide * 0.5, 0.035f32)
+    let shape = nullblood.r3d.lathe([
+        math.Vec2.new(a, 0.0), math.Vec2.new(a, c - h), math.Vec2.new(a + c, 0.0 - h), math.Vec2.new(b - c, 0.0 - h), math.Vec2.new(b, c - h)
+        math.Vec2.new(b, h - c), math.Vec2.new(b - c, h), math.Vec2.new(a + c, h), math.Vec2.new(a, h - c), math.Vec2.new(a, 0.0)
+    ], 128)
+    let stud = nullblood.r3d.sphere(0.06, 8)
+    let count = (radius * 9.0).to_u32()
+    for i in 0..count {
+        let t = i.to_f32() / count.to_f32() * TAU
+        shape.add(stud, math.Vec3.new(t.cos() * radius, h, t.sin() * radius))
+        shape.add(stud, math.Vec3.new(t.cos() * radius, 0.0 - h, t.sin() * radius))
+    }
+    // Two axles.
+    let axle = nullblood.r3d.cylinder(0.12, 0.62, -1.0, 0.03, 24)
+    for side in [-1.0f32, 1.0] {
+        shape.add(axle, math.Vec3.new(side * (radius + 0.30), 0.0, 0.0), math.Quat.from_rotation_z(TAU * 0.25))
+    }
+    shape
+}
+
+priv fn ground(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Marks {
+    let sand = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0xC99A66), second: nullblood.r3d.rgb(0x9C6E46), mottle: 0.5, rough: 0.92, finish: .Sand, size: 5.0, relief: 0.8
+    })
+    let dunes = s.mesh(nullblood.r3d.heightfield(620.0, 620.0, 150, 150) { x, z => dune(x, z) })
+    let _ = s.place(dunes, nullblood.r3d.Instance { material: sand }, nullblood.r3d.STANDARD, false)
+
+    let drift = s.look(mut gpu, DRIFT)
+    let floor = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x857058), second: nullblood.r3d.rgb(0x3A322C), mottle: 0.9, rough: 0.46, finish: .Tiles, size: 5.2, relief: 1.1, grain: 0.7
+    })
+    let plate = nullblood.r3d.cylinder(COURT + 3.0, 0.6, -1.0, 0.12, 96)
+    let place = nullblood.r3d.Instance { at: math.Vec3.new(0.0, -0.3, 0.0), material: floor }
+    // Old paint on the floor: a ring with signs around the machine.
+    let paint = s.look(mut gpu, PAINT, true)
+    let color = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB02A14), second: nullblood.r3d.rgb(0x70200F), mottle: 0.5, rough: 0.6, finish: .Stone, size: 2.0, relief: 0.4 })
+    let ring = plate.decal(math.Vec3.new(0.0, 0.3, 0.0), math.Quat.from_rotation_x(TAU * -0.25), math.Vec3.new(15.4, 15.4, 0.4))
+    let _ = s.place(s.mesh(ring), nullblood.r3d.Instance { material: color, data: math.Vec4.new(1.0, 0.0, 0.0, 0.0), ..place }, paint, false)
+    let _ = s.place(s.mesh(plate), place, drift)
+    Marks { paint, color }
+}
+
+/// The look and the material of painted signs.
+@derive(Copy)
+struct Marks { paint: nullblood.r3d.Look, color: nullblood.r3d.MaterialId }
+
+/// Worn paint. `data.y`: 0 is the ring on the floor, 1 is a round sign. `edge` of the built-in code is not
+/// used. Paint is gone where the stone is high, and sand covers it.
+const PAINT: str = r"
+fn line(x: f32, wide: f32, soft: f32) -> f32 { return smoothstep(wide + soft, wide - soft, abs(x)); }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.uv * 2 - 1;
+    let r = length(p);
+    let a = atan2(p.y, p.x) / 6.2831853;
+    let soft = in.distance * 0.0004 + 0.002;
+    var ink = 0.0;
+    if (in.data.y < 0.5) {
+        // Two lines, and between them 24 signs of three strokes each.
+        ink = max(line(r - 0.965, 0.006, soft), line(r - 0.800, 0.004, soft));
+        let cell = a * 24 + 24;
+        let q = vec2f((fract(cell) - 0.5) * 6.2831853 * r / 24, r - 0.882) * 13;
+        let kind = vec3f(hash21(vec2f(floor(cell), 1)), hash21(vec2f(floor(cell), 2)), hash21(vec2f(floor(cell), 3)));
+        let inside = step(abs(q.y), 0.72);
+        var sign = line(q.x + (kind.x - 0.5) * q.y * 1.2, 0.09, soft * 13) * inside;
+        sign = max(sign, line(length(q - vec2f(0, (kind.y - 0.5) * 0.9)) - 0.36, 0.08, soft * 13));
+        sign = max(sign, line(q.y + (kind.z - 0.5) * 1.1, 0.07, soft * 13) * step(abs(q.x), 0.55));
+        ink = max(ink, sign);
+    } else {
+        ink = max(line(r - 0.86, 0.05, 0.012), line(r - 0.42, 0.035, 0.012));
+        let ray = (fract(a * 8 + 0.5) - 0.5) * 6.2831853 * r / 8;
+        ink = max(ink, line(ray, 0.03, 0.012) * step(0.42, r) * step(r, 0.86));
+        ink = max(ink, smoothstep(0.16, 0.13, r));
+    }
+    let world = in.world.xz + in.world.y;
+    let worn = smoothstep(0.20, 0.42, fbm(world * 0.9, 3) + (value_noise(world * 23) - 0.5) * 0.22);
+    (*s).alpha = ink * worn * 0.95 * smoothstep(0.0, 0.4, (*s).occlusion);
+    (*s).coat = 0;
+}
+"
+
+
+/// Hot gas: dark cells between bright ones, and a red edge.
+const STAR: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let n = in.object_normal;
+    let t = frame.time.x * 0.12;
+    let warp = vec2f(fbm(n.xy * 3 + t, 3), fbm(n.zy * 3 - t, 3));
+    let cell = fbm(n.xz * 4 + warp * 2.5 + n.y * 3, 5);
+    let facing = saturate(dot(in.normal, in.view));
+    let heat = smoothstep(0.25, 0.7, cell) * (0.35 + 0.65 * facing);
+    (*s).glow = mix(vec3f(2.2, 0.22, 0.02), vec3f(20, 8.5, 2.0), heat * heat) * (0.5 + 0.5 * facing);
+    (*s).color = vec3f(0); (*s).rough = 1; (*s).coat = 0;
+}
+"
+
+/// The wind puts sand on the stone floor.
+const DRIFT: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.world.xz;
+    let edge = smoothstep(7.0, 19.0, length(p));
+    let heap = fbm(p * vec2f(0.33, 0.55), 5) + 0.35 * edge + (0.5 - (*s).occlusion) * 0.18;
+    let k = smoothstep(0.56, 0.70, heap);
+    (*s).color = mix((*s).color, vec3f(0.56, 0.32, 0.14) * (0.8 + 0.4 * value_noise(p * 40)), k);
+    (*s).rough = mix((*s).rough, 0.95, k);
+    (*s).occlusion = mix((*s).occlusion, 1.0, k);
+    (*s).normal = normalize(mix((*s).normal, in.normal, k * 0.7));
+}
+"
+
+/// Height of the sand. It is flat at the court and high at the horizon.
+priv fn dune(x: f32, z: f32) -> f32 {
+    let r = std.f32.hypot(x, z)
+    let out = std.f32.smoothstep(45.0, 210.0, r)
+    let long = (x * 0.021 + (z * 0.013).sin() * 1.7).sin() * 0.5 + 0.5
+    let short = (z * 0.052 + (x * 0.031).sin() * 1.3).sin() * 0.5 + 0.5
+    let near = std.f32.smoothstep(COURT + 1.0, COURT + 7.0, r)
+    -0.22 + near * (0.30 + short * 0.30) + out * (long * long * 13.0 + short * 3.0)
+}
+
+priv fn court(mut s: nullblood.r3d.Scene, brass: nullblood.r3d.MaterialId, marks: Marks) {
+    let pale = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0xB9A58A), second: nullblood.r3d.rgb(0x6B5A48), mottle: 0.8, rough: 0.78, finish: .Stone, size: 2.6, relief: 0.8
+        wear: 0.35, worn: nullblood.r3d.rgb(0xD8CBB4), worn_metal: 0.0
+    })
+    let dark = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x1E3A40), second: nullblood.r3d.rgb(0x0C1A1E), mottle: 0.7, rough: 0.34, finish: .Stone, size: 3.0, relief: 0.35
+        wear: 0.45, worn: nullblood.r3d.rgb(0x7D8C8A), worn_metal: 0.0, coat: 0.5
+    })
+    // The dais: three dark steps with brass lines.
+    for i in 0..3 {
+        let k = i.to_f32()
+        let step = s.mesh(nullblood.r3d.cylinder(5.4 - k * 0.9, 0.36, -1.0, 0.05, 96))
+        let _ = s.place(step, nullblood.r3d.Instance { at: math.Vec3.new(0.0, 0.18 + k * 0.36, 0.0), material: dark })
+        let line = s.mesh(nullblood.r3d.torus(5.4 - k * 0.9 - 0.16, 0.035, 128))
+        let _ = s.place(line, nullblood.r3d.Instance { at: math.Vec3.new(0.0, 0.37 + k * 0.36, 0.0), material: brass })
+    }
+    // Four arms hold the outer ring.
+    let arm = nullblood.r3d.extrude([
+        math.Vec2.new(3.2, 0.0), math.Vec2.new(4.1, 0.0), math.Vec2.new(5.35, 3.4), math.Vec2.new(5.25, 6.5), math.Vec2.new(4.85, 6.5), math.Vec2.new(4.75, 3.7)
+    ], 0.42, 0.05)
+    let arms: Vec<nullblood.r3d.Instance> = []
+    for i in 0..4 { arms.push(nullblood.r3d.Instance { at: math.Vec3.new(0.0, 1.0, 0.0), turn: math.Quat.from_rotation_y(i.to_f32() * TAU * 0.25 - 0.16), material: dark }) }
+    let _ = s.group(s.mesh(arm), arms)
+
+    // Columns with flutes. Some are broken.
+    let column = foot()
+    column.add(nullblood.r3d.tube(7.9, 14, 120) { a, y => flute(a, y, 7.9) }, math.Vec3.new(0.0, 0.75, 0.0))
+    column.add(nullblood.r3d.lathe([math.Vec2.new(0.0, 8.6), math.Vec2.new(0.70, 8.6), math.Vec2.new(0.78, 8.75), math.Vec2.new(1.10, 9.05), math.Vec2.new(1.12, 9.15), math.Vec2.new(0.0, 9.15)]))
+    column.add(nullblood.r3d.box(2.4, 0.42, 2.4, 0.05), math.Vec3.new(0.0, 9.36, 0.0))
+    let stump = foot()
+    stump.add(nullblood.r3d.tube(2.7, 22, 120) { a, y => flute(a, y, 7.9) * chipped(a, y, 2.7) }, math.Vec3.new(0.0, 0.75, 0.0))
+    let whole: Vec<nullblood.r3d.Instance> = []
+    let broken: Vec<nullblood.r3d.Instance> = []
+    let beams: Vec<nullblood.r3d.Instance> = []
+    let flags: Vec<nullblood.r3d.Instance> = []
+    let red = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x8E2014), second: nullblood.r3d.rgb(0x3E0E0A), mottle: 0.5, rough: 0.8, finish: .Brushed, size: 0.8, relief: 0.4
+    })
+    let step = TAU / COLUMNS.to_f32()
+    for i in 0..COLUMNS {
+        let a = i.to_f32() * step
+        let at = math.Vec3.new(a.cos() * (COURT - 1.5), 0.0, a.sin() * (COURT - 1.5))
+        let turn = math.Quat.from_rotation_y(0.0 - a)
+        let tint = math.Vec3.splat(0.82 + 0.18 * random(i))
+        if (i > 1 && i < 7) || i == 11 {
+            broken.push(nullblood.r3d.Instance { at, turn, material: pale, tint })
+        } else {
+            whole.push(nullblood.r3d.Instance { at, turn, material: pale, tint })
+            if i != 1 && i != 10 { beams.push(nullblood.r3d.Instance { at: math.Vec3.new(0.0, 9.95, 0.0), turn: math.Quat.from_rotation_y(0.0 - a - step * 0.5), material: pale, tint }) }
+            if i == 7 || i == 9 || i == 10 || i == 13 { flags.push(nullblood.r3d.Instance { at: math.Vec3.new(a.cos() * (COURT - 2.45), 8.5, a.sin() * (COURT - 2.45)), turn: math.Quat.from_rotation_y(TAU * 0.25 - a), material: red }) }
+        }
+    }
+    // A sign on the inner side of each column, at the height of the eyes.
+    let (face, wide) = (math.Quat.from_rotation_y(TAU * -0.25), math.Vec3.new(1.0, 1.0, 0.9))
+    for (shape, all) in [(column.decal(math.Vec3.new(-0.7, 2.35, 0.0), face, wide), whole.clone()), (stump.decal(math.Vec3.new(-0.7, 1.75, 0.0), face, wide), broken.clone())] {
+        let signs: Vec<nullblood.r3d.Instance> = []
+        for i in all { signs.push(nullblood.r3d.Instance { material: marks.color, data: math.Vec4.new(1.0, 1.0, 0.0, 0.0), ..i }) }
+        let _ = s.group(s.mesh(shape), signs, marks.paint, false)
+    }
+    let _ = s.group(s.mesh(column), whole)
+    let _ = s.group(s.mesh(stump), broken)
+    // One curved beam between two columns.
+    let bow: Vec<math.Vec2> = []
+    for i in 0..=8 {
+        let a = (i.to_f32() / 8.0 - 0.5) * step * 0.985
+        bow.push(math.Vec2.new(a.cos() * (COURT - 0.6), a.sin() * (COURT - 0.6)))
+    }
+    for i in 0..=8 {
+        let a = (0.5 - i.to_f32() / 8.0) * step * 0.985
+        bow.push(math.Vec2.new(a.cos() * (COURT - 2.4), a.sin() * (COURT - 2.4)))
+    }
+    let beam = nullblood.r3d.Shape.new()
+    beam.add(nullblood.r3d.extrude(bow, 0.75, 0.05), math.Vec3.ZERO, math.Quat.from_rotation_x(TAU * -0.25))
+    let _ = s.group(s.mesh(beam), beams)
+    // Banners: thin cloth with folds.
+    let cloth = nullblood.r3d.Shape.new()
+    let sheet = nullblood.r3d.heightfield(1.25, 5.4, 24, 40) { x, z => 0.10 * (x * 9.0 + z * 0.8).sin() * (0.3 + (z + 2.7) * 0.18) }
+    cloth.add(sheet, math.Vec3.new(0.0, -2.7, 0.0), math.Quat.from_rotation_x(TAU * 0.25))
+    cloth.add(sheet, math.Vec3.new(0.0, -2.7, -0.02), math.Quat.from_rotation_y(TAU * 0.5).mul(math.Quat.from_rotation_x(TAU * 0.25)))
+    let _ = s.group(s.mesh(cloth), flags)
+
+    // Rubble near the broken columns, and loose drums.
+    let levels: Vec<nullblood.r3d.Shape> = []
+    for sides in [16u32, 8] {
+        let rock = nullblood.r3d.sphere(0.5, sides)
+        rock.displace { p => (p.x * 5.1 + p.y * 3.3).sin() * 0.07 + (p.y * 7.3 - p.z * 6.1).sin() * 0.05 + std.f32.max(p.x * 0.8 + p.y * 0.4 - 0.2, 0.0) * -0.5 + std.f32.max(p.z * 0.9 - p.y * 0.3 - 0.22, 0.0) * -0.6 }
+        levels.push(move rock)
+    }
+    let rocks: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..420 {
+        let near = if i % 3 == 0 { 2.5 } else if i % 3 == 1 { 8.4 } else { 11.1 }
+        let a = near * step + (random(i * 7 + 1) - 0.5) * 0.9
+        let r = COURT - 1.5 + (random(i * 7 + 2) - 0.45) * 9.0
+        let size = 0.10 + 0.9 * random(i * 7 + 3).pow(5.0)
+        rocks.push(nullblood.r3d.Instance {
+            at: math.Vec3.new(a.cos() * r, size * 0.16 + std.f32.max(dune(a.cos() * r, a.sin() * r), 0.0), a.sin() * r)
+            turn: math.Quat.from_euler(.Yxz, random(i * 7 + 4) * TAU, random(i * 7 + 5) * TAU, 0.0)
+            scale: math.Vec3.new(size, size * 0.8, size * 1.1), material: pale, tint: math.Vec3.splat(0.6 + 0.4 * random(i * 7 + 6))
+        })
+    }
+    let _ = s.group(s.mesh_levels(levels), rocks)
+    let drum = nullblood.r3d.tube(2.1, 16, 120) { a, y => flute(a, y + 2.0, 7.9) * chipped(a, y, 2.1) }
+    let down = math.Quat.from_rotation_x(TAU * 0.25)
+    let _ = s.group(s.mesh(drum), [
+        nullblood.r3d.Instance { at: math.Vec3.new(-7.6, 0.68, 4.2), turn: math.Quat.from_rotation_y(0.7).mul(down), material: pale }
+        nullblood.r3d.Instance { at: math.Vec3.new(6.9, 0.68, -7.4), turn: math.Quat.from_rotation_y(2.1).mul(down), material: pale }
+        nullblood.r3d.Instance { at: math.Vec3.new(-10.2, 0.68, -4.4), turn: math.Quat.from_rotation_y(1.2).mul(down), material: pale }
+    ])
+
+    // One traveler gives the scale.
+    let cloak = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x6A160E), second: nullblood.r3d.rgb(0x260806), mottle: 0.5, rough: 0.85, finish: .Brushed, size: 0.6, relief: 0.4 })
+    // Wide at the hem and the shoulders, and flat from front to back.
+    let body = nullblood.r3d.tube(1.50, 40, 96) { a, y =>
+        let hem = std.f32.smoothstep(1.0, 0.0, y)
+        let shoulder = std.f32.smoothstep(0.75, 1.30, y) * std.f32.smoothstep(1.50, 1.34, y)
+        let neck = 0.085 + 0.09 * std.f32.smoothstep(1.50, 1.25, y)
+        let folds = 1.0 + (0.10 * hem + 0.03) * (a * 7.0 + y * 1.2).sin() + 0.04 * hem * (a * 13.0 - y * 3.0).sin()
+        (neck + 0.20 * hem + 0.095 * shoulder * (1.0 + 0.55 * (a * 2.0).cos())) * folds
+    }
+    // The hood has a point that falls back.
+    let hood = nullblood.r3d.tube(0.40, 24, 64) { a, y =>
+        let k = y / 0.40
+        (0.135 * (1.0 - k * k).max(0.0).sqrt() + 0.02 * (k * PI).sin()) * (1.0 + 0.12 * (a * 2.0 + PI).cos()) + 0.003
+    }
+    body.add(hood, math.Vec3.new(0.0, 1.38, 0.02), math.Quat.from_rotation_x(-0.30))
+    let stand = math.Vec3.new(1.45, 0.36, 4.75)
+    let _ = s.place(s.mesh(body), nullblood.r3d.Instance { at: stand, turn: math.Quat.from_rotation_y(0.35), material: cloak })
+    let staff = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x3A2A1C), rough: 0.7, finish: .Wood, size: 0.5 })
+    let _ = s.place(s.mesh(nullblood.r3d.cylinder(0.026, 2.25, 0.020, 0.005, 12)), nullblood.r3d.Instance { at: stand.add(math.Vec3.new(0.42, 1.12, -0.10)), turn: math.Quat.from_rotation_z(-0.06), material: staff })
+}
+
+/// The square base and the round ring of a column.
+priv fn foot() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    s.add(nullblood.r3d.box(2.1, 0.5, 2.1, 0.06), math.Vec3.new(0.0, 0.25, 0.0))
+    s.add(nullblood.r3d.torus(0.78, 0.17), math.Vec3.new(0.0, 0.66, 0.0))
+    s
+}
+
+/// The radius of a column with 20 flutes. It gets thin to the top.
+priv fn flute(a: f32, y: f32, height: f32) -> f32 { 0.76 - 0.13 * y / height - 0.055 * (a * 10.0).cos().abs() }
+
+/// Less than 1 where the top of a broken column is gone.
+priv fn chipped(a: f32, y: f32, height: f32) -> f32 {
+    let bite = 0.5 + 0.25 * (a * 2.0 + 1.0).sin() + 0.15 * (a * 5.0).sin() + 0.10 * (a * 13.0 + y * 9.0).sin()
+    1.0 - 0.75 * bite * std.f32.smoothstep(height - 0.25 - bite * 0.8, height, y)
+}
+
+const LANTERNS: u32 = 8
+
+priv fn lanterns(mut s: nullblood.r3d.Scene, brass: nullblood.r3d.MaterialId) {
+    let iron = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x2E3436), second: nullblood.r3d.rgb(0x6B3A1E), mottle: 0.5, metal: 0.8, rough: 0.5, finish: .Metal, size: 0.7, wear: 0.5, worn: nullblood.r3d.rgb(0x9A9288)
+    })
+    let ember = s.material(nullblood.r3d.Material { color: math.Vec3.ZERO, glow: nullblood.r3d.rgb(0xFF7A1E).scale(6.0) })
+    let post = nullblood.r3d.Shape.new()
+    post.add(nullblood.r3d.cylinder(0.30, 0.16, 0.22, 0.03), math.Vec3.new(0.0, 0.08, 0.0))
+    post.add(nullblood.r3d.cylinder(0.06, 1.3, -1.0, 0.01, 20), math.Vec3.new(0.0, 0.75, 0.0))
+    post.add(nullblood.r3d.cylinder(0.12, 0.10, 0.24, 0.02, 24), math.Vec3.new(0.0, 1.44, 0.0))
+    for i in 0..4 {
+        let a = i.to_f32() * TAU * 0.25
+        post.add(nullblood.r3d.box(0.03, 0.46, 0.03, 0.006), math.Vec3.new(a.cos() * 0.2, 1.70, a.sin() * 0.2))
+    }
+    post.add(nullblood.r3d.cylinder(0.27, 0.20, 0.05, 0.02, 24), math.Vec3.new(0.0, 2.02, 0.0))
+    let posts: Vec<nullblood.r3d.Instance> = []
+    let flames: Vec<nullblood.r3d.Instance> = []
+    for i in 0..LANTERNS {
+        let a = (i.to_f32() + 0.7) / LANTERNS.to_f32() * TAU
+        let at = math.Vec3.new(a.cos() * 8.3, 0.0, a.sin() * 8.3)
+        posts.push(nullblood.r3d.Instance { at, material: iron })
+        flames.push(nullblood.r3d.Instance { at: at.add(math.Vec3.new(0.0, 1.70, 0.0)), material: ember })
+    }
+    let _ = s.group(s.mesh(post), posts)
+    let _ = s.group(s.mesh(nullblood.r3d.capsule(0.10, 0.12, 20)), flames, nullblood.r3d.STANDARD, false)
+    let _ = brass
+}
+
+/// A giant broken ring and far spires give the scale.
+priv fn horizon(mut s: nullblood.r3d.Scene) {
+    let hull = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x2C3A40), second: nullblood.r3d.rgb(0x5A4030), mottle: 0.6, metal: 0.2, rough: 0.55, finish: .Panels, size: 9.0, relief: 1.2
+        wear: 0.25, worn: nullblood.r3d.rgb(0x8A8478)
+    })
+    // The ring stands in the sand behind the machine. Each part is a copy of one segment.
+    let part = nullblood.r3d.Shape.new()
+    part.add(nullblood.r3d.box(9.0, 11.6, 13.0, 0.35, 1), math.Vec3.ZERO)
+    part.add(nullblood.r3d.box(3.0, 11.8, 5.0, 0.3, 1), math.Vec3.new(5.2, 0.0, 0.0))
+    part.add(nullblood.r3d.box(11.0, 1.2, 15.0, 0.2, 1), math.Vec3.new(0.0, 5.2, 0.0))
+    part.add(nullblood.r3d.box(2.0, 9.0, 1.6, 0.2, 1), math.Vec3.new(-4.6, -0.4, 4.0))
+    part.add(nullblood.r3d.box(2.0, 9.0, 1.6, 0.2, 1), math.Vec3.new(-4.6, -0.4, -4.0))
+    let parts: Vec<nullblood.r3d.Instance> = []
+    let face = math.Quat.from_rotation_y(0.30).mul(math.Quat.from_rotation_x(-0.10))
+    let middle = math.Vec3.new(-150.0, 34.0, -190.0)
+    for i in 0u32..48 {
+        if i == 9 || i == 10 || i == 11 || i == 14 { continue }
+        let a = i.to_f32() / 48.0 * TAU
+        let slip = if i == 8 || i == 12 { 3.0 } else { 0.0 }
+        let turn = face.mul(math.Quat.from_rotation_z(a + slip * 0.04))
+        parts.push(nullblood.r3d.Instance { at: middle.add(face.mul_vec3(math.Vec3.new(a.cos() * 92.0, a.sin() * 92.0 - slip, 0.0))), turn, material: hull })
+    }
+    let _ = s.group(s.mesh(part), parts, nullblood.r3d.STANDARD, false)
+
+    let spire = nullblood.r3d.Shape.new()
+    for i in 0u32..7 {
+        let k = i.to_f32()
+        let wide = 9.0 * 0.70f32.pow(k)
+        spire.add(nullblood.r3d.box(wide, 15.0, wide * 0.8, 0.25, 1), math.Vec3.new((random(i + 50) - 0.5) * wide * 0.25, 4.0 + k * 13.0, 0.0), math.Quat.from_rotation_y(k * 0.12))
+        spire.add(nullblood.r3d.box(wide * 1.18, 0.9, wide * 0.98, 0.15, 1), math.Vec3.new(0.0, 11.0 + k * 13.0, 0.0), math.Quat.from_rotation_y(k * 0.12))
+    }
+    let spires: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..15 {
+        let a = i.to_f32() * 0.43 + random(i * 5 + 900) * 0.25
+        let r = 170.0 + 110.0 * random(i * 5 + 901)
+        let (x, z) = (a.cos() * r, a.sin() * r)
+        spires.push(nullblood.r3d.Instance {
+            at: math.Vec3.new(x, dune(x, z) - 3.0, z), turn: math.Quat.from_euler(.Yxz, random(i * 5 + 903) * TAU, 0.05 * (random(i * 5 + 904) - 0.5), 0.10 * (random(i) - 0.5))
+            scale: math.Vec3.splat(0.35 + 0.75 * random(i * 5 + 902)), material: hull
+        })
+    }
+    let _ = s.group(s.mesh(spire), spires, nullblood.r3d.STANDARD, false)
+}
+
+/// A fixed value from 0 to 1 for each index.
+@overflow(wrap)
+priv fn random(i: u32) -> f32 {
+    let h = (i + 0x9E37) * 2654435769
+    h = (h ^ (h >> 15)) * 2246822519
+    h = (h ^ (h >> 13)) * 3266489917
+    ((h ^ (h >> 16)) & 0xffffff).to_f32() / 16777216.0
+}

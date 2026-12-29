@@ -1,0 +1,97 @@
+/// Which lights reach which part of the view: 64 x 64 pixel tiles, 24 depth slices, one bit for each light.
+namespace nullblood.r3d
+
+const MAX_LIGHTS: u32 = 64
+const TILE: u32 = 64
+const SLICES: u32 = 24
+/// Below quality 2, so few lamps are in each part of the view: a pass costs more than the test of a lamp in a pixel.
+const FEW_LAMPS: u64 = 4
+
+struct ClusterPass {
+    pipeline: nullblood.gfx.ComputePipeline
+    pass: nullblood.gfx.ComputePass
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    masks: nullblood.gfx.Buffer
+    bytes: u64
+    /// The number of lamps, if each mask has all of them. New buffers have none.
+    full: Option<u64> = .Some(0)
+}
+
+priv fn cluster_bytes(width: u32, height: u32) -> u64 {
+    (((width + TILE - 1) / TILE) * ((height + TILE - 1) / TILE) * SLICES * 8).to_u64()
+}
+
+fn ClusterPass.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, lights: nullblood.gfx.Buffer, masks: nullblood.gfx.Buffer, bytes: u64) -> ClusterPass {
+    let stage = nullblood.gfx.STAGE_COMPUTE
+    let layout = gpu.bind_layout("clusters", [
+        nullblood.gfx.Slot.buffer(0, stage, "uniform"), nullblood.gfx.Slot.buffer(1, stage, "read-only-storage"), nullblood.gfx.Slot.buffer(2, stage, "storage")
+    ])
+    let module = gpu.shader("clusters", shader_text([WGSL_FRAME, CLUSTER_SHADER]))
+    ClusterPass {
+        pipeline: gpu.compute_pipeline("clusters", gpu.pipeline_layout([layout]), module, "assign")
+        pass: gpu.compute_pass("clusters")
+        layout, masks, bytes
+        group: cluster_group(mut gpu, layout, frame, lights, masks, bytes)
+    }
+}
+
+/// `resize` makes new masks. The pipeline stays.
+fn ClusterPass.link(mut p: ClusterPass, mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, lights: nullblood.gfx.Buffer, masks: nullblood.gfx.Buffer, bytes: u64) {
+    p.full = .Some(0)
+    p.masks = masks
+    p.bytes = bytes
+    p.group = cluster_group(mut gpu, p.layout, frame, lights, masks, bytes)
+}
+
+priv fn cluster_group(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, frame: nullblood.gfx.Buffer, lights: nullblood.gfx.Buffer, masks: nullblood.gfx.Buffer, bytes: u64) -> nullblood.gfx.BindGroup {
+    gpu.bind_group("clusters", layout, [
+        nullblood.gfx.Bind.buffer(0, frame, 0, FRAME_BYTES), nullblood.gfx.Bind.buffer(1, lights, 0, LIGHT_BYTES), nullblood.gfx.Bind.buffer(2, masks, 0, bytes)
+    ])
+}
+
+fn ClusterPass.run(mut p: ClusterPass, mut gpu: nullblood.gfx.Gpu, width: u32, height: u32, lights: u64) {
+    if lights == 0 || (gpu.graphics.level < 2 && lights <= FEW_LAMPS) {
+        if p.full == .Some(lights) { return }
+        p.full = .Some(lights)
+        let words = Vec.with_capacity<u32>(p.bytes / 4)
+        for i in 0..p.bytes / 4 { words.push(if i % 2 == 0 { (1u32 << lights.to_u32()) - 1 } else { 0 }) }
+        gpu.write_u32(p.masks, 0, words)
+        return
+    }
+    p.full = .None
+    gpu.begin_compute(p.pass)
+    gpu.use_compute(p.pipeline)
+    gpu.bind(0, p.group)
+    gpu.dispatch((width + 511) / 512, (height + 511) / 512, SLICES)
+    gpu.end()
+}
+
+const CLUSTER_SHADER: str = r"
+@group(0) @binding(1) var<storage, read> lights: array<array<vec4f, 4>>;
+@group(0) @binding(2) var<storage, read_write> masks: array<vec2u>;
+
+fn slice_depth(slice: f32) -> f32 { return 0.2 * pow(frame.ahead.w / 0.2, slice / 24); }
+
+@compute @workgroup_size(8, 8) fn assign(@builtin(global_invocation_id) tile: vec3u) {
+    let tiles = (vec2u(frame.size.xy) + 63) / 64;
+    if (any(tile.xy >= tiles)) { return; }
+    let lens = vec2f(frame.right.w, frame.up.w);
+    let scale = vec2f(2, -2) * lens * frame.size.zw;
+    let a = vec2f(tile.xy * 64) * scale - vec2f(lens.x, -lens.y);
+    let b = a + scale * 64;
+    let z0 = select(slice_depth(f32(tile.z)), 0.0, tile.z == 0);
+    let z1 = select(slice_depth(f32(tile.z + 1)), 1e6, tile.z == 23);
+    let lo = vec3f(min(min(a, b) * z0, min(a, b) * z1), z0);
+    let hi = vec3f(max(max(a, b) * z0, max(a, b) * z1), z1);
+    var mask = vec2u(0);
+    for (var i = 0u; i < min(u32(frame.time.z), 64); i++) {
+        let lamp = lights[i][0];
+        let d = lamp.xyz - frame.eye.xyz;
+        let at = vec3f(dot(d, frame.right.xyz), dot(d, frame.up.xyz), dot(d, frame.ahead.xyz));
+        let gap = at - clamp(at, lo, hi);
+        if (dot(gap, gap) <= lamp.w * lamp.w) { mask[i / 32] |= 1u << (i % 32); }
+    }
+    masks[(tile.z * tiles.y + tile.y) * tiles.x + tile.x] = mask;
+}
+"

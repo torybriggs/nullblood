@@ -1,0 +1,178 @@
+namespace labpost
+
+const COUNT: u32 = 100000
+
+struct Grid {
+    frame: nullblood.gfx.Buffer
+    models: nullblood.gfx.Buffer
+    indices: nullblood.gfx.Buffer
+    corners: nullblood.gfx.Buffer
+    identity: nullblood.gfx.Buffer
+    group: nullblood.gfx.BindGroup
+    pipeline: nullblood.gfx.RenderPipeline
+    cull: nullblood.post.Culler
+    pass: nullblood.gfx.Pass
+    depth: nullblood.gfx.Texture
+    report: Option<nullblood.gfx.Readback> = .None
+    reported: bool = false
+}
+
+fn grid_targets(mut g: nullblood.gfx.Gpu) -> (nullblood.gfx.Pass, nullblood.gfx.Texture) {
+    let d = make(mut g, "depth32float")
+    let pass = g.pass(nullblood.gfx.PassDesc {
+        label: "100k", color_attachments: [nullblood.gfx.ColorAttachment {
+            view: nullblood.gfx.CANVAS, clear_value: [0.006,0.011,0.033,1.0]
+        }]
+        depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: d.view, depth_store_op: "discard" })
+    })
+    (pass,d.texture)
+}
+
+fn Grid.open(mut g: nullblood.gfx.Gpu) -> Grid {
+    let n = COUNT.to_u64()
+    let copy = nullblood.gfx.BUFFER_COPY_DST
+    let frame = g.buffer(nullblood.gfx.BufferDesc { label: "view", size: 384, usage: copy | nullblood.gfx.BUFFER_UNIFORM })
+    let models = g.buffer(nullblood.gfx.BufferDesc { label: "instances", size: n*80, usage: copy | nullblood.gfx.BUFFER_STORAGE })
+    let identity = g.buffer(nullblood.gfx.BufferDesc { label: "all ids", size: n*4, usage: copy | nullblood.gfx.BUFFER_VERTEX })
+    let corners = g.buffer(nullblood.gfx.BufferDesc { label: "corners", size: 288, usage: copy | nullblood.gfx.BUFFER_VERTEX })
+    let indices = g.buffer(nullblood.gfx.BufferDesc { label: "faces", size: 144, usage: copy | nullblood.gfx.BUFFER_INDEX })
+    let ids = Vec.with_capacity<u32>(n)
+    for i in 0..COUNT { ids.push(i) }
+    g.write_u32(identity, 0, ids)
+    // One flat normal per face. The result cannot depend on adjacent fragments.
+    let positions: Vec<f32> = []
+    let order: Vec<u32> = []
+    let faces: [u32; 24] = [0,3,2,1, 4,5,6,7, 0,4,7,3, 1,2,6,5, 3,7,6,2, 0,1,5,4]
+    let xy: [f32; 8] = [-0.5,-0.5, 0.5,-0.5, 0.5,0.5, -0.5,0.5]
+    for i in faces {
+        let j = (i%4).to_u64()*2
+        positions.push(xy[j])
+        positions.push(xy[j+1])
+        positions.push(if i<4 { -0.5 } else { 0.5 })
+    }
+    let pattern: [u32; 6] = [0,1,2,0,2,3]
+    for face in 0..6 {
+        for k in pattern { order.push(face.to_u32()*4 + k) }
+    }
+    g.write_f32(corners, 0, positions)
+    g.write_u32(indices, 0, order)
+    let layout = g.bind_layout("grid", [
+        nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX, "uniform")
+        nullblood.gfx.Slot.buffer(1, nullblood.gfx.STAGE_VERTEX, "read-only-storage")
+    ])
+    let group = g.bind_group("grid", layout, [nullblood.gfx.Bind.buffer(0, frame, 0, 64), nullblood.gfx.Bind.buffer(1, models, 0, n*80)])
+    let module = g.shader("grid", GRID_SHADER.clone())
+    let pipeline = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "grid", layout: g.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module, buffers: [
+            nullblood.gfx.VertexBuffer {
+                array_stride: 12, attributes: [nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x3" }]
+            }
+            nullblood.gfx.VertexBuffer {
+                array_stride: 4, step_mode: "instance"
+                attributes: [nullblood.gfx.Attribute { shader_location: 3, offset: 0, format: "uint32" }]
+            }
+        ] }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT }] })
+        primitive: nullblood.gfx.Primitive { cull_mode: "back" }
+        depth_stencil: .Some(nullblood.gfx.DepthState {})
+    })
+    let cull = nullblood.post.Culler.create(mut g, COUNT, 2, 1)
+    cull.rebind(mut g, frame, [models])
+    let (pass,depth) = grid_targets(mut g)
+    Grid { frame, models, indices, corners, identity, group, pipeline, cull: move cull, pass, depth }
+}
+
+fn Grid.resize(mut grid: Grid, mut g: nullblood.gfx.Gpu) {
+    g.destroy_texture(grid.depth)
+    let (pass,depth) = grid_targets(mut g)
+    grid.pass = pass
+    grid.depth = depth
+}
+
+/// All 100,000 rotations and transforms run on the CPU. The GPU only culls and draws.
+fn animate_grid(mut out: [f32], time: f32) {
+    for row in 0..250 {
+        let (s,c) = (time*1.4 + row.to_f32()*0.075).sin_cos()
+        for col in 0..400 {
+            let k = (row*400+col)*20
+            out[k] = c
+            out[k+1] = 0.0
+            out[k+2] = s
+            out[k+3] = (col.to_f32()-199.5)*1.65
+            out[k+4] = 0.0
+            out[k+5] = 1.0
+            out[k+6] = 0.0
+            out[k+7] = s*2.1
+            out[k+8] = -s
+            out[k+9] = 0.0
+            out[k+10] = c
+            out[k+11] = (row.to_f32()-124.5)*1.65
+            for j in 12..20 { out[k+j] = 0.0 }
+        }
+    }
+}
+
+fn Grid.draw(mut grid: Grid, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+    let time = (w.frame.to_f32()+alpha)*nullblood.DT
+    let eye = math.Vec3.new(7.0*time.sin(),23.0,43.0)
+    let lens = math.Mat4.perspective_infinite_reverse_rh(0.83, g.width.to_f32()/g.height.to_f32(), 0.1)
+    let m = lens.mul(math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Y))
+    g.write_f32(grid.frame, 0, [
+        m.x_axis.x, m.x_axis.y, m.x_axis.z, m.x_axis.w, m.y_axis.x, m.y_axis.y, m.y_axis.z, m.y_axis.w
+        m.z_axis.x, m.z_axis.y, m.z_axis.z, m.z_axis.w, m.w_axis.x, m.w_axis.y, m.w_axis.z, m.w_axis.w
+    ])
+    g.stage(grid.models, 0, COUNT.to_u64()*20) { mut out => animate_grid(mut out, time) }
+    let n = COUNT/2
+    if w.cull {
+        grid.cull.prepare(mut g, [
+            nullblood.post.Batch { first_index: 0, index_count: 36, base_vertex: 0, first: 0, count: n, radius: 0.867 }
+            nullblood.post.Batch { first_index: 0, index_count: 36, base_vertex: 0, first: n, count: n, radius: 0.867 }
+        ])
+        grid.cull.run(mut g)
+        if w.read && !grid.reported {
+            if grid.report is .Some(id) {
+                if g.result(id) is .Some(words) {
+                    g.log("visible ${words[1]} + ${words[6]}")
+                    grid.reported = true
+                }
+            } else { grid.report = .Some(g.read(grid.cull.commands,0,40)) }
+        }
+    }
+    g.begin(grid.pass)
+    g.use_render(grid.pipeline)
+    g.bind(0, grid.group)
+    g.vertex_buffer(0, grid.corners)
+    g.index_buffer(grid.indices, true)
+    if w.cull {
+        grid.cull.draw(mut g,0,0)
+        grid.cull.draw(mut g,0,1)
+    } else {
+        g.vertex_buffer(1,grid.identity)
+        g.draw_indexed(36,n)
+        g.draw_indexed(36,n,0,0,n)
+    }
+    g.end()
+}
+
+const GRID_SHADER: str = r"
+struct Model { r0: vec4f, r1: vec4f, r2: vec4f, ids: vec4u, data: vec4f }
+@group(0) @binding(0) var<uniform> clip: mat4x4f;
+@group(0) @binding(1) var<storage,read> models: array<Model>;
+struct Out { @builtin(position) clip: vec4f, @location(0) @interpolate(flat) normal: vec3f }
+@vertex fn vs(@builtin(vertex_index) vi: u32, @location(0) pos: vec3f, @location(3) id: u32) -> Out {
+    let m = models[id];
+    let q = vec4f(pos,1);
+    let p = vec3f(dot(q,m.r0),dot(q,m.r1),dot(q,m.r2));
+    let normals = array<vec3f,6>(vec3f(0,0,-1),vec3f(0,0,1),vec3f(-1,0,0),vec3f(1,0,0),vec3f(0,1,0),vec3f(0,-1,0));
+    let n = normals[vi/4u];
+    return Out(clip*vec4f(p,1),vec3f(dot(n,m.r0.xyz),dot(n,m.r1.xyz),dot(n,m.r2.xyz)));
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let n = v.normal;
+    let sun = saturate(dot(n,normalize(vec3f(-0.8,1,0.4))));
+    let albedo = vec3f(0.11,0.52,0.76);
+    let color = albedo*(0.17+0.83*sun);
+    return vec4f(mix(color,vec3f(0.006,0.011,0.033),smoothstep(40,240,1.0/v.clip.w)),1);
+}
+"

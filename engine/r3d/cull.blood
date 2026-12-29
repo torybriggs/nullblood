@@ -1,0 +1,100 @@
+/// Which instances each view draws: the camera, and each cascade of the sun. The result is a list of
+/// instance numbers in a vertex buffer that moves one step for each instance. The CPU makes it for small
+/// blocks, and `nullblood.post.Culler` for large ones.
+namespace nullblood.r3d
+
+/// The GPU culls a block with more instances.
+const CPU_LIMIT: u32 = 4096
+/// An object with a smaller radius, in pixels, uses the next level of its mesh.
+const LEVEL_SIZES: [f32; 3] = [60.0, 20.0, 7.0]
+/// A view: the camera or one cascade.
+const MAX_VIEWS: u64 = 4
+
+/// Planes with the inside on the positive side. An object that is smaller than `least + grow * distance`
+/// to the first plane is too small to see.
+@derive(Copy)
+struct CullView { planes: [math.Vec4; 5], least: f32, grow: f32 }
+
+/// Instances that one draw call can show.
+@derive(Copy)
+struct Block { mesh: u32, kind: u32, glass: bool, shadow: bool, reach: f32, first: u32, count: u32, views: u32 = 1, large: Option<u32> = .None }
+
+/// The same mesh and shader.
+fn Block.same(a: Block, b: Block) -> bool { a.mesh == b.mesh && a.kind == b.kind && a.glass == b.glass && a.views == b.views }
+
+/// A draw call of one view: `count` numbers from `first` in the list. If `large`, `first` is its number in the culler.
+@derive(Copy)
+struct Span { block: u32, mesh: u32, first: u32, count: u32, large: bool }
+
+/// Objects with a radius from `from` to `to` pixels.
+@derive(Copy)
+struct Sizes { eye: math.Vec3, focal: f32, from: f32, to: f32 }
+
+fn Sizes.has(s: Sizes, x: f32, y: f32, z: f32, radius: f32) -> bool {
+    let size = radius * s.focal / std.f32.max(math.Vec3.new(x, y, z).sub(s.eye).length(), 0.001)
+    size >= s.from && size < s.to
+}
+
+struct Culled {
+    numbers: Vec<u32> = []
+    spans: Vec<Span> = []
+    /// Where the spans of each view end.
+    ends: [u64; 4] = [0; 4]
+    list: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    list_room: u64 = 0
+}
+
+/// `perspective`: infinite reversed Z. Else a sun matrix with Z from 0 to 1, and casters before Z = 0 count.
+fn cull_view(m: math.Mat4, perspective: bool, least: f32, grow: f32) -> CullView {
+    let t = m.transpose()
+    let (x, y, z, w) = (t.x_axis, t.y_axis, t.z_axis, t.w_axis)
+    let first = if perspective { w } else { w.sub(z) }
+    CullView { planes: [unit_plane(first), unit_plane(w.add(x)), unit_plane(w.sub(x)), unit_plane(w.add(y)), unit_plane(w.sub(y))], least, grow }
+}
+
+priv fn unit_plane(p: math.Vec4) -> math.Vec4 { p.scale(1.0 / math.Vec3.new(p.x, p.y, p.z).length()) }
+
+fn CullView.sees(v: CullView, x: f32, y: f32, z: f32, radius: f32) -> bool {
+    let ahead = v.planes[0].x * x + v.planes[0].y * y + v.planes[0].z * z + v.planes[0].w
+    if ahead < 0.0 - radius || radius < v.least + v.grow * ahead { return false }
+    for i in 1..5 {
+        let p = v.planes[i]
+        if p.x * x + p.y * y + p.z * z + p.w < 0.0 - radius { return false }
+    }
+    true
+}
+
+/// Adds the visible instances of one block. `radius` is the size of the mesh around its origin. `join`: the
+/// last span has the same mesh and shader, so it can take them.
+fn Culled.add(mut c: Culled, view: CullView, block: u32, mesh: u32, first: u32, count: u32, radius: f32, instances: [f32], join: bool, sizes: Option<Sizes>) {
+    let from = c.numbers.len()
+    for i in first..(first + count) {
+        let k = (i * INSTANCE_FLOATS).to_u64()
+        let o = instances[k..k + 12]
+        let a = o[0] * o[0] + o[4] * o[4] + o[8] * o[8]
+        let b = o[1] * o[1] + o[5] * o[5] + o[9] * o[9]
+        let d = o[2] * o[2] + o[6] * o[6] + o[10] * o[10]
+        let r = radius * std.f32.max(a, std.f32.max(b, d)).sqrt()
+        if !view.sees(o[3], o[7], o[11], r) { continue }
+        if sizes is .Some(level) && !level.has(o[3], o[7], o[11], r) { continue }
+        c.numbers.push(i)
+    }
+    let found = c.numbers.len() - from
+    if found == 0 { return }
+    let end = c.spans.len()
+    if join && !c.spans[end - 1].large { c.spans[end - 1].count += found.to_u32() }
+    else { c.spans.push(Span { block, mesh, first: from.to_u32(), count: found.to_u32(), large: false }) }
+}
+
+fn Culled.upload(mut c: Culled, mut gpu: nullblood.gfx.Gpu) {
+    let usage = nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST
+    if c.numbers.len() > 0 {
+        c.list = grown(mut gpu, "visible", c.list, mut c.list_room, c.numbers.len(), usage)
+        gpu.write_u32(c.list, 0, c.numbers)
+    }
+}
+
+/// The instance number of each copy.
+priv fn number_layout() -> nullblood.gfx.VertexBuffer {
+    nullblood.gfx.VertexBuffer { array_stride: 4, step_mode: "instance", attributes: [nullblood.gfx.Attribute { shader_location: 3, offset: 0, format: "uint32" }] }
+}

@@ -1,0 +1,196 @@
+/// Trees, bushes, grass, flags and cloth that move in the wind.
+///
+///     let green = nullblood.plant.Plants.open(mut gpu, mut s)                                    // In `View.open`.
+///     let oak = green.tree(mut s, nullblood.plant.Tree { kind: .Oak, height: 8.0 })
+///     green.put(mut s, oak, [nullblood.plant.Spot { at: math.Vec3.new(3.0, 0.0, -4.0) }])
+///     green.meadow(mut s, nullblood.plant.Meadow { wide: 30.0, deep: 30.0 }) { x, z => nullblood.plant.Ground { y: 0.0 } }
+///
+/// The game has no more work: the wind is a function of the time of the scene. All leaves are one picture that this code
+/// makes at load, so there is no file.
+namespace nullblood.plant
+
+/// A tree in the memory of the scene. Put as many as you want.
+@derive(Copy)
+pub struct Plant { wood: Option<nullblood.r3d.Mesh>, leaves: Option<nullblood.r3d.Mesh>, bark: nullblood.r3d.MaterialId, leaf: nullblood.r3d.MaterialId, tall: f32, layer: u32 }
+
+/// A place for a plant.
+@derive(Copy)
+pub struct Spot {
+    pub at: math.Vec3
+    pub turn: f32 = 0.0
+    pub size: f32 = 1.0
+    /// Multiplies the color of the leaves.
+    pub tint: math.Vec3 = math.Vec3.ONE
+}
+
+pub struct Plants {
+    /// The look of leaves, for your own cards.
+    pub leaves: nullblood.r3d.Look
+    pub wood: nullblood.r3d.Look
+    pub grass: nullblood.r3d.Look
+    /// Where the wind goes, and its strength: 0 is still, 1 is a fresh wind, 2 is a storm. Change it with `blow`.
+    wind: math.Vec3 = math.Vec3 { x: 0.5, y: 0.0, z: 0.25 }
+    /// The groups that the wind moves, and their instances.
+    moved: Vec<Moved> = []
+    treads: nullblood.gfx.Buffer
+    plain_cloth: Option<nullblood.r3d.Look> = .None
+    /// The look of the pictures, and the cloth with them.
+    printed_cloth: Vec<(nullblood.r3d.Look, nullblood.r3d.Look)> = []
+}
+
+struct Moved { group: nullblood.r3d.Group, list: Vec<nullblood.r3d.Instance> }
+
+pub fn Plants.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene) -> Plants {
+    let layout = gpu.bind_layout("leaves", leaf_slots())
+    let group = gpu.bind_group("leaves", layout, leaf_binds(mut gpu))
+    // What stands in the grass.
+    let ground = gpu.bind_layout("treads", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX, "uniform")])
+    let treads = gpu.buffer(nullblood.gfx.BufferDesc { label: "treads", size: TREADS.to_u64() * 16, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let steps = gpu.bind_group("treads", ground, [nullblood.gfx.Bind.buffer(0, treads, 0, TREADS.to_u64() * 16)])
+    Plants {
+        treads
+        leaves: s.leaf_look(mut gpu, "$WIND$LEAF$LEAVES", 1.5, true, false, .Some(layout), .Some(group))
+        grass: s.leaf_look(mut gpu, "$WIND$GRASS", 0.6, true, false, .Some(ground), .Some(steps))
+        wood: s.leaf_look(mut gpu, "$WIND$WOOD", 1.2, false)
+    }
+}
+
+/// Grows a tree and gives it to the scene. It takes some milliseconds, so call it in `View.open`.
+pub fn Plants.tree(mut p: Plants, mut s: nullblood.r3d.Scene, tree: Tree) -> Plant {
+    let wood: Vec<nullblood.r3d.Shape> = []
+    let leaves: Vec<nullblood.r3d.Shape> = []
+    for level in 0u32..4 {
+        let Grown { wood: w, leaves: l } = grow(tree, level)
+        wood.push(move w)
+        leaves.push(move l)
+    }
+    let (leaf, other, bark) = tree.colors()
+    let (some_wood, some_leaves) = (wood[0].count() > 0, leaves[0].count() > 0)
+    Plant {
+        wood: if some_wood { .Some(s.mesh_levels(wood)) } else { .None }
+        leaves: if some_leaves { .Some(s.mesh_levels(leaves)) } else { .None }
+        bark: s.material(nullblood.r3d.Material {
+            color: bark, second: bark.scale(0.28), mottle: if tree.kind == .Birch { 0.75 } else { 0.8 }, rough: 0.9, finish: if tree.kind == .Birch { .Brushed } else { .Stone }
+            size: 0.7, relief: if tree.kind == .Birch { 0.4 } else { 1.3 }
+        })
+        leaf: s.material(nullblood.r3d.Material { color: leaf, second: other, rough: 0.8, relief: 0.0, grain: 0.0 })
+        tall: tree.tall(), layer: tree.kind.layer()
+    }
+}
+
+/// Puts plants in the scene. The answer has their groups (wood, leaves), for a game that moves or removes them.
+pub fn Plants.put(mut p: Plants, mut s: nullblood.r3d.Scene, plant: Plant, spots: [Spot]) -> Vec<nullblood.r3d.Group> {
+    let made: Vec<nullblood.r3d.Group> = []
+    if plant.wood is .Some(mesh) { made.push(p.keep(mut s, mesh, p.wood, plant.at_spots(spots, false))) }
+    if plant.leaves is .Some(mesh) { made.push(p.keep(mut s, mesh, p.leaves, plant.at_spots(spots, true))) }
+    made
+}
+
+/// The instances of the wood or of the leaves.
+priv fn Plant.at_spots(plant: Plant, spots: [Spot], leaf: bool) -> Vec<nullblood.r3d.Instance> {
+    let out = Vec.with_capacity<nullblood.r3d.Instance>(spots.len())
+    for spot in spots {
+        out.push(nullblood.r3d.Instance {
+            at: spot.at, turn: math.Quat.from_rotation_y(spot.turn), scale: math.Vec3.splat(spot.size)
+            material: if leaf { plant.leaf } else { plant.bark }, tint: if leaf { spot.tint } else { math.Vec3.ONE }
+            data: math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: std.f32.floor(plant.tall * spot.size * 8.0) + plant.layer.to_f32() / 8.0 }
+        })
+    }
+    out
+}
+
+/// Changes the wind for all plants, flags and cloth. Call it when the wind changes, not in each frame.
+pub fn Plants.blow(mut p: Plants, mut s: nullblood.r3d.Scene, wind: math.Vec3) {
+    p.wind = wind
+    for m in mut p.moved { show(mut s, m.group, mut m.list, wind) }
+}
+
+const TREADS: u32 = 8
+
+/// Things that press the grass down, at most 8: `x, y, z` is the place on the ground and `w` the radius. Call it in each frame for a hero
+/// that walks. An empty list lets all grass stand.
+pub fn Plants.tread(p: Plants, mut gpu: nullblood.gfx.Gpu, feet: [math.Vec4]) {
+    let words = Vec.with_capacity<f32>(TREADS.to_u64() * 4)
+    for i in 0..TREADS.to_u64() {
+        let f = if i < feet.len() { feet[i] } else { math.Vec4.ZERO }
+        for x in [f.x, f.y, f.z, f.w] { words.push(x) }
+    }
+    gpu.write_f32(p.treads, 0, words)
+}
+
+/// Makes a group whose instances get the wind in `data.y` and `data.z`.
+fn Plants.keep(mut p: Plants, mut s: nullblood.r3d.Scene, mesh: nullblood.r3d.Mesh, look: nullblood.r3d.Look, move list: Vec<nullblood.r3d.Instance>, shadow: bool = true) -> nullblood.r3d.Group {
+    let group = s.group(mesh, [], look, shadow)
+    show(mut s, group, mut list, p.wind)
+    p.moved.push(Moved { group, list: move list })
+    group
+}
+
+priv fn show(mut s: nullblood.r3d.Scene, group: nullblood.r3d.Group, mut list: Vec<nullblood.r3d.Instance>, wind: math.Vec3) {
+    for i in mut list { i.data = math.Vec4 { x: i.data.x, y: wind.x, z: wind.z, w: i.data.w } }
+    s.set(group, list)
+}
+
+const WOOD: str = r"
+fn bend(in: BendIn) -> vec3f { return in.world + plant_bend(in.world, in.root, in.data.yz, floor(in.data.w) / 8, in.time, in.seed); }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {}
+"
+
+/// The whole part of the UV has the number of the card and its light. `data.w` has 8 times the height and the layer / 8.
+const LEAVES: str = r"
+fn leaf_of(uv: vec2f, dx: vec2f, dy: vec2f, w: f32) -> vec4f { return leaf_texel(uv, dx, dy, i32(round(fract(w) * 8))); }
+fn bend(in: BendIn) -> vec3f {
+    let wind = in.data.yz;
+    return in.world + plant_bend(in.world, in.root, wind, floor(in.data.w) / 8, in.time, in.seed)
+        + leaf_flutter(fract(in.uv) - 0.5, floor(in.uv), in.normal, in.world, wind, in.time);
+}
+fn cut(in: CutIn) -> f32 { return leaf_cover(leaf_of(in.uv, in.uv_dx, in.uv_dy, in.data.w), in.uv_dx, in.uv_dy); }
+fn through() -> f32 { return 0.65; }
+fn matte(in: SurfaceIn, s: ptr<function, Surface>) {
+    let m = materials[in.material];
+    let t = leaf_of(in.uv, in.uv_dx, in.uv_dy, in.data.w);
+    let card = floor(in.uv);
+    let light = card.y / 15;
+    let hue = saturate(t.g * 0.55 + hash21(card + 3.5) * 0.35 + light * 0.35 - 0.2);
+    (*s).color *= mix(m.color, m.second, hue) / max(m.color, vec3f(1e-3)) * (0.55 + 0.75 * t.r) * (0.5 + 0.6 * light);
+    (*s).occlusion = 0.3 + 0.7 * light;
+}
+"
+
+/// The grass goes away from a tread and down.
+const GRASS: str = r"
+@group(2) @binding(0) var<uniform> treads: array<vec4f, 8>;
+fn bend(in: BendIn) -> vec3f {
+    let k = in.uv.y;
+    let wind = in.data.yz;
+    let blow = gust(in.world.xz, wind, in.time * 1.5);
+    let own = sin(in.time * 3.1 + in.uv.x * 40 + in.world.x * 2);
+    let lean = (wind * (0.1 + 0.95 * blow) + vec2f(-wind.y, wind.x) * 0.2 * own + wind * 0.15 * own * blow) * k * k * in.data.w * 0.7;
+    var at = in.world + vec3f(lean.x, -dot(lean, lean) / max(in.data.w, 0.05) * 0.6, lean.y);
+    for (var i = 0; i < 8; i++) {
+        let t = treads[i];
+        if (t.w <= 0) { break; }
+        let away = in.world.xz - t.xz;
+        let far = length(away);
+        let press = smoothstep(1.0, 0.45, far / t.w) * k * saturate(2 - abs(in.root.y - t.y));
+        at += vec3f(away.x / max(far, 1e-3) * 0.6, -0.72, away.y / max(far, 1e-3) * 0.6) * press * in.data.w;
+    }
+    return at;
+}
+fn through() -> f32 { return 0.55; }
+fn matte(in: SurfaceIn, s: ptr<function, Surface>) {
+    let m = materials[in.material];
+    let k = in.uv.y;
+    let kind = floor(in.uv.x);
+    if (kind > 0 && k > 0.93) {
+        (*s).color = select(m.worn, m.glow, kind > 1);
+        (*s).glow = vec3f(0);
+        return;
+    }
+    let field = value_noise(in.world.xz * 0.22) * 0.6 + value_noise(in.world.xz * 0.9 + 7) * 0.2;
+    let hue = saturate(field + fract(in.uv.x) * 0.4 - 0.1);
+    (*s).color = mix(m.color, m.second, hue) * mix(0.3, 1.15, k);
+    (*s).glow = vec3f(0);
+    (*s).occlusion = mix(0.35, 1.0, k);
+}
+"

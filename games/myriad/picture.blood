@@ -1,0 +1,393 @@
+/// The picture: the grid gives wall light, the motes add up to a liquid, and one full-screen
+/// pass turns both into gold and stone.
+namespace myriad
+
+const HDR: str = "rgba16float"
+/// The sum of the drops: how much gold, and how much of it is fast.
+const MASS: str = "rg16float"
+/// Uniform floats for each frame, in the order of `Frame` in the shaders.
+const FRAME: u64 = 64
+
+/// Ticks from the last heart to the last picture of the drops.
+const GOLD_TIME: u32 = 60
+
+pub struct Picture {
+    frame: nullblood.gfx.Buffer
+    columns: Vec<nullblood.gfx.Buffer>
+    grid: nullblood.gfx.Buffer
+    light: Light
+    motes: nullblood.gfx.RenderPipeline
+    motes_group: nullblood.gfx.BindGroup
+    paint: nullblood.gfx.RenderPipeline
+    paint_layout: nullblood.gfx.BindLayout
+    titan: Titan
+    stone: nullblood.gfx.TextureView
+    sampler: nullblood.gfx.Sampler
+    screen: Screen
+    post: nullblood.post.Post
+    data: Vec<f32>
+    children: u32
+    canvas: nullblood.r2d.Canvas
+    effects: Effects
+    /// Travel distance from the last heart, for the light that fills the titan at the end.
+    far: nullblood.gfx.Buffer
+    far_ready: bool = false
+    /// The place of the light grid when it was drawn last.
+    slide: Spot = Spot { x: 0.0, y: 0.0 }
+    still: bool = false
+    sounds: Sounds
+}
+
+/// What depends on the size of the canvas.
+@derive(Copy)
+struct Screen {
+    mass: nullblood.gfx.Texture
+    mass_pass: nullblood.gfx.Pass
+    scene: nullblood.gfx.Texture
+    scene_view: nullblood.gfx.TextureView
+    scene_pass: nullblood.gfx.Pass
+    /// Draws over the scene.
+    over_pass: nullblood.gfx.Pass
+    group: nullblood.gfx.BindGroup
+}
+
+/// The blurred grid. Each stage reads the one before it.
+struct Light {
+    first: nullblood.gfx.RenderPipeline
+    first_group: nullblood.gfx.BindGroup
+    blur: nullblood.gfx.RenderPipeline
+    passes: Vec<nullblood.gfx.Pass>
+    groups: Vec<nullblood.gfx.BindGroup>
+    near: nullblood.gfx.TextureView
+    wide: nullblood.gfx.TextureView
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let frame = gpu.buffer(nullblood.gfx.BufferDesc {
+            label: "frame", size: FRAME * 4, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST
+        })
+        let columns: Vec<nullblood.gfx.Buffer> = []
+        for _ in 0..4 {
+            columns.push(gpu.buffer(nullblood.gfx.BufferDesc {
+                label: "mote column", size: MOTES * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST
+            }))
+        }
+        let grid = gpu.buffer(nullblood.gfx.BufferDesc {
+            label: "grid", size: CELLS * 16, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
+        })
+        let sampler = gpu.sampler(nullblood.gfx.SamplerDesc {
+            label: "smooth", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge"
+        })
+        let light = Light.open(mut gpu, grid, sampler)
+        let (motes, motes_group) = mote_pipeline(mut gpu, frame)
+        let stone = stone_map(mut gpu, w.body)
+
+        let paint_layout = gpu.bind_layout("paint", [
+            nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_FRAGMENT, "uniform")
+            nullblood.gfx.Slot.sampler(1, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+            nullblood.gfx.Slot.texture(2, nullblood.gfx.STAGE_FRAGMENT, "float")
+            nullblood.gfx.Slot.texture(3, nullblood.gfx.STAGE_FRAGMENT, "float")
+            nullblood.gfx.Slot.texture(4, nullblood.gfx.STAGE_FRAGMENT, "float")
+            nullblood.gfx.Slot.texture(5, nullblood.gfx.STAGE_FRAGMENT, "float")
+            nullblood.gfx.Slot.buffer(6, nullblood.gfx.STAGE_FRAGMENT, "read-only-storage")
+        ])
+        let far = gpu.buffer(nullblood.gfx.BufferDesc { label: "far", size: CELLS * 4, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+        let module = gpu.shader("paint", "$FRAME_WGSL$PAINT_WGSL")
+        let paint = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "paint", layout: gpu.pipeline_layout([paint_layout])
+            vertex: nullblood.gfx.VertexState { module }
+            fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: HDR.clone() }] })
+        })
+        let screen = Screen.open(mut gpu, paint_layout, frame, sampler, light, stone, far)
+        let titan = Titan.open(mut gpu, frame, sampler, stone)
+        let post = nullblood.post.Post.create(mut gpu, screen.scene_view)
+        let detail: [u32; 4] = [3, 8, 12, 32]
+        let children = detail[gpu.graphics.level.to_u64()]
+        Picture {
+            frame, columns: move columns, grid, light: move light, motes, motes_group, paint, paint_layout, titan: move titan
+            stone, sampler, screen, post: move post, data: Vec.with_capacity<f32>(FRAME), children, far
+            canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64)), effects: Effects.new(), sounds: Sounds {}
+        }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        gpu.destroy_texture(p.screen.mass)
+        gpu.destroy_texture(p.screen.scene)
+        p.screen = Screen.open(mut gpu, p.paint_layout, p.frame, p.sampler, p.light, p.stone, p.far)
+        p.titan.resize(mut gpu, p.frame, p.sampler, p.stone)
+        p.post.resize(mut gpu, p.screen.scene_view)
+        p.canvas.resize(mut gpu)
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let (width, height) = (gpu.width.to_f32(), gpu.height.to_f32())
+        p.effects.step(w, alpha)
+        p.effects.lean_to(w, width, height)
+        let away = p.effects.away(w)
+        let stand = standing(w.phase == .Won, width, height)
+        let cam = p.effects.look(w, away, stand, width, height, gpu.motion)
+        // The last light covers the gold before the camera is far back. Then the drops need no picture.
+        let covered = w.phase == .Won && w.since >= GOLD_TIME
+        if !covered { p.slide = Spot { x: w.swarm.slide.x / GRID.to_f32(), y: w.swarm.slide.y / GRID.to_f32() } }
+        let seconds = w.tick.to_f32() * nullblood.DT + alpha * nullblood.DT
+        p.data.clear()
+        for v in [
+            cam.x + cam.shake_x, cam.y + cam.shake_y, cam.scale(width, height), seconds
+            width, height, w.clock.world.alpha(alpha) * nullblood.DT, p.children.to_f32()
+            w.call.at.x, w.call.at.y, if w.call.on { 1.0 } else { 0.0 }, w.call.age.to_f32() * nullblood.DT
+            // How far the last light went through the veins, and the dark of a loss.
+            if w.phase == .Won { std.f32.max(w.since.to_f32() - 20.0, 0.0) * 5.2 } else { -1.0 }
+            if w.phase == .Dark { 1.0 - w.since.to_f32() / 34.0 } else { 1.0 }, p.slide.x, p.slide.y
+            away, eyes_open(w), if w.phase == .Won { w.since.to_f32() * nullblood.DT } else { NIGHT }, head_up(w)
+        ] { p.data.push(v) }
+        for i in 0..5 {
+            let h = w.hearts[i]
+            let warm = if h.lit { 0.55 + 0.75 * beat_of(w.pulse(i.to_u32())) } else { 0.10 * h.charge.to_f32() / HEART_TIME.to_f32() }
+            for v in [h.at.x, h.at.y, warm, if h.lit { 0.0 } else { 0.10 }] { p.data.push(v) }
+        }
+        for s in w.shades { for v in [s.at.x, s.at.y, s.radius() / SHADE_RADIUS * (1.0 - away), 0.0] { p.data.push(v) } }
+        for v in [stand.x, stand.y, stand.scale, 0.0] { p.data.push(v) }
+        if w.phase == .Won && !p.far_ready { gpu.write_f32(p.far, 0, over_the_edge(w.flow.far)) }
+        p.far_ready = w.phase == .Won
+        gpu.write_f32(p.frame, 0, p.data)
+        // From here on the stone of the titan covers each vein.
+        let shut = away >= 0.95
+        if !covered && !shut { p.gold(w, mut gpu) } else if covered && !p.still {
+            gpu.begin(p.screen.mass_pass)
+            gpu.end()
+        }
+        p.still = covered
+        gpu.begin(p.screen.scene_pass)
+        if !shut {
+            gpu.use_render(p.paint)
+            gpu.bind(0, p.screen.group)
+            gpu.draw(3)
+        }
+        gpu.end()
+        p.titan.draw(mut gpu, p.screen.over_pass, away, stand, head_up(w), w.phase == .Won)
+        p.canvas.dpr = gpu.dpr
+        p.canvas.safe = gpu.safe
+        p.canvas.begin(gpu, cam)
+        p.effects.world(mut p.canvas, w, std.f32.max(1.0 - away * 3.0, 0.0))
+        p.effects.hud(mut p.canvas, w)
+        gpu.pause.draw(mut p.canvas, MENU, how())
+        p.canvas.upload(mut gpu)
+        p.canvas.draw_world(mut gpu, p.screen.over_pass)
+        p.post.run(mut gpu, nullblood.post.Settings { agx: false, bloom: 0.10, threshold: 0.9, phone_bloom: true, frame: w.tick })
+        p.canvas.draw_hud(mut gpu)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.sounds.hear(w, mut audio) }
+}
+
+/// The light of the gold and all its drops.
+fn Picture.gold(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu) {
+    let n = w.swarm.alive
+    gpu.write_f32(p.columns[0], 0, w.swarm.x[0..n])
+    gpu.write_f32(p.columns[1], 0, w.swarm.y[0..n])
+    gpu.write_f32(p.columns[2], 0, w.swarm.vx[0..n])
+    gpu.write_f32(p.columns[3], 0, w.swarm.vy[0..n])
+    gpu.write_f32(p.grid, 0, w.swarm.grid)
+    p.light.draw(mut gpu)
+    gpu.begin(p.screen.mass_pass)
+    gpu.use_render(p.motes)
+    gpu.bind(0, p.motes_group)
+    for i in 0..4 { gpu.vertex_buffer(i.to_u32(), p.columns[i]) }
+    gpu.draw(3 * p.children, n.to_u32())
+    gpu.end()
+}
+
+/// The place of the camera at the start and at the end, where the titan stands still: the center and the
+/// pixels for each unit.
+@derive(Copy)
+struct Stand { x: f32, y: f32, scale: f32 }
+
+/// The titan is larger than the screen. A wide screen has the words beside it, and a tall one has
+/// them on the dark ground below it.
+fn standing(won: bool, width: f32, height: f32) -> Stand {
+    if !won {
+        // The name of the game is above the crown.
+        let scale = std.f32.min(width / 860.0, height / 940.0)
+        return Stand { x: 320.0, y: 730.0 - height * 0.26 / scale, scale }
+    }
+    if beside(width, height) {
+        let scale = height / 830.0
+        return Stand { x: 320.0 - width * 0.16 / scale, y: 815.0 - height * 0.5 / scale, scale }
+    }
+    let scale = std.f32.min(width / 860.0, height / 1180.0)
+    Stand { x: 320.0, y: 860.0 - height * 0.5 / scale, scale }
+}
+
+/// The camera of the rules, with shake, and with the pull-back at the end.
+fn Effects.look(f: Effects, w: World, away: f32, stand: Stand, width: f32, height: f32, motion: f32) -> nullblood.r2d.Camera {
+    let cam = w.camera()
+    cam.x += f.lean.x
+    cam.y += f.lean.y
+    let near = cam.scale(width, height)
+    let far = stand.scale / near
+    cam.zoom = std.f32.pow(far, away)
+    // The center moves with the zoom, so that the last heart does not slide out of the picture.
+    let k = if away > 0.0 { (1.0 - cam.zoom) / (1.0 - far) } else { 0.0 }
+    cam.x += (stand.x - cam.x) * k
+    cam.y += (stand.y - cam.y) * k
+    let shake = f.shake.offset2(width / near, motion)
+    cam.shake_x = shake.x
+    cam.shake_y = shake.y
+    cam
+}
+
+fn beside(width: f32, height: f32) -> bool { width > height * 1.15 }
+
+/// The distances, with some cells of stone at each edge filled from their neighbours, so that
+/// the light of the flood has no steps there.
+priv fn over_the_edge(far: Vec<f32>) -> Vec<f32> {
+    let now = far.clone()
+    for _ in 0..7 {
+        let was = now.clone()
+        for c in GRID..CELLS - GRID {
+            if was[c] < 1.0e8 { continue }
+            let (sum, n): (f32, f32) = (0.0, 0.0)
+            for v in [was[c - 1], was[c + 1], was[c - GRID], was[c + GRID]] {
+                if v < 1.0e8 {
+                    sum += v + CELL
+                    n += 1.0
+                }
+            }
+            if n > 0.0 { now[c] = sum / n }
+        }
+    }
+    now
+}
+
+priv fn Screen.open(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, frame: nullblood.gfx.Buffer, sampler: nullblood.gfx.Sampler, light: Light, stone: nullblood.gfx.TextureView, far: nullblood.gfx.Buffer) -> Screen {
+    let (mass, mass_view, mass_pass) = target(mut gpu, "mass", MASS, gpu.width, gpu.height)
+    let (scene, scene_view, scene_pass) = target(mut gpu, "scene", HDR, gpu.width, gpu.height)
+    let group = gpu.bind_group("paint", layout, [
+        nullblood.gfx.Bind.buffer(0, frame, 0, FRAME * 4)
+        nullblood.gfx.Bind.sampler(1, sampler)
+        nullblood.gfx.Bind.view(2, mass_view)
+        nullblood.gfx.Bind.view(3, light.near)
+        nullblood.gfx.Bind.view(4, light.wide)
+        nullblood.gfx.Bind.view(5, stone)
+        nullblood.gfx.Bind.buffer(6, far, 0, CELLS * 4)
+    ])
+    let over_pass = gpu.pass(nullblood.gfx.PassDesc {
+        label: "shapes", color_attachments: [nullblood.gfx.ColorAttachment { view: scene_view, load_op: "load" }]
+    })
+    Screen { mass, mass_pass, scene, scene_view, scene_pass, over_pass, group }
+}
+
+/// An HDR texture and a pass that clears it to zero.
+priv fn target(mut gpu: nullblood.gfx.Gpu, label: str, format: str, width: u32, height: u32) -> (nullblood.gfx.Texture, nullblood.gfx.TextureView, nullblood.gfx.Pass) {
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: label.clone(), size: nullblood.gfx.Extent { width, height }, format: format.clone()
+        usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+    let view = gpu.view(nullblood.gfx.ViewDesc { texture })
+    let pass = gpu.pass(nullblood.gfx.PassDesc {
+        label: label.clone()
+        color_attachments: [nullblood.gfx.ColorAttachment { view, clear_value: [0.0, 0.0, 0.0, 0.0] }]
+    })
+    (texture, view, pass)
+}
+
+priv fn mote_pipeline(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer) -> (nullblood.gfx.RenderPipeline, nullblood.gfx.BindGroup) {
+    let layout = gpu.bind_layout("motes", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX, "uniform")])
+    let group = gpu.bind_group("motes", layout, [nullblood.gfx.Bind.buffer(0, frame, 0, FRAME * 4)])
+    let module = gpu.shader("motes", "$FRAME_WGSL$MOTES_WGSL")
+    let buffers: Vec<nullblood.gfx.VertexBuffer> = []
+    for i in 0..4 {
+        buffers.push(nullblood.gfx.VertexBuffer {
+            array_stride: 4, step_mode: "instance"
+            attributes: [nullblood.gfx.Attribute { shader_location: i.to_u32(), offset: 0, format: "float32" }]
+        })
+    }
+    let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "motes", layout: gpu.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module, buffers: move buffers }
+        fragment: .Some(nullblood.gfx.FragmentState {
+            module, targets: [nullblood.gfx.Target { format: MASS.clone(), blend: .Some(nullblood.gfx.Blend.add()) }]
+        })
+    })
+    (pipeline, group)
+}
+
+priv fn Light.open(mut gpu: nullblood.gfx.Gpu, grid: nullblood.gfx.Buffer, sampler: nullblood.gfx.Sampler) -> Light {
+    let side = GRID.to_u32()
+    let views: Vec<nullblood.gfx.TextureView> = []
+    let passes: Vec<nullblood.gfx.Pass> = []
+    for _ in 0..4 {
+        let (_, view, pass) = target(mut gpu, "light", HDR, side, side)
+        views.push(view)
+        passes.push(pass)
+    }
+    let first_layout = gpu.bind_layout("light in", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_FRAGMENT, "read-only-storage")])
+    let first_module = gpu.shader("light in", LIGHT_IN_WGSL.clone())
+    let first = full_screen(mut gpu, "light in", first_layout, first_module)
+    let first_group = gpu.bind_group("light in", first_layout, [nullblood.gfx.Bind.buffer(0, grid, 0, CELLS * 16)])
+    let layout = gpu.bind_layout("light blur", [
+        nullblood.gfx.Slot.sampler(0, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+        nullblood.gfx.Slot.texture(1, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.buffer(2, nullblood.gfx.STAGE_FRAGMENT, "uniform")
+    ])
+    let module = gpu.shader("light blur", LIGHT_BLUR_WGSL.clone())
+    let blur = full_screen(mut gpu, "light blur", layout, module)
+    let groups: Vec<nullblood.gfx.BindGroup> = []
+    // Texel steps: a small blur down, then a wide one across and down.
+    let steps: [[f32; 4]; 3] = [[0.0, 1.0, 0.0, 0.0], [3.2, 0.0, 0.0, 0.0], [0.0, 3.2, 0.0, 0.0]]
+    for i in 0..3 {
+        let step = gpu.buffer(nullblood.gfx.BufferDesc { label: "blur step", size: 16, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+        gpu.write_f32(step, 0, steps[i])
+        groups.push(gpu.bind_group("light blur", layout, [
+            nullblood.gfx.Bind.sampler(0, sampler), nullblood.gfx.Bind.view(1, views[i]), nullblood.gfx.Bind.buffer(2, step, 0, 16)
+        ]))
+    }
+    Light { first, first_group, blur, passes: move passes, groups: move groups, near: views[1], wide: views[3] }
+}
+
+priv fn Light.draw(l: Light, mut gpu: nullblood.gfx.Gpu) {
+    gpu.begin(l.passes[0])
+    gpu.use_render(l.first)
+    gpu.bind(0, l.first_group)
+    gpu.draw(3)
+    gpu.end()
+    for i in 0..3 {
+        gpu.begin(l.passes[i + 1])
+        gpu.use_render(l.blur)
+        gpu.bind(0, l.groups[i])
+        gpu.draw(3)
+        gpu.end()
+    }
+}
+
+priv fn full_screen(mut gpu: nullblood.gfx.Gpu, label: str, layout: nullblood.gfx.BindLayout, module: nullblood.gfx.Shader) -> nullblood.gfx.RenderPipeline {
+    gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: label.clone(), layout: gpu.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: HDR.clone() }] })
+    })
+}
+
+/// The distance to the wall as a texture, two cells for each grid cell.
+priv fn stone_map(mut gpu: nullblood.gfx.Gpu, body: Body) -> nullblood.gfx.TextureView {
+    let side = GRID * 2
+    let texels = Vec.with_capacity<u32>(side * side)
+    for d in body.fine { texels.push(half(d)) }
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "stone", size: square(side), format: "rg16float", usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST
+    })
+    gpu.write_texture(texture, 0, 0, square(side), side.to_u32() * 4, texels)
+    gpu.view(nullblood.gfx.ViewDesc { texture })
+}
+
+priv fn square(side: u64) -> nullblood.gfx.Extent { nullblood.gfx.Extent { width: side.to_u32(), height: side.to_u32() } }
+
+/// The bits of a 16-bit float. The values here are small, so there is no overflow case.
+priv fn half(x: f32) -> u32 {
+    let b = x.to_bits()
+    let sign = (b >> 16) & 0x8000
+    let e = (b >> 23) & 0xff
+    if e < 113 { return sign }
+    sign | ((e - 112) << 10) | ((b >> 13) & 0x3ff)
+}

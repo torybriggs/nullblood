@@ -1,0 +1,88 @@
+/// The ground is a pure function of position and seed: a sum of smooth waves. The simulation (Blood) and the
+/// vertex shader (`GROUND_CODE`) use the same formula, so no height goes to the GPU and no tile exists.
+///
+/// The formula has only `+ - * abs` and a rounding step. Thus it gives the same bits on each device, which a
+/// library sine does not promise.
+namespace nullblood.land
+
+pub const WAVES: u64 = 8
+
+/// `k` has 4 floats for each wave: turns for each meter along x and z, start in turns, height in meters.
+@derive(Copy)
+pub struct Ground { pub k: [f32; 32] }
+
+/// The height and its slope along x and z.
+@derive(Copy)
+pub struct Spot { pub y: f32, pub gx: f32, pub gz: f32 }
+
+/// The same for four places.
+@derive(Copy)
+pub struct Spot4 { pub y: simd<f32, 4>, pub gx: simd<f32, 4>, pub gz: simd<f32, 4> }
+
+/// Wave length and height in meters, longest first.
+const SHAPE: [f32; 16] = [2300.0, 34.0, 1370.0, 24.0, 810.0, 13.0, 530.0, 9.0, 330.0, 5.4, 197.0, 2.9, 103.0, 0.9, 61.0, 0.45]
+
+pub fn Ground.new(seed: u32) -> Ground {
+    let r = nullblood.feel.Rand.stream(seed, 91)
+    let g = Ground { k: [0.0; 32] }
+    for i in 0..WAVES {
+        // Even steps of the golden angle, so that no direction repeats.
+        let (s, c) = (i.to_f32() * 2.3999632 + r.range(-0.5, 0.5)).sin_cos()
+        let long = SHAPE[i * 2]
+        g.k[i * 4] = c / long
+        g.k[i * 4 + 1] = s / long
+        g.k[i * 4 + 2] = r.unit()
+        g.k[i * 4 + 3] = SHAPE[i * 2 + 1]
+    }
+    g
+}
+
+pub fn Ground.at(g: Ground, x: f32, z: f32) -> Spot {
+    let s = g.at4(splat(x), splat(z))
+    Spot { y: s.y.lane(0), gx: s.gx.lane(0), gz: s.gz.lane(0) }
+}
+
+/// A curve near `sin` with a smooth slope, from two parabolas. `u` is the place in the turn, -0.5 to 0.5.
+@inline(always)
+pub fn Ground.at4(g: Ground, x: simd<f32, 4>, z: simd<f32, 4>) -> Spot4 {
+    let (y, gx, gz) = (splat(0.0), splat(0.0), splat(0.0))
+    for i in 0..WAVES {
+        let (kx, kz, high) = (splat(g.k[i * 4]), splat(g.k[i * 4 + 1]), splat(g.k[i * 4 + 3]))
+        let t = x * kx + z * kz + splat(g.k[i * 4 + 2])
+        let u = t - round4(t)
+        let bow = splat(8.0) - splat(16.0) * std.simd.f32x4.abs(u)
+        let s = u * bow
+        let fold = splat(0.225) * std.simd.f32x4.abs(s)
+        y = y + high * s * (splat(0.775) + fold)
+        // The slope for each turn of the wave.
+        let d = high * (bow + bow - splat(8.0)) * (splat(0.775) + fold + fold)
+        gx = gx + d * kx
+        gz = gz + d * kz
+    }
+    Spot4 { y, gx, gz }
+}
+
+/// The nearest whole number. It is correct for less than 4 million, positive or negative.
+@inline(always)
+pub fn round4(v: simd<f32, 4>) -> simd<f32, 4> { (v + splat(12582912.0)) - splat(12582912.0) }
+
+@inline(always)
+priv fn splat(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+
+/// WGSL of `Ground.at`: `ground(p, waves)` gives the slope along x and z, and the height. The buffer or uniform
+/// has 8 `vec4f` in the order of `Ground.k`.
+pub const GROUND_CODE: str = r"
+fn ground(p: vec2f) -> vec3f {
+    var sum = vec3f(0);
+    for (var i = 0; i < 8; i++) {
+        let w = land.waves[i];
+        let t = p.x * w.x + p.y * w.y + w.z;
+        let u = t - round(t);
+        let bow = 8 - 16 * abs(u);
+        let s = u * bow;
+        let fold = 0.225 * abs(s);
+        sum += vec3f(w.xy * (w.w * (bow + bow - 8) * (0.775 + fold + fold)), w.w * s * (0.775 + fold));
+    }
+    return sum;
+}
+"

@@ -1,0 +1,105 @@
+#!/usr/bin/env node
+// Capture a built game after an exact number of ticks.
+// tools/shot <game> --frames 60[,120,...] [--keys ArrowRight@10-40,Space@5] [--out file.png]
+//            [--tune exposure=0.8,sun_shadow=0] [--draw 16]
+//            [--device phone|phone-large-land|desktop|...] [--size 960x540] [--seed 1] [--quality 0-3] [--query a=1&b=2]
+// --tune sets knobs (docs/feel.md). --draw N draws the last N ticks too: TAA needs them for its history.
+// It builds the game first. --built uses the build that is there.
+// Without --quality the page selects it: medium for a touch device, high for a computer.
+// More than one frame gives file-60.png, file-120.png and so on. It prints the state at each capture.
+// --beside PICTURE[@x,y,w,h] puts a target picture above the capture in file-beside.png, and prints the light and the main
+// colors of both: whole, and top, center and bottom third. The page skills/nullblood/references/art.md tells how to use it.
+// The exit code is 1 after an error or a picture that has one color only.
+import { mkdir, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { build, underGPU } from './harness/run.mjs'
+import { uint, physical } from './harness/script.mjs'
+import { DEVICES } from './lib/files.mjs'
+import { pair, target } from './lib/beside.mjs'
+
+const { values: o, positionals: [game] } = args(import.meta.url, {
+  allowPositionals: true,
+  options: {
+    frames: { type: 'string', default: '60' }, keys: { type: 'string', default: '' }, out: { type: 'string' },
+    device: { type: 'string', default: 'desktop' }, size: { type: 'string' },
+    tune: { type: 'string', default: '' }, draw: { type: 'string', default: '0' },
+    seed: { type: 'string', default: '1' }, quality: { type: 'string' }, built: { type: 'boolean', default: false },
+    beside: { type: 'string' }, query: { type: 'string', default: '' },
+  },
+})
+if (!game) { console.error('Usage: tools/shot <game> --frames N [--keys ...] [--out file.png]'); process.exit(2) }
+
+let frames, size, wanted
+try {
+  frames = o.frames.split(',').map(f => uint(f, 'frame')).sort((a, b) => a - b)
+  uint(o.seed, 'seed')
+  if (o.quality !== undefined && !['low','medium','high','ultra'].includes(o.quality)) uint(o.quality, 'quality', 0, 3)
+  if (!Object.hasOwn(DEVICES, o.device)) throw Error('unknown device ' + o.device)
+  if (o.size !== undefined) {
+    size = o.size.split('x').map(n => uint(n, 'size', 1, 8192))
+    if (size.length !== 2) throw Error('use --size WxH')
+  }
+  for (const key of o.keys.split(',').filter(Boolean)) {
+    const m = /^(\w+)(?:@(\d+)(?:-(\d+))?)?$/.exec(key)
+    if (!m || !physical.has(m[1]) || (m[3] && +m[3] < +m[2])) throw Error('invalid key ' + key)
+  }
+  if (o.beside) wanted = await target(o.beside)
+} catch (e) { console.error('shot: ' + e.message); process.exit(2) }
+const out = resolve(o.out ?? `.build/${game}.png`)
+await mkdir(dirname(out), { recursive: true })
+
+/** Runs in the page. True if the image has one color only, which is almost always a fault that gives no GPU error. */
+async function isFlat(url) {
+  const image = new Image()
+  image.src = url
+  await image.decode()
+  const context = new OffscreenCanvas(128, 128).getContext('2d')
+  context.drawImage(image, 0, 0, 128, 128)
+  const pixels = new Uint32Array(context.getImageData(0, 0, 128, 128).data.buffer)
+  return pixels.every((p) => p === pixels[0])
+}
+
+build(game, o.built)
+await underGPU(o.built ? [] : ['--built'], true)
+const { openGame, parseKeys } = await import('./lib/browser.mjs')
+const keys = parseKeys(o.keys)
+const { browser, page, errors: seen } = await openGame(game, {
+  device: o.device, size, query: `paused&seed=${o.seed}${o.quality ? `&quality=${o.quality}` : ''}&${o.query}`,
+})
+try {
+  for (const pair of o.tune.split(',').filter(Boolean)) {
+    const [name, value] = pair.split('=')
+    await page.evaluate(([n, v]) => nullblood.tune(n, v), [name, Number(value)])
+  }
+  let tick = 0
+  let flat = 0
+  for (const frame of frames) {
+    while (tick < frame) {
+      for (; keys[0]?.at <= tick; keys.shift()) await page.keyboard[keys[0].down ? 'down' : 'up'](keys[0].code)
+      const next = Math.min(frame, keys[0]?.at ?? frame)
+      const drawn = Math.min(next - tick, Math.max(0, next - (frame - Number(o.draw))))
+      await page.evaluate(([n, drawn]) => {
+        nullblood.step(n - drawn)
+        for (let i = 0; i < drawn; i++) { nullblood.step(1); nullblood.draw() }
+      }, [next - tick, drawn])
+      tick = next
+    }
+    const image = await page.evaluate(() => nullblood.capture())
+    const file = frames.length > 1 ? out.replace(/(\.png)?$/, `-${frame}.png`) : out
+    await writeFile(file, Buffer.from(image.split(',')[1], 'base64'))
+    if (await page.evaluate(isFlat, image)) { flat++; console.error(`${file} has one color only`) }
+    console.log(`${file}  hash ${await page.evaluate(() => nullblood.hash())}  ${JSON.stringify(await page.evaluate(() => nullblood.state()))}`)
+    if (wanted) {
+      const { table, image: both } = await page.evaluate(([f, a, b]) => Function(`return ${f}`)()(a, b), [pair.toString(), wanted, image])
+      const beside = file.replace(/(\.png)?$/, '-beside.png')
+      await writeFile(beside, Buffer.from(both, 'base64'))
+      console.log(beside)
+      for (const [name, v] of Object.entries(table)) console.log(`  ${name.padEnd(15)} dark ${v.dark}  middle ${v.middle}  bright ${v.bright}  color ${v.color}  detail ${v.detail}  ${v.colors}`)
+    }
+  }
+  // `fail` in the page also writes to the console, so do not count these two times.
+  const errors = [...new Set([...seen, ...await page.evaluate(() => nullblood.errors)])]
+  if (errors.length) console.error(`${errors.length} error(s)`)
+  if (errors.length || flat) process.exitCode = 1
+} finally { await browser.close() }

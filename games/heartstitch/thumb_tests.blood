@@ -1,0 +1,80 @@
+/// A player with two real thumbs. The pilot decides. Each thumb has a place and a speed, and the right one does all three buttons.
+namespace heartstitch
+
+priv struct Thumbs {
+    pilot: Pilot
+    hands: nullblood.Input
+    wide: f32
+    high: f32
+    left: math.Vec2
+    right: math.Vec2
+    down: bool = false
+    /// The button that the right thumb touched first, or 9.
+    on: u64 = 9
+    wish: [bool; 3] = [false; 3]
+    waits: [u32; 3] = [0; 3]
+    worst: u32 = 0
+    presses: u32 = 0
+}
+const THUMB_SPEED: f32 = 16.0
+const BUTTONS: [str; 3] = ["jump", "strike", "dash"]
+
+priv fn go_to(a: math.Vec2, b: math.Vec2) -> math.Vec2 {
+    let d = b.sub(a)
+    let l = d.length()
+    if l <= THUMB_SPEED { b } else { a.add(d.scale(THUMB_SPEED / l)) }
+}
+
+impl nullblood.Bot<World> for Thumbs {
+    fn input(mut t: Self, w: World, tick: u32, mut c: nullblood.Input) {
+        t.pilot.input(w, tick, mut t.hands)
+        let (x, y) = (0.0f32, 0.0f32)
+        let held: [bool; 3] = [false; 3]
+        for s in t.hands.named {
+            if s.name == "move" { x = s.value }
+            if s.name == "look" { y = s.value }
+            for i in 0..3u64 { if s.name == BUTTONS[i] { held[i] = s.value > 0.0; if s.pressed && s.value > 0.0 { t.wish[i] = true; t.presses += 1 } } }
+        }
+        t.hands.end_tick()
+        // The left thumb stays on the glass.
+        let rest = math.Vec2.new(76.0, t.high - 98.0)
+        t.left = if tick == 0 { rest } else { go_to(t.left, math.Vec2.new(rest.x + x * 34.0, rest.y - y * 34.0)) }
+        c.pointer(1, t.left.x / t.wide, t.left.y / t.high, t.wide, t.high, true)
+        // The right thumb goes to the oldest wish. From the jump it slides, and all other ways it lifts.
+        let places: [math.Vec2; 3] = [math.Vec2.new(t.wide - 54.0, t.high - 98.0), math.Vec2.new(t.wide - 144.0, t.high - 84.0), math.Vec2.new(t.wide - 92.0, t.high - 198.0)]
+        let next: u64 = 9
+        for i in 0..3u64 {
+            t.waits[i] = if t.wish[i] { t.waits[i] + 1 } else { 0 }
+            if t.waits[i] > t.worst { t.worst = t.waits[i] }
+            if t.wish[i] && (next == 9 || t.waits[i] > t.waits[next]) { next = i }
+        }
+        let stays = t.down && (if next == 9 { held[t.on] } else { t.on == 0 && next != 0 && held[0] })
+        if t.down && !stays { t.down = false; c.pointer(2, t.right.x / t.wide, t.right.y / t.high, t.wide, t.high, false); return }
+        if next == 9 { if t.down { c.pointer(2, t.right.x / t.wide, t.right.y / t.high, t.wide, t.high, true) }; return }
+        t.right = go_to(t.right, places[next])
+        let there = t.right.sub(places[next]).length() < 14.0
+        if !t.down && there { t.down = true; t.on = next }
+        if t.down { c.pointer(2, t.right.x / t.wide, t.right.y / t.high, t.wide, t.high, true) }
+        if there { t.wish[next] = false }
+    }
+    fn done(t: Self, w: World) -> bool { nullblood.Bot.done<Pilot>(t.pilot, w) }
+}
+
+priv fn thumbs(name: str, wide: f32, high: f32, from: u64, to: u64, seed: u32) -> bool {
+    let w = World.open(seed)
+    if from > 5 { w.hero.can_climb = true }
+    let t = Thumbs { pilot: Pilot { leg: from, end: to }, hands: nullblood.Input.new(), wide, high, left: math.Vec2.ZERO, right: math.Vec2.new(wide - 54.0, high - 98.0) }
+    let done = nullblood.solve(mut w, mut t, 60 * 240)
+    let p = t.pilot
+    let _ = dbg("THUMB $name $from-$to done $done leg ${p.leg} at ${w.hero.run.x} ${w.hero.run.y} in ${w.tick} ticks, ${p.falls} falls, ${p.lost} lost, ${w.hero.beads} beads, presses ${t.presses}, longest wait ${t.worst}, room ${w.giant.rooms[w.room].name}, heap ${w.cairn.life}")
+    done
+}
+const LEGS: [(u64, u64, u32); 5] = [(0, 5, 1), (5, 6, 108), (6, 7, 109), (7, 8, 110), (8, 9, 111)]
+priv fn all(name: str, wide: f32, high: f32) -> bool {
+    let good = true
+    for (from, to, seed) in LEGS { if !thumbs(name, wide, high, from, to, seed) { good = false } }
+    good
+}
+test "two thumbs play the giant on a phone" { assert all("small", 382.0, 580.0) }
+test "two thumbs play the giant on a phone on its side" { assert all("land", 594.0, 368.0) }
+test "two thumbs play the giant on a large phone" { assert all("large", 669.0, 743.0) }

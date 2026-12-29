@@ -1,0 +1,349 @@
+/// Rotor, booster, launcher, wind and live floor.
+namespace afterglow.gear
+
+fn make_rotor(t: Stage, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, m: afterglow.ride.Machine) -> Vec<nullblood.r3d.Group> {
+    let .Rotor { center, radius, arms, thickness, .. } = m else { return [] }
+    let (x, y, r, th) = (center.x.to_f32(), center.y.to_f32(), radius.to_f32(), thickness.to_f32())
+    let d: f32 = 1.3
+    let b = Build.new()
+    for i in 0..arms {
+        let a = i.to_f32() * 6.2831853 / arms.to_f32()
+        let (sn, c) = a.sin_cos()
+        let at = fn_at(c, sn)
+        // A box beam. The outer size is what collides. The tip has bands and a lamp.
+        b.box(at.spot(r * 0.36, 0.0, 0.0), r * 0.72, th, d, STEEL, a)
+        for e in [-1.0f32, 1.0] { b.box(at.spot(r * 0.36, e * th * 0.4, d * 0.5 + 0.01), r * 0.7, th * 0.18, 0.05, DARK, a) }
+        let holes = std.num.max((r * 0.6 / 0.4).to_u32(), 1)
+        for k in 0..holes { let u = r * 0.12 + (k.to_f32() + 0.5) * r * 0.58 / holes.to_f32(); b.bar(at.spot(u, 0.0, d * 0.5 - 0.01), at.spot(u, 0.0, d * 0.5 + 0.012), th * 0.22, BLACK, -1.0, 12) }
+        // The outer third has wide bands with their own light: the sun is behind the blade, so its face is dark.
+        let band = r * 0.34 / 5.0
+        for k in 0u32..5 { b.box(at.spot(r * 0.66 + band * (k.to_f32() + 0.5), 0.0, 0.0), band, th * 1.02, d + 0.03, if k % 2 == 0 { YELLOW.by(SIGN) } else { BLACK.by(SIGN) }, a, 0.0, 0.01) }
+        b.box(at.spot(r - 0.1, 0.0, d * 0.5 + 0.03), 0.18, th * 0.72, 0.09, DANGER.by(POWER), a)
+    }
+    let hub = th * 0.5 + 0.24
+    b.bar(v3(0.0, 0.0, d * -0.5 - 0.1), v3(0.0, 0.0, d * 0.5 + 0.12), hub, DARK, -1.0, 24)
+    b.bar(v3(0.0, 0.0, d * 0.5 + 0.1), v3(0.0, 0.0, d * 0.5 + 0.24), hub * 0.6, COPPER, hub * 0.3, 18)
+    b.ring(v3(0.0, 0.0, d * 0.5 + 0.13), hub * 0.82, 0.032, DANGER.by(POWER))
+    for i in 0u32..8 { let (sn, c) = (i.to_f32() * 0.7854 + 0.2).sin_cos(); b.rivets(v3(c * hub * 0.95, sn * hub * 0.95, d * 0.5 + 0.12), v3(c * hub * 0.95, sn * hub * 0.95, d * 0.5 + 0.12), 1, 0.022) }
+    let f = Build.new(v3(x, y, 0.0))
+    f.mast(level, x, y - 0.3, BACK - 0.1, 0.62)
+    f.box(v3(x, y, BACK - 0.1), 1.05, 1.05, 0.7, DARK, 0.0, 0.0, 0.1)
+    f.bar(v3(x, y, BACK), v3(x, y, -0.6), 0.16, STEEL, -1.0, 14)
+    for i in 0u32..5 { f.box(v3(x, y - 0.36 + i.to_f32() * 0.18, BACK + 0.27), 0.76, 0.05, 0.06, STEEL) }
+    f.bar(v3(x - 0.6, y - 0.2, BACK - 0.1), v3(x - 0.9, y - 0.2, BACK - 0.1), 0.2, COPPER, -1.0, 14)
+    [t.body(mut s, f), t.body(mut s, b)]
+}
+
+/// A direction in the plane of the ride.
+@derive(Copy)
+priv struct Way { c: f32, s: f32 }
+priv fn fn_at(c: f32, s: f32) -> Way { Way { c, s } }
+priv fn Way.spot(w: Way, along: f32, up: f32, z: f32) -> math.Vec3 { v3(w.c * along - w.s * up, w.s * along + w.c * up, z) }
+
+fn show_rotor(r: Rig, mut t: Stage, mut s: nullblood.r3d.Scene, m: afterglow.ride.Machine, g: afterglow.ride.GadgetState, power: f32) {
+    let .Rotor { center, radius, arms, speed, .. } = m else { return }
+    let p = pose_of(g, 0, at_rest(center.x, center.y))
+    let far = radius.to_f32()
+    t.put(mut s, r.parts[1], p.at(), p.turn(), Drive { power })
+    t.halo(.Danger, 0.35 * power, p.at(0.9), far * 0.6)
+    // Beams of the sun over a blade hide its bands, so they fade while a rotor is in the picture.
+    s.grade.rays = s.grade.rays.scale(0.25 + 0.75 * std.f32.smoothstep(12.0, 24.0, (center.x.to_f32() - t.x).abs()))
+    // The red area behind each blade: its length is the speed, its side is the direction.
+    // It is never narrower than the blade that hides it.
+    let sweep = std.f32.clamp((speed.to_f32() * 0.6).abs(), 0.7, 1.5)
+    let long = if speed.to_f32() < 0.0 { -sweep } else { sweep }
+    for i in 0..arms {
+        let a = p.a.to_f32() + i.to_f32() * 6.2831853 / arms.to_f32()
+        // One quarter of the disc. The blade is its left side, or its lower side if it turns to the right.
+        let edge = if long > 0.0 { a - 1.5707963 } else { a }
+        let (sn2, c2) = edge.sin_cos()
+        t.shine(.Sector, .Danger, power, p.at(-0.7).add(v3((c2 - sn2) * far * 0.5, (sn2 + c2) * far * 0.5, 0.0)), far, far, math.Quat.from_rotation_z(edge), long)
+        let (sn, c) = a.sin_cos()
+        t.halo(.Danger, 1.3 * power, p.at(0.76).add(v3(c * (far - 0.1), sn * (far - 0.1), 0.0)), 0.75)
+        t.lamp(.Danger, 4.0 * power, p.at(0.9).add(v3(c * far, sn * far, 0.0)), 5.0)
+    }
+}
+
+fn make_booster(t: Stage, mut s: nullblood.r3d.Scene, m: afterglow.ride.Machine) -> Vec<nullblood.r3d.Group> {
+    let .Booster { at, length, angle, accel } = m else { return [] }
+    let (l, a) = (length.to_f32(), angle.to_f32())
+    let (sn, c) = a.sin_cos()
+    let origin = at.at()
+    let w = Way { c, s: sn }
+    let against = angle.cos() * accel < -0.01
+    let glow = if against { AGAINST } else { ACCENT }
+    let f = Build.new(origin)
+    let put = origin
+    // A low pad with rails and coils. It lies on the road and must not look like a step.
+    f.box(put.add(w.spot(0.0, -0.025, 0.0)), l, 0.07, 1.5, DARK, a, 0.0, 0.01)
+    let rollers = (l / 0.4).to_u32()
+    for i in 0..rollers { let u = (i.to_f32() + 0.5) * l / rollers.to_f32() - l * 0.5; f.bar(put.add(w.spot(u, -0.012, -0.7)), put.add(w.spot(u, -0.012, 0.7)), 0.035, STEEL, -1.0, 8) }
+    for z in [-0.86f32, 0.86] {
+        f.box(put.add(w.spot(0.0, 0.02, z)), l + 0.2, 0.15, 0.15, if against { HAZARD } else { STEEL }, a)
+        f.box(put.add(w.spot(0.0, 0.105, z)), l, 0.03, 0.07, glow.by(POWER), a, 0.0, 0.0)
+    }
+    let coils = std.num.max((l / 0.8).round().to_u32(), 1)
+    for i in 0..coils {
+        let u = (i.to_f32() + 0.5) * l / coils.to_f32() - l * 0.5
+        // Copper around an iron core, one for each step of the push.
+        f.box(put.add(w.spot(u, 0.12, -1.12)), 0.5, 0.42, 0.3, DARK, a, 0.0, 0.03)
+        for k in 0u32..4 { f.box(put.add(w.spot(u - 0.15 + k.to_f32() * 0.1, 0.13, -1.1)), 0.055, 0.34, 0.34, COPPER, a, 0.0, 0.02) }
+        f.box(put.add(w.spot(u, 0.36, -1.12)), 0.3, 0.05, 0.16, glow.by(POWER), a, 0.0, 0.01)
+    }
+    // Painted arrows show the direction also without power.
+    let way: f32 = if accel < 0.0 { -1.0 } else { 1.0 }
+    let arrows = std.num.max((l / 0.9).to_u32(), 1)
+    for i in 0..arrows {
+        let u = (i.to_f32() + 0.5) * l / arrows.to_f32() - l * 0.5
+        for z in [-1.0f32, 1.0] { f.box(put.add(w.spot(u, 0.022, z * 0.24)), 0.66, 0.014, 0.12, if against { COPPER } else { STEEL }, a, z * 0.75 * way, 0.0) }
+    }
+    [t.body(mut s, f, false)]
+}
+
+fn show_booster(mut t: Stage, m: afterglow.ride.Machine, power: f32) {
+    let .Booster { at, length, angle, accel } = m else { return }
+    let a = angle.to_f32()
+    let l = length.to_f32()
+    let (sn, c) = a.sin_cos()
+    let w = Way { c, s: sn }
+    let tone: Tone = if angle.cos() * accel < -0.01 { .Against } else { .Accent }
+    let speed = (3.0 + accel.abs().to_f32() * 0.12) * (if accel < 0.0 { -1.0 } else { 1.0 })
+    let turn = math.Quat.from_rotation_z(a)
+    let shift: f32 = if accel < 0.0 { -0.4 } else { 0.4 }
+    // On the floor for the camera above, and as a screen behind the bike for the side.
+    t.shine(.Chevron, tone, 2.2 * power, at.at().add(w.spot(shift, 0.05, 0.0)), l + 0.8, 1.4, turn.mul(math.Quat.from_rotation_x(-1.5707963)), l + 0.8, speed)
+    t.shine(.Chevron, tone, 2.3 * power, at.at().add(w.spot(shift, 0.86, -1.0)), l + 0.8, 0.86, turn, l + 0.8, speed)
+    t.shine(.Halo, tone, 0.35 * power, at.at().add(w.spot(0.0, 0.4, -0.95)), l * 1.5, 3.0, turn)
+    let n = std.num.max((l / 3.0).round().to_u32(), 1)
+    for i in 0..n { t.lamp(tone, 7.0 * power, at.at().add(w.spot((i.to_f32() + 0.5) * l / n.to_f32() - l * 0.5, 0.7, 0.1)), 5.0) }
+}
+
+fn make_launcher(t: Stage, mut s: nullblood.r3d.Scene, m: afterglow.ride.Machine) -> Vec<nullblood.r3d.Group> {
+    let .Launcher { at, length, angle, .. } = m else { return [] }
+    let (l, a) = (length.to_f32(), angle.to_f32())
+    let d: f32 = 1.7
+    let b = Build.new()
+    b.box(v3(0.0, -0.03, 0.0), l, 0.08, d, STEEL)
+    b.box(v3(0.0, -0.03, d * 0.5 + 0.005), l, 0.075, 0.03, HAZARD, 0.0, 0.0, 0.0)
+    for i in 0u32..3 {
+        let x = (i.to_f32() - 1.0) * l * 0.3
+        for z in [-1.0f32, 1.0] { b.box(v3(x, 0.018, z * 0.26), 0.6, 0.02, 0.13, ACCENT.by(POWER), 0.0, z * 0.75 * (if angle.cos() < 0.0 { -1.0 } else { 1.0 }), 0.0) }
+    }
+    for e in [-1.0f32, 1.0] { b.box(v3(e * (l * 0.5 - 0.06), 0.02, 0.0), 0.09, 0.03, d - 0.05, BULB.by(MORE), 0.0, 0.0, 0.0) }
+    let o = at.at()
+    let f = Build.new(o)
+    for z in [d * -0.5 - 0.12, d * 0.5 + 0.07] {
+        f.box(o.add(v3(0.0, -0.13, z)), l + 0.3, 0.3, 0.12, DARK)
+        f.box(o.add(v3(0.0, -0.08, z + 0.06)), l, 0.06, 0.03, ACCENT.by(POWER), 0.0, 0.0, 0.0)
+        for e in [-1.0f32, 1.0] { f.rivets(o.add(v3(e * (l * 0.5 + 0.07), -0.18, z + 0.06)), o.add(v3(e * (l * 0.5 + 0.07), -0.05, z + 0.06)), 2) }
+    }
+    // The box with the springs, and an arrow in the direction of the flight.
+    let z = d * -0.5 - 0.55
+    f.box(o.add(v3(0.0, 0.14, z)), l + 0.1, 0.72, 0.36, DARK, 0.0, 0.0, 0.04)
+    for e in [-1.0f32, 1.0] {
+        for k in 0u32..6 { f.ring(o.add(v3(e * l * 0.33, -0.1 + k.to_f32() * 0.09, z + 0.3)), 0.12, 0.022, COPPER, 6.2831853, false, 12) }
+        f.bar(o.add(v3(e * l * 0.33, -0.15, z + 0.3)), o.add(v3(e * l * 0.33, 0.48, z + 0.3)), 0.05, STEEL)
+    }
+    let w = Way { c: a.cos(), s: a.sin() }
+    let mark = o.add(v3(0.0, 0.16, z + 0.2))
+    f.box(mark, 0.62, 0.62, 0.03, YELLOW, 0.0, 0.0, 0.01)
+    f.box(mark.add(w.spot(-0.05, 0.0, 0.025)), 0.36, 0.075, 0.03, BLACK, a, 0.0, 0.0)
+    for e in [-1.0f32, 1.0] { f.box(mark.add(w.spot(0.12, e * 0.075, 0.025)), 0.24, 0.07, 0.03, BLACK, a - e * 0.75, 0.0, 0.0) }
+    [t.body(mut s, f), t.body(mut s, b)]
+}
+
+fn show_launcher(r: Rig, mut t: Stage, mut s: nullblood.r3d.Scene, m: afterglow.ride.Machine, g: afterglow.ride.GadgetState, power: f32) {
+    let .Launcher { at, length, angle, speed } = m else { return }
+    let heat = g.t.to_f32()
+    // `t` falls from 1 in 0.83 seconds: the plate goes up fast and sinks slowly.
+    let since = if heat > 0.0 { (1.0 - heat) / 1.2 } else { 9.0 }
+    let kick = std.f32.max(0.0, 1.0 - since * 2.0)
+    let up = std.f32.min(1.0, since * 14.0) * kick * 0.42
+    let (vx, vy) = ((angle.cos() * speed).to_f32(), (angle.sin() * speed).to_f32())
+    let lean: f32 = if vx < 0.0 { -0.35 } else { 0.35 }
+    t.put(mut s, r.parts[1], at.at().add(v3(0.0, 0.035 + up, 0.0)), math.Quat.from_rotation_z(up * lean), Drive { power, more: heat * heat })
+    t.halo(.Accent, 2.2 * heat * heat, at.at(0.3).add(v3(0.0, 0.3, 0.0)), 4.5)
+    t.shine(.Ring, .Accent, 1.6 * heat, at.at(0.0).add(v3(0.0, 0.1, 0.0)), 1.0 + since * 16.0, 1.0 + since * 16.0)
+    t.lamp(.Accent, 5.0 * power + 60.0 * heat * heat, at.at(0.2).add(v3(0.0, 0.7, 0.0)), 7.0)
+    t.shine(.Halo, .Accent, 0.4 * power, at.at(0.95), length.to_f32() * 1.7, 1.6)
+    // The first part of the flight, in steps of one chevron, so that the player sees where it goes.
+    let p = at.at(-1.0).add(v3(0.0, 0.5, 0.0))
+    let step: f32 = 0.8
+    let time: f32 = 0.0
+    for i in 0u32..9 {
+        let fall = vy - afterglow.ride.GRAVITY.to_f32() * time
+        let quick = std.f32.hypot(vx, fall)
+        let turn = fall.atan2(vx)
+        let (sn, c) = turn.sin_cos()
+        let beat = 0.5 + 0.8 * std.f32.exp(std.f32.fract(i.to_f32() / 9.0 - t.time * 1.4) * -3.0 + 0.4)
+        let wide = 0.9 * (1.0 - i.to_f32() / 16.0)
+        t.shine(.Arrow, .Accent, 0.95 * power * beat * (1.0 - i.to_f32() / 10.0), p, wide, wide, math.Quat.from_rotation_z(turn))
+        p = p.add(v3(c * step, sn * step, 0.0))
+        time += step / std.f32.max(quick, 1.0)
+    }
+}
+
+fn make_wind(t: Stage, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, m: afterglow.ride.Machine) -> Vec<nullblood.r3d.Group> {
+    let .Wind { at, force, .. } = m else { return [] }
+    let f = Build.new(at.at())
+    let (foot, top) = sock_of(level, m)
+    // The mast of the wind sock.
+    f.bar(foot, top.add(v3(0.0, 0.12, 0.0)), 0.06, STEEL, 0.04)
+    f.box(foot.add(v3(0.0, 0.08, 0.0)), 0.4, 0.2, 0.4, DARK)
+    f.ring(top, 0.25, 0.025, STEEL, 6.2831853, true, 16)
+    for k in [-0.35f32, 0.35] { f.bar(foot.add(v3(k * 1.6, 0.0, 0.0)), foot.lerp(top, 0.45), 0.014, STEEL, -1.0, 5) }
+    let cone = Build.new()
+    cone.bar(math.Vec3.ZERO, v3(0.37, 0.0, 0.0), 0.24, STEEL, 0.212, 14)
+    let mesh = s.mesh(cone.shape)
+    let sock = s.group(mesh, [], t.machine)
+    if std.f64.abs(force.y) < std.f64.abs(force.x) * 0.75 { return [t.body(mut s, f), sock] }
+    // Wind that goes up comes from a fan in the floor.
+    let (hub, r) = fan_of(level, m)
+    for e in [-1.0f32, 1.0] {
+        f.box(hub.add(v3(e * (r + 0.13), -0.1, 0.0)), 0.26, 0.44, 2.4, HAZARD)
+        f.box(hub.add(v3(e * (r + 0.13), 0.13, 0.0)), 0.1, 0.04, 2.2, ACCENT.by(HOT), 0.0, 0.0, 0.0)
+        f.box(hub.add(v3(0.0, -0.1, e * 1.18)), r * 2.0, 0.34, 0.1, DARK)
+    }
+    f.box(hub.add(v3(0.0, -0.3, 0.0)), r * 2.0, 0.04, 2.2, BLACK)
+    let bars = (r * 2.0 / 0.28).to_u32()
+    for i in 0..bars { f.bar(hub.add(v3((i.to_f32() + 0.5) * 0.28 - r, 0.02, -1.15)), hub.add(v3((i.to_f32() + 0.5) * 0.28 - r, 0.02, 1.15)), 0.016, STEEL, -1.0, 5) }
+    let fan = Build.new()
+    for i in 0u32..6 {
+        let a = i.to_f32() * 1.0472
+        fan.box(v3(a.cos() * r * 0.27, 0.0, a.sin() * r * 0.27), r * 0.5, 0.03, 0.4, STEEL, 0.0, 0.0 - a, 0.0)
+    }
+    fan.bar(v3(0.0, -0.1, 0.0), v3(0.0, 0.08, 0.0), 0.24, COPPER, 0.14, 14)
+    [t.body(mut s, f), sock, t.body(mut s, fan, false)]
+}
+
+/// Foot and top of the mast of the sock.
+fn sock_of(level: afterglow.ride.Level, m: afterglow.ride.Machine) -> (math.Vec3, math.Vec3) {
+    let .Wind { at, w, h, force, .. } = m else { return (math.Vec3.ZERO, math.Vec3.ZERO) }
+    let (x, y, w, h) = (at.x.to_f32(), at.y.to_f32(), w.to_f32(), h.to_f32())
+    let power = std.f32.max(std.f32.hypot(force.x.to_f32(), force.y.to_f32()), 0.01)
+    let dx = force.x.to_f32() / power
+    let sx = x - (if dx.abs() > 0.5 { dx.signum() * (w * 0.5 - 0.6) } else { w * 0.5 + 0.3 })
+    let foot = std.f32.max(below(level, sx, y + h * 0.5), y - h * 0.5 - 1.0)
+    (v3(sx, foot, -1.5), v3(sx, std.f32.min(y + h * 0.35, foot + 4.5), -1.5))
+}
+
+/// Middle and radius of the fan.
+priv fn fan_of(level: afterglow.ride.Level, m: afterglow.ride.Machine) -> (math.Vec3, f32) {
+    let .Wind { at, w, h, force, .. } = m else { return (math.Vec3.ZERO, 1.0) }
+    let (x, y, h) = (at.x.to_f32(), at.y.to_f32(), h.to_f32())
+    let level_y = if force.y > 0.0 { std.f32.max(y - h * 0.5, below(level, x, y)) } else { y + h * 0.5 }
+    (v3(x, level_y, -0.05), std.f32.min(w.to_f32() * 0.5, 2.2))
+}
+
+fn show_wind(mut r: Rig, mut t: Stage, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, m: afterglow.ride.Machine, g: afterglow.ride.GadgetState, power: f32) {
+    let .Wind { at, w, h, force, .. } = m else { return }
+    let (fx, fy) = (force.x.to_f32(), force.y.to_f32())
+    let push = std.f32.max(std.f32.hypot(fx, fy), 0.01)
+    let (dx, dy) = (fx / push, fy / push)
+    r.memo = t.ease(r.memo, if g.on && power > 0.0 { 1.0 } else { 0.0 }, 5.0)
+    let gust = r.memo
+    r.fixed(mut t, mut s, Drive { power, hot: gust })
+    let (w, h) = (w.to_f32(), h.to_f32())
+    let (long, wide) = (dx.abs() * w + dy.abs() * h, dy.abs() * w + dx.abs() * h)
+    let turn = dy.atan2(dx)
+    let quat = math.Quat.from_rotation_z(turn)
+    for k in 0u32..3 { t.shine(.Air, .Air, 0.75 * gust * (1.0 - 0.2 * k.to_f32()), at.at(k.to_f32() * 1.1 - 1.7), long, wide * (1.0 - k.to_f32() * 0.07), quat, long, wide + k.to_f32() * 0.37) }
+    // Faint arrows, so that a still eye also sees the direction.
+    let lanes = std.num.clamp((wide / 3.2).round().to_u32(), 1, 3)
+    for i in 0..lanes {
+        let o = ((i.to_f32() + 0.5) / lanes.to_f32() - 0.5) * wide * 0.9
+        let count = std.num.max((long / 3.4).round().to_u32(), 1)
+        for k in 0..count {
+            let u = std.f32.fract((k.to_f32() + 0.37 * i.to_f32()) / count.to_f32() + t.time * (2.0 + push * 0.35) / long)
+            let run = (u - 0.5) * long
+            t.shine(.Arrow, .Air, 0.4 * gust * (u * 3.14159265).sin(), at.at(-1.1).add(v3(dx * run - dy * o, dy * run + dx * o, 0.0)), 0.8, 0.8, quat)
+        }
+    }
+    // The cloth hangs when it is calm and points along the force in a gust. Each piece follows the one before it.
+    let (_, top) = sock_of(level, m)
+    let hang: f32 = -1.45
+    let swing = std.f32.rem_euclid(turn - hang + 3.14159265, 6.2831853) - 3.14159265
+    let joint = top
+    t.scratch.clear()
+    for i in 0u32..6 {
+        let u = i.to_f32()
+        let a = hang + swing * gust * (0.86 + 0.028 * u) + (t.time * (3.0 + 9.0 * gust) - u * 0.9).sin() * (0.03 + 0.05 * gust) * (0.4 + 0.4 * u)
+        let one = t.one(joint, math.Quat.from_rotation_z(a), Drive {}, if i % 2 == 0 { SOCK } else { SOCK2 })
+        let size = 1.0 - u * 0.115
+        one.scale = v3(1.0, size, size)
+        t.scratch.push(one)
+        let (sn, c) = a.sin_cos()
+        joint = joint.add(v3(c * 0.36, sn * 0.36, 0.0))
+    }
+    s.set(r.parts[1], t.scratch)
+    if r.parts.len() < 3 { return }
+    r.spin = std.f32.rem_euclid(r.spin + t.dt * (0.25 * std.f32.min(power, 1.0) + gust * 24.0), 6.2831853)
+    let (hub, radius) = fan_of(level, m)
+    t.put(mut s, r.parts[2], hub.sub(v3(0.0, 0.12, 0.0)), math.Quat.from_rotation_y(r.spin), Drive { power, hot: gust })
+    t.halo(.Accent, 0.4 * gust, hub.add(v3(0.0, 0.1, 0.6)), radius * 1.7)
+    t.lamp(.Accent, 6.0 * gust, hub.add(v3(0.0, 0.5, 0.3)), 5.0)
+}
+
+fn make_floor(t: Stage, mut s: nullblood.r3d.Scene, m: afterglow.ride.Machine) -> Vec<nullblood.r3d.Group> {
+    let .LiveFloor { at, length, .. } = m else { return [] }
+    let l = length.to_f32()
+    let o = at.at()
+    let n = std.num.max((l / 0.5).round().to_u32(), 4)
+    let f = Build.new(o)
+    // Rubber with copper bars. It lies in the ground and is no step.
+    f.box(o.add(v3(0.0, -0.022, 0.0)), l, 0.06, 1.9, BLACK, 0.0, 0.0, 0.006)
+    f.box(o.add(v3(0.0, -0.06, 0.98)), l, 0.13, 0.04, HAZARD, 0.0, 0.0, 0.0)
+    for i in 0..n {
+        let u = (i.to_f32() + 0.5) / n.to_f32()
+        let x = (u - 0.5) * l
+        f.box(o.add(v3(x, 0.012, 0.0)), 0.13, 0.016, 1.7, BLUE.by(HOT), 0.0, 0.0, 0.0)
+        // Lamps that fill while it charges, as a fuse. All full is live.
+        f.box(o.add(v3(x, -0.06, 1.02)), l / n.to_f32() * 0.8, 0.12, 0.04, DARK)
+        f.box(o.add(v3(x, -0.06, 1.05)), l / n.to_f32() * 0.62, 0.075, 0.03, DANGER.by(ROW, u - 0.001), 0.0, 0.0, 0.0)
+    }
+    for e in [-1.0f32, 1.0] {
+        let p = o.add(v3(e * l * 0.5, 0.0, BACK))
+        f.box(p.add(v3(0.0, 0.13, 0.0)), 0.54, 0.28, 0.54, DARK, 0.0, 0.0, 0.04)
+        for i in 0u32..7 {
+            let (k, y) = (i.to_f32(), 0.27 + i.to_f32() * 0.12)
+            f.bar(p.add(v3(0.0, y, 0.0)), p.add(v3(0.0, y + 0.05, 0.0)), 0.22 - k * 0.012, CERAMIC, 0.13 - k * 0.008, 18)
+            f.bar(p.add(v3(0.0, y + 0.05, 0.0)), p.add(v3(0.0, y + 0.12, 0.0)), 0.1 - k * 0.006, COPPER, -1.0, 12)
+        }
+        f.ball(p.add(v3(0.0, 1.27, 0.0)), 0.17, BLUE.by(HOT), 16)
+        f.ring_flat(p.add(v3(0.0, 1.16, 0.0)), 0.2, 0.035, COPPER)
+        f.bar(o.add(v3(e * l * 0.5, 0.0, 1.05)), o.add(v3(e * l * 0.5, 0.1, 1.05)), 0.1, CERAMIC, 0.06, 14)
+    }
+    [t.body(mut s, f, false)]
+}
+
+/// A ring that lies flat.
+fn Build.ring_flat(mut b: Build, at: math.Vec3, radius: f32, r: f32, p: Paint) {
+    let points: Vec<math.Vec3> = []
+    for i in 0u32..=20 { let (s, c) = (i.to_f32() * 0.31415927).sin_cos(); points.push(at.add(v3(c * radius, 0.0, 0.0 - s * radius))) }
+    b.tube(points, r, p, 8)
+}
+
+fn show_floor(r: Rig, mut t: Stage, mut s: nullblood.r3d.Scene, m: afterglow.ride.Machine, g: afterglow.ride.GadgetState) {
+    let .LiveFloor { at, length, .. } = m else { return }
+    let l = length.to_f32()
+    let live = g.on && g.powered
+    let warm = if g.powered { g.t.to_f32() } else { 0.0 }
+    let hot = if live { 1.0 + 0.12 * (t.time * 50.0).sin() } else { warm * warm * 0.3 }
+    let n = std.num.max((l / 0.5).round().to_u32(), 4)
+    r.fixed(mut t, mut s, Drive { hot, more: if live { 1.0 } else { warm } })
+    let o = at.at()
+    let charge = if live { 1.0 } else { std.f32.min(warm * 0.8, 0.98) }
+    if live || warm > 0.12 {
+        // The bottom of the card is a little below the floor. `LIGHT` knows its height.
+        t.shine(.Bolt, .Blue, 1.0, o.add(v3(0.0, 0.42, 0.2)), l, 1.1, math.Quat.IDENTITY, l, charge)
+        t.shine(.Bolt, .Blue, 0.8, o.add(v3(0.0, 1.5, BACK)), l, 1.1, math.Quat.IDENTITY, l + 0.31, charge)
+    }
+    for e in [-1.0f32, 1.0] { t.halo(.Blue, 1.4 * hot, o.add(v3(e * l * 0.5, 1.27, BACK + 0.2)), 1.5) }
+    t.shine(.Halo, .Blue, 0.7 * hot, o.add(v3(0.0, 0.15, 1.0)), l * 1.4, 2.0)
+    for i in 0..n {
+        let u = (i.to_f32() + 0.5) / n.to_f32()
+        if live || u < warm { t.halo(.Danger, 0.8, o.add(v3((u - 0.5) * l, -0.05, 1.1)), 0.42) }
+    }
+    t.lamp(.Blue, 16.0 * hot, o.add(v3(0.0, 0.8, 0.3)), 8.0)
+    t.lamp(.Danger, 5.0 * warm, o.add(v3(0.0, 0.3, 1.3)), 4.0)
+}

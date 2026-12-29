@@ -1,0 +1,483 @@
+/// Large still forms from triangles: rock, ground, walls. The triangles go to the GPU one time, so the
+/// cost of a frame does not depend on their number. A mesh outside the view costs nothing on the GPU.
+namespace nullblood.r2d
+
+/// Words of one corner: position (2 x f32), color (4 x f16) and the way out of the form (2 x f16).
+const CORNER_WORDS: u64 = 5
+/// A run with this number or a higher one is a mesh.
+const WAY_MESH: u32 = 16
+
+/// Triangles in the memory of the processor. `Canvas.bake` makes a `Mesh` from them.
+pub struct Shape {
+    at: Vec<f32>
+    colors: Vec<Color>
+    indices: Vec<u32>
+    /// Where each part after the first one starts: its first index and its first corner.
+    parts: Vec<(u64, u64)>
+}
+
+pub fn Shape.new() -> Shape { Shape { at: [], colors: [], indices: [], parts: [] } }
+
+/// Starts a part that lies over all forms before it, with its own soft border: a slab on a wall, a crack in a slab.
+/// Give each part its own corners.
+pub fn Shape.over(mut s: Shape) { s.parts.push((s.indices.len(), s.colors.len())) }
+
+/// Adds one corner and gives its number.
+pub fn Shape.vertex(mut s: Shape, x: f32, y: f32, color: Color) -> u32 {
+    s.at.push(x)
+    s.at.push(y)
+    s.colors.push(color)
+    (s.colors.len() - 1).to_u32()
+}
+
+/// The direction of the corners has no effect.
+pub fn Shape.triangle(mut s: Shape, a: u32, b: u32, c: u32) { for i in [a, b, c] { s.indices.push(i) } }
+
+pub fn Shape.triangles(s: Shape) -> u64 { s.indices.len() / 3 }
+
+fn Shape.point(s: Shape, i: u32) -> (f32, f32) { (s.at[i.to_u64() * 2], s.at[i.to_u64() * 2 + 1]) }
+
+/// Fills a closed outline of `x, y` pairs: any number of corners, convex or not, in any order, with no hole and no crossing.
+/// No side of a triangle is longer than `size`, and `color` gives the color at each corner. So a color that
+/// depends on the depth makes light near the surface and dark inside.
+pub fn Shape.fill(mut s: Shape, points: [f32], size: f32, color: (f32, f32) -> Color) {
+    let n = points.len() / 2
+    if n < 3 { return }
+    let at: Vec<f32> = points[0..n * 2].to_vec()
+    let faces = cut_sides(mut at, ears(points), std.num.max(size, 1.0e-3))
+    let base = s.colors.len().to_u32()
+    for i in 0..at.len() / 2 { let _ = s.vertex(at[i * 2], at[i * 2 + 1], color(at[i * 2], at[i * 2 + 1])) }
+    for i in faces { s.indices.push(base + i) }
+}
+
+/// Two times the area of a triangle. More than 0 when the corners are counterclockwise.
+@inline
+fn area(p: [f32], a: u32, b: u32, c: u32) -> f32 {
+    let (i, j, k) = (a.to_u64() * 2, b.to_u64() * 2, c.to_u64() * 2)
+    (p[j] - p[i]) * (p[k + 1] - p[i + 1]) - (p[j + 1] - p[i + 1]) * (p[k] - p[i])
+}
+
+/// The triangles of an outline: it cuts one corner after the other.
+priv fn ears(p: [f32]) -> Vec<u32> {
+    let left: Vec<u32> = []
+    let sum: f32 = 0.0
+    let n = (p.len() / 2).to_u32()
+    for i in 0u32..n {
+        let (a, b) = (i.to_u64() * 2, ((i + 1) % n).to_u64() * 2)
+        // From the first corner, because far from the origin a product loses the small numbers.
+        sum += (p[a] - p[0]) * (p[b + 1] - p[1]) - (p[b] - p[0]) * (p[a + 1] - p[1])
+    }
+    for i in 0u32..n { left.push(if sum > 0.0 { i } else { n - 1 - i }) }
+    let faces: Vec<u32> = Vec.with_capacity<u32>(p.len() * 3 / 2)
+    let i: u64 = 0
+    // Corners since the last cut. After one full turn with no ear, the outline crosses itself: cut anyway.
+    let tries: u64 = 0
+    while left.len() > 3 {
+        let m = left.len()
+        let (a, b, c) = (left[(i + m - 1) % m], left[i % m], left[(i + 1) % m])
+        let flat = area(p, a, b, c)
+        // A corner on a straight line waits: a cut there leaves a side with a corner in its middle.
+        if tries < m && (flat <= 0.0 || !free(p, left, a, b, c)) {
+            i = (i + 1) % m
+            tries += 1
+            continue
+        }
+        if flat != 0.0 { for x in [a, b, c] { faces.push(x) } }
+        let _ = left.remove(i % m) ?? 0
+        // The next ear is not a neighbor, so the triangles do not become a fan of needles.
+        i = (i + 1) % left.len()
+        tries = 0
+    }
+    if area(p, left[0], left[1], left[2]) != 0.0 { for x in left { faces.push(x) } }
+    faces
+}
+
+/// True when no other corner is in the triangle.
+priv fn free(p: [f32], left: Vec<u32>, a: u32, b: u32, c: u32) -> bool {
+    for x in left {
+        if x == a || x == b || x == c { continue }
+        if area(p, a, b, x) >= 0.0 && area(p, b, c, x) >= 0.0 && area(p, c, a, x) >= 0.0 {
+            // A second corner at the same place is not inside.
+            let same = false
+            for y in [a, b, c] { if p[x.to_u64() * 2] == p[y.to_u64() * 2] && p[x.to_u64() * 2 + 1] == p[y.to_u64() * 2 + 1] { same = true } }
+            if !same { return false }
+        }
+    }
+    true
+}
+
+/// The key of a side, the same from both triangles.
+@inline
+priv fn side(a: u32, b: u32) -> u64 { (std.num.min(a, b).to_u64() << 32) | std.num.max(a, b).to_u64() }
+
+/// The way from one corner to another.
+@inline
+priv fn gap(at: [f32], a: u32, b: u32) -> (f32, f32) {
+    let (i, j) = (a.to_u64() * 2, b.to_u64() * 2)
+    (at[j] - at[i], at[j + 1] - at[i + 1])
+}
+
+/// Cuts each side that is longer than `size` in the middle, until none is left. Both triangles of a side cut it, so there is no gap.
+priv fn cut_sides(mut at: Vec<f32>, move faces: Vec<u32>, size: f32) -> Vec<u32> {
+    let now = move faces
+    for _ in 0..12 {
+        // Small faces need no cut, and then no map.
+        let large = false
+        for f in 0..now.len() { let (dx, dy) = gap(at, now[f], now[if f % 3 == 2 { f - 2 } else { f + 1 }]); if dx * dx + dy * dy > size * size { large = true } }
+        if !large { break }
+        let middle: Map<u64, u32> = Map.new()
+        let next: Vec<u32> = Vec.with_capacity<u32>(now.len() * 2)
+        for f in 0..now.len() / 3 {
+            let v: [u32; 3] = [now[f * 3], now[f * 3 + 1], now[f * 3 + 2]]
+            let cut: [Option<u32>; 3] = [.None; 3]
+            let longest: u64 = 0
+            let most: f32 = 0.0
+            for k in 0..3 {
+                let (a, b) = (v[k], v[(k + 1) % 3])
+                let (i, j) = (a.to_u64() * 2, b.to_u64() * 2)
+                let (dx, dy) = gap(at, a, b)
+                let far = (dx * dx + dy * dy).sqrt()
+                if far > most {
+                    most = far
+                    longest = k
+                }
+                if far <= size { continue }
+                let key = side(a, b)
+                cut[k] = middle.get_cloned(key)
+                if cut[k] is .None {
+                    let m = (at.len() / 2).to_u32()
+                    at.push((at[i] + at[j]) * 0.5)
+                    at.push((at[i + 1] + at[j + 1]) * 0.5)
+                    middle.insert(key, m)
+                    cut[k] = .Some(m)
+                }
+            }
+            // Turn the triangle, so that the first side is the longest one. It has a cut if any side has one.
+            let (a, b, c) = (v[longest], v[(longest + 1) % 3], v[(longest + 2) % 3])
+            let .Some(ab) = cut[longest] else {
+                for x in v { next.push(x) }
+                continue
+            }
+            match cut[(longest + 1) % 3] {
+                .Some(bc) => for x in [ab, b, bc, ab, bc, c] { next.push(x) }
+                .None => for x in [ab, b, c] { next.push(x) }
+            }
+            match cut[(longest + 2) % 3] {
+                .Some(ca) => for x in [ab, c, ca, ab, ca, a] { next.push(x) }
+                .None => for x in [ab, c, a] { next.push(x) }
+            }
+        }
+        now = move next
+        if middle.len() == 0 { break }
+    }
+    now
+}
+
+/// A form on the GPU. It is a small handle: keep it in the picture and draw it in each frame.
+@derive(Copy)
+pub struct Mesh {
+    vertices: nullblood.gfx.Buffer
+    indices: nullblood.gfx.Buffer
+    /// Indices of the triangles, then of the soft border.
+    inside: u32
+    border: u32
+    /// No color is clear and there is one part, so the inside hides all below it.
+    opaque: bool
+    /// Center and half size.
+    box: [f32; 4]
+    /// How much a noise changes the brightness, 0 to 1. It gives a large dark form the look of paint. With `lit`,
+    /// lamps and the sun also find small hills in it.
+    pub rough: f32 = 0.0
+    /// The size of the large spots of that noise, in the units of the shape. The small spots are five times smaller.
+    pub grain: f32 = 1.0
+    /// A picture of the atlas that repeats over the form, for example stone from `atlas.load`. It multiplies the colors, and its middle
+    /// gray (0.5 in linear light) changes nothing. So the shape keeps its own light, and the picture gives the detail.
+    pub skin: Option<Sprite> = .None
+    /// How large one repeat of `skin` is, in the units of the shape, and how strong it is, 0 to 1.
+    pub skin_size: f32 = 4.0
+    pub skin_power: f32 = 1.0
+}
+
+struct MeshPipes { mixed: nullblood.gfx.RenderPipeline, solid: nullblood.gfx.RenderPipeline }
+
+/// One mesh of this frame, and its box in the units of its layer.
+@derive(Copy)
+struct MeshDraw { mesh: Mesh, box: [f32; 4] }
+
+/// Puts a shape on the GPU. Call it in `open`, or again after a change of the level. The first call makes the pipelines.
+pub fn Canvas.bake(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, s: Shape) -> Mesh
+    requires !c.gl.over
+{
+    if c.gl.mesh_pipes is .None { c.gl.mesh_pipes = .Some(MeshPipes.make(mut gpu, c.gl.layout)) }
+    let words: Vec<u32> = Vec.with_capacity<u32>(s.colors.len() * CORNER_WORDS * 2)
+    let opaque = true
+    let (x0, y0, x1, y1) = (1.0e18f32, 1.0e18f32, -1.0e18f32, -1.0e18f32)
+    for i in 0..s.colors.len() {
+        let (x, y) = s.point(i.to_u32())
+        x0 = std.num.min(x0, x)
+        y0 = std.num.min(y0, y)
+        x1 = std.num.max(x1, x)
+        y1 = std.num.max(y1, y)
+        if s.colors[i].a < 1.0 { opaque = false }
+        corner(mut words, x, y, s.colors[i], 0.0, 0.0)
+    }
+    // With parts, the border of each part comes before the next part. So the border of a low form does not show through a high one.
+    let one = s.parts.len() == 0
+    let indices: Vec<u32> = if one { s.indices.clone() } else { Vec.with_capacity<u32>(s.indices.len() * 2) }
+    for i in 0..=s.parts.len() {
+        let (from, to, first, last) = s.part(i)
+        if !one { for k in from..to { indices.push(s.indices[k]) } }
+        s.border_of(mut words, mut indices, from, to, first, last)
+    }
+    let vertices = gpu.buffer(nullblood.gfx.BufferDesc { label: "r2d mesh", size: std.num.max(words.len(), 1) * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+    let index = gpu.buffer(nullblood.gfx.BufferDesc { label: "r2d mesh", size: std.num.max(indices.len(), 1) * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_u32(vertices, 0, words)
+    gpu.write_u32(index, 0, indices)
+    let inside = (if one { s.indices.len() } else { indices.len() }).to_u32()
+    Mesh {
+        vertices, indices: index, inside, border: indices.len().to_u32() - inside, opaque: opaque && one
+        box: [(x0 + x1) * 0.5, (y0 + y1) * 0.5, (x1 - x0) * 0.5, (y1 - y0) * 0.5]
+    }
+}
+
+/// Gives the memory of the mesh back.
+pub fn Mesh.free(m: Mesh, mut gpu: nullblood.gfx.Gpu) {
+    gpu.destroy_buffer(m.vertices)
+    gpu.destroy_buffer(m.indices)
+}
+
+priv fn corner(mut words: Vec<u32>, x: f32, y: f32, c: Color, out_x: f32, out_y: f32) {
+    for w in [x.to_bits(), y.to_bits(), half2(c.r, c.g), half2(c.b, c.a), half2(out_x, out_y)] { words.push(w) }
+}
+
+/// Part `i`: its first and last index, and its first and last corner.
+priv fn Shape.part(s: Shape, i: u64) -> (u64, u64, u64, u64) {
+    let (from, first): (u64, u64) = if i == 0 { (0, 0) } else { s.parts[i - 1] }
+    let (to, last): (u64, u64) = if i == s.parts.len() { (s.indices.len(), s.colors.len()) } else { s.parts[i] }
+    (from, to, first, last)
+}
+
+/// Adds the bands of all parts.
+fn Shape.border(s: Shape, mut words: Vec<u32>, mut indices: Vec<u32>) {
+    for i in 0..=s.parts.len() {
+        let (from, to, first, last) = s.part(i)
+        s.border_of(mut words, mut indices, from, to, first, last)
+    }
+}
+
+/// Adds a band around one part. The shader makes it one pixel wide, and it fades out. A side of only one triangle is on the border.
+/// Corners at the same place count as one, so triangles with their own corners have no band between them.
+priv fn Shape.border_of(s: Shape, mut words: Vec<u32>, mut indices: Vec<u32>, from: u64, to: u64, first: u64, last: u64) {
+    let places: Map<u64, u32> = Map.new()
+    // The first corner at the same place, counted from `first`.
+    let place: Vec<u32> = []
+    for i in first..last {
+        let key = (s.at[i * 2].to_bits().to_u64() << 32) | s.at[i * 2 + 1].to_bits().to_u64()
+        let own = (i - first).to_u32()
+        let one = places.get_cloned(key) ?? own
+        if one == own { places.insert(key, one) }
+        place.push(one)
+    }
+    let count: Map<u64, u32> = Map.new()
+    for k in from..to {
+        let key = side(place[s.indices[k].to_u64() - first], place[s.next(k).to_u64() - first])
+        count.insert(key, (count.get_cloned(key) ?? 0) + 1)
+    }
+    // The way out at each corner is the sum of the ways out of its two sides.
+    let out = Vec.filled<f32>((last - first) * 2, 0.0)
+    let open: Vec<u64> = []
+    for k in from..to {
+        let (a, b, c) = (s.indices[k], s.next(k), s.indices[k / 3 * 3 + (k + 2) % 3])
+        if count.get_cloned(side(place[a.to_u64() - first], place[b.to_u64() - first])) != .Some(1) { continue }
+        open.push(k)
+        let ((ax, ay), (bx, by), (cx, cy)) = (s.point(a), s.point(b), s.point(c))
+        let far = std.num.max(((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt(), 1.0e-12)
+        let (nx, ny) = ((by - ay) / far, (ax - bx) / far)
+        let sign: f32 = if (cx - ax) * nx + (cy - ay) * ny > 0.0 { -1.0 } else { 1.0 }
+        for v in [a, b] {
+            let i = place[v.to_u64() - first].to_u64() * 2
+            out[i] += nx * sign
+            out[i + 1] += ny * sign
+        }
+    }
+    for k in open {
+        let (a, b) = (s.indices[k], s.next(k))
+        let base = (words.len() / CORNER_WORDS).to_u32()
+        for v in [a, b] {
+            let (x, y) = s.point(v)
+            let i = place[v.to_u64() - first].to_u64() * 2
+            let (ox, oy) = (out[i], out[i + 1])
+            // One pixel from both sides, and not more than two pixels at a sharp corner.
+            let k = 2.0 / std.num.max(ox * ox + oy * oy, 1.0)
+            corner(mut words, x, y, s.colors[v.to_u64()], ox * k, oy * k)
+        }
+        for x in [a, b, base, base, b, base + 1] { indices.push(x) }
+    }
+}
+
+/// The corner after place `k` in the same triangle.
+fn Shape.next(s: Shape, k: u64) -> u32 { s.indices[k / 3 * 3 + (k + 1) % 3] }
+
+/// Draws a mesh on the current world layer, in the order of the calls. `push` moves it. From the style it takes
+/// `fill`, which multiplies the colors, `blend`, `turn` and `lit`. It does not draw in the HUD.
+pub fn Canvas.mesh(mut c: Canvas, m: Mesh, s: Style) {
+    if c.base != 0 || m.inside == 0 { return }
+    c.push(0.0, 0.0, s.turn)
+    let f = c.frame
+    c.pop()
+    let (x, y, w, h) = (m.box[0], m.box[1], m.box[2], m.box[3])
+    let box: [f32; 4] = [
+        f.x + f.ax * x + f.bx * y, f.y + f.ay * x + f.by * y
+        f.ax.abs() * w + f.bx.abs() * h, f.ay.abs() * w + f.by.abs() * h
+    ]
+    let n = c.meshes.len().to_u32()
+    c.runs.push(Run { layer: c.layer, first: (c.buckets[c.layer].len() / STRIDE).to_u32(), way: WAY_MESH + n })
+    c.ways[c.layer] = WAY_MESH
+    c.meshes.push(MeshDraw { mesh: Mesh { opaque: m.opaque && s.fill.a >= 1.0 && s.blend is .Alpha, ..m }, box })
+    let bits = (if s.blend is .Add { FLAG_ADD } else { 0 }) | (if s.lit { FLAG_LIT } else { 0 })
+    let (at, size, skin) = if m.skin is .Some(k) { (k.at, k.size, half2(1.0 / std.num.max(m.skin_size, 1.0e-4), m.skin_power)) } else { (0u32, 0u32, 0u32) }
+    append(mut c.buckets[c.layer], [
+        f.x.to_bits(), f.y.to_bits(), 0, half2(f.ax, f.ay), half2(f.bx, f.by), bits, half2(s.fill.r, s.fill.g), half2(s.fill.b, s.fill.a)
+        at, size, skin, 0, 0, 0, half2(m.rough, 1.0 / std.num.max(m.grain, 1.0e-4)), 0
+    ])
+}
+
+/// Draws one mesh with instance `at`, if the view shows a part of it. `view` is the uniform of the layer.
+fn Canvas.draw_mesh(c: Canvas, mut gpu: nullblood.gfx.Gpu, n: u32, at: u32, view: [f32; 8]) {
+    let d = c.meshes[n.to_u64()]
+    let .Some(pipes) = c.gl.mesh_pipes else { return }
+    let (x, y, w, h) = (d.box[0], d.box[1], d.box[2], d.box[3])
+    let far_x = (view[0] * x + view[2] * y + view[4]).abs() - view[0].abs() * w - view[2].abs() * h
+    let far_y = (view[1] * x + view[3] * y + view[5]).abs() - view[1].abs() * w - view[3].abs() * h
+    if far_x > 1.01 || far_y > 1.01 { return }
+    let m = d.mesh
+    gpu.use_render(if m.opaque { pipes.solid } else { pipes.mixed })
+    gpu.vertex_buffer(0, m.vertices)
+    gpu.index_buffer(m.indices, true)
+    if m.opaque {
+        gpu.draw_indexed(m.inside, 1, 0, 0, at)
+        gpu.use_render(pipes.mixed)
+        gpu.draw_indexed(m.border, 1, m.inside, 0, at)
+    } else {
+        gpu.draw_indexed(m.inside + m.border, 1, 0, 0, at)
+    }
+}
+
+priv fn MeshPipes.make(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout) -> MeshPipes {
+    let pipes = gpu.pipeline_layout([layout])
+    let module = gpu.shader("r2d mesh", MESH_WGSL.clone())
+    MeshPipes { mixed: mesh_pipeline(mut gpu, pipes, module, "fs", true), solid: mesh_pipeline(mut gpu, pipes, module, "fs_solid", false) }
+}
+
+priv fn mesh_pipeline(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, fragment: str, mix: bool) -> nullblood.gfx.RenderPipeline {
+    gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "r2d mesh", layout
+        vertex: nullblood.gfx.VertexState { module, buffers: [nullblood.gfx.VertexBuffer { array_stride: CORNER_WORDS * 4, attributes: [
+            nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x2" }
+            nullblood.gfx.Attribute { shader_location: 1, offset: 8, format: "float16x4" }
+            nullblood.gfx.Attribute { shader_location: 2, offset: 16, format: "float16x2" }
+        ] }] }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: fragment.clone(), targets: [nullblood.gfx.Target { format: HDR.clone(), blend: blending(mix) }] })
+    })
+}
+
+/// The structs and the bindings match those of the shapes. The light is the light of a flat shape there.
+const MESH_WGSL: str = r"
+struct Frame { size: vec2f, lights: f32, air: f32, ambient: vec4f, sun_dir: vec4f, sun: vec4f }
+struct Layer { m: vec4f, t: vec2f, px: f32, up: f32 }
+struct Inst { pos: vec2f, ext: u32, ax: u32, by: u32, bits: u32, fill: vec2u, fade: vec2u, edge: vec2u, line: u32, glow: u32, p: vec2u }
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> layer: Layer;
+@group(0) @binding(2) var<storage, read> insts: array<Inst>;
+@group(0) @binding(4) var smooth_sampler: sampler;
+@group(0) @binding(5) var atlas: texture_2d<f32>;
+@group(0) @binding(7) var light_color: texture_2d<f32>;
+@group(0) @binding(8) var light_dir: texture_2d<f32>;
+
+struct Varying {
+    @builtin(position) clip: vec4f,
+    @location(0) color: vec4f,
+    // The place in the noise.
+    @location(1) spot: vec2f,
+    @location(2) @interpolate(flat) axes: vec4f,
+    // Strength of the noise, 1 for lit, 1 for added light.
+    @location(3) @interpolate(flat) look: vec3f,
+    // The place in the skin in repeats, then its strength.
+    @location(4) skin: vec3f,
+    // Place and size of the skin in the atlas.
+    @location(5) @interpolate(flat) cell: vec4f,
+}
+
+@vertex fn vs(@location(0) at: vec2f, @location(1) color: vec4f, @location(2) away: vec2f, @builtin(instance_index) id: u32) -> Varying {
+    let i = insts[id];
+    let ax = unpack2x16float(i.ax);
+    let by = unpack2x16float(i.by);
+    let p = at + away / vec2f(max(length(ax), 1e-6), max(length(by), 1e-6)) / layer.px;
+    let w = i.pos + ax * p.x + by * p.y;
+    let noise = unpack2x16float(i.p.x);
+    var o: Varying;
+    o.clip = vec4f(layer.m.xy * w.x + layer.m.zw * w.y + layer.t, 0, 1);
+    o.color = color * vec4f(unpack2x16float(i.fill.x), unpack2x16float(i.fill.y));
+    if any(away != vec2f(0)) { o.color.a = 0; }
+    o.spot = p * noise.y;
+    o.axes = vec4f(normalize(ax + vec2f(1e-9, 0)), normalize(by + vec2f(0, 1e-9)));
+    o.look = vec3f(noise.x, f32((i.bits >> 7) & 1), f32((i.bits >> 6) & 1));
+    let skin = unpack2x16float(i.edge.x);
+    o.skin = vec3f(p.x * skin.x, -p.y * skin.x, skin.y);
+    o.cell = vec4f(f32(i.fade.x & 0xffff), f32(i.fade.x >> 16), f32(i.fade.y & 0xffff), f32(i.fade.y >> 16));
+    return o;
+}
+
+fn chance(p: vec2i) -> f32 {
+    var h = (u32(p.x) * 0x9e3779b1u) ^ (u32(p.y) * 0x85ebca77u);
+    h = (h ^ (h >> 15)) * 0x2c1b3c6du;
+    return f32((h ^ (h >> 13)) & 0xffff) / 32767.5 - 1;
+}
+
+// A smooth noise from -1 to 1, and its slope.
+fn noise(p: vec2f) -> vec3f {
+    let i = vec2i(floor(p));
+    let f = fract(p);
+    let u = f * f * (3 - 2 * f);
+    let du = 6 * f * (1 - f);
+    let a = chance(i);
+    let b = chance(i + vec2i(1, 0)) - a;
+    let c = chance(i + vec2i(0, 1)) - a;
+    let d = chance(i + vec2i(1, 1)) - a - b - c;
+    return vec3f(a + b * u.x + c * u.y + d * u.x * u.y, du * (vec2f(b, c) + d * u.yx));
+}
+
+fn shade(v: Varying) -> vec3f {
+    var rgb = v.color.rgb;
+    var n = vec3f(0, 0, 1);
+    let step = fwidth(v.skin.xy) * v.cell.zw;
+    if v.skin.z > 0 {
+        let lod = clamp(log2(max(max(step.x, step.y), 1)), 0, 3);
+        let edge = 0.5 * exp2(lod);
+        let at = v.cell.xy + clamp(fract(v.skin.xy) * v.cell.zw, vec2f(edge), v.cell.zw - edge);
+        let picture = textureSampleLevel(atlas, smooth_sampler, at / vec2f(textureDimensions(atlas)), lod).rgb;
+        rgb *= mix(vec3f(1), picture * 2, v.skin.z);
+    }
+    if v.look.x > 0 {
+        // The second noise is turned, so the two grids do not show.
+        let small = noise(vec2f(v.spot.x * 4.3 + v.spot.y * 2.6, v.spot.y * 4.3 - v.spot.x * 2.6));
+        let spots = noise(v.spot) * 0.6 + vec3f(small.x, small.y * 0.86 - small.z * 0.52, small.y * 0.52 + small.z * 0.86) * 0.4;
+        rgb *= max(1 + spots.x * v.look.x, 0);
+        let slope = spots.yz * v.look.x;
+        n = normalize(vec3f(-v.axes.xy * slope.x - v.axes.zw * slope.y, 1));
+    }
+    if v.look.y > 0 {
+        var light = frame.ambient.rgb + frame.sun.rgb * max(dot(n, frame.sun_dir.xyz), 0);
+        if frame.lights > 0 {
+            let at = v.clip.xy / frame.size;
+            let w = textureSampleLevel(light_dir, smooth_sampler, at, 0);
+            light += textureSampleLevel(light_color, smooth_sampler, at, 0).rgb * max(dot(n, w.xyw) / max(w.z, 1e-4), 0);
+        }
+        rgb *= light;
+    }
+    return rgb;
+}
+
+@fragment fn fs(v: Varying) -> @location(0) vec4f { return vec4f(shade(v) * v.color.a, v.color.a * (1 - v.look.z)); }
+@fragment fn fs_solid(v: Varying) -> @location(0) vec4f { return vec4f(shade(v), 1); }
+"

@@ -1,0 +1,218 @@
+namespace nullblood.post
+
+/// A camera at sea level. The horizon is 58% of the way down the image.
+/// Store the sky in an HDR texture for use by the water pass and Post.
+pub struct Clouds {
+    pub view: nullblood.gfx.TextureView
+    data: nullblood.gfx.Buffer
+    clear: Screen
+    overcast: Screen
+    gather: Screen
+    raw: nullblood.gfx.Texture
+    filter_layout: nullblood.gfx.BindLayout
+    lin: nullblood.gfx.Sampler
+    image: nullblood.gfx.Texture
+    bake: nullblood.gfx.ComputePass
+    prepare_noise: nullblood.gfx.ComputePipeline
+    field: nullblood.gfx.BindGroup
+    ready: bool = false
+}
+
+fn sky_image(mut g: nullblood.gfx.Gpu) -> Image {
+    let div: u32 = if g.graphics.level>=2 { 2 } else { 3 }
+    image(mut g, "sky", HDR, (g.width+div-1)/div, (g.height+div-1)/div)
+}
+
+fn soften(mut g: nullblood.gfx.Gpu, src: Image, dst: Image, pipe: nullblood.gfx.RenderPipeline, layout: nullblood.gfx.BindLayout, lin: nullblood.gfx.Sampler) -> Screen {
+    let group = g.bind_group("sky filter", layout, [
+        nullblood.gfx.Bind.view(4,src.view), nullblood.gfx.Bind.sampler(5,lin)
+    ])
+    screen(mut g,"clouds",dst.view,pipe,group)
+}
+
+pub fn Clouds.create(mut g: nullblood.gfx.Gpu) -> Clouds {
+    let module = g.shader("clouds", "$TRIANGLE$CLOUDS")
+    let field_layout = g.bind_layout("weather", [
+        nullblood.gfx.Slot.storage_texture(0, nullblood.gfx.STAGE_COMPUTE, "write-only", "rgba8unorm", "3d")
+    ])
+    let noise = g.texture(nullblood.gfx.TextureDesc {
+        label: "cloud density", dimension: "3d", format: "rgba8unorm"
+        usage: nullblood.gfx.TEXTURE_STORAGE | nullblood.gfx.TEXTURE_BINDING
+        size: nullblood.gfx.Extent { width: 96, height: 48, depth_or_array_layers: 96 }
+    })
+    let density = g.view(nullblood.gfx.ViewDesc { texture: noise, dimension: "3d" })
+    let field = g.bind_group("weather", field_layout, [nullblood.gfx.Bind.view(0,density)])
+    let data = uniform(mut g, "sky", 16)
+    let layout = g.bind_layout("clouds", [
+        nullblood.gfx.Slot.texture(1, FRAG, "float", "3d")
+        nullblood.gfx.Slot.sampler(2, FRAG, "filtering")
+        nullblood.gfx.Slot.buffer(3, FRAG, "uniform")
+    ])
+    let group = g.bind_group("clouds", layout, [
+        nullblood.gfx.Bind.view(1,density), nullblood.gfx.Bind.sampler(2,g.sampler(nullblood.gfx.SamplerDesc {}))
+        nullblood.gfx.Bind.buffer(3,data,0,16)
+    ])
+    let pipe = fragment(mut g, layout, module, "sky", HDR)
+    let target = sky_image(mut g)
+    let raw = sky_image(mut g)
+    let filter_layout = g.bind_layout("sky filter", [
+        nullblood.gfx.Slot.texture(4,FRAG,"float"), nullblood.gfx.Slot.sampler(5,FRAG,"filtering")
+    ])
+    let filter = fragment(mut g,filter_layout,module,"denoise",HDR)
+    let lin = linear_sampler(mut g)
+    Clouds {
+        raw: raw.texture, filter_layout, lin
+        gather: soften(mut g,raw,target,filter,filter_layout,lin)
+        data, field, view: target.view, image: target.texture
+        clear: screen(mut g, "clear sky", target.view, pipe, group)
+        overcast: screen(mut g, "clouds", raw.view, pipe, group)
+        bake: g.compute_pass("weather")
+        prepare_noise: g.compute_pipeline("weather",g.pipeline_layout([field_layout]),module,"bake")
+    }
+}
+
+pub fn Clouds.resize(mut c: Clouds, mut g: nullblood.gfx.Gpu) {
+    g.destroy_texture(c.image)
+    g.destroy_texture(c.raw)
+    let raw = sky_image(mut g)
+    c.raw = raw.texture
+    let target = sky_image(mut g)
+    c.view = target.view
+    c.image = target.texture
+    c.clear = screen(mut g, "clear sky", c.view, c.clear.pipe, c.clear.group)
+    c.gather = soften(mut g,raw,target,c.gather.pipe,c.filter_layout,c.lin)
+    c.overcast = screen(mut g, "clouds", raw.view, c.overcast.pipe, c.overcast.group)
+}
+
+pub fn Clouds.run(mut c: Clouds, mut g: nullblood.gfx.Gpu, time: f32, coverage: f32 = 0.5) {
+    g.write_f32(c.data,0,[time,coverage,g.width.to_f32()/g.height.to_f32(),if g.graphics.level<2 { 16.0 } else { 36.0 }])
+    if coverage<=0.0 { c.clear.draw(mut g) } else {
+        if !c.ready {
+            g.begin_compute(c.bake)
+            g.use_compute(c.prepare_noise)
+            g.bind(0,c.field)
+            g.dispatch(24,12,24)
+            g.end()
+            c.ready = true
+        }
+        c.overcast.draw(mut g)
+        c.gather.draw(mut g)
+    }
+}
+
+const CLOUDS: str = r"
+@group(0) @binding(0) var outputGrid: texture_storage_3d<rgba8unorm,write>;
+@group(0) @binding(1) var densityGrid: texture_3d<f32>;
+@group(0) @binding(2) var lin: sampler;
+@group(0) @binding(3) var<uniform> data: vec4f;
+
+fn random(p: vec3i) -> f32 {
+    var v = vec3u(p);
+    var x = v.x*1664525u+v.y*1013904223u+v.z*2246822519u;
+    x = (x^(x>>16))*2246822519u;
+    return f32(x^(x>>13))/4294967296.0;
+}
+
+fn noise(p: vec3f, cells: i32) -> f32 {
+    let q = p*f32(cells);
+    let a = vec3i(floor(q));
+    let w = smoothstep(vec3f(0),vec3f(1),fract(q));
+    var v = 0.0;
+    for(var i=0; i<8; i++) {
+        let d = vec3i(i&1,(i>>1)&1,i>>2);
+        let weight = select(1-w,w,d>vec3i(0));
+        v += weight.x*weight.y*weight.z*random((a+d)%vec3i(cells));
+    }
+    return v;
+}
+
+@compute @workgroup_size(4,4,4) fn bake(@builtin(global_invocation_id) id: vec3u) {
+    let uv = (vec3f(id)+0.5)/vec3f(textureDimensions(outputGrid));
+    let base = 0.53*noise(uv,5)+0.27*noise(uv,10)+0.14*noise(uv,20)+0.06*noise(uv,40);
+    textureStore(outputGrid,id,vec4f(base,noise(uv,17),noise(uv,8),1));
+}
+
+fn cloud(p: vec3f, detail: bool) -> f32 {
+    let w = vec3f(0.008,0,0.002)*data.x;
+    let q = p*vec3f(0.084,0.119,0.084)+w+vec3f(0.22,0.37,0.61);
+    let field = textureSampleLevel(densityGrid,lin,q,0);
+
+    let h = (p.y-1.45)/2.15;
+    let profile = smoothstep(0.0,0.18,h)*(1-smoothstep(0.35,1.0,h));
+    var shape = field.r+0.18*(field.g-0.5);
+    if (detail) {
+        let erosion = textureSampleLevel(densityGrid,lin,q*2.96+w*0.6,0);
+        shape += 0.34*(erosion.r-0.5)+0.13*(erosion.g-0.5);
+        if (data.w>16) {
+            shape += 0.16*(textureSampleLevel(densityGrid,lin,q*7.1+w,0).r-0.5);
+        }
+    }
+    return smoothstep(0.628,0.803,shape+data.y*0.3)*profile;
+}
+
+@fragment fn sky(v: Pixel) -> @location(0) vec4f {
+    let q = (v.uv-vec2f(0.5,0.58))*vec2f(data.z,-1);
+    let ray = normalize(vec3f(q,0.88));
+    let sun = normalize(vec3f(-0.16,0.13,0.88));
+    let mu = saturate(dot(ray,sun));
+    let gold = vec3f(1.0,0.43,0.16);
+    let ember = vec3f(1.0,0.70,0.37);
+    let horizon = vec3f(0.82,0.31,0.22)+gold*pow(mu,9.0);
+    let blue = vec3f(0.025,0.118,0.27);
+    let high = mix(horizon,blue,1-exp(-5*max(ray.y,0.0)));
+    let disc = 1-smoothstep(0.018,0.021,length(sun-ray));
+    let clear = high+gold*(0.58*pow(mu,40.0)+1.7*pow(mu,230.0))+ember*(32*disc);
+    if (ray.y<=0) {
+        let base = mix(vec3f(0.009,0.037,0.066),clear,exp(18*ray.y));
+        return vec4f(base,1);
+    }
+    if (data.y<=0 || ray.y<0.032) { return vec4f(clear,1); }
+    let near = 1.45/ray.y;
+    let far = min(3.60/ray.y,46.0);
+    let ds = (far-near)/data.w;
+    // Interleave neighboring rays. Do not reuse the same phase along diagonals.
+    let phase = random(vec3i(vec2i(v.pos.xy),23));
+    var light = vec3f(0);
+    var through = 1.0;
+    var meanDepth = 0.0;
+    for(var i=0; i<i32(data.w); i++) {
+        let p = ray*(near+ds*(f32(i)+fract(phase+f32(i)*0.618034)));
+        let d = cloud(p,true);
+        if (d<0.005) { continue; }
+        var depth = 1.22*cloud(p+sun*0.62,false);
+        if (data.w>16) {
+            depth = 0.40*cloud(p+sun*0.23,false)+0.52*depth+0.81*cloud(p+sun*1.29,false);
+        }
+        let direct = exp(-4.5*depth)*(0.43+1.65*pow(mu,10.0)+6.8*pow(mu,180.0));
+        let ambient = mix(vec3f(0.055,0.030,0.076),vec3f(0.34,0.29,0.45),smoothstep(1.45,3.6,p.y));
+        let transmit = exp(-d*ds*3);
+        light += through*(1-transmit)*(ambient+ember*direct);
+        meanDepth += through*(1-transmit)*min(1.0,length(p)/46.0);
+        through *= transmit;
+        if (through<0.015) { break; }
+    }
+    return vec4f(mix(clear,light+through*clear,smoothstep(0.032,0.16,ray.y)),meanDepth+through);
+}
+
+// The fourth channel is the depth weighted by opacity. Keep a sharp sun disk.
+@group(0) @binding(4) var rays: texture_2d<f32>;
+@group(0) @binding(5) var clampSampler: sampler;
+@fragment fn denoise(v: Pixel) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(rays));
+    let center = textureSampleLevel(rays,clampSampler,v.uv,0);
+    if (v.uv.y>0.57) { return vec4f(center.rgb,1); }
+    var sum = vec3f(0);
+    var weight = 0.0;
+    for (var y=-1; y<=1; y++) {
+        for (var x=-1; x<=1; x++) {
+            let offset = vec2f(f32(x),f32(y));
+            let other = textureSampleLevel(rays,clampSampler,v.uv+1.29*offset/size,0);
+            let diff = center.a-other.a;
+            let w = (1.0-0.22*dot(offset,offset))/(1+2.0*diff*diff);
+            sum += min(other.rgb,vec3f(13))*w;
+            weight += w;
+        }
+    }
+    return vec4f(sum/weight+max(center.rgb-vec3f(13),vec3f(0))*0.24,1);
+}
+"

@@ -1,0 +1,191 @@
+/// The picture: the gold body, then the lines and the points of the wire, in one pass with four samples. A second pass gives it to the canvas.
+/// The ground is transparent.
+namespace drop
+
+const FORMAT: str = "rgba8unorm"
+const SAMPLES: u32 = 4
+/// The camera of the sign, and the shape of the canvas that it is made for.
+const FOCUS: f32 = 2.35
+const SHAPE: f32 = 0.81818
+const EYE: math.Vec3 = math.Vec3 { x: -3.4798, y: 2.3573, z: 5.6126 }
+const TARGET: math.Vec3 = math.Vec3 { x: 0.0, y: -0.03, z: 0.0 }
+const RIM: u32 = 144
+const FRAME_FLOATS: u32 = 52 + RIM
+
+pub struct Picture {
+    frame: nullblood.gfx.Buffer
+    group: nullblood.gfx.BindGroup
+    body: nullblood.gfx.RenderPipeline
+    lines: nullblood.gfx.RenderPipeline
+    mirror: nullblood.gfx.RenderPipeline
+    dots: nullblood.gfx.RenderPipeline
+    show: nullblood.gfx.RenderPipeline
+    show_layout: nullblood.gfx.BindLayout
+    vertices: nullblood.gfx.Buffer
+    indices: nullblood.gfx.Buffer
+    line_list: nullblood.gfx.Buffer
+    dot_list: nullblood.gfx.Buffer
+    index_count: u32
+    line_count: u32
+    dot_count: u32
+    rim: Vec<f32>
+    middle: math.Vec3
+    size: Size
+}
+
+/// What depends on the size of the canvas.
+struct Size {
+    textures: Vec<nullblood.gfx.Texture>
+    draw: nullblood.gfx.Pass
+    show: nullblood.gfx.Pass
+    show_group: nullblood.gfx.BindGroup
+}
+
+priv fn Size.open(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout) -> Size {
+    let make = [(FORMAT.clone(), SAMPLES), ("depth32float", SAMPLES), (FORMAT.clone(), 1)]
+    let textures: Vec<nullblood.gfx.Texture> = []
+    let views: Vec<nullblood.gfx.TextureView> = []
+    for (format, samples) in make {
+        let texture = g.texture(nullblood.gfx.TextureDesc {
+            label: "drop", size: nullblood.gfx.Extent { width: g.width, height: g.height }, format: format.clone(), sample_count: samples
+            usage: nullblood.gfx.TEXTURE_TARGET | (if samples == 1 { nullblood.gfx.TEXTURE_BINDING } else { 0 })
+        })
+        textures.push(texture)
+        views.push(g.view(nullblood.gfx.ViewDesc { texture }))
+    }
+    let draw = g.pass(nullblood.gfx.PassDesc {
+        label: "drop"
+        color_attachments: [nullblood.gfx.ColorAttachment { view: views[0], resolve_target: .Some(views[2]), clear_value: [0.0, 0.0, 0.0, 0.0], store_op: "discard" }]
+        depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: views[1], depth_store_op: "discard" })
+    })
+    let show = g.pass(nullblood.gfx.PassDesc { label: "show", color_attachments: [nullblood.gfx.ColorAttachment { view: nullblood.gfx.CANVAS, clear_value: [0.0, 0.0, 0.0, 0.0] }] })
+    let show_group = g.bind_group("show", layout, [nullblood.gfx.Bind.view(0, views[2])])
+    Size { textures: move textures, draw, show, show_group }
+}
+
+/// A buffer with floats, in groups of `formats` for each vertex or each copy.
+priv fn floats(mut g: nullblood.gfx.Gpu, move label: str, data: Vec<f32>) -> nullblood.gfx.Buffer {
+    let b = g.buffer(nullblood.gfx.BufferDesc { label: move label, size: data.len() * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+    g.write_f32(b, 0, data)
+    b
+}
+
+priv fn layout_of(parts: [u32], step: str) -> nullblood.gfx.VertexBuffer {
+    let (list, offset): (Vec<nullblood.gfx.Attribute>, u64) = ([], 0)
+    for n in parts {
+        list.push(nullblood.gfx.Attribute { shader_location: list.len().to_u32(), offset, format: "float32x${n}" })
+        offset += n.to_u64() * 4
+    }
+    nullblood.gfx.VertexBuffer { array_stride: offset, attributes: move list, step_mode: step.clone() }
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let (body, wire) = (Body.make(), Wire.make())
+        let bytes = FRAME_FLOATS.to_u64() * 4
+        let frame = g.buffer(nullblood.gfx.BufferDesc { label: "frame", size: bytes, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+        let layout = g.bind_layout("frame", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT, "uniform")])
+        let group = g.bind_group("frame", layout, [nullblood.gfx.Bind.buffer(0, frame, 0, bytes)])
+        let pipes = g.pipeline_layout([layout])
+        let solid = g.shader("body", "$FRAME${body_input(g.caps.sample_shading)}$BODY_CODE")
+        let thin = g.shader("wire", "$FRAME$LINE_CODE$MIRROR_CODE$DOT_CODE")
+        let body_pipe = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "body", layout: pipes
+            vertex: nullblood.gfx.VertexState { module: solid, buffers: [layout_of([3, 3, 3], "vertex")] }
+            fragment: .Some(nullblood.gfx.FragmentState { module: solid, targets: [nullblood.gfx.Target { format: FORMAT.clone() }] })
+            depth_stencil: .Some(nullblood.gfx.DepthState {}), multisample: nullblood.gfx.Multisample { count: SAMPLES }
+        })
+        let show_layout = g.bind_layout("show", [nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float")])
+        let show_code = g.shader("show", SHOW.clone())
+        let show = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "show", layout: g.pipeline_layout([show_layout]), vertex: nullblood.gfx.VertexState { module: show_code }
+            fragment: .Some(nullblood.gfx.FragmentState { module: show_code, targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT }] })
+        })
+        let indices = g.buffer(nullblood.gfx.BufferDesc { label: "body", size: body.indices.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+        g.write_u32(indices, 0, body.indices)
+        let size = Size.open(mut g, show_layout)
+        Picture {
+            frame, group, body: body_pipe, show, show_layout, indices, size: move size
+            lines: thin_pipe(mut g, pipes, thin, "vs", "fs", layout_of([3, 3, 3, 3, 3, 3], "instance"))
+            mirror: thin_pipe(mut g, pipes, thin, "vs_mirror", "fs_mirror", layout_of([3, 3, 3, 3, 3, 3], "instance"))
+            dots: thin_pipe(mut g, pipes, thin, "vs_dot", "fs_dot", layout_of([3, 3, 2], "instance"))
+            vertices: floats(mut g, "body", body.vertices), line_list: floats(mut g, "lines", wire.lines), dot_list: floats(mut g, "dots", wire.dots)
+            index_count: body.indices.len().to_u32(), line_count: wire.lines.len().to_u32() / LINE, dot_count: wire.dots.len().to_u32() / DOT
+            rim: body.rim.clone(), middle: body.middle
+        }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        for t in p.size.textures { g.destroy_texture(t) }
+        p.size = Size.open(mut g, p.show_layout)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        // A player who wants less motion sees the rest pose.
+        p.pack(if g.motion == 0.0 { Pose {} } else { Pose.between(w.before, w.now, alpha) }, mut g)
+        g.begin(p.size.draw)
+        g.bind(0, p.group)
+        g.use_render(p.body)
+        g.vertex_buffer(0, p.vertices)
+        g.index_buffer(p.indices, true)
+        g.draw_indexed(p.index_count)
+        g.use_render(p.mirror)
+        g.vertex_buffer(0, p.line_list)
+        g.draw(4, p.line_count)
+        g.use_render(p.lines)
+        g.draw(4, p.line_count)
+        g.use_render(p.dots)
+        g.vertex_buffer(0, p.dot_list)
+        g.draw(4, p.dot_count)
+        g.end()
+        g.begin(p.size.show)
+        g.use_render(p.show)
+        g.bind(0, p.size.show_group)
+        g.draw(3)
+        g.end()
+    }
+}
+
+/// Lines and points: they mix with what is below them, and gold in front of them hides them.
+priv fn thin_pipe(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, vs: str, fs: str, move buffer: nullblood.gfx.VertexBuffer) -> nullblood.gfx.RenderPipeline {
+    g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: fs.clone(), layout, vertex: nullblood.gfx.VertexState { module, entry_point: vs.clone(), buffers: [move buffer] }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: fs.clone(), targets: [nullblood.gfx.Target { format: FORMAT.clone(), blend: .Some(nullblood.gfx.Blend.over()) }] })
+        primitive: nullblood.gfx.Primitive { topology: "triangle-strip" }
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_write_enabled: false }), multisample: nullblood.gfx.Multisample { count: SAMPLES }
+    })
+}
+
+/// Writes the uniforms, in the order of `Frame` in the shaders.
+priv fn Picture.pack(p: Picture, pose: Pose, mut g: nullblood.gfx.Gpu) {
+    let (width, height) = (g.width.to_f32(), g.height.to_f32())
+    let ahead = TARGET.sub(EYE).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(ahead)
+    // A canvas that is narrower than the sign shows all of it.
+    let zoom = FOCUS * 2.0 * std.f32.min(1.0, width / height / SHAPE)
+    let turn = math.Quat.from_axis_angle(right, pose.pitch).mul(math.Quat.from_rotation_y(pose.yaw))
+    // A line is a constant part of the height, and at least one pixel: below that it gets weaker, not thinner.
+    let wish = 0.00182 * std.f32.min(height, width / SHAPE)
+    let line = std.f32.max(wish, 1.15)
+    let wire = CUT_N.scale(0.17 * pose.gap - LOW * 0.6 * (1.0 - pose.gap))
+    let gold = CUT_N.scale(0.03 * (1.0 - pose.gap))
+    let at = p.middle.sub(CUT_AT)
+    // The middle of the red in the cut, the way from the point of the cut to the origin, and the height of the red.
+    let middle = math.Vec4 { x: at.dot(CUT_U), y: at.dot(CUT_V), z: 0.0 - CUT_AT.dot(CUT_U), w: p.middle.dot(CUT_N) }
+    let rim = p.rim
+    g.stage(p.frame, 0, FRAME_FLOATS.to_u64()) { mut out =>
+        let i: u64 = 0
+        for v in [
+            EYE.extend(0.1), right.extend(zoom * height / width), up.extend(zoom), ahead.extend(0.0)
+            turn.mul_vec3(math.Vec3.X).extend(0.0), turn.mul_vec3(math.Vec3.Y).extend(0.0), turn.mul_vec3(math.Vec3.Z).extend(0.0)
+            math.Vec4 { x: pose.grow, y: pose.cut, z: std.f32.lerp(-1.32, 0.62, pose.fill), w: 1.0 - std.f32.smoothstep(0.25, 0.9, pose.fill) }
+            math.Vec4 { x: pose.ripple_age, y: pose.ripple, z: pose.light, w: line }
+            math.Vec4 { x: width, y: height, z: wish / line, w: pose.spark }
+            wire.extend(std.f32.clamp(pose.gap, 0.0, 1.0)), gold.extend(pose.gold), middle
+        ] {
+            for x in [v.x, v.y, v.z, v.w] { out[i] = x; i += 1 }
+        }
+        for r in rim { out[i] = r; i += 1 }
+    }
+}

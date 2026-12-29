@@ -1,0 +1,59 @@
+#!/bin/sh
+# Build one game: tools/build <game> [blood build flags, e.g. --dev or --opt z]
+# Result: dist/<game>/ with game.wasm and the host. Any static server can serve it.
+set -eu
+. "$(dirname "$0")/lib/help.sh"
+cd "$(dirname "$0")/.."
+game=${1:?Usage: tools/build <game> [blood build flags]}
+shift
+[ -f "games/$game/package.blood" ] || { echo "no games/$game/package.blood" >&2; exit 2; }
+
+export PATH="$HOME/.blood/bin:$PATH"
+. tools/lib/os.sh
+. tools/lib/blood.sh
+llvm=$(clang_path)
+if [ -z "${BLOOD_CC:-}" ] && [ -n "$llvm" ]; then export BLOOD_CC=$llvm; fi
+
+# Two builds with one store stop each other. So each game of each checkout has its own store, and a second
+# build of the same game waits. The lock keeps the path of the checkout and the time of the last build for `tools/clean`,
+# which can remove the store before this build has the lock.
+if [ -z "${BLOOD_DB:-}" ]; then
+  export BLOOD_DB="$(stores .)/$game"
+  mkdir -p "${BLOOD_DB%/*}"
+  pwd -P > "$BLOOD_DB.lock"
+  . tools/lib/memory.sh
+  polite 10
+  with_lock "$BLOOD_DB.lock" "tools/build" "$game" "$@"
+fi
+mkdir -p "$BLOOD_DB"
+
+tools/exports "$game"
+
+# The page tools (tools/shot) need playwright-core.
+tools/lib/packages.sh
+
+# Build in a new folder and exchange it at the end, so that a page never loads a half-written game.
+out="dist/.$game.new"
+rm -rf "$out"
+mkdir -p "$out"
+# `--symbols` costs 11 kB of download and gives real function names in a trap report.
+blood build "$game.web" --emit cdylib --target wasm32-unknown-unknown --symbols -o "$out/game.wasm" "$@"
+# The audio thread has its own module, the same one for each game.
+blood build nullblood.synth --emit cdylib --target wasm32-unknown-unknown -o "$out/synth.wasm" "$@"
+cp host/*.js "$out/"
+# The tab has the name of the game, as in the gallery.
+title=$(node -p 'const id = process.argv[1]; Object.values(require("./site/games.json")).flat().find((g) => g.id === id)?.name ?? id[0].toUpperCase() + id.slice(1)' "$game")
+[ -d "games/$game/stills" ] && no_still= || no_still='/id="still"/d'
+# The page knows by the number of the build if this device compiled its shaders before (`host/apart.js`).
+sed -e "s|<meta charset=\"utf-8\">|&<meta name=\"build\" content=\"$(sha "$out/game.wasm" | cut -c1-12)\">|" -e "s|<title>.*</title>|<title>$title</title>|" -e "$no_still" host/index.html > "$out/index.html"
+if [ -f "web/$game/level.blood" ]; then cp -R host/editor "$out/editor"; fi # The level editor: only for a game with levels.
+if [ -d "games/$game/stills" ]; then
+  for still in "games/$game/stills"/*.webp; do cp "$still" "$out/still-$(basename "$still")"; done
+fi
+[ ! -d "games/$game/assets" ] || cp -R "games/$game/assets" "$out/"
+# The recordings of the band go only to a game that plays it.
+if grep -rqE --include='*.blood' '\.band\(|\.sleeper_[a-z]+\(' "games/$game" 2>/dev/null; then mkdir -p "$out/assets"; cp engine/audio/band.m4a "$out/assets/"; fi
+. tools/lib/swap.sh
+swap "$out" "dist/$game"
+out="dist/$game"
+printf '%s: %s bytes of wasm, %s gzipped\n' "$out" "$(wc -c < "$out/game.wasm" | tr -d ' ')" "$(gzip -9c "$out/game.wasm" | wc -c | tr -d ' ')"

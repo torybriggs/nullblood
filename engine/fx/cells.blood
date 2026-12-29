@@ -1,0 +1,156 @@
+/// The baked pictures of the effects: a layer of 128 x 128 for each. Red is brightness (the heat of a flame), green and blue are the slope
+/// of the surface to the right and up, and alpha is what it covers.
+namespace nullblood.fx
+
+/// A round soft light, a line with thin ends, a drop of water, a ring, a star with four points, a flake of snow, and two leaves.
+pub const SOFT: Cell = Cell { page: 0 }
+pub const LINE: Cell = Cell { page: 1 }
+pub const DROP: Cell = Cell { page: 2 }
+pub const RING: Cell = Cell { page: 3 }
+pub const STAR: Cell = Cell { page: 4 }
+pub const FLAKE: Cell = Cell { page: 5 }
+pub const LEAF: Cell = Cell { page: 6 }
+pub const LONG_LEAF: Cell = Cell { page: 7 }
+/// Flip-books: a cloud of smoke that breaks up, and a flame.
+pub const SMOKE: Cell = Cell { page: 8, frames: 16 }
+pub const FLAME: Cell = Cell { page: 24, frames: 16 }
+priv const CELLS: u32 = 40
+
+fn paint_cells(mut gpu: nullblood.gfx.Gpu) -> nullblood.gfx.TextureView {
+    let (side, levels): (u32, u32) = (128, 6)
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "effects", size: nullblood.gfx.Extent { width: side, height: side, depth_or_array_layers: CELLS }, format: "rgba8unorm", mip_level_count: levels
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_TARGET
+    })
+    let module = gpu.shader("effects", CELL_CODE.clone())
+    let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "effects", layout: gpu.pipeline_layout([]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
+    })
+    let mips = nullblood.gfx.Mips.open(mut gpu, "rgba8unorm")
+    for layer in 0..CELLS {
+        let to = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d", mip_level_count: .Some(1), base_array_layer: layer, array_layer_count: .Some(1) })
+        gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "effects", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }))
+        gpu.use_render(pipeline)
+        gpu.draw(3, 1, 0, layer)
+        gpu.end()
+        mips.fill(mut gpu, texture, levels, layer)
+    }
+    gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" })
+}
+
+const CELL_CODE: str = r"
+struct Varying { @builtin(position) clip: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) page: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) page: u32) -> Varying {
+    let uv = vec2f(f32((i << 1) & 2), f32(i & 2));
+    return Varying(vec4f(uv * 2 - 1, 0, 1), uv * 2 - 1, page);
+}
+fn hash(p: vec3f) -> f32 {
+    var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+    q += dot(q, q.yxz + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+fn noise(p: vec3f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3 - 2 * f);
+    let a = mix(mix(hash(i), hash(i + vec3f(1, 0, 0)), u.x), mix(hash(i + vec3f(0, 1, 0)), hash(i + vec3f(1, 1, 0)), u.x), u.y);
+    let b = mix(mix(hash(i + vec3f(0, 0, 1)), hash(i + vec3f(1, 0, 1)), u.x), mix(hash(i + vec3f(0, 1, 1)), hash(i + vec3f(1, 1, 1)), u.x), u.y);
+    return mix(a, b, u.z);
+}
+/// Round lumps with dark creases, as a cloud has.
+fn lumps(p: vec3f) -> f32 {
+    var sum = 0.0;
+    var size = 0.55;
+    var q = p;
+    for (var i = 0; i < 5; i++) {
+        sum += size * abs(noise(q) * 2 - 1);
+        q = q * 2.07 + vec3f(7.1, 3.7, 1.9);
+        size *= 0.5;
+    }
+    return sum;
+}
+/// How deep a place is in the cloud. Below 0 it is outside. `t` is the age from 0 to 1.
+fn cloud(p: vec2f, t: f32) -> f32 {
+    let far = length(p);
+    let q = vec3f(p * (1.75 - 0.35 * t), 4.3 + t * 1.5) + 0.35 * vec3f(noise(vec3f(p * 2, t * 1.4)), noise(vec3f(p.yx * 2 + 9, t * 1.4)), 0);
+    return 0.86 - 1.02 * far + 1.05 * (lumps(q) - 0.27) - 0.42 * t * noise(vec3f(p * 3.5, 9 + t * 2));
+}
+/// The five points of a maple leaf from its middle: the angle and the length.
+const POINTS = array<vec2f, 5>(vec2f(0, 1), vec2f(0.85, 0.88), vec2f(-0.85, 0.88), vec2f(1.85, 0.6), vec2f(-1.85, 0.6));
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let p = v.p;
+    let far = length(p);
+    let round = saturate(1 - far * far);
+    // It is empty at the border, so that no cell shows its square.
+    let border = smoothstep(1.0, 0.9, max(abs(p.x), abs(p.y)));
+    if (v.page == 0) { return vec4f(round * round, p * 0.5 + 0.5, round * round * round); }
+    if (v.page == 1) {
+        let thin = saturate(1 - abs(p.x) / max(1 - abs(p.y), 0.02));
+        return vec4f(0.3 + 0.7 * thin, p.x * 0.5 + 0.5, 0.5, thin * thin * border);
+    }
+    if (v.page == 2) {
+        let edge = smoothstep(0.95, 0.75, far);
+        let glint = smoothstep(0.35, 0.1, length(p - vec2f(-0.3, 0.4)));
+        return vec4f(max(glint, 0.35 + 0.4 * smoothstep(0.4, 0.9, far)), p * 0.5 + 0.5, edge * (0.35 + 0.65 * max(glint, smoothstep(0.3, 0.9, far))));
+    }
+    if (v.page == 3) {
+        let wave = 0.045 * (noise(vec3f(normalize(p + 1e-4) * 3, 2)) - 0.5);
+        let line = exp(-pow((far - 0.8 + wave) * 14, 2.0)) + 0.35 * exp(-pow((far - 0.55 + wave) * 14, 2.0));
+        return vec4f(line, normalize(p + 1e-4) * 0.25 + 0.5, line * border);
+    }
+    if (v.page == 4) {
+        let a = saturate(1 - abs(p.x)) * saturate(1 - abs(p.x * p.y) * 60 - 0.06 * far) * saturate(1 - abs(p.y));
+        let core = pow(round, 14.0);
+        let s = max(a * a, core);
+        return vec4f(s, 0.5, 0.5, s * border);
+    }
+    if (v.page == 5) {
+        let turn = atan2(p.y, p.x);
+        let six = pow(abs(cos(turn * 3)), 6.0);
+        let s = saturate((0.42 + 0.5 * six - far) * 3) * (0.65 + 0.35 * six);
+        return vec4f(0.9, p * 0.3 + 0.5, s * border);
+    }
+    if (v.page == 6 || v.page == 7) {
+        var wide: f32;
+        var t: f32;
+        var y: f32;
+        if (v.page == 7) {
+            t = (p.y + 0.85) / 1.7;
+            y = p.x + 0.1 * sin(t * 3);
+            wide = 0.34 * sin(3.1416 * pow(saturate(t), 0.8));
+        } else {
+            let q = p + vec2f(0, 0.35);
+            let turn = atan2(q.x, q.y);
+            var near = 9.0;
+            var point = vec2f(0, 1);
+            for (var j = 0; j < 5; j++) { if (abs(turn - POINTS[j].x) < near) { near = abs(turn - POINTS[j].x); point = POINTS[j]; } }
+            let d = vec2f(sin(point.x), cos(point.x));
+            t = dot(q, d) / (1.22 * point.y);
+            y = dot(q, vec2f(d.y, -d.x));
+            wide = 0.36 * min(1.25 - t, 1.0) * smoothstep(1.02, 0.5, t) * (1 + 0.14 * sin(t * 26)) * step(-0.12, t);
+        }
+        let stem = select(-1.0, 0.03 - abs(p.x), p.y < 0 && p.y > -0.95);
+        let inside = saturate(0.5 + max(wide - abs(y), stem) * 24) * border;
+        let vein = 0.25 * smoothstep(0.05, 0.0, abs(y));
+        return vec4f(0.62 + 0.25 * t - vein, 0.5 + clamp(y * 1.4, -0.4, 0.4), 0.5, inside);
+    }
+    if (v.page < 24) {
+        let t = f32(v.page - 8) / 15;
+        let d = cloud(p, t);
+        let e = 0.03;
+        let slope = vec2f(cloud(p + vec2f(e, 0), t) - d, cloud(p + vec2f(0, e), t) - d) / e;
+        let a = smoothstep(0.0, 0.45, d - 0.06 * t) * border;
+        return vec4f(saturate(0.45 + d * 0.75), clamp(-slope * 0.34 + p * 0.18, vec2f(-0.68), vec2f(0.68)) * 0.72 + 0.5, a);
+    }
+    // A flame: wide at the foot, with tongues that go up and come off.
+    let t = f32(v.page - 24) / 15;
+    let k = (p.y + 0.95) / 1.85;
+    let sway = (noise(vec3f(p.x * 1.3, p.y * 1.6 - t * 3.2, 3 + t)) - 0.5) * 0.9 * k;
+    let tongue = noise(vec3f(p.x * 3.1 + sway * 2, p.y * 2.1 - t * 4.2, 8)) * 0.65 + noise(vec3f(p.x * 7, p.y * 4.5 - t * 7, 21)) * 0.35;
+    let wide = 0.62 * sqrt(saturate(k * 5)) * pow(saturate(1.05 - k), 0.72);
+    let d = wide - abs(p.x + sway * 0.8) - (0.95 - tongue * 1.5) * (0.18 + 0.75 * k) * (0.55 + 0.75 * t) - 0.16 * t;
+    let a = smoothstep(0.0, 0.16, d) * border * smoothstep(0.0, 0.12, k);
+    return vec4f(saturate(0.25 + d * 2.1 - 0.15 * k), 0.5, 0.5, a);
+}
+"

@@ -1,0 +1,369 @@
+/// The valley: one land for the rules and for the picture. Meters. +x is east, -z is north, y is up, and the water is at 0.
+///
+/// `Valley.new` bakes the height one time into a grid of 1 m. The rules read it with `at`, and the picture sends the same
+/// grid to the GPU, so the feet, the grass and the ground have the same height. A step or a wall is not in the grid: it is a
+/// solid of a place.
+namespace slumberfell
+
+/// The grid goes from -HALF to HALF on x and z.
+pub const HALF: f32 = 512.0
+pub const CELLS: u32 = 1024
+/// The rim goes up from here. The rules stop the hero at `EDGE`.
+pub const RIM: f32 = 436.0
+pub const EDGE: f32 = 470.0
+/// Meters of one cell of the coarse grid (shore, path).
+const COARSE: f32 = 4.0
+const COARSE_CELLS: u32 = 257
+
+/// A place that a person walks to. `y` is the height of its ground.
+@derive(Copy)
+pub struct Place { pub x: f32, pub z: f32, pub y: f32 }
+pub fn Place.at(p: Place) -> math.Vec3 { math.Vec3.new(p.x, p.y, p.z) }
+
+/// The cliff where the hero wakes. The first view looks to the north-north-east.
+pub const BROW: Place = Place { x: -300.0, z: 330.0, y: 72.0 }
+pub const CAMP: Place = Place { x: -172.0, z: 214.0, y: 13.0 }
+/// The two ends of the broken bridge. The road between them goes from west to east at the height `y`.
+pub const BRIDGE_WEST: Place = Place { x: -325.0, z: 55.0, y: 32.0 }
+pub const BRIDGE_EAST: Place = Place { x: -175.0, z: 55.0, y: 32.0 }
+/// The middle of the drowned shrine. It stands in the lake. Its door looks to the south shore.
+pub const SHRINE: Place = Place { x: 110.0, z: 72.0, y: 0.0 }
+pub const SHRINE_SHORE: Place = Place { x: 96.0, z: 166.0, y: 3.0 }
+/// The open hand of the giant: a flat floor with a radius of 26 m. The guardian waits here.
+pub const HAND: Place = Place { x: 138.0, z: -92.0, y: 15.0 }
+/// The ledge before the closed eye of the giant. The eye is above it, to the north-east.
+pub const EYE: Place = Place { x: 196.0, z: -152.0, y: 38.0 }
+/// The middle of the head of the giant.
+pub const HEAD: Place = Place { x: 262.0, z: -204.0, y: 24.0 }
+/// Three small places off the way, each with a wide view.
+pub const RING: Place = Place { x: -58.0, z: -14.0, y: 34.0 }
+pub const RED_TREE: Place = Place { x: 34.0, z: 318.0, y: 44.0 }
+pub const TOWER: Place = Place { x: -372.0, z: -196.0, y: 50.0 }
+
+/// Flat ground of radius `flat` that goes over into the land at `far`.
+@derive(Copy)
+priv struct Flat { at: Place, flat: f32, far: f32 }
+const PADS: [Flat; 14] = [
+    Flat { at: BROW, flat: 15.0, far: 150.0 }
+    // A lower shoulder: the way down to the camp for feet.
+    Flat { at: Place { x: -352.0, z: 226.0, y: 40.0 }, flat: 8.0, far: 90.0 }
+    Flat { at: CAMP, flat: 17.0, far: 74.0 }
+    Flat { at: BRIDGE_WEST, flat: 12.0, far: 84.0 }
+    Flat { at: BRIDGE_EAST, flat: 12.0, far: 84.0 }
+    Flat { at: RING, flat: 13.0, far: 104.0 }
+    Flat { at: BELL, flat: 15.0, far: 62.0 }
+    Flat { at: RED_TREE, flat: 9.0, far: 120.0 }
+    Flat { at: TOWER, flat: 11.0, far: 130.0 }
+    Flat { at: SHRINE_SHORE, flat: 15.0, far: 62.0 }
+    Flat { at: HEAD, flat: 60.0, far: 150.0 }
+    Flat { at: Place { x: 132.0, z: -160.0, y: 26.0 }, flat: 9.0, far: 52.0 }
+    Flat { at: EYE, flat: 9.0, far: 44.0 }
+    Flat { at: HAND, flat: 27.0, far: 62.0 }
+]
+
+/// The river: x, z, half of its width, and the width of its bank. It comes from the north and leaves in the south-east.
+const RIVER: [[f32; 4]; 14] = [
+    [-20.0, -560.0, 13.0, 60.0], [-70.0, -430.0, 13.0, 60.0], [-60.0, -310.0, 14.0, 70.0], [-130.0, -190.0, 15.0, 80.0]
+    [-226.0, -90.0, 15.0, 60.0], [-252.0, 20.0, 14.0, 42.0], [-244.0, 90.0, 14.0, 42.0], [-168.0, 148.0, 15.0, 46.0]
+    [-60.0, 128.0, 17.0, 70.0], [30.0, 76.0, 34.0, 50.0], [110.0, 68.0, 66.0, 46.0], [214.0, 116.0, 30.0, 60.0]
+    [330.0, 226.0, 17.0, 90.0], [560.0, 420.0, 17.0, 80.0]
+]
+/// Parts of each piece of the river, for a round course.
+const BENDS: u32 = 5
+
+/// The old roads, from place to place. 9999 ends one.
+const ROADS: [[f32; 2]; 32] = [
+    [-300.0, 330.0], [-352.0, 270.0], [-346.0, 214.0], [-280.0, 206.0], [-226.0, 222.0], [-172.0, 214.0], [9999.0, 0.0]
+    [-280.0, 206.0], [-318.0, 140.0], [-325.0, 55.0], [9999.0, 0.0]
+    [-172.0, 214.0], [-90.0, 226.0], [-46.0, 231.0], [-14.0, 231.0], [6.0, 201.0], [24.0, 174.0], [96.0, 166.0], [9999.0, 0.0]
+    [96.0, 166.0], [196.0, 190.0], [250.0, 100.0], [226.0, 10.0], [170.0, -50.0], [138.0, -92.0], [9999.0, 0.0]
+    [-175.0, 55.0], [-110.0, 8.0], [-30.0, -56.0], [60.0, -80.0], [138.0, -92.0], [9999.0, 0.0]
+]
+/// The way up to the eye.
+const CLIMB: [[f32; 2]; 4] = [[138.0, -92.0], [128.0, -132.0], [150.0, -168.0], [196.0, -152.0]]
+
+/// Turns for each meter along x and z, start, height in meters.
+const WAVES: [[f32; 4]; 7] = [
+    [0.0031, 0.0042, 0.13, 7.0], [-0.0058, 0.0029, 0.61, 5.5], [0.0049, -0.0087, 0.37, 3.6], [0.0121, 0.0066, 0.82, 2.2]
+    [-0.0113, 0.0172, 0.24, 1.2], [0.0290, 0.0121, 0.55, 0.5], [-0.0170, 0.0410, 0.09, 0.28]
+]
+
+/// What a foot meets.
+@derive(Copy, Eq)
+pub enum Ground { Grass, Path, Sand, Stone, Water, Wood }
+
+pub struct Valley {
+    /// `CELLS` x `CELLS` heights. `x = -HALF + column`, and z in the same way with the row.
+    pub y: Vec<f32>
+    /// Meters to the edge of the water at each 4 m, below 0 in the water. `COARSE_CELLS` in each row.
+    pub shore: Vec<f32>
+    /// Meters to the middle of the next road, 24 at most.
+    pub road: Vec<f32>
+}
+
+pub fn Valley.new() -> Valley {
+    let v = Valley { y: Vec.with_capacity<f32>((CELLS * CELLS).to_u64()), shore: Vec.with_capacity<f32>((COARSE_CELLS * COARSE_CELLS).to_u64()), road: Vec.with_capacity<f32>((COARSE_CELLS * COARSE_CELLS).to_u64()) }
+    let bank = Vec.with_capacity<f32>((COARSE_CELLS * COARSE_CELLS).to_u64())
+    let (bends, lines) = (course(), roads())
+    for row in 0..COARSE_CELLS {
+        for column in 0..COARSE_CELLS {
+            let (x, z) = (column.to_f32() * COARSE - HALF, row.to_f32() * COARSE - HALF)
+            let near: f32 = 1.0e9
+            let wide: f32 = 0.0
+            for i in 1..bends.len() {
+                let (a, b) = (bends[i - 1], bends[i])
+                let (d, t) = beside(x, z, a[0], a[1], b[0], b[1])
+                let past = d - (a[2] + (b[2] - a[2]) * t)
+                if past < near {
+                    near = past
+                    wide = a[3] + (b[3] - a[3]) * t
+                }
+            }
+            v.shore.push(near)
+            bank.push(wide)
+            let way: f32 = 24.0
+            for r in lines {
+                let (d, _) = beside(x, z, r[0], r[1], r[2], r[3])
+                way = std.f32.min(way, d)
+            }
+            v.road.push(way)
+        }
+    }
+    for row in 0..CELLS {
+        for column in 0..CELLS {
+            let (x, z) = (column.to_f32() - HALF, row.to_f32() - HALF)
+            let shore = coarse(v.shore, x, z)
+            v.y.push(shape(x, z, shore, coarse(bank, x, z)) + worn(x, z, shore) + beach(shore))
+        }
+    }
+    v
+}
+
+/// The height and the slope along x and z. Outside of the grid the last cell goes on.
+pub fn Valley.at(v: Valley, x: f32, z: f32) -> nullblood.land.Spot {
+    let most = CELLS.to_f32() - 2.0
+    let (px, pz) = (std.f32.clamp(x + HALF, 0.0, most), std.f32.clamp(z + HALF, 0.0, most))
+    let (c, r) = (px.floor(), pz.floor())
+    let (fx, fz) = (px - c, pz - r)
+    let i = r.to_u64() * CELLS.to_u64() + c.to_u64()
+    in_cell(v.y[i], v.y[i + 1], v.y[i + CELLS.to_u64()], v.y[i + CELLS.to_u64() + 1], fx, fz)
+}
+/// The height and the slope in a cell with these four corners.
+priv fn in_cell(a: f32, b: f32, e: f32, f: f32, fx: f32, fz: f32) -> nullblood.land.Spot {
+    let (top, low) = (a + (b - a) * fx, e + (f - e) * fx)
+    nullblood.land.Spot { y: top + (low - top) * fz, gx: (b - a) * (1.0 - fz) + (f - e) * fz, gz: low - top }
+}
+/// `at` before the river wore the sides of its gate (`worn`) and the edges of its banks (`beach`).
+/// The rules that choose places read this, so a change of these two moves nothing.
+fn Valley.unworn(v: Valley, x: f32, z: f32) -> nullblood.land.Spot {
+    let now = v.at(x, z)
+    if std.f32.max(x.abs(), z.abs()) <= EDGE && v.dry(x, z).abs() > BEACH + 3.0 { return now }
+    let most = CELLS.to_f32() - 2.0
+    let (c, r) = (std.f32.clamp(x + HALF, 0.0, most).floor() - HALF, std.f32.clamp(z + HALF, 0.0, most).floor() - HALF)
+    let more = in_cell(v.lost(c, r), v.lost(c + 1.0, r), v.lost(c, r + 1.0), v.lost(c + 1.0, r + 1.0), x - c, z - r)
+    nullblood.land.Spot { y: now.y - more.y, gx: now.gx - more.gx, gz: now.gz - more.gz }
+}
+fn Valley.wear(v: Valley, x: f32, z: f32) -> f32 { worn(x, z, v.dry(x, z)) }
+priv fn Valley.lost(v: Valley, x: f32, z: f32) -> f32 { v.wear(x, z) + beach(v.dry(x, z)) }
+pub fn Valley.height(v: Valley, x: f32, z: f32) -> f32 { v.at(x, z).y }
+/// Meters to the water. Below 0 in the river and in the lake.
+pub fn Valley.dry(v: Valley, x: f32, z: f32) -> f32 { coarse(v.shore, x, z) }
+/// Meters to the middle of a road, 24 at most.
+pub fn Valley.way(v: Valley, x: f32, z: f32) -> f32 { coarse(v.road, x, z) }
+
+/// The ground without the things that stand on it.
+pub fn Valley.kind(v: Valley, x: f32, z: f32) -> Ground {
+    let s = v.at(x, z)
+    if s.y < -0.08 || brook_bed(x, z) > 0.3 { .Water } else if s.gx * s.gx + s.gz * s.gz > 0.8 { .Stone } else if v.way(x, z) < 1.6 { .Path } else if s.y < 0.9 { .Sand } else { .Grass }
+}
+
+/// Places with no tree and no large rock: the roads, the views and the ground of the places.
+pub fn Valley.open_ground(v: Valley, x: f32, z: f32) -> bool {
+    if v.way(x, z) < 4.5 || v.dry(x, z) < 5.0 { return true }
+    for p in PADS {
+        let (dx, dz) = (x - p.at.x, z - p.at.z)
+        let reach = p.flat + 7.0
+        if dx * dx + dz * dz < reach * reach { return true }
+    }
+    false
+}
+
+/// Nearest distance from a point to a piece of a line, and its place on it (0 to 1).
+fn beside(x: f32, z: f32, ax: f32, az: f32, bx: f32, bz: f32) -> (f32, f32) {
+    let (dx, dz) = (bx - ax, bz - az)
+    let t = std.f32.clamp(((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+    let (ox, oz) = (x - ax - dx * t, z - az - dz * t)
+    ((ox * ox + oz * oz).sqrt(), t)
+}
+
+/// The straight pieces of `ROADS` and `CLIMB`: x and z of the one end, then of the other.
+fn roads() -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for i in 1..ROADS.len() {
+        let (a, b) = (ROADS[i - 1], ROADS[i])
+        if a[0] < 9000.0 && b[0] < 9000.0 { out.push([a[0], a[1], b[0], b[1]]) }
+    }
+    for i in 1..CLIMB.len() { out.push([CLIMB[i - 1][0], CLIMB[i - 1][1], CLIMB[i][0], CLIMB[i][1]]) }
+    out
+}
+
+/// The points of the river on a smooth curve.
+pub fn course() -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    let last = RIVER.len() - 1
+    for i in 0..last {
+        let (p, a, b, n) = (RIVER[if i == 0 { 0 } else { i - 1 }], RIVER[i], RIVER[i + 1], RIVER[std.num.min(i + 2, last)])
+        for k in 0..BENDS {
+            let t = k.to_f32() / BENDS.to_f32()
+            let one: [f32; 4] = [0.0; 4]
+            for j in 0u64..4 {
+                one[j] = 0.5 * (2.0 * a[j] + (b[j] - p[j]) * t + (2.0 * p[j] - 5.0 * a[j] + 4.0 * b[j] - n[j]) * t * t + (3.0 * a[j] - p[j] - 3.0 * b[j] + n[j]) * t * t * t)
+            }
+            out.push(one)
+        }
+    }
+    out.push(RIVER[last])
+    out
+}
+
+priv fn coarse(grid: [f32], x: f32, z: f32) -> f32 {
+    let most = COARSE_CELLS.to_f32() - 1.001
+    let (px, pz) = (std.f32.clamp((x + HALF) / COARSE, 0.0, most), std.f32.clamp((z + HALF) / COARSE, 0.0, most))
+    let (c, r) = (px.floor(), pz.floor())
+    let (fx, fz) = (px - c, pz - r)
+    let i = r.to_u64() * COARSE_CELLS.to_u64() + c.to_u64()
+    let (a, b, e, f) = (grid[i], grid[i + 1], grid[i + COARSE_CELLS.to_u64()], grid[i + COARSE_CELLS.to_u64() + 1])
+    let (top, low) = (a + (b - a) * fx, e + (f - e) * fx)
+    top + (low - top) * fz
+}
+
+fn soft(t: f32) -> f32 {
+    let k = std.f32.clamp(t, 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// 1 where the land before BROW falls away: a wall, and a shelf with the woods below it. The shoulder in the west stays.
+priv fn cliff(x: f32, z: f32) -> f32 {
+    let (dx, dz) = (x - BROW.x, z - BROW.z)
+    let ahead = dx * 0.56 - dz * 0.83
+    let side = dx * 0.83 + dz * 0.56
+    let edge = 2.4 + 0.8 * (side * 0.16).sin() + 0.5 * (side * 0.41 + 1.0).sin() + side.abs() * 0.08 - std.f32.clamp(side - 1.0, 0.0, 5.0) * 0.55
+        // The road goes down on the left: the edge turns away from it.
+        + std.f32.max(-side - 2.5, 0.0) * 1.3
+    soft((ahead - edge) / 6.0) * (1.0 - soft((ahead - 88.0) / 34.0)) * soft((side + 24.0) / 15.0) * (1.0 - soft((side - 96.0) / 60.0))
+}
+
+/// The land at a point: waves, then the ground of the places, then the bed of the river, then the rim.
+priv fn shape(x: f32, z: f32, shore: f32, bank: f32) -> f32 {
+    // The land rises away from the river, and it is calm beside it.
+    let away = soft((shore - 10.0) / 190.0)
+    let rough: f32 = 0.0
+    for w in WAVES {
+        let t = x * w[0] + z * w[1] + w[2]
+        rough += w[3] * swell(t)
+    }
+    let y = 5.0 + 15.0 * away + rough * (0.3 + 0.7 * away)
+    for p in PADS {
+        let (dx, dz) = (x - p.at.x, z - p.at.z)
+        let far = dx * dx + dz * dz
+        if far >= p.far * p.far { continue }
+        let part = soft((p.far - far.sqrt()) / (p.far - p.flat))
+        y += (p.at.y - y) * part
+    }
+    y += (std.f32.min(y, 27.0) - y) * cliff(x, z) + mound(x, z) - brook_bed(x, z)
+    if shore < 0.0 {
+        // The bed: 2.4 m deep in the middle of a wide part.
+        let deep = std.f32.min(-shore / 9.0, 1.0)
+        y = 0.3 - 2.7 * deep * (2.0 - deep)
+    } else if shore < bank {
+        y = 0.3 + (std.f32.max(y, 0.8) - 0.3) * soft(shore / bank)
+    }
+    // The river has a gate in the rim.
+    y + rim(x, z) * opening(shore)
+}
+
+/// Meters that the rim is above the land.
+priv fn rim(x: f32, z: f32) -> f32 {
+    let out = ((x * x * x * x + z * z * z * z).sqrt()).sqrt()
+    if out <= RIM { return 0.0 }
+    // The corners of the grid are not higher than its sides.
+    let t = std.f32.min((out - RIM) / (HALF - RIM), 1.1)
+    40.0 * t * t * (1.6 - 0.6 * std.f32.min(t, 1.0))
+}
+priv fn opening(shore: f32) -> f32 { soft((shore + 4.0) / 40.0) }
+
+/// A soft wave from -1 to 1, one for each 1 of `t`.
+priv fn swell(t: f32) -> f32 {
+    let u = t - (t + 0.5).floor()
+    u * (8.0 - 16.0 * u.abs())
+}
+
+/// The bank of `shape` ends flat, 0.3 m above the water, and the bed starts steep. This curve joins them: the sand goes below the water with one slope of 0.3.
+priv fn beach(shore: f32) -> f32 {
+    let near = std.f32.max(BEACH - shore.abs(), 0.0)
+    near * near * -0.15 / BEACH
+}
+/// Meters of the curve, on each side of the edge.
+const BEACH: f32 = 2.0
+
+/// Meters that the river took from the sides of its gate, or left there: ledges, gullies, and a top that is not flat.
+/// It starts after `EDGE`, so the ground of the hero is `shape` and `beach`.
+priv fn worn(x: f32, z: f32, shore: f32) -> f32 {
+    let past = std.f32.max(x.abs(), z.abs()) - EDGE - 2.0
+    if past <= 0.0 || shore <= -4.0 || shore >= WORN { return 0.0 }
+    // The picture draws the last cell again and again behind the grid. The small forms end before it, or they are long lines there.
+    let fine = 1.0 - soft((past - 26.0) / 11.0)
+    // Along the river, then across it.
+    let wide = swell(x * 0.013 + z * 0.010 + 0.35)
+    let middle = fine * swell(x * 0.034 - z * 0.021 + 0.6)
+    let small = fine * swell(z * 0.058 - x * 0.041 + 0.1)
+    // 0 at the foot of the side, 1 at its top.
+    let up = std.f32.clamp((shore - 9.0 - 7.0 * wide - 3.0 * middle) / (86.0 + 12.0 * wide), 0.0, 1.0)
+    let ledges = up + 0.02 * fine * swell(up * 3.0 + 0.15 * wide)
+    // They run down to the river.
+    let gully = 1.0 - swell((x * 0.764 + z * 0.645) / 46.0 + 0.12 * swell(shore / 60.0)).abs()
+    let side = rim(x, z) * (ledges * (1.9 - 0.9 * ledges) - opening(shore)) - 16.0 * fine * gully * gully * up * (1.0 - up)
+    let top = (4.0 * wide + 1.8 * middle + 0.7 * small) * up
+    (side + top) * soft(past / 28.0) * soft((WORN - shore) / 70.0) * soft((shore + 4.0) / 8.0)
+}
+/// Meters from the water where the river changed nothing.
+const WORN: f32 = 170.0
+
+/// The time of the day and the weather. The hour is the state. All else is a pure function of it.
+@derive(Copy)
+pub struct Air {
+    /// Points to the sun. `y` is below 0 at night.
+    pub sun: math.Vec3
+    /// 0 to 1.
+    pub cloud: f32
+    pub rain: f32
+    /// Wet ground: it comes with the rain and dries slowly.
+    pub wet: f32
+    /// The storm of the open hand, 0 to 1 (`World.air`).
+    pub storm: f32
+    /// Mist in the low land.
+    pub mist: f32
+    /// Meters in a second.
+    pub wind: math.Vec2
+}
+
+/// Real seconds for one hour in the valley. From dawn to night a player has about 25 minutes.
+pub const HOUR_SECONDS: f32 = 92.0
+/// The hour at the start of the game.
+pub const DAWN: f32 = 5.6
+
+/// `hour` is 0 to 24.
+pub fn air(hour: f32) -> Air {
+    // The sun comes up in the north, is in the east-south-east at noon and goes down in the south.
+    let day = (hour - 5.2) / 15.6
+    let turn = -0.08 + day * 3.16
+    let up = (day * std.f32.PI).sin() * 0.86
+    let flat = (1.0 - std.f32.min(up * up, 0.99)).sqrt()
+    let rain = soft((hour - 12.6) / 0.7) * soft((15.6 - hour) / 0.9)
+    let wet = soft((hour - 12.8) / 0.8) * soft((18.4 - hour) / 2.4)
+    let cloud = std.f32.max(0.34 + 0.16 * (hour * 0.9).sin(), 0.95 * soft((hour - 11.6) / 1.0) * soft((16.8 - hour) / 1.4))
+    let morning = soft((9.5 - hour) / 3.0) * soft((hour - 2.0) / 2.0)
+    let evening = soft((hour - 17.5) / 2.0) * 0.6
+    let blow = 3.2 + 4.0 * rain + 1.2 * (hour * 2.3).sin()
+    Air { sun: math.Vec3.new(turn.sin() * flat, up, 0.0 - turn.cos() * flat), cloud, rain, wet, storm: 0.0, mist: std.f32.max(std.f32.max(morning, evening), rain * 0.7), wind: math.Vec2.new(blow * 0.8, blow * -0.45) }
+}

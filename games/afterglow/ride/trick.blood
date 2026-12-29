@@ -1,0 +1,224 @@
+/// The tricks of the rider in the air. Rules only: the pose is a picture.
+/// A button that is held in the air always starts a trick. The landing forgives: a rider who is only a little out drops back on
+/// the bike, and one who is far out has a moment to let go of the button.
+/// A tap is the no-hander. It runs by itself on its own clock and never touches the ride.
+namespace afterglow.ride
+
+/// What happened in this step. Slip: the ground came while the rider was far out. Close: back on the bike just in time. Fall: too late.
+@derive(Copy, Eq)
+enum TrickMove { Nothing, Reach, Stretch, Slip, Close, Fall }
+
+/// A trick of this jump, with its seconds at full stretch.
+@derive(Copy)
+struct Done { name: TrickName, seconds: f64 }
+
+/// The no-hander: hands off, or on the way back.
+@derive(Copy, Eq)
+enum Tap { Away, Off, Back }
+
+/// How long the flight stays clear of the ground. `Trick.step` asks for three times only, so the caller answers them first when they can matter.
+@derive(Copy)
+struct Clear { tap: bool = false, near: bool = false }
+
+struct Trick {
+    /// 0 to 1: how far the rider is off the bike in a trick that is held.
+    out: f64 = 0.0
+    /// The held trick, until the rider is back.
+    held: Option<TrickName> = .None
+    done: Vec<Done> = Vec.with_capacity<Done>(16)
+    going: bool = false
+    /// The button went down on the ground.
+    early: bool = false
+    /// Seconds of this jump, and seconds on the ground after it.
+    air: f64 = 0.0
+    ground: f64 = 0.0
+    /// Seconds on the ground with the rider far out.
+    slip: f64 = 0.0
+    /// Seconds since the held trick started, if it started from the bike.
+    fresh: f64 = std.f64.INFINITY
+    tap: Tap = .Away
+    tap_out: f64 = 0.0
+    tap_time: f64 = 0.0
+    /// Seconds since the keys of the tabletop (brake) and of the kiss (surge) went down. Infinity: the key is up.
+    brake_age: f64 = std.f64.INFINITY
+    surge_age: f64 = std.f64.INFINITY
+}
+
+/// A new physics world begins. It keeps the memory of `done`.
+fn Trick.reset(mut t: Trick) {
+    t.out = 0.0
+    t.held = .None
+    t.done.clear()
+    t.going = false
+    t.early = false
+    t.air = 0.0
+    t.ground = 0.0
+    t.slip = 0.0
+    t.fresh = std.f64.INFINITY
+    t.tap = .Away
+    t.tap_out = 0.0
+    t.tap_time = 0.0
+    t.brake_age = std.f64.INFINITY
+    t.surge_age = std.f64.INFINITY
+}
+
+/// The bike is on the ground and the rider is not on it yet.
+fn Trick.slipping(t: Trick) -> bool { t.slip > 0.0 }
+fn Trick.tapping(t: Trick) -> bool { t.tap != .Away && (t.tap_out > TRICK_SWAP || !t.going) }
+/// The trick that one can see, and how far it is out.
+fn Trick.kind(t: Trick) -> Option<TrickName> { if t.tapping() { .Some(.NoHander) } else { t.held } }
+fn Trick.amount(t: Trick) -> f64 { if t.tapping() { t.tap_out } else { t.out } }
+/// The trick whose second key does nothing else now. A key that picks a trick in this step must not do its own work for one step.
+fn Trick.takes(t: Trick, keys: Hands) -> Option<TrickName> {
+    if t.held == .Some(.Tabletop) || t.held == .Some(.Kiss) { return t.held }
+    if !keys.hop || t.air == 0.0 || t.early || (t.going && (t.held != .Some(.Superman) || t.fresh > TRICK_AFTER)) { return .None }
+    if keys.brake > 0.0 && t.brake_age == std.f64.INFINITY { return .Some(.Tabletop) }
+    if keys.surge && t.surge_age == std.f64.INFINITY { return .Some(.Kiss) }
+    .None
+}
+/// The trick costs charge now.
+fn Trick.burning(t: Trick) -> bool { t.held == .Some(.Kiss) && t.going && t.out > 0.5 }
+/// A trick of this jump counts.
+fn Done.counts(d: Done) -> bool { d.seconds > 0.12 }
+/// The jump had a held trick, long or short.
+fn Trick.busy(t: Trick) -> bool {
+    for d in t.done { if d.name != .NoHander { return true } }
+    false
+}
+
+fn age(down: bool, before: f64) -> f64 { if !down { std.f64.INFINITY } else if before == std.f64.INFINITY { 0.0 } else { before + STEP } }
+
+fn Trick.step(mut t: Trick, keys: Hands, airborne: bool, clear: Clear) -> TrickMove {
+    let pressed = keys.hop
+    let (was, before, early, flown) = (t.going, t.out, t.early, t.air)
+    t.brake_age = age(keys.brake > 0.0, t.brake_age)
+    t.surge_age = age(keys.surge, t.surge_age)
+    if airborne {
+        t.air += STEP
+        t.ground = 0.0
+    } else {
+        // Only at the start of a jump can a wheel brush the edge. Later it is a landing, and a bounce is a new jump.
+        t.ground += STEP
+        if t.ground > TRICK_BRUSH || t.air > 0.25 { t.air = 0.0 }
+    }
+    t.early = pressed && (t.early || (!airborne && t.air == 0.0))
+    // A bounce that is long enough is a new jump.
+    if airborne && t.slip > 0.0 {
+        t.slip += STEP
+        if t.slip > TRICK_GRACE + TRICK_BRUSH { t.slip = 0.0 }
+    }
+    t.fresh += STEP
+    let move_: TrickMove = .Nothing
+    if !pressed {
+        if was && airborne && !early && t.held == .Some(.Superman) && t.fresh <= TRICK_TAP && clear.tap {
+            t.tap = .Off
+            t.tap_time = 0.0
+            move_ = .Reach
+        }
+        t.going = false
+        if t.slip > 0.0 {
+            t.slip = 0.0
+            t.done.clear()
+            move_ = .Close
+        }
+    } else if was && !airborne {
+        // A held crouch over bumps is no wish to crash. A real jump with the button down to the end is.
+        if t.slip == 0.0 && (t.out <= TRICK_SAFE || (early && flown < TRICK_SMALL)) { t.going = false } else {
+            if t.slip == 0.0 { move_ = .Slip }
+            t.slip += STEP
+            if t.slip > TRICK_GRACE { move_ = .Fall }
+        }
+    } else if !was && airborne && (!t.early || t.air >= TRICK_BUMP || (t.air >= TRICK_LEAD && clear.near)) {
+        // A press before the takeoff can still become a hop at the edge, so it waits for the lead.
+        // Over a bump it waits longer: a held crouch must not become a crash. It never waits for good.
+        let next = t.pick()
+        // Another trick starts when the rider is nearly back from the first one.
+        if t.held is .None || t.held == .Some(next) || t.out <= TRICK_SWAP {
+            t.fresh = if t.out > 0.05 { std.f64.INFINITY } else { 0.0 }
+            t.held = .Some(next)
+            t.going = true
+            if t.tap != .Away { t.tap = .Back }
+            move_ = .Reach
+        }
+    } else if was && t.held == .Some(.Superman) && t.fresh <= TRICK_AFTER {
+        // Two fingers are never on the same step: the second key can come a little later.
+        t.held = .Some(t.pick())
+        if t.held != .Some(.Superman) { move_ = .Reach }
+    }
+    let rules = (t.held ?? .Superman).rules()
+    let waits = pressed && airborne && !t.going && t.out > 0.0
+    // The ground pushes the rider back on the bike faster, and so does the wish for the next trick.
+    let pace = if airborne { if waits { 1.5 } else { 1.0 } } else { 2.0 }
+    t.out = clamp(t.out + (if t.going { STEP / rules.out } else { (-STEP / rules.back) * pace }), 0.0, 1.0)
+    if t.out == 0.0 && !t.going { t.held = .None }
+    if t.going && t.out > 0.95 { t.note(t.held ?? .Superman, STEP) }
+    let hands = t.hands(airborne)
+    if move_ != .Nothing { return move_ }
+    if t.going && t.out == 1.0 && before < 1.0 { .Stretch } else { hands }
+}
+
+/// The key that went down last with the button wins. One that is down since the ground, or for long, is there for the ride.
+fn Trick.pick(t: Trick) -> TrickName {
+    let best: TrickName = .Superman
+    let low = least(TRICK_WITH, t.air + 0.15)
+    if t.brake_age <= low {
+        best = .Tabletop
+        low = t.brake_age
+    }
+    if t.surge_age <= low { best = .Kiss }
+    best
+}
+
+/// The clock of the no-hander.
+fn Trick.hands(mut t: Trick, airborne: bool) -> TrickMove {
+    if t.tap == .Away { return .Nothing }
+    let rules = TrickName.NoHander.rules()
+    let before = t.tap_out
+    if !airborne { t.tap = .Back }
+    t.tap_out = clamp(t.tap_out + (if t.tap == .Off { STEP / rules.out } else { (-STEP / rules.back) * (if airborne { 1.0 } else { 2.0 }) }), 0.0, 1.0)
+    if t.tap_out == 1.0 {
+        t.tap_time += STEP
+        if t.tap_time >= NO_HANDER_STAY {
+            t.tap = .Back
+            t.note(.NoHander, t.tap_time)
+        }
+    }
+    if t.tap_out == 0.0 { t.tap = .Away }
+    if t.tap_out == 1.0 && before < 1.0 { .Stretch } else { .Nothing }
+}
+
+fn Trick.note(mut t: Trick, name: TrickName, seconds: f64) {
+    for i in 0..t.done.len() {
+        if t.done[i].name == name {
+            t.done[i].seconds += seconds
+            return
+        }
+    }
+    t.done.push(Done { name, seconds })
+}
+
+/// Does a free flight from here stay clear of the world for `time` seconds? It looks along the path of the lowest wheel: under its
+/// middle and under its back, which passes an edge last.
+fn clear_ahead(w: nullblood.box2d.World, bike: Bike, time: f64) -> bool {
+    let (rear, front) = (w.position(bike.rear.body), w.position(bike.front.body))
+    let from = if rear.y < front.y { rear } else { front }
+    let vel = w.linear_velocity(bike.chassis)
+    let h = time / 6.0
+    let free = true
+    for side in [0.0f64, -sign(vel.x) * WHEEL_RADIUS] {
+        let a = p2(from.x + side, from.y)
+        for i in 1u32..=6 {
+            if !free { break }
+            let t = i.to_f64() * h
+            let b = p2(from.x + side + vel.x * t, from.y + vel.y * t - (GRAVITY * t * t) / 2.0 - WHEEL_RADIUS)
+            w.ray_cast(a, b) { f, _, _, _ =>
+                if w.is_sensor(f) || w.category(f) & (WORLD | PROP) == 0 { -1.0 } else {
+                    free = false
+                    0.0
+                }
+            }
+            a = b
+        }
+    }
+    free
+}

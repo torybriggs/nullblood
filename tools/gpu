@@ -1,0 +1,189 @@
+#!/bin/sh
+# Run one heavy GPU job under the shared lock.
+# Usage: tools/gpu [--share | --quiet] <command> [args...]
+# `tools/gpu --list` shows each job that runs or waits: seconds, process, worktree, command. Stop only a job of your own worktree.
+# A measurement needs the GPU alone. A capture does not: with --share, some captures run together.
+# With --quiet a measurement also asks for a window of 3 minutes with no new processor jobs (lib/memory.sh). It waits for the end of a proof,
+# goes to the front, and starts when the processor is below 30 % or after 90 s. All that ask share the window. Then there is none for 5 minutes,
+# and the next --quiet waits for that time.
+# Captures go first, in the order of their arrival. A measurement runs when no capture runs or waits, or when it waited for more than 2 minutes:
+# then it goes next, new captures wait, and the captures that run come to their end. The captures that waited then go before the next old measurement.
+# Three captures run together, or one while the Mac has little free memory or much swap (`browsers` in lib/memory.sh). GPU_SHARE is another number.
+# GPU_FIRST=1 puts a job before all others, a measurement too. Use it only if everyone who waits agrees.
+# Known faults, all rare:
+# - A capture that ends pauses for 10 s in `regroup`. Another one takes the lock of the group and joins. Then the first removes the lock: two owners.
+# - A capture that joins pauses for 10 s after `place`. The last capture ends and removes the lock. Then the new one ends with an error.
+# - TERM comes after the start of a job and before the trap that passes it on. The job continues, and the GPU is free: two owners.
+# One measurement of each worktree waits at a time. A second one ends at once with exit code 75. GPU_TREE is another name for the worktree.
+# A job of more than 60 seconds gives a warning. A job stops after 180 seconds, because one stuck job stops all other work. Five seconds later it is killed. Split longer work.
+set -eu
+. "$(dirname "$0")/lib/help.sh"
+. "$(dirname "$0")/lib/official.sh"
+official gpu "$@"
+. "$(dirname "$0")/lib/os.sh"
+lock=${GPU_LOCK:-$(lock_path gpu.lock)}
+[ "${1:-}" != --list ] || exec node "$(dirname "$0")/lib/jobs.mjs" gpu "$lock"
+. "$(dirname "$0")/lib/memory.sh"
+share= still=
+case "${1:-}" in --share) share=1; shift ;; --quiet) still=1; shift ;; esac
+polite 10
+[ $# -gt 0 ] || { echo 'Usage: tools/gpu <command> [args...]' >&2; exit 2; }
+
+if [ -n "${ICHOR_GPU_PID:-}" ] && { [ "$(cat "$lock/pid" 2>/dev/null)" = "$ICHOR_GPU_PID" ] || [ -e "$lock/share/$ICHOR_GPU_PID" ]; }; then
+  exec "$@"
+fi
+queue=${GPU_QUEUE:-$lock.queue}
+mkdir -p "$queue"
+tree=${GPU_TREE:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}
+# Before 2026-12-29 these two left open sound outputs behind, and each one costs a part of a core until macOS starts its sound service again.
+case "$*" in *tools/budget* | *tools/load*)
+  grep -qs 'sound = false' "$tree/tools/lib/safari.mjs" || { echo "tools/gpu: refused. Merge main into $tree first: its test pages leave a sound output open." >&2; exit 2; } ;;
+esac
+grep -qs 'disable-audio-output' "$tree/tools/lib/browser.mjs" || [ ! -e "$tree/tools/lib/browser.mjs" ] || echo "tools/gpu: WARNING: Chrome of $tree can leave a sound output open. Merge main into it." >&2
+arrival=$(now_ms)
+asked=$((arrival / 1000))
+[ -z "${GPU_FIRST:-}" ] || arrival=0000000000
+ticket="$queue/$arrival-$(printf '%010d' $$)-$$"
+if [ -n "$still" ]; then
+  ask_quiet; ticket="$queue/0000000000-quiet-$arrival-$$"
+fi
+kind=measure
+[ -z "$share" ] || kind=share
+stand() { printf '%s\n%s\n' $kind "$tree" > "$ticket"; }
+stand
+alive() { kill -0 "$1" 2>/dev/null; }
+# The ticket is there before the question. So of two that ask at the same time, the later one ends.
+if [ $kind = measure ] && [ -z "${GPU_FIRST:-}" ]; then
+  for t in $(cd "$queue" && grep -lxF -- "$tree" * 2>/dev/null | sort); do
+    [ "$queue/$t" != "$ticket" ] || break
+    if grep -qx measure "$queue/$t" 2>/dev/null && alive "${t##*-}"; then
+      rm -f "$ticket"
+      echo "tools/gpu: refused. A measurement of $tree waits already (process ${t##*-}). Each worktree has one place in the line." >&2
+      exit 75
+    fi
+  done
+fi
+
+# A short lock for changes to the group of captures.
+# A killed job can leave it, and no job needs it for more than a moment.
+group() { n=0; until mkdir "$lock.group" 2>/dev/null; do sleep 0.05; n=$((n + 1)); [ $n -lt 200 ] || { ungroup; n=0; }; done; }
+ungroup() { rmdir "$lock.group" 2>/dev/null || true; }
+
+# The last capture of a group frees the GPU. `pid` always names a live capture, because other tools read it.
+regroup() {
+  next=
+  for m in "$lock/share"/*; do
+    if [ -e "$m" ]; then if alive "${m##*/}"; then next=${m##*/}; else rm -f "$m"; fi; fi
+  done
+  if [ -n "$next" ]; then echo "$next" > "$lock/pid"; else rm -rf "$lock"; fi
+}
+leave() {
+  rm -rf "$ticket" "$lock.$$"
+  # The window goes to the next one that asked for it, or it ends. Too little time for one more measurement is also an end.
+  if [ -n "$still" ] && quiet && [ "$owner" = $$ ]; then
+    next=$(ls "$queue" | grep '^0000000000-quiet' | head -n 1)
+    if [ -n "$next" ] && room; then hold "$QUIET" "$ends" "${next##*-}"; else hold "$QUIET" "$(date +%s)" $$; fi
+  elif [ -n "$still" ] && [ -n "${got:-}" ]; then
+    echo 'tools/gpu: WARNING: the quiet window ended before this job. Other jobs could start beside it, so its times do not count. Run it again.' >&2
+  fi
+  if [ -e "$lock/share/$$" ]; then
+    group
+    rm -f "$lock/share/$$"
+    regroup
+    ungroup
+  elif [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ]; then now_ms > "$lock.turn"; rm -rf "$lock"; fi
+}
+# A measurement that waited too long gets a ticket before all others, but after those of GPU_FIRST. Each copy of this script obeys that name.
+hurry() {
+  [ $(($(date +%s) - asked)) -ge "${GPU_PATIENCE:-120}" ] || return 0
+  group
+  if turn; then
+    old="$queue/0000000000-old-$arrival-$$"
+    mv "$ticket" "$old"
+    ticket=$old
+  fi
+  ungroup
+}
+# Is it the oldest measurement, and has each capture gone that waited at the end of the last measurement?
+# The order of the questions matters: a measurement takes the lock before it drops its ticket, and it writes its end before it frees the lock.
+turn() {
+  ! ls "$queue" | grep -q '^0000000000-old' || return 1
+  [ ! -d "$lock" ] || [ -d "$lock/share" ] || return 1
+  [ "$queue/$(cd "$queue" && grep -lx measure -- * 2>/dev/null | grep -v '^0000000000' | sort | head -n 1)" = "$ticket" ] || return 1
+  capture=$(cd "$queue" && grep -lx share -- * 2>/dev/null | sort | head -n 1)
+  [ -z "$capture" ] || [ "${capture%%-*}" -gt "$(cat "$lock.turn" 2>/dev/null || echo 0)" ]
+}
+# Take the free GPU. One rename, so that a killed job leaves no lock without an owner.
+take() {
+  [ ! -e "$lock/pid" ] || return 1
+  mkdir -p "$lock.$$"
+  echo $$ > "$lock.$$/pid"
+  [ -z "$share" ] || mkdir "$lock.$$/share"
+  perl -e 'exit !rename $ARGV[0], $ARGV[1]' "$lock.$$" "$lock" || { rm -rf "$lock.$$"; return 1; }
+}
+# Is there a place in the group? A killed capture gives its place back.
+place() {
+  [ -d "$lock/share" ] || return 1
+  for m in "$lock/share"/*; do alive "${m##*/}" || rm -f "$m"; done
+  [ "$(ls "$lock/share" | wc -l)" -lt "$together" ]
+}
+trap leave EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+turns=0
+while :; do
+  [ $((turns % 10)) -ne 0 ] || [ -z "$share" ] || together=${GPU_SHARE:-$(browsers)} together=${together:-1}
+  turns=$((turns + 1))
+  # Drop tickets and locks that belong to dead processes.
+  for t in "$queue"/*; do
+    [ -e "$t" ] && ! alive "${t##*-}" && rm -f "$t"
+  done
+  holder=$(cat "$lock/pid" 2>/dev/null || true)
+  if [ -n "$holder" ] && ! alive "$holder"; then
+    group
+    if [ "$(cat "$lock/pid" 2>/dev/null)" = "$holder" ]; then regroup; fi
+    ungroup
+  fi
+  # The others took the time of this window: this one waits for the next window.
+  if [ -n "$still" ] && ! room; then rm -f "$ticket"; ask_quiet; stand; fi
+  case "$share$ticket" in "$queue"/0000000000*) ;; "$queue"/*) hurry ;; esac
+  first=$(ls "$queue" | grep '^0000000000' | sort | head -n 1)
+  [ -n "$first" ] || first=$(cd "$queue" && grep -lx share -- * 2>/dev/null | sort | head -n 1)
+  [ -n "$first" ] || first=$(ls "$queue" | sort | head -n 1)
+  if [ "$queue/$first" = "$ticket" ]; then
+    joined=
+    if [ -z "$share" ]; then ! take || joined=1; else
+      group
+      if take || place; then joined=1; : > "$lock/share/$$"; fi
+      ungroup
+    fi
+    [ -z "$joined" ] || { rm -f "$ticket"; break; }
+  fi
+  # During a measurement a job asks one time in a second, because a wait must not disturb it.
+  if [ -d "$lock" ] && [ ! -d "$lock/share" ]; then sleep 1; else sleep 0.2; fi
+done
+if [ -n "$still" ] && before_end "$QUIET"; then hold "$QUIET" "$ends" $$; calm; fi
+waited=$(( $(date +%s) - asked ))
+got=$(date +%s)
+[ $waited -lt 3 ] || echo "waited $waited s for the GPU" >&2
+
+# Run the job in the background so a signal stops it now and frees the lock.
+# A background job ignores INT and reads no stdin, so both signals send TERM.
+export ICHOR_GPU_PID=$$
+"$@" &
+child=$!
+# The guard has its own command line, so that `pkill -f <name of the job>` does not end it.
+sh -c 'n=0; while kill -0 "$1" 2>/dev/null; do
+  [ $n -lt "$2" ] || { kill -TERM "$1"; sleep 5; kill -KILL "$1"; break; }
+  sleep 1; n=$((n + 1))
+done' gpu-guard "$child" "${GPU_LIMIT:-180}" > /dev/null 2>&1 &
+trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 143' TERM
+trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 130' INT
+status=0
+wait "$child" || status=$?
+held=$(( $(date +%s) - got ))
+[ $held -le 60 ] || echo "tools/gpu: this job of $tree held the GPU for $held s, and all others waited. Keep a job below 60 s: split it." >&2
+# One line for each job, to see who waits for whom: the end, share or alone, seconds of wait, seconds of hold, the job.
+echo "$(date +%s) $([ -n "$share" ] && echo share || echo alone) $waited $held $*" | cut -c1-300 >> "$lock.log" 2>/dev/null || true
+exit "$status"

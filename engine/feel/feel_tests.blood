@@ -1,0 +1,149 @@
+namespace nullblood.feel
+
+test "a press is valid in its tick and in the buffer ticks, one time" {
+    let b = Buffer {}
+    b.feed(true, 3)
+    for _ in 0..3 { b.feed(false, 3) }
+    let early = b
+    assert early.take() && !early.take()
+    b.feed(false, 3)
+    assert !b.take()
+}
+
+test "a cooldown is ready again after its ticks" {
+    let t = Timer {}
+    assert t.fire(5)
+    for _ in 0..4 {
+        t.tick()
+        assert !t.fire(5)
+    }
+    t.tick()
+    assert t.fire(5)
+}
+
+test "a charge gives its level on release" {
+    let c = Charge {}
+    for _ in 0..15 { assert c.feed(true, 30) is .None }
+    assert c.feed(false, 30) is .Some(x) && x == 0.5
+    assert c.feed(false, 30) is .None
+}
+
+test "a stop freezes only its layer, for its ticks" {
+    let c = Clock {}
+    c.world.stop(6)
+    c.world.stop(2)
+    let world: u32 = 0
+    let fx: u32 = 0
+    for _ in 0..10 {
+        c.tick()
+        if c.world.steps { world += 1 }
+        if c.fx.steps { fx += 1 }
+    }
+    assert world == 4 && fx == 10
+}
+
+test "slow motion runs fewer ticks and comes back to full speed" {
+    let t = Track {}
+    t.slow_motion(64, 40, 20)
+    let steps: u32 = 0
+    for _ in 0..40 {
+        t.tick()
+        if t.steps { steps += 1 }
+    }
+    assert steps == 10
+    for _ in 0..20 { t.tick() }
+    assert t.rate() == FULL
+    for _ in 0..10 {
+        t.tick()
+        assert t.steps
+    }
+}
+
+test "the time of a layer never goes back" (seed: u64) {
+    let r = Rand.stream(seed.to_u32(), 0)
+    let t = Track {}
+    let last: f64 = 0.0
+    for _ in 0..400 {
+        t.tick()
+        if r.chance(0.05) { t.stop(r.below(8)) }
+        if r.chance(0.03) { t.slow_motion(r.below(256), r.below(20), r.below(20)) }
+        for a in [0.0f32, 0.3, 0.9] {
+            let now = t.seconds(a)
+            assert now >= last
+            last = now
+        }
+    }
+}
+
+test "the same seed gives the same numbers, and streams differ" (seed: u64) {
+    let a = Rand.stream(seed.to_u32(), 1)
+    let b = Rand.stream(seed.to_u32(), 1)
+    let other = Rand.stream(seed.to_u32(), 2)
+    let same: u32 = 0
+    let sum: f32 = 0.0
+    for _ in 0..1000 {
+        let x = a.unit()
+        assert x == b.unit() && x >= 0.0 && x < 1.0
+        if x == other.unit() { same += 1 }
+        sum += x
+    }
+    assert same < 3 && (sum / 1000.0 - 0.5).abs() < 0.05
+}
+
+test "a bag gives each item once in each round" (seed: u64) {
+    let r = Rand.stream(seed.to_u32(), 0)
+    for size in [1u32, 5, 64] {
+        let b = Bag.new(size)
+        for _ in 0..3 {
+            let seen: u64 = 0
+            for _ in 0..size { seen = seen | (1u64 << b.draw(mut r)) }
+            assert seen == std.u64.MAX >> (64 - size)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Fact { Landed { speed: f32 }, Coin }
+
+test "each reader sees each event one time, and a slow reader loses the oldest" {
+    let q = Events.new<Fact>()
+    let view = Reader {}
+    let audio = Reader {}
+    q.emit(3, .Landed(7.0))
+    q.emit(3, .Coin)
+    let n: u32 = 0
+    while q.next(mut view) is .Some(_) { n += 1 }
+    assert n == 2 && q.next(mut view) is .None
+    for i in 0..100 { q.emit(4 + i, .Coin) }
+    n = 0
+    while q.next(mut view) is .Some(_) { n += 1 }
+    assert n == 64
+    assert q.next(mut audio) is .Some(e) && e.index == 38
+}
+
+test "knobs set, clamp and list values" {
+    let c = RunnerConfig {}
+    let k = Knobs.set("run_speed", 9.5)
+    c.knobs(mut k)
+    assert k.found && c.run_speed == 9.5
+    let far = Knobs.set("coyote_ticks", 99.0)
+    c.knobs(mut far)
+    assert c.coyote_ticks == 20
+    let none = Knobs.set("no_such", 1.0)
+    c.knobs(mut none)
+    assert !none.found
+    assert none.json().starts_with("{\"run_speed\":{\"value\":9.5,\"min\":2.0,\"max\":20.0},") || none.json().starts_with("{\"run_speed\":{\"value\":9.5,\"min\":2,\"max\":20},")
+}
+
+test "a press in a hit stop is still there after it, one time" {
+    let c = Clock {}
+    let l = Latch {}
+    c.world.stop(5)
+    let seen: u32 = 0
+    for i in 0..12 {
+        c.tick()
+        l.feed(i == 2)
+        if c.world.steps && l.take() { seen += 1 }
+    }
+    assert seen == 1
+}

@@ -1,0 +1,243 @@
+/// The menu kit. A menu is a list of rows, and keys, a gamepad, a finger and a mouse move it in the same way.
+///
+/// The model is pure, so a test and a replay can use it: `List.tick` takes the input and tells what the player did. The picture
+/// is `List.draw`. The two share one `Page`, so a finger always finds the row that the player sees.
+namespace nullblood.ui
+
+/// The most rows that show their value with a motion. Six fit on each phone, and a page with a `clip` can have more.
+pub const ROWS: u64 = 8
+
+@derive(Copy, Eq)
+pub enum Row {
+    Button
+    /// Words only.
+    Text
+    Switch { on: bool }
+    /// `at` is 0 to `of`.
+    Slider { at: u32, of: u32 }
+    /// One of `of` values, round and round.
+    Choice { at: u32, of: u32 }
+    /// One of `of` values. All of them show as buttons, side by side over the full row.
+    Pick { at: u32, of: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum Did { None, Move, Press { row: u64 }, Set { row: u64, to: u32 }, Back }
+
+@derive(Copy, Eq)
+priv enum Way { None, Up, Down, Left, Right }
+
+/// What a finger does on a page that rolls: at first nobody knows, then it rolls the page or moves the value.
+@derive(Copy, Eq)
+priv enum Drag { Wait, Roll, Move }
+/// Points until the way of the finger is clear.
+const CLEAR_WAY: f32 = 8.0
+
+/// The light that marks the row: fast, with no overshoot.
+const LIGHT: nullblood.feel.Spring = nullblood.feel.Spring { hz: 7.0 }
+/// Ticks until a held direction repeats, and between two repeats.
+const FIRST: u32 = 22
+const NEXT: u32 = 5
+
+@derive(Copy)
+pub struct List {
+    /// The row with the light.
+    pub row: u64 = 0
+    /// The last device was a finger. Then a row has light only below the finger.
+    pub touch: bool = false
+    /// The last key was one of a gamepad.
+    pub pad: bool = false
+    /// The mouse moved after the last key.
+    pub mouse: bool = false
+    /// A finger or a button of the mouse is on `row`.
+    pub down: bool = false
+    /// Ticks since the list opened.
+    pub age: u32 = 0
+    /// Where the light is now, in rows, and the value that each row shows, 0 to 1. For the picture only.
+    glide: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    shown: [f32; 8] = [0.0; 8]
+    finger: u32 = 0
+    drag: Drag = .Move
+    /// How far the rows went up, in points.
+    pub roll: f32 = 0.0
+    way: Way = .None
+    wait: u32 = 0
+    cursor: [f32; 2] = [-9.0; 2]
+}
+
+/// Opens a list with the light on `row`. A key that is down already does nothing until it comes down again.
+pub fn List.open(mut l: List, input: nullblood.Input, rows: [Row], row: u64 = 0) {
+    l.row = row
+    l.glide = nullblood.feel.Spring1.at(row.to_f32())
+    l.age = 0
+    l.down = false
+    l.way = way(input)
+    l.wait = 0
+    l.roll = 0.0
+    for i in 0..std.num.min(rows.len(), ROWS) { l.shown[i] = rows[i].part() }
+}
+
+/// Runs one tick. The caller changes its own values after `Press` and `Set`, and gives the new rows in the next tick.
+pub fn List.tick(mut l: List, input: nullblood.Input, rows: [Row], page: Page) -> Did {
+    l.age += 1
+    // The page took the finger away, and the player did not lift it.
+    if input.lost() { l.down = false }
+    let did = l.point(input, rows, page)
+    let keyed = did == .None && !l.down
+    if keyed { did = l.keys(input, rows) }
+    if page.clip is .Some((top, end)) { l.fit(input, page, end - top, keyed && did == .Move) }
+    l.glide.to = l.row.to_f32()
+    l.glide.step(LIGHT, nullblood.DT)
+    for i in 0..std.num.min(rows.len(), ROWS) { l.shown[i] += (rows[i].part() - l.shown[i]) * 0.35 }
+    did
+}
+
+/// A finger moves the value of the row now.
+fn List.moves(l: List) -> bool { l.down && l.drag == .Move }
+
+/// Keeps the rows between the ends of the page. A key brings its row into view.
+priv fn List.fit(mut l: List, input: nullblood.Input, page: Page, view: f32, keyed: bool) {
+    l.roll += input.wheel() * page.step
+    let at = l.row.to_f32() * page.step
+    if keyed { l.roll = std.f32.clamp(l.roll, at + page.step - view, at) }
+    l.roll = std.f32.clamp(l.roll, 0.0, std.f32.max(page.long - view, 0.0))
+}
+
+/// Follows a mouse with no button down. It gives true if the mouse moved.
+fn List.follow(mut l: List, input: nullblood.Input) -> bool {
+    if input.any_pressed() || !input.pointers.is_empty() { l.pad = any(input, [.PadA, .PadB, .PadStart, .PadBack, .PadUp, .PadDown, .PadLeft, .PadRight]) }
+    if input.any_pressed() { l.mouse = false }
+    let .Some(at) = input.cursor else { return false }
+    let moved = (at.px - l.cursor[0]).abs() + (at.py - l.cursor[1]).abs() > 1.0
+    let free = input.pointers.is_empty()
+    // A finger comes down at a new place. A mouse was there before.
+    if moved { l.touch = !free && !l.down; l.mouse = !l.touch }
+    l.cursor = [at.px, at.py]
+    moved && free
+}
+
+priv fn List.point(mut l: List, input: nullblood.Input, rows: [Row], page: Page) -> Did {
+    let hover = l.follow(input)
+    if hover {
+        let .Some(at) = input.cursor else { return .None }
+        let .Some(i) = page.find(at.px, at.py, rows.len()) else { return .None }
+        if i == l.row { return .None }
+        l.row = i
+        return .Move
+    }
+    if l.down && !input.pointers.any({ p => p.id == l.finger }) { l.down = false }
+    for p in input.pointers {
+        let over = page.find(p.at.px, p.at.py, rows.len())
+        if p.pressed && !l.down {
+            let .Some(i) = over else { continue }
+            l.row = i
+            l.down = true
+            l.finger = p.id
+            // A mouse has the wheel, so its button moves the value at once.
+            l.drag = if page.clip is .Some(_) && l.touch { .Wait } else { .Move }
+            // The light does not fly to a finger.
+            if l.touch { l.glide = nullblood.feel.Spring1.at(i.to_f32()) }
+        }
+        if !l.down || p.id != l.finger { continue }
+        if !p.held { l.down = false }
+        if l.drag == .Wait {
+            let (dx, dy) = ((p.at.px - p.start.px).abs(), (p.at.py - p.start.py).abs())
+            if dy > CLEAR_WAY && dy > dx { l.drag = .Roll } else if dx > CLEAR_WAY { l.drag = .Move }
+        }
+        if l.drag == .Roll {
+            l.roll -= p.at.py - p.previous.py
+            continue
+        }
+        let c = page.control(l.row)
+        if rows[l.row] is .Slider { at, of } {
+            if p.start.px < c.x - 14.0 || (l.drag == .Wait && p.held) { continue }
+            let to = std.f32.clamp((p.at.px - c.x) / c.w * of.to_f32() + 0.5, 0.0, of.to_f32()).to_u32()
+            return if to == at { .None } else { .Set { row: l.row, to } }
+        }
+        if p.held || over != .Some(l.row) { continue }
+        if rows[l.row] is .Pick { at, of } {
+            let to = std.num.min(std.f32.max((p.at.px - page.left) / page.wide * of.to_f32(), 0.0).to_u32(), of - 1)
+            return if to == at { .None } else { .Set { row: l.row, to } }
+        }
+        // The left arrow of a choice goes back.
+        let back = rows[l.row] is .Choice { .. } && p.at.px > c.x - 14.0 && p.at.px < c.x + c.w * 0.3
+        return if back { l.turn(rows[l.row], false) } else { l.act(rows[l.row]) }
+    }
+    .None
+}
+
+priv fn List.act(l: List, r: Row) -> Did {
+    match r {
+        .Button => .Press { row: l.row }
+        .Switch { on } => .Set { row: l.row, to: if on { 0 } else { 1 } }
+        .Slider { .. } | .Text | .Pick { .. } => .None
+        .Choice { at, of } => .Set { row: l.row, to: (at + 1) % of }
+    }
+}
+
+/// Right and left on a row.
+priv fn List.turn(l: List, r: Row, right: bool) -> Did {
+    let (old, to): (u32, u32) = match r {
+        .Button | .Text => return .None
+        .Switch { on } => (if on { 1 } else { 0 }, if right { 1 } else { 0 })
+        .Slider { at, of } => (at, if right { std.num.min(at + 1, of) } else if at > 0 { at - 1 } else { 0 })
+        .Pick { at, of } => (at, if right { std.num.min(at + 1, of - 1) } else if at > 0 { at - 1 } else { 0 })
+        .Choice { at, of } => (at, (at + (if right { 1 } else { of - 1 })) % of)
+    }
+    if to == old { .None } else { .Set { row: l.row, to } }
+}
+
+priv fn List.keys(mut l: List, input: nullblood.Input, rows: [Row]) -> Did {
+    if input.any_pressed() { l.touch = false }
+    if any(input, [.Enter, .NumpadEnter, .Space, .PadA]) { return l.act(rows[l.row]) }
+    if any(input, [.Escape, .Backspace, .PadB]) { return .Back }
+    let now = way(input)
+    let again = now == l.way
+    if again && l.wait > 0 { l.wait -= 1 }
+    // `wait` is 0 in a list that opened with this key down.
+    if now == .None || (again && l.wait != 1) {
+        l.way = now
+        return .None
+    }
+    l.touch = false
+    l.way = now
+    l.wait = if again { NEXT + 1 } else { FIRST + 1 }
+    let n = rows.len()
+    match now {
+        .None => .None
+        .Left => l.turn(rows[l.row], false)
+        .Right => l.turn(rows[l.row], true)
+        .Up | .Down => {
+            let to = if now == .Up { (l.row + n - 1) % n } else { (l.row + 1) % n }
+            // A held key stops at the end of the list. A new press goes round.
+            let round = if now == .Up { to > l.row } else { to < l.row }
+            if to == l.row || (again && round) { return .None }
+            l.row = to
+            .Move
+        }
+    }
+}
+
+fn any(input: nullblood.Input, keys: [nullblood.Key]) -> bool { keys.any({ k => input.pressed(k) }) }
+
+priv fn on(input: nullblood.Input, a: nullblood.Key, b: nullblood.Key, c: nullblood.Key) -> bool {
+    input.held(a) || input.held(b) || input.held(c) || input.pressed(a) || input.pressed(b) || input.pressed(c)
+}
+
+priv fn way(input: nullblood.Input) -> Way {
+    let (stick, _) = input.sticks()
+    if on(input, .ArrowUp, .KeyW, .PadUp) || stick.y < -0.6 { return .Up }
+    if on(input, .ArrowDown, .KeyS, .PadDown) || stick.y > 0.6 { return .Down }
+    if on(input, .ArrowLeft, .KeyA, .PadLeft) || stick.x < -0.6 { return .Left }
+    if on(input, .ArrowRight, .KeyD, .PadRight) || stick.x > 0.6 { return .Right }
+    .None
+}
+
+/// The value of a row as 0 to 1.
+fn Row.part(r: Row) -> f32 {
+    match r {
+        .Button | .Text | .Choice { .. } | .Pick { .. } => 0.0
+        .Switch { on } => if on { 1.0 } else { 0.0 }
+        .Slider { at, of } => at.to_f32() / std.num.max(of, 1).to_f32()
+    }
+}

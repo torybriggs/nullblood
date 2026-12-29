@@ -1,0 +1,236 @@
+/// The shared contract. `levels` gives a `Level`. `Run` turns `Hands` into a `State` and `Fact`s. All else reads them.
+/// Units: meters, seconds, radians. +x is the way of travel, +y is up. The ride line is z = 0. 64-bit numbers, as in
+/// the original, so that a ride of the original can prove this one.
+namespace afterglow.ride
+
+/// One step of the ride. The engine ticks at 60 Hz, so a tick at full speed has two steps.
+pub const STEP: f64 = 1.0 / 120.0
+
+@derive(Copy, Eq, Default)
+pub struct Vec2 { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+@derive(Copy, Eq, Default)
+pub struct Pose { pub x: f64 = 0.0, pub y: f64 = 0.0, pub a: f64 = 0.0 }
+
+pub fn v(x: f64, y: f64) -> Vec2 { Vec2 { x, y } }
+pub fn Vec2.at(p: Vec2, z: f32 = 0.0) -> math.Vec3 { math.Vec3.new(p.x.to_f32(), p.y.to_f32(), z) }
+pub fn Pose.at(p: Pose, z: f32 = 0.0) -> math.Vec3 { math.Vec3.new(p.x.to_f32(), p.y.to_f32(), z) }
+pub fn Pose.turn(p: Pose) -> math.Quat { math.Quat.from_rotation_z(p.a.to_f32()) }
+
+// Input.
+
+@derive(Copy, Eq, Default)
+pub struct Hands {
+    /// 0 to 1.
+    pub throttle: f64 = 0.0
+    /// 0 to 1: brakes both wheels and fills the battery.
+    pub brake: f64 = 0.0
+    /// -1 leans back, +1 leans forward.
+    pub lean: f64 = 0.0
+    pub surge: bool = false
+    /// On the ground: hold to crouch, release to hop. In the air: a trick.
+    pub hop: bool = false
+    /// The button went up for another reason, such as a pause: no hop.
+    pub drop: bool = false
+    /// True for one step: back to the last relay.
+    pub respawn: bool = false
+}
+
+// Level.
+
+@derive(Copy, Eq)
+pub enum Stuff { Dirt, Rock, Metal, Wood, Ice, Mag }
+
+@derive(Copy, Eq)
+pub enum Theme { Dusk, Quarry, City, Summit }
+
+/// Open: a line with solid ground below, filled down to `kill_y` in the picture. Slab: the top face of a body `thickness` deep.
+/// Rail: a mag-rail; wheels stick to the left side of the way of travel.
+@derive(Copy, Eq)
+pub enum GroundKind { Open, Slab, Rail }
+
+pub struct Ground {
+    pub kind: GroundKind
+    pub points: Vec<Vec2>
+    pub stuff: Stuff
+    pub thickness: f64 = 0.0
+    /// Rail only: the line crosses its own entry.
+    pub loops: bool = false
+}
+
+/// See `types.ts` of the original for each kind. `at` of platforms and fallers is the center of the top face.
+pub enum Machine {
+    Seesaw { pivot: Vec2, length: f64, thickness: f64, angle: f64, max_angle: f64 }
+    Bridge { a: Vec2, b: Vec2, planks: u32, sag: f64 }
+    Platform { path: Vec<Vec2>, w: f64, h: f64, speed: f64, pause: f64, once: bool }
+    Rotor { center: Vec2, radius: f64, arms: u32, thickness: f64, speed: f64 }
+    Crate { at: Vec2, w: f64, h: f64, mass: f64 }
+    Barrel { at: Vec2, r: f64, mass: f64 }
+    Faller { at: Vec2, w: f64, h: f64, delay: f64 }
+    Booster { at: Vec2, length: f64, angle: f64, accel: f64 }
+    Launcher { at: Vec2, length: f64, angle: f64, speed: f64 }
+    Wind { at: Vec2, w: f64, h: f64, force: Vec2, period: f64 }
+    Swing { pivot: Vec2, length: f64, w: f64, h: f64, amplitude: f64 }
+    Swell { at: Vec2, length: f64, height: f64, wave: f64, speed: f64 }
+    Net { at: Vec2, length: f64 }
+    Boards { at: Vec2, rows: u32 }
+    LiveFloor { at: Vec2, length: f64, period: f64, on: f64, phase: f64 }
+}
+
+pub struct Gadget {
+    pub id: str
+    /// Index of the relay that gives it power. -1: it always has power.
+    pub relay: i32 = -1
+    pub what: Machine
+}
+
+pub struct Level {
+    pub id: str
+    pub name: str
+    pub tagline: str
+    pub chapter: u32
+    pub theme: Theme
+    pub start: Vec2
+    pub finish: Vec2
+    pub grounds: Vec<Ground>
+    pub gadgets: Vec<Gadget>
+    /// Checkpoints, on the ground.
+    pub relays: Vec<Vec2>
+    /// Three.
+    pub cells: Vec<Vec2>
+    pub kill_y: f64
+    pub gold: f64
+    pub silver: f64
+    pub bronze: f64
+    pub edition: u32 = 1
+}
+
+// State.
+
+@derive(Copy, Eq, Default)
+pub struct Wheel {
+    pub at: Pose = Pose {}
+    /// Radians per second. Negative rolls to +x.
+    pub w: f64 = 0.0
+    pub grounded: bool = false
+    pub slip: f64 = 0.0
+    /// 0 is full extension, 1 is the end of the travel.
+    pub compression: f64 = 0.0
+    pub contact: Vec2 = Vec2 {}
+    pub normal: Vec2 = Vec2 { y: 1.0 }
+    pub stuff: Stuff = .Dirt
+}
+
+@derive(Copy, Eq)
+pub enum TrickName { Superman, NoHander, Tabletop, Kiss }
+
+@derive(Copy, Eq)
+pub enum Phase { Ready, Riding, Crashed, Finished }
+
+/// Order of `State.ragdoll`: torso, head, upper arm, forearm, thigh, shin.
+pub const RAG_PARTS: u32 = 6
+
+pub struct GadgetState {
+    /// Bridge: one for each plank. Swell, net and boards: see the original. Zones: none.
+    pub poses: Vec<Pose> = []
+    pub powered: bool = true
+    /// Works now: the floor is live, the wind blows.
+    pub on: bool = true
+    /// 0 to 1: live floor before it goes on, shake of a faller, recoil of a launcher.
+    pub t: f64 = 0.0
+}
+
+pub struct State {
+    pub step: u32 = 0
+    pub time: f64 = 0.0
+    pub phase: Phase = .Ready
+    pub phase_time: f64 = 0.0
+    pub hands: Hands = Hands {}
+    pub chassis: Pose = Pose {}
+    pub vx: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub w: f64 = 0.0
+    pub rear: Wheel = Wheel {}
+    pub front: Wheel = Wheel {}
+    /// The chest of the rider in the world, and in the space of the chassis.
+    pub body: Vec2 = Vec2 {}
+    pub local: Vec2 = Vec2 {}
+    /// Only after a crash. Origin: center of the part, +y along the bone to the head.
+    pub limp: bool = false
+    pub ragdoll: [Pose; 6] = [Pose {}; 6]
+    pub crouch: f64 = 0.0
+    /// 0 to 1: how far the rider is off the bike.
+    pub trick: f64 = 0.0
+    pub stunt: Option<TrickName> = .None
+    pub speed: f64 = 0.0
+    pub charge: f64 = 0.0
+    pub surging: bool = false
+    pub shock: f64 = 0.0
+    pub regen: f64 = 0.0
+    pub air_time: f64 = 0.0
+    /// Positive is a backflip.
+    pub air_spin: f64 = 0.0
+    pub wheelie: f64 = 0.0
+    /// The last relay, -1 at the start.
+    pub relay: i32 = -1
+    pub cells: [bool; 3] = [false; 3]
+    pub crashes: u32 = 0
+    pub flips: u32 = 0
+    /// In the order of `Level.gadgets`.
+    pub gadgets: Vec<GadgetState> = []
+}
+
+@derive(Copy, Eq)
+pub enum Pay { Flip, Air, Trick, Wheelie, Relay, Spark }
+
+@derive(Copy)
+pub enum Fact {
+    Start
+    Takeoff { at: Vec2 }
+    Land { at: Vec2, impact: f64, clean: bool, air: f64 }
+    Flip { at: Vec2, back: bool, count: u32 }
+    Hop { at: Vec2, power: f64 }
+    Reach { at: Vec2, trick: TrickName }
+    Stretch { at: Vec2, trick: TrickName, room: bool }
+    Slip { at: Vec2 }
+    Close { at: Vec2 }
+    /// One landed trick. `index` of `of`: the tricks of one jump come together, in their order.
+    Trick { at: Vec2, trick: TrickName, seconds: f64, index: u32, of: u32 }
+    Wheelie { seconds: f64 }
+    Hit { at: Vec2, impact: f64, stuff: Stuff }
+    Smash { at: Vec2, count: u32 }
+    Crash { at: Vec2, impact: f64, head: bool }
+    Relay { at: Vec2, index: u32 }
+    Cell { at: Vec2, index: u32 }
+    Surge { on: bool }
+    Charge { amount: f64, why: Pay }
+    Launch { at: Vec2, gadget: u32 }
+    Fall { at: Vec2, gadget: u32 }
+    Zap { at: Vec2, gadget: u32, hit: bool }
+    Respawn { at: Vec2 }
+    Finish { at: Vec2, time: f64 }
+}
+
+/// Numbers of the bike and the rider. The picture uses them, so what you see is what collides.
+/// Local space: origin at the center of mass of the chassis, +x forward, wheels at rest at y = -0.30.
+pub const WHEEL_RADIUS: f64 = 0.35
+pub const REAR_AXLE: Vec2 = Vec2 { x: -0.7, y: -0.42 }
+pub const FRONT_AXLE: Vec2 = Vec2 { x: 0.76, y: -0.42 }
+pub const REAR_AXIS: Vec2 = Vec2 { x: 0.1, y: 0.995 }
+pub const FRONT_AXIS: Vec2 = Vec2 { x: -0.39, y: 0.921 }
+pub const TRAVEL: f64 = 0.28
+pub const SWING_PIVOT: Vec2 = Vec2 { x: -0.12, y: -0.2 }
+pub const HEAD_TUBE: Vec2 = Vec2 { x: 0.45, y: 0.42 }
+pub const GRIP: Vec2 = Vec2 { x: 0.36, y: 0.66 }
+pub const PEG: Vec2 = Vec2 { x: -0.08, y: -0.22 }
+pub const SEAT: Vec2 = Vec2 { x: -0.28, y: 0.42 }
+pub const NEUTRAL: Vec2 = Vec2 { x: -0.1, y: 0.92 }
+pub const BACK: Vec2 = Vec2 { x: -0.62, y: 0.72 }
+pub const FORWARD: Vec2 = Vec2 { x: 0.3, y: 0.98 }
+pub const HEAD_RADIUS: f64 = 0.15
+pub const HEAD_OFFSET: Vec2 = Vec2 { x: 0.1, y: 0.38 }
+pub const TORSO: f64 = 0.52
+pub const UPPER_ARM: f64 = 0.3
+pub const FORE_ARM: f64 = 0.3
+pub const THIGH: f64 = 0.45
+pub const SHIN: f64 = 0.48

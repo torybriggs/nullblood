@@ -1,0 +1,68 @@
+namespace walkbench
+
+/// A level with fixed bodies around a walker, 20 loose boxes, and one lift.
+struct Level { room: nullblood.phys.World, hero: nullblood.phys.Walker, config: nullblood.phys.WalkerConfig, loose: u64, t: u32 = 0, boom: nullblood.phys.Boom = nullblood.phys.Boom {} }
+
+fn land(x: f32, z: f32) -> f32 { 1.2 * std.f32.sin(x * 0.21) * std.f32.cos(z * 0.17) }
+
+/// `kind` 0: a mesh of `count` triangles, cells of 1 m. 1: `count` boxes as in a town.
+@export("walk_open")
+pub fn open(kind: u32, count: u32) -> u64 {
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -9.8, 0.0), count.to_u64() + 64)
+    let flat = math.Quat.IDENTITY
+    if kind == 0 {
+        let side = (count.to_f32() * 0.5).sqrt().to_u32()
+        let points: Vec<math.Vec3> = []
+        let corners: Vec<u32> = []
+        let half = side.to_f32() * 0.5
+        for j in 0..=side { for i in 0..=side {
+            let (x, z) = (i.to_f32() - half, j.to_f32() - half)
+            points.push(math.Vec3.new(x, land(x, z), z))
+            if i > 0 && j > 0 {
+                let a = j * (side + 1) + i
+                for k in [a - side - 2, a - 1, a - side - 1, a - side - 1, a - 1, a] { corners.push(k) }
+            }
+        } }
+        let _ = room.mesh(points, corners)
+    } else {
+        let _ = room.add(nullblood.phys.box3(math.Vec3.new(300.0, 0.5, 300.0), flat), math.Vec3.new(0.0, -0.5, 0.0), 0.0)
+        let r = nullblood.feel.Rand.at(7, 0, 0)
+        let half = count.to_f32().sqrt() * 3.0
+        for _ in 0..count {
+            let at = math.Vec3.new(r.range(-half, half), 0.5, r.range(-half, half))
+            let _ = room.add(nullblood.phys.box3(math.Vec3.new(r.range(0.3, 2.0), 0.6, r.range(0.3, 2.0)), math.Quat.from_rotation_y(r.range(0.0, 3.0))), at, 0.0)
+        }
+    }
+    let loose = room.bodies.len()
+    for i in 0u32..20 { let _ = room.add(nullblood.phys.box3(math.Vec3.splat(0.3), flat), math.Vec3.new(i.to_f32() * 2.0 - 20.0, 3.0, 5.0), 5.0) }
+    let config = nullblood.phys.WalkerConfig {}
+    let hero = nullblood.phys.Walker.open(mut room, config, math.Vec3.new(0.0, 2.5, 0.0))
+    std.hot.box_new<Level>(Level { room: move room, hero, config, loose })
+}
+
+/// `part` 0: the walker. 1: the step of the solver. 2: the camera. 3: 100 rays. 4: 100 overlaps.
+@export("walk_run")
+pub fn run(handle: u64, part: u32, times: u32) -> f32 {
+    let l = std.hot.box_take<Level>(handle)
+    let sum: f32 = 0.0
+    for _ in 0..times {
+        l.t += 1
+        let turn = l.t.to_f32() * 0.01
+        if part == 0 {
+            let _ = l.hero.tick(mut l.room, l.config, nullblood.phys.WalkerInput { way: nullblood.phys.way_of(turn), jump_pressed: l.t % 120 == 0, jump_held: true })
+            sum += l.hero.at.y
+        } else if part == 1 { l.room.step(nullblood.DT) }
+        else if part == 2 {
+            l.boom.step(nullblood.phys.BoomConfig {}, l.room, l.hero, nullblood.phys.Aim.new(turn), 0.5, nullblood.DT)
+            sum += l.boom.eye.y
+        } else {
+            for k in 0u32..100 {
+                let from = l.hero.at.add(math.Vec3.new(std.f32.sin(turn + k.to_f32()) * 8.0, 1.0, std.f32.cos(turn + k.to_f32()) * 8.0))
+                let hit = if part == 3 { l.room.ray(from, from.add(math.Vec3.new(std.f32.sin(k.to_f32()) * 20.0, -2.0, std.f32.cos(k.to_f32()) * 20.0))) } else { l.room.overlap(nullblood.phys.sphere(0.5), from) }
+                if hit is .Some(h) { sum += h.fraction + h.id.to_f32() }
+            }
+        }
+    }
+    std.hot.box_put<Level>(handle, move l)
+    sum
+}

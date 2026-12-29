@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// The mesh of one moment of a game, and the same moment in color: tools/mesh <game> [--at TICK] [--script '60 right' | FILE] [--device desktop]
+//            [--size 1280x720] [--pass scene] [--seed 1] [--query a=1] [--eye x,y,z,x,y,z,fov] [--without 'trees|grass'] [--light] [--built] [--out FOLDER] [--site night|gold] [--pair NAME]
+// The lines are the triangles that the game draws, from its camera (tools/lib/mesh.mjs). Nobody paints them.
+// It writes <game>-mesh.png and <game>-color.png to .build/mesh/. Without --at it takes the first picture of the clip in site/clips.json.
+// --site: also the pictures of the gallery, site/media/<game>-mesh.webp (1280 wide) and -mesh-small.webp (960), and the number of triangles in
+// site/meshes.json. `night`: light lines on the dark ground. `gold`: dark lines on white, for `mix-blend-mode: multiply`, and the picture in color.
+//   The gold part has Skein: tools/mesh skein --script games/skein/plays/gold.play --at 480 --site gold
+// --pair: a pair of pictures for site/engine/, mesh and finished. That of Marble is
+//   tools/mesh labhall --light --script '30 idle; 2 Digit4; 70 idle' --at 100 --pair marble
+// Where the triangles are smaller than a few pixels, the lines get fainter: far grass is gray and not a white field.
+// --pass: the passes with these names, as a pattern. A wrong name gives the list. 3D: `scene$`. 2D: `^2D shapes`.
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { firstOf } from './lib/clips.mjs'
+import { root } from './lib/files.mjs'
+import { watchMesh } from './lib/mesh.mjs'
+import { advance, build, segments, underGPU } from './harness/run.mjs'
+import { plan } from './harness/replay.mjs'
+
+const { values: o, positionals: [game] } = args(import.meta.url, { allowPositionals: true, options: {
+  at: { type: 'string' }, script: { type: 'string' }, device: { type: 'string' }, size: { type: 'string', default: '1280x720' }, pass: { type: 'string', default: 'scene$|^2D shapes' },
+  seed: { type: 'string', default: '1' }, query: { type: 'string', default: '' }, eye: { type: 'string' }, without: { type: 'string' }, light: { type: 'boolean', default: false }, built: { type: 'boolean', default: false }, site: { type: 'string' }, pair: { type: 'string' }, out: { type: 'string', default: join(root, '.build/mesh') },
+} })
+const clip = firstOf(game), at = Number(o.at ?? clip?.at ?? 60), script = o.script ?? clip?.script ?? `${at} idle`
+build(game, o.built)
+await underGPU(o.built ? [] : ['--built'], true)
+const { openGame } = await import('./lib/browser.mjs')
+const { events, info } = plan(game, { script, device: o.device ?? clip?.device ?? 'desktop', seed: o.seed, quality: '3', at: String(at) })
+
+/** Runs in the page. The numbers of the triangles have two pixels for each pixel of the picture, so the lines are smooth. */
+async function draw({ pass, without, light }) {
+  const canvas = document.querySelector('canvas'), { width, height } = canvas
+  await nullblood.still()
+  const color = canvas.toDataURL('image/png')
+  const { ids, depth, draws, triangles } = await mesh(pass, without)
+  const line = new Uint8Array(width * height), sum = new Uint32Array((width + 1) * (height + 1))
+  for (let y = 0; y < height - 1; y++) for (let x = 0; x < width - 1; x++) {
+    const i = y * width + x
+    // Two copies of one shape have equal numbers, but a step in the depth is between them.
+    const step = (j) => ids[i] !== ids[j] || Math.abs(depth[i] - depth[j]) > 0.03 * Math.max(depth[i], depth[j])
+    line[i] = step(i + 1) || step(i + width) ? 1 : 0
+  }
+  for (let y = 0; y < height; y++) for (let x = 0, row = 0; x < width; x++) { row += line[y * width + x]; sum[(y + 1) * (width + 1) + x + 1] = sum[y * (width + 1) + x + 1] + row }
+  // With --light a line is as bright as the light on its surface, and an edge of a thing is a full line. So a dense mesh shows its form.
+  const point = (x, y, d) => [(x / width - 0.5) * width / height * d, (0.5 - y / height) * d, -d] // The view is about 53 degrees high.
+  const lit = (x, y) => {
+    const i = y * width + x, d = 1 / depth[i], S = 5
+    const side = (j, s) => { const a = 1 / depth[i + j], b = 1 / depth[i - j]; return Math.abs(a - d) < Math.abs(b - d) ? [a, s] : [b, -s] }
+    if (x < S || y < S || x >= width - S || y >= height - S) return 0.5
+    const [dx, sx] = side(S, S), [dy, sy] = side(S * width, S)
+    if (Math.abs(dx - d) > 0.05 * d || Math.abs(dy - d) > 0.05 * d) return 1
+    const p = point(x, y, d), a = point(x + sx, y, dx).map((v, k) => v - p[k]), b = point(x, y + sy, dy).map((v, k) => v - p[k])
+    const n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    const size = Math.hypot(...n) * (n[2] < 0 ? -1 : 1)
+    return Math.max(0, (n[0] * -0.55 + n[1] * 0.75 + n[2] * 0.37) / size)
+  }
+  const large = new OffscreenCanvas(width, height), pen = large.getContext('2d'), picture = pen.createImageData(width, height), R = 9
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const i = y * width + x
+    if (!line[i]) continue
+    const [l, r, t, b] = [Math.max(0, x - R), Math.min(width, x + R + 1), Math.max(0, y - R), Math.min(height, y + R + 1)], w = width + 1
+    const part = (sum[b * w + r] - sum[t * w + r] - sum[b * w + l] + sum[t * w + l]) / ((r - l) * (b - t))
+    picture.data.set([255, 241, 232, 255 * Math.min(1, Math.min(1, 0.26 / part) ** 1.3 * (light ? 0.3 + 2.2 * lit(x, y) ** 1.5 : 1))], i * 4)
+  }
+  pen.putImageData(picture, 0, 0)
+  const small = Object.assign(document.createElement('canvas'), { width: width / 2, height: height / 2 }), out = small.getContext('2d')
+  out.imageSmoothingQuality = 'high'
+  out.drawImage(large, 0, 0, width / 2, height / 2)
+  return { color, lines: small.toDataURL('image/png'), draws, triangles }
+}
+
+const { browser, page, errors } = await openGame(game, {
+  size: o.size.split('x').map(Number), scale: 2, init: `(${watchMesh})()`, query: `paused&seed=${info.seed}&quality=3&scale=2${o.query && `&${o.query}`}`,
+})
+const eye = o.eye ?? clip?.eye
+try {
+  if (eye) await page.evaluate((list) => nullblood.eye(list), eye.split(',').map(Number))
+  // The smoothing of a 3D picture needs a history. A picture after the last tick has no motion.
+  for (const part of segments(events, Array.from({ length: Math.ceil(at / 100) }, (_, i) => Math.min(at, 100 * (i + 1))))) {
+    await page.evaluate(advance, part)
+    await page.evaluate(() => nullblood.idle())
+  }
+  const { color, lines, ...report } = await page.evaluate(draw, { pass: o.pass, without: o.without ?? clip?.without, light: o.light || clip?.light })
+  if (errors.length) throw Error(errors.join('\n'))
+  mkdirSync(o.out, { recursive: true })
+  for (const [name, data] of Object.entries({ color, mesh: lines })) writeFileSync(join(resolve(o.out), `${game}-${name}.png`), Buffer.from(data.split(',')[1], 'base64'))
+  if (o.site || o.pair) {
+    const work = resolve(o.out), at = (name) => join(work, `${game}-${name}.png`), page = (name) => join(root, o.pair ? 'site/engine/pictures' : 'site/media', `${o.pair ?? game}-${name}.webp`)
+    const [ground, ink] = { night: ['0x1E0509', '0xFFF1E8'], gold: ['0xFFFFFF', '0x0C0C0C'] }[o.site ?? 'night']
+    // Our lines have one color and an alpha. Without an alpha the file has a third of the size.
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `color=${ground}:s=${o.size}`, '-f', 'lavfi', '-i', `color=${ink}:s=${o.size}`, '-i', at('mesh'),
+      '-filter_complex', '[2]alphaextract[a];[1][a]alphamerge[l];[0][l]overlay=format=rgb', '-frames:v', '1', at('ground')])
+    // The gold part of the page shows the picture without the HUD, which is in the right part of it.
+    const [w, h] = o.size.split('x').map(Number), left = (scale) => o.site === 'gold' ? ['-crop', '0', '0', String(w * 0.89 * scale & ~1), String(h * scale)] : []
+    const webp = (from, to, ...more) => execFileSync('cwebp', ['-quiet', '-m', '6', ...more, at(from), '-o', page(to)])
+    if (o.pair) {
+      webp('ground', 'off', '-q', '24')
+      webp('color', 'on', '-q', '74', '-sharp_yuv', '-resize', '1280', '0')
+    } else {
+      webp('ground', 'mesh', '-q', '28', ...left(1))
+      webp('ground', 'mesh-small', '-q', '36', ...left(1), '-resize', '960', '0')
+      if (o.site === 'gold') webp('color', 'color', '-q', '74', '-sharp_yuv', ...left(2), '-resize', '1280', '0')
+      const file = join(root, 'site/meshes.json'), meshes = JSON.parse(readFileSync(file))
+      writeFileSync(file, `${JSON.stringify({ ...meshes, [game]: report.triangles }, null, 2)}\n`)
+    }
+  }
+  console.log(`${game}, tick ${at}: ${report.draws} draw calls, ${report.triangles} triangles`)
+} finally { await browser.close() }

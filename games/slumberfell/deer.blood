@@ -1,0 +1,83 @@
+/// The body of a deer for the rules: the stag and the herd. It goes where it looks, so it turns in a curve. A fright has a wait
+/// before it, the first stride is a leap, and then a gallop has a leap again and again.
+namespace slumberfell
+
+@derive(Copy)
+pub struct Deer {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub facing: f32 = 0.0
+    /// 0 to 1 for one stride of the four legs, and how much of it one tick is.
+    pub stride: f32 = 0.0
+    pub pace: f32 = 0.0
+    /// The height of the leap in this stride, meters. 0: none.
+    pub leap: f32 = 0.0
+    /// 1: the mouth is in the grass.
+    pub graze: f32 = 0.0
+    /// Ticks until it leaps: it is frightened, and it still stands.
+    pub start: u32 = 0
+    /// It wants to stand: at a low speed the feet go to their places.
+    pub stops: bool = true
+    strides: u32 = 0
+}
+
+/// The ticks of a fright, and the last ones of them, in which the hind legs load.
+const FRIGHT: u32 = 17
+const LOADS: u32 = 9
+/// A flight falls with this, so a leap of 0.7 m has 0.6 s.
+const DEER_FALLS: f32 = 15.0
+
+/// It is frightened. A deer that already runs has no wait. `late`: more ticks before it reacts.
+fn Deer.bolt(mut d: Deer, late: u32 = 0) { if d.start == 0 && d.velocity.length() < 2.0 { d.start = FRIGHT + late } }
+
+/// 0 to 1 in the air of a leap.
+pub fn Deer.flight(d: Deer) -> Option<f32> {
+    if d.leap > 0.0 && d.stride >= slumberfell.models.FLIES && d.stride < slumberfell.models.LANDS { .Some((d.stride - slumberfell.models.FLIES) / (slumberfell.models.LANDS - slumberfell.models.FLIES)) } else { .None }
+}
+
+/// One tick. `want` is the way it wants to go, in meters each second. `own` makes its leaps different from the leaps of the others.
+fn Deer.tick(mut d: Deer, want: math.Vec3, own: u32) {
+    let goal = want.length()
+    let speed = d.velocity.length()
+    let miss = if goal > 0.1 { nullblood.feel.wrap_angle(std.f32.atan2(want.x, want.z) - d.facing) } else { 0.0 }
+    d.pace = 0.0
+    d.stops = goal == 0.0
+    if d.start > 0 {
+        d.start -= 1
+        d.velocity = math.Vec3.ZERO
+        // The body turns to the way out while it loads.
+        if d.start < LOADS { d.facing += std.f32.clamp(miss * 0.25, -0.14, 0.14) }
+        if d.start == 0 { d.stride = 0.12; d.leap = 0.72; d.strides = own }
+        return
+    }
+    let flies = d.flight() is .Some(_)
+    // It is slow while it looks the wrong way. In the air it has nothing to push against.
+    let to = goal * std.f32.max(miss.cos(), 0.25)
+    speed += (to - speed) * (if flies { 0.015f32 } else if to > speed { 0.11 } else { 0.05 })
+    if goal == 0.0 && speed < 0.25 { speed = 0.0 }
+    // The body is long and heavy: at a walk it comes around slowly.
+    let most = 0.035 + 0.065 * std.f32.smoothstep(0.5, 6.0, speed)
+    if speed > 0.05 { d.facing += std.f32.clamp(miss * 0.14, -most, most) * (if flies { 0.3f32 } else { 1.0 }) }
+    d.velocity = nullblood.phys.way_of(d.facing).scale(speed)
+    d.at = d.at.add(d.velocity.scale(nullblood.DT))
+    if speed == 0.0 { return }
+    d.pace = if flies { (slumberfell.models.LANDS - slumberfell.models.FLIES) * nullblood.DT / (8.0 * d.leap / DEER_FALLS).sqrt() } else { std.f32.max(speed / slumberfell.models.deer_stride(speed), if goal > 4.0 { 1.3 } else { 0.0 }) * nullblood.DT }
+    let before = d.stride
+    d.stride += d.pace
+    // The flight starts in the tick in which the hind feet leave, not a part of it later.
+    if d.leap > 0.0 && before < slumberfell.models.FLIES && d.stride > slumberfell.models.FLIES { d.stride = slumberfell.models.FLIES; d.pace = d.stride - before }
+    if d.stride < 1.0 { return }
+    d.stride -= 1.0
+    d.strides += 1
+    // Not each third stride: no rhythm that a person can count.
+    d.leap = if speed < 7.5 { 0.0 } else { [0.0f32, 0.62, 0.0, 0.0, 0.34, 0.0, 0.70][((d.strides * 5 + d.strides / 3 + own * 3) % 7).to_u64()] }
+}
+
+/// One tick on the ground of the valley. It never goes into the river.
+fn Deer.go(mut d: Deer, v: Valley, want: math.Vec3, own: u32) {
+    let next = d.at.add(want.scale(0.5))
+    let was = d.at
+    d.tick(if v.dry(next.x, next.z) < 1.5 { math.Vec3.ZERO } else { want }, own)
+    if v.dry(d.at.x, d.at.z) < 1.0 { d.at = was; d.velocity = math.Vec3.ZERO }
+    d.at.y = v.height(d.at.x, d.at.z)
+}

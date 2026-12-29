@@ -1,0 +1,453 @@
+/// A 2D platform character with the usual forgiveness. World units, y is up.
+///
+/// The level answers one question: "does this box touch something solid?". So the character works
+/// on tiles, on boxes and on slopes.
+///
+/// A dash (`dash_speed`) and walls (`wall_slide`) are off until the game gives them a speed, so a hero can
+/// get them during the play. `push` and `bounce` are for hits.
+namespace nullblood.feel
+
+/// An axis-aligned box.
+@derive(Copy, Eq)
+pub struct Box2 { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+pub fn Box2.at(x: f32, y: f32, dx: f32, dy: f32, w: f32, h: f32) -> Box2 {
+    Box2 { x0: x + dx - w * 0.5, y0: y + dy, x1: x + dx + w * 0.5, y1: y + dy + h }
+}
+pub fn Box2.touches(a: Box2, b: Box2) -> bool { a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1 }
+
+/// A question to the level. A platform that you can jump through is solid only if
+/// `from.y0 >= its top`.
+@derive(Copy)
+pub struct Probe { pub to: Box2, pub from: Box2 }
+
+/// All numbers of the character. A tick is 1/60 s. The defaults fit a body of 0.8 x 1 units.
+@derive(Copy)
+pub struct RunnerConfig {
+    pub width: f32 = 0.7
+    pub height: f32 = 0.95
+    /// Units a second.
+    pub run_speed: f32 = 8.0
+    /// Ticks from still to full speed, and from full speed to still.
+    pub start_ticks: u32 = 6
+    pub stop_ticks: u32 = 4
+    /// The acceleration is this much stronger if the character turns around.
+    pub turn_boost: f32 = 2.0
+    /// The part of the ground acceleration that stays in the air.
+    pub air_control: f32 = 0.75
+    /// The height of a full jump, and the ticks up to its top.
+    pub jump_height: f32 = 3.2
+    pub rise_ticks: u32 = 22
+    /// The part of the speed that stays when the player lets go: a tap gives a small hop.
+    pub jump_cut: f32 = 0.45
+    /// Falling is heavier than rising.
+    pub fall_gravity: f32 = 1.9
+    pub max_fall: f32 = 26.0
+    /// Near the top (speed below this part of the take-off speed), gravity is weaker.
+    pub hang_band: f32 = 0.15
+    pub hang_gravity: f32 = 0.5
+    /// A jump works this many ticks after a ledge, and a press this many ticks before the ground.
+    pub coyote_ticks: u32 = 6
+    pub buffer_ticks: u32 = 7
+    /// A head that hits a corner by this much slides around it.
+    pub corner: f32 = 0.3
+    /// Steps up to this height do not stop a run, and the feet stay on the ground downhill.
+    pub step_up: f32 = 0.26
+    pub snap_down: f32 = 0.26
+    /// A slope that goes up more than this for each unit does not hold the feet. 0: each slope holds.
+    pub steep: f32 = 0.0
+    /// A speed above `run_speed` goes back to it in this many ticks. 0: as fast as a stop.
+    pub glide_ticks: u32 = 0
+
+    /// The speed of a dash. 0 is no dash. It is level, and gravity waits. The ground, a wall and a `bounce` give
+    /// the next one.
+    pub dash_speed: f32 = 0.0
+    pub dash_ticks: u32 = 10
+    /// Ticks from the end of a dash to the next one.
+    pub dash_rest: u32 = 14
+    /// The speed after a jump out of a dash, as a part of `run_speed`.
+    pub dash_jump: f32 = 1.45
+
+    /// The fastest fall while the character holds on to a wall. 0 is no walls: no slide and no wall jump.
+    pub wall_slide: f32 = 0.0
+    /// The speed away from the wall, and the ticks in which the player does not steer.
+    pub wall_kick: f32 = 8.6
+    pub wall_ticks: u32 = 8
+    /// A wall counts from this distance.
+    pub wall_reach: f32 = 0.15
+}
+
+@derive(Copy)
+pub struct RunnerInput {
+    /// -1 (left) to 1 (right).
+    pub move_x: f32 = 0.0
+    pub jump_pressed: bool = false
+    pub jump_held: bool = false
+    pub dash_pressed: bool = false
+}
+
+/// `x` is the centre and `y` is the feet.
+@derive(Copy)
+pub struct Runner {
+    pub x: f32
+    pub y: f32
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    /// -1 or 1.
+    pub facing: f32 = 1.0
+    pub grounded: bool = false
+    /// Rising from a jump that the player still holds.
+    pub jumping: bool = false
+    /// The character pushes into a wall.
+    pub at_wall: bool = false
+    pub buffer: Buffer = Buffer {}
+    pub coyote: Coyote = Coyote {}
+    /// Live while the character dashes.
+    pub dash: Timer = Timer {}
+    pub dash_ready: bool = true
+    dash_buffer: Buffer = Buffer {}
+    dash_rest: Timer = Timer {}
+    /// The side of the wall that the character can jump from, -1 or 1, or 0. In the air only.
+    pub wall: f32 = 0.0
+    /// The character slides down that wall.
+    pub sliding: bool = false
+    wall_grace: Coyote = Coyote {}
+    /// The player does not steer: after a wall jump or a push.
+    pub held: Timer = Timer {}
+}
+
+/// What happened in one tick. The game makes its events from this.
+@derive(Copy)
+pub struct RunnerStep {
+    pub jumped: bool = false
+    /// The fall speed at the landing, or 0 without a landing.
+    pub landed: f32 = 0.0
+    /// The head hit something.
+    pub bumped: bool = false
+    /// The speed into a wall at the first contact, or 0.
+    pub walled: f32 = 0.0
+    pub dashed: bool = false
+    /// `jumped` is true too.
+    pub kicked: bool = false
+}
+
+/// The take-off speed and the gravity for the height and the time of the jump. Exact for
+/// continuous time, with the hang time included.
+pub fn RunnerConfig.jump(c: RunnerConfig) -> (f32, f32) {
+    let extra = 1.0 / std.f32.max(c.hang_gravity, 0.05) - 1.0
+    let time = c.rise_ticks.to_f32() * nullblood.DT / (1.0 + c.hang_band * extra)
+    let height = c.jump_height / (1.0 + c.hang_band * c.hang_band * extra)
+    (2.0 * height / time, 2.0 * height / (time * time))
+}
+
+/// A hit throws the character: this speed, and no control for `ticks`. It ends a dash.
+pub fn Runner.push(mut r: Runner, vx: f32, vy: f32, ticks: u32) {
+    r.vx = vx
+    r.vy = vy
+    r.held.start(ticks)
+    r.dash.stop()
+    r.jumping = false
+    if vy > 0.0 { r.grounded = false }
+}
+
+/// Up to `height` from here, for a stroke down or a mushroom. It ends a dash and gives the next one.
+pub fn Runner.bounce(mut r: Runner, c: RunnerConfig, height: f32) {
+    let (take_off, _) = c.jump()
+    r.vy = take_off * (height / c.jump_height).sqrt()
+    r.grounded = false
+    r.jumping = false
+    r.coyote.window.stop()
+    r.dash.stop()
+    r.dash_ready = true
+}
+
+/// One tick. `solid` gives true if the level is solid at `Probe.to`.
+pub fn Runner.tick(mut r: Runner, c: RunnerConfig, i: RunnerInput, solid: Probe -> bool) -> RunnerStep {
+    let out = RunnerStep {}
+    let (take_off, gravity) = c.jump()
+    r.buffer.feed(i.jump_pressed, c.buffer_ticks)
+    r.coyote.feed(r.grounded, c.coyote_ticks)
+    r.held.tick()
+    if c.dash_speed > 0.0 && r.dashes(c, i, take_off, mut out, solid) { return out }
+
+    // Run.
+    if !r.held.live() {
+        let goal = std.f32.clamp(i.move_x, -1.0, 1.0) * c.run_speed
+        let faster = goal != 0.0 && (goal * r.vx < 0.0 || goal.abs() >= r.vx.abs())
+        let glides = c.glide_ticks > 0 && goal * r.vx > 0.0 && r.vx.abs() > c.run_speed
+        let ticks = std.num.max(if glides { c.glide_ticks } else if faster { c.start_ticks } else { c.stop_ticks }, 1)
+        let change = c.run_speed / ticks.to_f32()
+        if goal * r.vx < 0.0 { change *= c.turn_boost }
+        if !r.grounded { change *= c.air_control }
+        r.vx = approach(r.vx, goal, change)
+        if i.move_x != 0.0 { r.facing = if i.move_x > 0.0 { 1.0 } else { -1.0 } }
+    }
+
+    // Jump.
+    if r.buffer.window.live() && r.coyote.live() {
+        r.take_off(take_off)
+        out.jumped = true
+    } else if r.buffer.window.live() && r.wall_grace.live() {
+        r.take_off(take_off)
+        r.vx = -r.wall * c.wall_kick
+        r.facing = -r.wall
+        r.held.start(c.wall_ticks)
+        out.jumped = true
+        out.kicked = true
+    } else if r.jumping && !i.jump_held {
+        // The tick after the take-off is the first that can cut, so a buffered tap also hops.
+        if r.vy > 0.0 { r.vy *= c.jump_cut }
+        r.jumping = false
+    }
+
+    // Fall.
+    let was_grounded = r.grounded
+    let pull = gravity
+    if r.vy.abs() < take_off * c.hang_band && !r.grounded { pull *= c.hang_gravity }
+    else if r.vy < 0.0 { pull *= c.fall_gravity }
+    let before = r.vy
+    r.vy = std.f32.max(r.vy - pull * nullblood.DT, if r.sliding { -c.wall_slide } else { -c.max_fall })
+    let dx = r.vx * nullblood.DT
+    let dy = (before + r.vy) * 0.5 * nullblood.DT
+    if r.vy <= 0.0 { r.jumping = false }
+
+    // Sideways: over small steps, else stop at the wall.
+    let was_at_wall = r.at_wall
+    r.at_wall = false
+    if dx != 0.0 && !r.slide(c, dx, 0.0, solid) {
+        let rest = dx
+        let y = r.y
+        let climbed = was_grounded && r.free(c, 0.0, c.step_up, solid) && r.free_from(c, rest, c.step_up, 0.0, c.step_up, solid)
+        if climbed {
+            r.x += rest
+            r.y = y + c.step_up
+            let _ = r.slide(c, 0.0, -c.step_up, solid)
+        } else {
+            if !was_at_wall { out.walled = r.vx.abs() }
+            r.at_wall = true
+            r.vx = 0.0
+        }
+    }
+
+    // Up and down.
+    if dy > 0.0 {
+        r.grounded = false
+        if !r.slide(c, 0.0, dy, solid) && !r.round_corner(c, dy, solid) {
+            out.bumped = true
+            r.vy = 0.0
+            r.jumping = false
+        }
+        r.feel_wall(c, i.move_x, solid)
+        return out
+    }
+    let reach = if was_grounded { std.f32.min(dy, -c.snap_down) } else { dy }
+    let y = r.y
+    if r.slide(c, 0.0, reach, solid) || c.steep > 0.0 && r.slips(c, reach, solid) {
+        // Nothing below: a snap must not pull the character down.
+        r.y = y + dy
+        r.grounded = false
+        if was_grounded {
+            r.y = y
+            r.vy = 0.0
+        }
+    } else {
+        if !was_grounded { out.landed = -r.vy }
+        r.grounded = true
+        r.vy = 0.0
+    }
+    r.feel_wall(c, i.move_x, solid)
+    out
+}
+
+/// Down along a steep slope. True if the feet found no hold.
+priv fn Runner.slips(mut r: Runner, c: RunnerConfig, reach: f32, solid: Probe -> bool) -> bool {
+    let left = reach
+    for _ in 0..6 {
+        let side: f32 = if r.free(c, STEP, -STEP * c.steep, solid) { 1.0 } else if r.free(c, -STEP, -STEP * c.steep, solid) { -1.0 } else { return false }
+        let from = r.y
+        r.x += side * STEP
+        let free = r.slide(c, 0.0, left, solid)
+        left -= r.y - from
+        if free || left > -0.001 { return true }
+    }
+    true
+}
+
+const STEP: f32 = 0.05
+
+priv fn Runner.take_off(mut r: Runner, speed: f32) {
+    r.buffer.clear()
+    r.coyote.window.stop()
+    r.wall_grace.window.stop()
+    r.vy = speed
+    r.grounded = false
+    r.jumping = true
+}
+
+/// Starts a dash or moves in it. True if the tick belongs to the dash.
+priv fn Runner.dashes(mut r: Runner, c: RunnerConfig, i: RunnerInput, take_off: f32, mut out: RunnerStep, solid: Probe -> bool) -> bool {
+    r.dash_buffer.feed(i.dash_pressed, c.buffer_ticks)
+    r.dash_rest.tick()
+    if r.grounded || r.sliding { r.dash_ready = true }
+    if !r.dash.live() {
+        if !r.dash_buffer.window.live() || !r.dash_ready || r.dash_rest.live() || r.held.live() { return false }
+        if r.sliding { r.facing = -r.wall } else if i.move_x != 0.0 { r.facing = if i.move_x > 0.0 { 1.0 } else { -1.0 } }
+        r.dash_buffer.clear()
+        r.dash_ready = false
+        r.dash.start(c.dash_ticks)
+        r.jumping = false
+        r.sliding = false
+        out.dashed = true
+    }
+    // A jump out of a dash on the ground keeps a part of its speed.
+    if r.buffer.window.live() && r.coyote.live() {
+        r.dash.stop()
+        r.dash_rest.start(c.dash_rest)
+        r.vx = r.facing * c.run_speed * c.dash_jump
+        r.take_off(take_off)
+        out.jumped = true
+        return false
+    }
+    r.vx = r.facing * c.dash_speed
+    r.vy = 0.0
+    r.at_wall = false
+    r.dash.tick()
+    let dx = r.vx * nullblood.DT
+    if !r.slide(c, dx, 0.0, solid) && !r.over_edge(c, dx, solid) {
+        out.walled = r.vx.abs()
+        r.at_wall = true
+        r.dash.stop()
+    }
+    if r.grounded && r.free(c, 0.0, -0.02, solid) { r.grounded = false }
+    if !r.dash.live() {
+        r.dash_rest.start(c.dash_rest)
+        r.vx = if r.at_wall { 0.0 } else { r.facing * c.run_speed }
+    }
+    r.feel_wall(c, i.move_x, solid)
+    true
+}
+
+/// A dash that hits the edge of a floor or a roof goes around it.
+priv fn Runner.over_edge(mut r: Runner, c: RunnerConfig, dx: f32, solid: Probe -> bool) -> bool {
+    for n in 1..5 {
+        let lift = c.corner * n.to_f32() / 4.0
+        for way in [lift, -lift] {
+            if r.free(c, 0.0, way, solid) && r.free_from(c, dx, way, 0.0, way, solid) {
+                r.x += dx
+                r.y += way
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Finds the wall beside the character. A wall is solid at the feet and at the head, so an edge is not one.
+priv fn Runner.feel_wall(mut r: Runner, c: RunnerConfig, move_x: f32, solid: Probe -> bool) {
+    if c.wall_slide <= 0.0 { return }
+    let found: f32 = 0.0
+    if !r.grounded {
+        for side in [r.facing, -r.facing] {
+            if found == 0.0 && r.wall_beside(c, side * c.wall_reach, solid) { found = side }
+        }
+    }
+    if found != 0.0 { r.wall = found }
+    r.wall_grace.feed(found != 0.0, c.coyote_ticks)
+    if r.grounded { r.wall_grace.window.stop() }
+    if !r.wall_grace.live() { r.wall = 0.0 }
+    r.sliding = found != 0.0 && move_x * found > 0.0 && r.vy < 0.0 && !r.held.live()
+}
+
+priv fn Runner.wall_beside(r: Runner, c: RunnerConfig, dx: f32, solid: Probe -> bool) -> bool {
+    let from = Box2.at(r.x, r.y, 0.0, 0.0, c.width, c.height)
+    let part = c.height * 0.3
+    solid(Probe { to: Box2.at(r.x, r.y, dx, 0.0, c.width, part), from })
+        && solid(Probe { to: Box2.at(r.x, r.y, dx, c.height - part, c.width, part), from })
+}
+
+/// Moves up to (dx, dy) and stops at the contact. True if the way was free.
+priv fn Runner.slide(mut r: Runner, c: RunnerConfig, dx: f32, dy: f32, solid: Probe -> bool) -> bool {
+    // Short pieces, so that a fast body does not go through a thin floor.
+    let pieces = std.f32.ceil(std.f32.max(dx.abs(), dy.abs()) / PIECE)
+    let sx = dx / pieces
+    let sy = dy / pieces
+    for _ in 0..pieces.to_u32() {
+        if r.free(c, sx, sy, solid) {
+            r.x += sx
+            r.y += sy
+            continue
+        }
+        let part: f32 = 0.0
+        let half: f32 = 0.5
+        for _ in 0..10 {
+            if r.free(c, sx * (part + half), sy * (part + half), solid) { part += half }
+            half *= 0.5
+        }
+        r.x += sx * part
+        r.y += sy * part
+        return false
+    }
+    true
+}
+
+const PIECE: f32 = 0.2
+
+/// A rising head that touches a corner moves sideways around it.
+priv fn Runner.round_corner(mut r: Runner, c: RunnerConfig, dy: f32, solid: Probe -> bool) -> bool {
+    for n in 1..9 {
+        let shift = c.corner * n.to_f32() / 8.0
+        for side in [r.facing, -r.facing] {
+            // Never push against the direction of the run.
+            if r.vx * side < 0.0 { continue }
+            if r.free(c, shift * side, 0.0, solid) && r.free_from(c, shift * side, dy, shift * side, 0.0, solid) {
+                r.x += shift * side
+                r.y += dy
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn Runner.free(r: Runner, c: RunnerConfig, dx: f32, dy: f32, solid: Probe -> bool) -> bool {
+    r.free_from(c, dx, dy, 0.0, 0.0, solid)
+}
+
+priv fn Runner.free_from(r: Runner, c: RunnerConfig, dx: f32, dy: f32, fx: f32, fy: f32, solid: Probe -> bool) -> bool {
+    !solid(Probe { to: Box2.at(r.x, r.y, dx, dy, c.width, c.height), from: Box2.at(r.x, r.y, fx, fy, c.width, c.height) })
+}
+
+/// Moves `x` to `goal` by `step` at most.
+pub fn approach(x: f32, goal: f32, step: f32) -> f32 {
+    if x < goal { std.f32.min(x + step, goal) } else { std.f32.max(x - step, goal) }
+}
+
+pub fn RunnerConfig.knobs(mut c: RunnerConfig, mut k: Knobs) {
+    k.number("run_speed", mut c.run_speed, 2.0, 20.0)
+    k.count("start_ticks", mut c.start_ticks, 1, 30)
+    k.count("stop_ticks", mut c.stop_ticks, 1, 30)
+    k.number("turn_boost", mut c.turn_boost, 1.0, 5.0)
+    k.number("air_control", mut c.air_control, 0.0, 1.0)
+    k.number("jump_height", mut c.jump_height, 0.5, 8.0)
+    k.count("rise_ticks", mut c.rise_ticks, 8, 60)
+    k.number("jump_cut", mut c.jump_cut, 0.0, 1.0)
+    k.number("fall_gravity", mut c.fall_gravity, 1.0, 4.0)
+    k.number("max_fall", mut c.max_fall, 5.0, 40.0)
+    k.number("hang_band", mut c.hang_band, 0.0, 0.5)
+    k.number("hang_gravity", mut c.hang_gravity, 0.1, 1.0)
+    k.count("coyote_ticks", mut c.coyote_ticks, 0, 20)
+    k.count("buffer_ticks", mut c.buffer_ticks, 0, 20)
+    k.number("corner", mut c.corner, 0.0, 0.6)
+    k.number("step_up", mut c.step_up, 0.0, 0.6)
+    k.number("snap_down", mut c.snap_down, 0.0, 0.6)
+    k.number("steep", mut c.steep, 0.0, 8.0)
+    k.count("glide_ticks", mut c.glide_ticks, 0, 90)
+    k.number("dash_speed", mut c.dash_speed, 0.0, 40.0)
+    k.count("dash_ticks", mut c.dash_ticks, 1, 30)
+    k.count("dash_rest", mut c.dash_rest, 0, 90)
+    k.number("dash_jump", mut c.dash_jump, 1.0, 2.5)
+    k.number("wall_slide", mut c.wall_slide, 0.0, 20.0)
+    k.number("wall_kick", mut c.wall_kick, 2.0, 20.0)
+    k.count("wall_ticks", mut c.wall_ticks, 0, 30)
+    k.number("wall_reach", mut c.wall_reach, 0.0, 0.5)
+}

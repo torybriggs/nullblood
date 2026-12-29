@@ -1,0 +1,211 @@
+/// What a sound is: a list of layers. A sound is plain data. Game code can change any field.
+namespace nullblood.audio
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Source {
+    /// Four sine partials. `bright` is the level of each next partial. `fm` adds a modulator.
+    Sine
+    Triangle
+    /// Four saws with `detune` between them.
+    Saw
+    Square
+    Noise
+    /// Twelve resonances of a struck `material`. `contact` is the length of the strike.
+    Modal
+    /// Many small resonant hits at random times: gravel, debris, splinters.
+    Grains
+    /// A recorded sound: `Audio.file`.
+    File
+}
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Material { Wood, Metal, Stone, Glass, Body, Bell, Chime, Bronze, String }
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Filter { None, Low, Band, High }
+
+/// Times are in seconds, frequencies in Hz.
+@derive(Copy, bind.Pack)
+pub struct Layer {
+    pub source: Source = .Sine
+    pub material: Material = .Wood
+    pub filter: Filter = .None
+    pub gain: f32 = 1.0
+    /// Start time after the sound starts.
+    pub delay: f32 = 0.0
+    /// -1 is left, 1 is right. The pan of the sound is added.
+    pub pan: f32 = 0.0
+    /// 0 is a point in the middle. 1 is wide. The mono sum does not change.
+    pub width: f32 = 0.3
+
+    /// The pitch goes from `freq` to `freq_end`. `freq_time` is the time for 63% of the way.
+    pub freq: f32 = 220.0
+    pub freq_end: f32 = 0.0
+    pub freq_time: f32 = 0.05
+    /// Cents. The partials of an oscillator go this far apart. A file is this much higher.
+    pub detune: f32 = 0.0
+    pub bright: f32 = 0.0
+    pub fm: f32 = 0.0
+    pub fm_ratio: f32 = 1.0
+    pub fm_time: f32 = 0.2
+    /// Pitch wobble in semitones, and its rate.
+    pub wobble: f32 = 0.0
+    pub wobble_rate: f32 = 5.0
+
+    /// Level: rise for `attack`, stay for `hold`, then fall by 60 dB in `decay`.
+    pub attack: f32 = 0.001
+    pub hold: f32 = 0.0
+    pub decay: f32 = 0.3
+
+    /// The cutoff goes from `cutoff` to `cutoff_end` in the same way as the pitch.
+    pub cutoff: f32 = 1000.0
+    pub cutoff_end: f32 = 0.0
+    pub cutoff_time: f32 = 0.1
+    pub q: f32 = 0.7
+    /// Slow random movement of the cutoff in octaves, and of the level.
+    pub wander: f32 = 0.0
+
+    /// Saturation. 0 is clean.
+    pub drive: f32 = 0.0
+
+    /// Modal: the strike length and the amount of noise in the strike.
+    pub contact: f32 = 0.001
+    pub grit: f32 = 0.2
+    /// Grains: hits for each second at the start and at the end (`freq_time` is the time).
+    pub density: f32 = 60.0
+    pub density_end: f32 = 0.0
+
+    /// File: which file, which of its channels, and the first second to play.
+    pub file: u32 = 0
+    pub side: Side = .Both
+    pub from: f32 = 0.0
+    /// The second of the file where this layer ends, at each pitch. 0 is the end of the file.
+    pub to: f32 = 0.0
+    /// This layer plays only in a sound that starts before the file with this id is here. Then the layers of that file do not play. 0 is no file. `File.or` sets it.
+    pub until: u32 = 0
+}
+
+/// The layers of one sound, 32 at most. They are not on the heap, so a game can make a sound in
+/// each frame. A layer after the last place is lost.
+@derive(Copy)
+pub struct Layers {
+    all: [Layer; 32]
+    count: u64
+}
+
+pub fn Layers.of(layers: [Layer]) -> Layers {
+    let list = Layers { all: [Layer {}; 32], count: 0 }
+    for l in layers { list.push(l) }
+    list
+}
+
+pub fn Layers.push(mut list: Layers, layer: Layer) {
+    if list.count == list.all.len() { return }
+    list.all[list.count] = layer
+    list.count += 1
+}
+
+pub fn Layers.view(list: Layers) -> [Layer] { list.all[0..list.count] }
+
+impl bind.Pack for Layers {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.count, mut out)
+        for l in x.view() { bind.Pack.pack(l, mut out) }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Self fails { Malformed } {
+        let list = Layers.of([])
+        let count: u64 = bind.Pack.unpack(bytes, mut r)?
+        for _ in 0..count { list.push(bind.Pack.unpack<Layer>(bytes, mut r)?) }
+        list
+    }
+}
+
+@derive(Copy)
+pub struct Sound {
+    pub layers: Layers
+    pub gain: f32 = 1.0
+    /// Random change for each play: a part of the pitch, and a part of the level.
+    pub vary_pitch: f32 = 0.03
+    pub vary_gain: f32 = 0.1
+    /// Reverb send.
+    pub send: f32 = 0.15
+    /// How far the music and the loops go down while this sound is loud (0 to 1).
+    pub duck: f32 = 0.0
+    /// True for notes in D minor or F major. They move to the key of the song.
+    pub tonal: bool = false
+}
+
+pub fn Sound.of(layers: [Layer]) -> Sound { Sound { layers: Layers.of(layers) } }
+
+/// The same sound, `seconds` later.
+pub fn Sound.later(sound: Sound, seconds: f32) -> Sound {
+    let late = sound
+    late.layers = Layers.of([])
+    for l in sound.layers.view() { late.layers.push(Layer { delay: l.delay + seconds, ..l }) }
+    late
+}
+
+/// Where a sound is in the mix.
+@derive(Copy, bind.Pack)
+pub struct Place {
+    volume: f32 = 1.0
+    pitch: f32 = 1.0
+    pan: f32 = 0.0
+    /// Low-pass from distance or walls, in Hz.
+    air: f32 = 20000.0
+    /// Reverb send as a factor of the send of the sound.
+    wet: f32 = 1.0
+}
+
+/// The reverb of the current space.
+@derive(Copy, bind.Pack)
+pub struct Room {
+    /// Time in seconds for 60 dB.
+    pub decay: f32 = 0.7
+    /// 0.5 is small, 2 is very large.
+    pub size: f32 = 0.6
+    /// 0 is bright, 1 is dark.
+    pub damp: f32 = 0.5
+    pub level: f32 = 1.0
+    /// The first reflections: walls, trunks, the ground near the ear. 1 is a room.
+    pub walls: f32 = 1.0
+    /// The tail after them. 1 is a room, and a place without a roof has little of it.
+    pub tail: f32 = 1.0
+    /// Seconds until the tail starts, 0.16 at most: how far the walls are.
+    pub wait: f32 = 0.01
+}
+
+/// A field below the sky: only the ground answers near the ear, and far hills give a dark, soft tail.
+pub fn Room.field() -> Room { Room { decay: 1.5, size: 1.9, damp: 0.85, level: 0.6, walls: 0.45, tail: 0.4, wait: 0.13 } }
+/// Between trees: many short answers from trunks, and leaves that take the high part.
+pub fn Room.forest() -> Room { Room { decay: 0.8, size: 1.1, damp: 0.7, level: 0.75, walls: 1.0, tail: 0.5, wait: 0.025 } }
+/// Below a very large thing in the open: one side is stone, and the answer is late, long and dark.
+pub fn Room.shadow() -> Room { Room { decay: 2.6, size: 2.0, damp: 0.75, level: 0.85, walls: 0.6, tail: 0.9, wait: 0.07 } }
+/// A hall of stone.
+pub fn Room.hall() -> Room { Room { decay: 3.2, size: 1.8, damp: 0.35, wait: 0.03 } }
+/// A cave of hard, dry walls: near answers, and a middle tail.
+pub fn Room.cave() -> Room { Room { decay: 1.9, size: 1.3, damp: 0.5, level: 0.85, walls: 1.2, tail: 0.8, wait: 0.015 } }
+/// A cave with water: the longest and the brightest.
+pub fn Room.grotto() -> Room { Room { decay: 4.2, size: 1.9, damp: 0.22, walls: 0.9, wait: 0.04 } }
+/// A narrow place with soft walls: near, dark and nearly dry.
+pub fn Room.hollow() -> Room { Room { decay: 0.7, size: 0.7, damp: 0.9, level: 0.8, walls: 1.3, tail: 0.6, wait: 0.005 } }
+
+/// Musical time steps for `play_on`.
+@derive(Copy, Eq, bind.Pack)
+pub enum Grid { Bar, Beat, Eighth, Sixteenth }
+
+@derive(bind.Pack)
+pub enum Command {
+    Play { voice: u32, tick: u32, grid: Option<Grid>, bus: Bus, duck: f32, send: f32, vary_pitch: f32, vary_gain: f32, place: Place, layers: Layers }
+    Tune { voice: u32, place: Place }
+    Stop { voice: u32, fade: f32 }
+    Space { room: Room }
+    Levels { master: f32, music: f32 }
+    Music { song: Song }
+    Intensity { value: f32 }
+    Player { music: f32, sound: f32 }
+    Hold { on: bool }
+    File { id: u32, name: str, loop_from: f32, loop_to: f32 }
+    /// A new phrase of the music starts: `Audio.phrase`.
+    Phrase
+}

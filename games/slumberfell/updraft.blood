@@ -1,0 +1,222 @@
+/// The warm wind at the foot of the first well. The straight way to that well ends at a pillar, and the wind is the way up from there.
+/// A jump in it, or half a second in its middle, opens the cloak, and the wind carries the hero to a little over the well. It uses the skill of the first flight.
+/// Its signs have no words: leaves and dust go up in turns, and a low sound rises when the hero comes near.
+namespace slumberfell
+
+/// On the dry beach beside the pillar, clear of the slab above.
+pub const WARM: Place = Place { x: -236.0, z: 61.0, y: 0.6 }
+/// Meters from the middle with the full wind, and from there to its edge.
+const WARM_WIDE: f32 = 3.0
+const WARM_EDGE: f32 = 1.0
+/// The full wind is this much wider for a hero who rises in it, so that a run to its edge does not lose the ride.
+const WARM_MORE: f32 = 1.5
+/// The hero rises with this speed. In the last meters they get slower, so that they see the well and the valley before they fly to it.
+const WARM_RISE: f32 = 6.5
+const WARM_SLOW: f32 = 7.0
+/// The hero stops at this height over the stone of the well.
+const WARM_OVER: f32 = 2.6
+/// Below the stone the wind holds the hero with this strength. A full push of the stick moves them 2 m from the middle, and they stay in the wind.
+const WARM_HOLD: f32 = 1.5
+const WARM_SIDE: f32 = 3.0
+
+/// Above this height the view turns to the well, and it looks so far down.
+const WARM_LOOKS: f32 = 8.0
+const WARM_PITCH: f32 = 0.22
+/// Beside the well, so that the hero does not stand in front of it. A push ahead also lands there, on the stone.
+const WARM_VIEW: [f32; 2] = [-241.4, 53.0]
+
+/// The speed of the air up at this place. A glide falls with `fall` in still air.
+fn warm_air(at: math.Vec3, fall: f32, more: f32 = 0.0) -> f32 {
+    let top = LONE.y + WARM_OVER
+    if at.y > top + 2.0 { return 0.0 }
+    let edge = 1.0 - std.f32.smoothstep(WARM_WIDE + more, WARM_WIDE + WARM_EDGE + more, std.f32.hypot(at.x - WARM.x, at.z - WARM.z))
+    edge * (fall * (1.0 - std.f32.smoothstep(top, top + 2.0, at.y)) + WARM_RISE * std.f32.smoothstep(0.0, WARM_SLOW, top - at.y))
+}
+
+/// Ticks in the full wind on the ground. Then the wind also takes a hero who did not jump, until the first well is awake.
+const WARM_WAITS: u32 = 24
+fn World.lifts(mut w: World, wish: Wish) -> Wish {
+    let (h, at) = (w.hero, w.hero.at())
+    let inside = !w.wells[0] && h.walk.grounded && h.act == .Free && at.y < WARM_LOOKS && std.f32.hypot(at.x - WARM.x, at.z - WARM.z) < WARM_WIDE
+    w.warm = if inside { w.warm + 1 } else { 0 }
+    if w.warm < WARM_WAITS { wish } else { Wish { jump: true, ..wish } }
+}
+
+/// The wind takes a hero who is in the air. It costs no breath, so a second try is as good as the first.
+fn World.rides_up(mut w: World, mut feel: Feel, stick: math.Vec2) {
+    let at = w.hero.at()
+    // Only this wind lifts a hero with an open cloak. Over the stone it is not wider: there they leave it.
+    let rides = w.hero.caught && w.hero.walk.velocity.y > 0.5 && at.y < LONE.y
+    let up = warm_air(at, feel.walk.glide_fall, if rides { WARM_MORE } else { 0.0 })
+    if up < 0.01 || w.hero.walk.grounded { return }
+    // A player who holds the cloak open by hand keeps the control of it.
+    if !w.hero.walk.gliding { w.hero.caught = true }
+    // They know the air now, so the first flight does not come after this.
+    w.tale.flown = true
+    feel.glide_cost = 0.0
+    let hold = 1.0 - std.f32.smoothstep(LONE.y + 0.4, LONE.y + 1.2, at.y)
+    feel.walk.glide_speed = std.f32.lerp(6.0, WARM_SIDE, hold)
+    feel.walk.glide_ticks = 8
+    // On the way up the view turns to the well, so the player sees where the wind brings them. At the top they look where they want.
+    if at.y > WARM_LOOKS && w.hero.walk.velocity.y > 0.5 { w.turn_view(WARM_VIEW[0], WARM_VIEW[1], WARM_PITCH) }
+    feel.air = math.Vec3.new((WARM.x - at.x) * WARM_HOLD * hold, up, (WARM.z - at.z) * WARM_HOLD * hold)
+    // The view points beside the well. A push that goes near the well bends to it, so the hero comes over the stone on the short way.
+    let to = math.Vec3.new(LONE.x - at.x, 0.0, LONE.z - at.z).normalize_or_zero()
+    if hold == 0.0 && w.aim.way(stick).dot(to) > 0.5 * std.f32.max(stick.length(), 0.2) { feel.air = feel.air.add(to.scale(feel.walk.glide_speed)) }
+}
+
+/// The air that turns upward, with leaves and dust in it. The pale air shows in front of the trees, and the dark leaves in front of the sky.
+/// `calm`: the player wants less motion, so all of it stands.
+fn World.show_warm(w: World, mut fx: nullblood.fx.Effects, eye: math.Vec3, ahead: math.Vec3, sun: math.Vec3, now: f32, calm: bool) {
+    let far = std.f32.hypot(eye.x - WARM.x, eye.z - WARM.z)
+    let behind = (WARM.x - eye.x) * ahead.x + (WARM.z - eye.z) * ahead.z < -WARM_WIDE
+    if far > WARM_SEEN || behind { return }
+    let time = if calm { 0.0 } else { now }
+    for i in 0u32..WISPS { wisp(mut fx, i, time, eye, sun) }
+    let high = LONE.y + WARM_OVER - WARM.y
+    // From far they are larger, so that they do not get smaller than a pixel.
+    let big = std.f32.clamp(far / 22.0, 1.0, 4.0)
+    if calm {
+        for i in 0u32..22 {
+            let at = on_turn((i.to_f32() + 0.5) / 22.0 * high, i.to_f32() * 2.4)
+            fx.sprite(nullblood.fx.Sprite { cell: nullblood.fx.LEAF, at, size: 0.32 * big, color: rgba(if i % 2 == 0 { RED } else { AMBER }, 1.0, 1.0), turn: i.to_f32() * 1.7, lit: 1.0 })
+        }
+        return
+    }
+    // Each leaf goes straight up. Its start goes round, so all of them together are a spiral.
+    for (turn, color) in [(0.0f32, RED), (2.1, AMBER), (4.2, RED.lerp(AMBER, 0.5))] {
+        let leaf = nullblood.fx.Puff {
+            cell: nullblood.fx.LEAF, life: high / WARM_RISE, vary: 0.12, size: [0.13 * big, 0.17 * big, 0.13 * big], color: [rgba(color, 1.0, 1.0), rgba(color, 1.0, 1.0), rgba(color, 1.0, 0.0)]
+            lit: 1.0, speed: WARM_RISE, wide: 0.04, drag: 0.0, swirl: 0.35, spin: 4.0
+        }
+        fx.flow(leaf, nullblood.fx.Source { at: on_turn(0.2, now * 2.6 + turn), reach: math.Vec3.new(0.25, 0.1, 0.25), floor: WARM.y }, 9.0)
+    }
+    let dust = dust_of(.Sand)
+    let haze = nullblood.fx.Puff { life: 2.2, size: [0.5, 1.2, 1.9], color: [rgba(dust, 1.3, 0.0), rgba(dust, 1.3, 0.34), rgba(dust, 1.3, 0.0)], lit: 1.0, speed: 3.0, wide: 0.12, drag: 0.1, swirl: 0.3, spin: 0.8, soft: 0.6 }
+    fx.flow(haze, nullblood.fx.Source { at: on_turn(0.2, 0.0).lerp(on_turn(0.2, std.f32.PI), 0.5), reach: math.Vec3.new(1.8, 0.1, 1.8), floor: WARM.y }, 7.0)
+}
+/// `up` meters over the ground on the circle of the wind.
+priv fn on_turn(up: f32, turn: f32) -> math.Vec3 {
+    let (s, c) = turn.sin_cos()
+    math.Vec3.new(WARM.x + s * WARM_TURN, WARM.y + up, WARM.z + c * WARM_TURN)
+}
+/// One thin band of pale air. It comes and goes in half a second, and each one has its own place, height and length.
+/// It is bright only between the eye and the sun, as dust in the air is.
+priv fn wisp(mut fx: nullblood.fx.Effects, i: u32, time: f32, eye: math.Vec3, sun: math.Vec3) {
+    let life = 1.5 + 0.13 * i.to_f32()
+    let beat = time / life + i.to_f32() * 0.37
+    let age = beat.fract() * life
+    let r = nullblood.feel.Rand.at(41, beat.to_u64(), i)
+    let long = r.range(2.5, 6.5)
+    let high = LONE.y + WARM_OVER - WARM.y - long
+    let from = r.range(0.2, std.f32.max(high - WARM_RISE * 1.3 * life, 0.3)) + WARM_RISE * 1.3 * age
+    let turn = r.range(0.0, std.f32.TAU)
+    let points: [math.Vec3; 17] = [math.Vec3.ZERO; 17]
+    for k in 0u64..17 {
+        let up = from + long * k.to_f32() / 16.0
+        points[k] = on_turn(up, turn + up * 0.5)
+    }
+    let to = points[8].sub(eye)
+    let far = std.f32.max(to.length(), 0.01)
+    let light = std.f32.smoothstep(0.35, 0.95, to.dot(sun) / far)
+    // At the eye there is none: a band there would cover the picture.
+    let show = std.f32.lerp(0.30, 0.85, light) * std.f32.smoothstep(0.0, 0.5, age) * std.f32.smoothstep(0.0, 0.5, life - age) * std.f32.smoothstep(2.5, 6.0, far)
+    if show < 0.01 { return }
+    // From its middle to each end it gets thin and goes away.
+    let half: [math.Vec3; 9] = [math.Vec3.ZERO; 9]
+    for up in [false, true] {
+        for k in 0u64..9 { half[k] = points[if up { 8 + k } else { 8 - k }] }
+        fx.ribbon(half, nullblood.fx.Ribbon { wide: 0.12 + 0.003 * far, color: rgba(WISP, 1.0 + light, show), end: rgba(WISP, 1.0 + light, show * 0.2), thin: 1.0, shine: 0.35 + 0.4 * light })
+    }
+}
+const WISPS: u32 = 10
+const WISP: math.Vec3 = math.Vec3 { x: 1.0, y: 0.94, z: 0.82 }
+/// Meters: the circle of the leaves, and how far away the wind shows.
+const WARM_TURN: f32 = 1.9
+const WARM_SEEN: f32 = 240.0
+
+test "a jump at the foot of the first well and the stick bring the hero up to the well" {
+    // The stick at rest until the top, half and full on the way up. `part` is also the push to the well after that.
+    for (rise, part) in [(0.0f32, 1.0f32), (0.5, 0.5), (1.0, 1.0), (-1.0, 1.0)] {
+        let w = World.open(1)
+        w.enter(.Play)
+        let to = math.Vec3.new(LONE.x - WARM.x, 0.0, LONE.z - WARM.z)
+        w.put(math.Vec3.new(WARM.x + 0.8, w.valley.floor(WARM.x + 0.8, WARM.z).y, WARM.z), std.f32.atan2(to.x, to.z))
+        let i = nullblood.Input.new()
+        // On the ground the wind waits. The jump is faster.
+        w.hero.walk.grounded = true
+        w.run(mut i, WARM_WAITS / 2)
+        assert w.hero.walk.grounded && w.hero.at().y < 2.0
+        i.signal("walkY", -rise)
+        i.signal("jump", 1.0)
+        w.run(mut i, 6)
+        i.signal("jump", 0.0)
+        let (ticks, wide) = (0u32, 0.0f32)
+        while w.hero.at().y < LONE.y + 0.4 && ticks < 900 {
+            // The cloak opens one time, and it does not fold on the way.
+            assert w.hero.walk.gliding
+            w.run(mut i, 1)
+            wide = std.f32.max(wide, std.f32.hypot(w.hero.at().x - WARM.x, w.hero.at().z - WARM.z))
+            ticks += 1
+        }
+        let _ = dbg("rise $rise: $ticks ticks, $wide m from the middle, stamina ${w.hero.stamina}")
+        assert ticks < 480 && wide < WARM_WIDE
+        // They obey the stick: a full push shows.
+        if rise.abs() == 1.0 { assert wide > 1.2 }
+        i.signal("walkY", -part)
+        for _ in 0u32..240 { if w.hero.walk.grounded { break }; w.run(mut i, 1) }
+        i.signal("walkY", 0.0)
+        w.run(mut i, 20)
+        let at = w.hero.at()
+        let _ = dbg("lands at ${at.x} ${at.y} ${at.z}")
+        assert w.hero.walk.grounded && at.y > LONE.y - 0.3 && w.hero.health == 100.0
+    }
+}
+
+test "a fall back into the warm wind carries the hero up again, and with no stick they wait over the well" {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.put(math.Vec3.new(WARM.x + 1.0, 14.0, WARM.z), 0.0)
+    w.hero.walk.velocity = math.Vec3.new(0.0, -12.0, 0.0)
+    let i = nullblood.Input.new()
+    w.run(mut i, 600)
+    let at = w.hero.at()
+    let _ = dbg("waits at ${at.x} ${at.y} ${at.z}")
+    assert w.hero.walk.gliding && at.y > LONE.y + 1.0 && at.y < LONE.y + WARM_OVER + 0.5 && std.f32.hypot(at.x - WARM.x, at.z - WARM.z) < WARM_WIDE
+    // A walk along its edge stays a walk.
+    let z = WARM.z + WARM_WIDE + 0.3
+    w.put(math.Vec3.new(WARM.x + 4.0, w.valley.floor(WARM.x + 4.0, z).y, z), -std.f32.PI * 0.5)
+    i.signal("walkY", -1.0)
+    for _ in 0u32..90 { w.run(mut i, 1); assert w.hero.at().y < 4.0 }
+}
+
+test "at the top of the warm wind a short push ahead is enough for the stone of the well" {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.put(math.Vec3.new(WARM.x, 12.0, WARM.z), 0.4)
+    let i = nullblood.Input.new()
+    w.run(mut i, 240)
+    i.signal("walkY", -1.0)
+    w.run(mut i, 50)
+    i.signal("walkY", 0.0)
+    w.run(mut i, 120)
+    assert w.hero.walk.grounded && (w.hero.at().y - LONE.y).abs() < 0.1
+}
+
+test "a hero who runs out at the edge of the warm wind while they jump keeps the ride" {
+    // From the middle of the beach, and past the middle with a jump just before the edge, to three sides.
+    for (x, z) in [(1.0f32, 0.0f32), (0.0, 1.0), (0.7, 0.7)] {
+        let w = World.open(1)
+        w.enter(.Play)
+        let at = math.Vec3.new(WARM.x + x * 1.2, 0.0, WARM.z + z * 1.2)
+        w.put(math.Vec3.new(at.x, w.valley.floor(at.x, at.z).y, at.z), std.f32.atan2(x, z))
+        w.hero.walk.grounded = true
+        let i = nullblood.Input.new()
+        w.run(mut i, 5)
+        i.signal("walkY", -1.0)
+        for _ in 0u32..60 { if std.f32.hypot(w.hero.at().x - WARM.x, w.hero.at().z - WARM.z) > WARM_WIDE - 0.1 { break }; w.run(mut i, 1) }
+        i.signal("jump", 1.0)
+        w.run(mut i, 300)
+        assert w.hero.at().y > LONE.y - 1.0
+    }
+}

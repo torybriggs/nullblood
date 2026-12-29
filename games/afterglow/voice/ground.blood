@@ -1,0 +1,140 @@
+/// Tires on the ground, sliding rubber, thrown dirt, and the wind on the helmet.
+namespace afterglow.voice
+
+@derive(Copy)
+pub struct Tires { seam: f32 = 0.0, floor: afterglow.ride.Stuff = .Dirt, gust: f32 = 0.0 }
+
+/// Tires and wind in the mix.
+priv const GROUND: f32 = 0.19
+/// Only the floor under the wheel sounds.
+priv const FLOORS: [Part; 6] = [.Dirt, .Rock, .Metal, .Wood, .Ice, .Mag]
+
+priv fn floor_of(s: afterglow.ride.Stuff) -> Part {
+    match s { .Dirt => .Dirt, .Rock => .Rock, .Metal => .Metal, .Wood => .Wood, .Ice => .Ice, .Mag => .Mag }
+}
+
+pub fn Tires.hear(mut t: Tires, mut beds: Beds, mut dice: Dice, mut audio: nullblood.audio.Audio, ride: afterglow.ride.State, live: bool) {
+    let (rear, front) = (ride.rear, ride.front)
+    let on: f32 = if live { GROUND } else { 0.0 }
+    let touch: f32 = on * ((if rear.grounded { 0.6f32 } else { 0.0 }) + (if front.grounded { 0.4f32 } else { 0.0 }))
+    let stuff = if rear.grounded { rear.stuff } else { front.stuff }
+    let speed = std.f32.clamp(ride.speed.to_f32() / 22.0, 0.0, 1.2)
+    let roll = touch * speed * (1.25 - 0.25 * speed)
+    for part in FLOORS {
+        beds.set(mut audio, part, if part == floor_of(stuff) { roll } else { 0.0 }, 0.62 + 0.6 * speed)
+    }
+
+    // The rear tire throws dirt when it slips. The front tire only scrubs.
+    let slip = std.f32.max(rear.slip.abs().to_f32(), front.slip.abs().to_f32() * 0.7)
+    let slide = std.f32.clamp((slip - 0.7) / 6.0, 0.0, 1.0)
+    let (grip, tone): (f32, f32) = match stuff { .Dirt => (0.8, 0.8), .Rock => (0.7, 1.25), .Metal => (0.5, 1.7), .Wood => (0.6, 0.6), .Ice => (0.25, 2.4), .Mag => (0.15, 1.0) }
+    beds.set(mut audio, .Skid, touch * slide * grip, tone * (0.8 + 0.5 * slide))
+    let loose = stuff == .Dirt || stuff == .Rock
+    beds.set(mut audio, .Roost, if loose && rear.grounded { on * unit((rear.slip.abs() - 1.0) / 7.0) * 0.8 } else { 0.0 }, 0.9 + 0.5 * slide)
+
+    // In a long jump all the rest goes away and the wind is left.
+    t.gust += DT * (0.7 + speed)
+    let air = std.f32.clamp((ride.air_time.to_f32() - 0.25) / 0.9, 0.0, 1.0)
+    let sway = 0.85 + 0.15 * (t.gust * 2.3).sin() * (t.gust * 1.1 + 1.0).sin()
+    beds.set(mut audio, .Rush, on * sway * (speed * speed * 0.3 + air * (0.12 + 0.42 * speed)), (0.7 + 1.5 * speed) * (1.0 + 0.3 * air) * sway, 0.0, 0.15)
+    beds.set(mut audio, .Whistle, on * sway * air * speed * 0.3, (0.6 + 0.7 * speed) * sway, 0.2, 0.12)
+    t.deck(mut dice, mut audio, stuff, touch, speed, ride.speed.to_f32())
+}
+
+/// Boards and plate joints pass under each wheel.
+priv fn Tires.deck(mut t: Tires, mut dice: Dice, mut audio: nullblood.audio.Audio, stuff: afterglow.ride.Stuff, touch: f32, speed: f32, v: f32) {
+    let step: f32 = match stuff { .Wood => 0.75, .Metal => 3.2, _ => 0.0 }
+    // Another floor starts its own count.
+    if stuff != t.floor {
+        t.floor = stuff
+        t.seam = 0.0
+    }
+    if step == 0.0 || touch == 0.0 { return }
+    t.seam += v * DT
+    if t.seam < step { return }
+    t.seam = std.num.min(t.seam - step, step * 0.5)
+    let force = 0.1 + 0.26 * std.num.min(speed, 1.0)
+    if stuff == .Wood { audio.play(board(), force, dice.roll(0.78, 1.15), dice.roll(-0.1, 0.1)) } else {
+        let joint = seam()
+        audio.play(joint, force, dice.roll(0.96, 1.04), -0.08)
+        audio.play(joint.later(1.45 / std.num.max(v, 4.0)), force * 0.8, dice.roll(1.02, 1.1), 0.08)
+    }
+}
+
+priv fn board() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        plank(128.0, 0.13, 0.7)
+        nullblood.audio.Layer { freq: 104.0, freq_end: 72.0, freq_time: 0.03, decay: 0.08, gain: 0.2, width: 0.0 }
+        plank(283.0, 0.08, 0.35, 0.002, 0.1)
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 900.0, q: 0.7, decay: 0.035, gain: 0.2, width: 0.5 }
+    ])
+    s.send = 0.1
+    s.vary_gain = 0.35
+    s
+}
+priv fn seam() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        steel(104.0, 0.26, 0.4)
+        plank(92.0, 0.1, 0.45)
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 1100.0, cutoff_end: 300.0, cutoff_time: 0.02, decay: 0.05, gain: 0.4, width: 0.4 }
+    ])
+    s.send = 0.16
+    s
+}
+
+/// Each floor has rubber (a hiss), weight (a rumble) and its own voice: stones, a hollow deck, a hum.
+priv fn ground_part(p: Part) -> nullblood.audio.Sound {
+    match p {
+        .Dirt => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 430.0, q: 0.6, wander: 0.5, gain: 0.5, width: 0.7 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 150.0, q: 0.9, wander: 0.4, gain: 1.5, width: 0.2 }
+            nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 260.0, freq_end: 1700.0, density: 150.0, contact: 0.0011, gain: 0.26, width: 1.0 }
+        ], 0.03)
+        .Rock => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 760.0, q: 0.6, wander: 0.5, gain: 0.36, width: 0.7 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 140.0, q: 0.9, wander: 0.5, gain: 1.1, width: 0.2 }
+            nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 480.0, freq_end: 2600.0, density: 230.0, contact: 0.0007, gain: 0.32, width: 1.0 }
+        ], 0.06)
+        .Metal => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 700.0, q: 0.9, wander: 0.3, gain: 0.46, width: 0.7 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 318.0, q: 9.0, wander: 0.06, gain: 0.95, width: 0.8 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 497.0, q: 12.0, wander: 0.06, gain: 0.7, width: 0.9 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 130.0, gain: 0.55, width: 0.2 }
+        ], 0.16)
+        .Wood => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 380.0, q: 0.8, wander: 0.3, gain: 0.42, width: 0.6 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 186.0, q: 6.0, wander: 0.1, gain: 0.7, width: 0.5 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 412.0, q: 5.0, wander: 0.1, gain: 0.5, width: 0.7 }
+            nullblood.audio.Layer { source: .Grains, material: .Wood, freq: 420.0, freq_end: 1500.0, density: 60.0, contact: 0.0012, gain: 0.16, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 140.0, gain: 0.7, width: 0.2 }
+        ], 0.08)
+        .Ice => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1500.0, q: 1.1, wander: 0.4, gain: 0.2, width: 0.9 }
+            nullblood.audio.Layer { source: .Grains, freq: 1700.0, freq_end: 4200.0, density: 34.0, contact: 0.0012, gain: 0.09, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 900.0, q: 7.0, wander: 0.3, gain: 0.2, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 120.0, gain: 0.5, width: 0.2 }
+        ], 0.2)
+        // Magnets: a fifth that stands under the bike.
+        .Mag => steady([
+            nullblood.audio.Layer { source: .Saw, freq: 110.0, detune: 10.0, filter: .Low, cutoff: 480.0, q: 0.8, gain: 0.26, width: 0.8 }
+            nullblood.audio.Layer { freq: 165.0, bright: 0.4, wobble: 0.08, wobble_rate: 7.0, gain: 0.2, width: 0.8 }
+            nullblood.audio.Layer { freq: 55.0, bright: 0.4, gain: 0.4, width: 0.0 }
+        ], 0.12)
+        .Skid => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 820.0, q: 1.1, wander: 0.35, gain: 0.8, width: 0.6 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 390.0, q: 2.0, wander: 0.5, gain: 0.6, width: 0.4 }
+        ], 0.05)
+        .Roost => steady([
+            nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 520.0, freq_end: 2300.0, density: 330.0, contact: 0.0011, gain: 0.4, width: 1.0, pan: -0.25 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1100.0, q: 0.5, wander: 0.5, gain: 0.22, width: 1.0 }
+        ], 0.06)
+        .Rush => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 230.0, wander: 0.5, gain: 1.1, width: 0.9 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 420.0, q: 0.6, wander: 0.5, gain: 0.8, width: 1.0 }
+        ], 0.03)
+        _ => steady([
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 760.0, q: 7.0, wander: 0.35, gain: 1.2, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1130.0, q: 9.0, wander: 0.3, gain: 0.5, width: 1.0, pan: -0.3 }
+        ], 0.2)
+    }
+}

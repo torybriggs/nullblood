@@ -1,0 +1,161 @@
+namespace nullblood.box2d
+
+// Continuous collision: finds the first impact in the step, moves its bodies there, and solves the rest of the step for them.
+// Then it looks again. Only a bullet and a body that is not dynamic can have an impact.
+
+const NO_IMPACT: f64 = 1.0 - 10.0 * EPSILON
+
+fn World.solve_impacts(mut w: World) {
+    for b in mut w.bodies {
+        b.island = false
+        b.sweep.alpha0 = 0.0
+    }
+    for c in mut w.contacts {
+        c.toi_known = false
+        c.island = false
+        c.toi_count = 0
+        c.toi = 1.0
+    }
+    while true {
+        let first = NONE
+        let alpha = 1.0
+        let i = w.first_contact
+        while i != NONE {
+            let t = w.impact_time(i)
+            if t < alpha {
+                first = i
+                alpha = t
+            }
+            i = w.contact_order[i].next
+        }
+        if first == NONE || NO_IMPACT < alpha { return }
+        w.solve_impact(first, alpha)
+    }
+}
+
+/// The part of the step at which the bodies of a contact touch, or 1.
+fn World.impact_time(mut w: World, i: u32) -> f64 {
+    let c = w.contacts[i]
+    if !c.enabled || c.toi_count > 8 { return 1.0 }
+    if c.toi_known { return c.toi }
+    if w.is_sensor_contact(c) { return 1.0 }
+    if !w.bodies[c.a].is_active() && !w.bodies[c.b].is_active() { return 1.0 }
+    if !w.bodies[c.a].stops_fast() && !w.bodies[c.b].stops_fast() { return 1.0 }
+    // Both sweeps start at the same time.
+    let alpha0 = more(w.bodies[c.a].sweep.alpha0, w.bodies[c.b].sweep.alpha0)
+    if w.bodies[c.a].sweep.alpha0 < alpha0 { w.bodies[c.a].sweep.advance(alpha0) }
+    if w.bodies[c.b].sweep.alpha0 < alpha0 { w.bodies[c.b].sweep.advance(alpha0) }
+    let core_a = w.fixtures[c.fixture_a].shape.core(c.child_a)
+    let core_b = w.fixtures[c.fixture_b].shape.core(c.child_b)
+    let t = match time_of_impact(core_a, w.bodies[c.a].sweep, core_b, w.bodies[c.b].sweep) {
+        .Some(part) => less(alpha0 + (1.0 - alpha0) * part, 1.0)
+        .None => 1.0
+    }
+    w.contacts[i].toi = t
+    w.contacts[i].toi_known = true
+    t
+}
+fn Body.stops_fast(b: Body) -> bool { b.bullet || b.kind != .Dynamic }
+
+fn World.restore(mut w: World, i: u32, sweep: Sweep) {
+    w.bodies[i].sweep = sweep
+    w.bodies[i].place_at_end()
+}
+fn World.is_solid(w: World, i: u32) -> bool { w.contacts[i].enabled && w.contacts[i].touching }
+
+fn World.solve_impact(mut w: World, i: u32, alpha: f64) {
+    let a = w.contacts[i].a
+    let b = w.contacts[i].b
+    let old_a = w.bodies[a].sweep
+    let old_b = w.bodies[b].sweep
+    w.bodies[a].advance(alpha)
+    w.bodies[b].advance(alpha)
+    w.update_contact(i)
+    w.contacts[i].toi_known = false
+    w.contacts[i].toi_count += 1
+    if !w.is_solid(i) {
+        w.contacts[i].enabled = false
+        w.restore(a, old_a)
+        w.restore(b, old_b)
+        return
+    }
+    w.bodies[a].wake()
+    w.bodies[b].wake()
+    w.island.clear()
+    w.island.bodies.push(a)
+    w.island.bodies.push(b)
+    w.island.contacts.push(i)
+    w.bodies[a].island = true
+    w.bodies[b].island = true
+    w.contacts[i].island = true
+    w.add_near(a, alpha)
+    w.add_near(b, alpha)
+    w.solve_rest(a, b, (1.0 - alpha) * w.last_step.dt)
+    for k in 0..w.island.bodies.len() {
+        let m = w.island.bodies[k]
+        w.bodies[m].island = false
+        if w.bodies[m].kind != .Dynamic { continue }
+        w.sweep_proxies(m)
+        let e = w.bodies[m].contacts
+        while e != NONE {
+            w.contacts[e >> 1].toi_known = false
+            w.contacts[e >> 1].island = false
+            e = w.contact_links[e].next
+        }
+    }
+    w.find_contacts()
+}
+
+/// Adds the bodies that touch body `i` at this time.
+fn World.add_near(mut w: World, i: u32, alpha: f64) {
+    if w.bodies[i].kind != .Dynamic { return }
+    let e = w.bodies[i].contacts
+    while e != NONE {
+        let c = e >> 1
+        let other = w.contact_links[e].other
+        e = w.contact_links[e].next
+        if w.contacts[c].island { continue }
+        if w.bodies[other].kind == .Dynamic && !w.bodies[i].bullet && !w.bodies[other].bullet { continue }
+        if w.is_sensor_contact(w.contacts[c]) { continue }
+        let old = w.bodies[other].sweep
+        if !w.bodies[other].island { w.bodies[other].advance(alpha) }
+        w.update_contact(c)
+        if !w.is_solid(c) {
+            w.restore(other, old)
+            continue
+        }
+        w.contacts[c].island = true
+        w.island.contacts.push(c)
+        if w.bodies[other].island { continue }
+        w.bodies[other].island = true
+        if w.bodies[other].kind != .Static { w.bodies[other].wake() }
+        w.island.bodies.push(other)
+    }
+}
+
+/// Solves the island for the time `h` that is left. Only the bodies `a` and `b` of the impact go apart.
+fn World.solve_rest(mut w: World, a: u32, b: u32, h: f64) {
+    for i in w.island.bodies {
+        let o = w.bodies[i]
+        w.states[i] = State { c: o.sweep.c, a: o.sweep.a, v: o.v, w: o.w }
+    }
+    w.load_constraints(0.0)
+    for _ in 0..20 {
+        let lowest = 0.0
+        for c in w.island.constraints {
+            lowest = less(lowest, c.solve_position(mut w.states, 0.75, c.a == a || c.a == b, c.b == a || c.b == b))
+        }
+        if lowest >= -1.5 * LINEAR_SLOP { break }
+    }
+    w.bodies[a].sweep.c0 = w.states[a].c
+    w.bodies[a].sweep.a0 = w.states[a].a
+    w.bodies[b].sweep.c0 = w.states[b].c
+    w.bodies[b].sweep.a0 = w.states[b].a
+    prepare_all(mut w.island.constraints, w.states)
+    for _ in 0..w.last_step.velocity { solve_velocity_all(mut w.island.constraints, mut w.states) }
+    for i in w.island.bodies {
+        w.states[i].move_on(h)
+        w.bodies[i].take(w.states[i])
+    }
+    w.record_impulses()
+}

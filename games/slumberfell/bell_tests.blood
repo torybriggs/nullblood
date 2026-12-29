@@ -1,0 +1,240 @@
+namespace slumberfell
+
+/// In front of the bronze, inside the bell and at its side `side`, with the view to it.
+priv fn at_bronze(side: f32) -> World {
+    let w = World.open(BELL_SEED)
+    let way = bell_turn().mul_vec3(math.Vec3.new(side, 0.0, 0.0))
+    let chest = math.Vec3.new(BELL.x, w.valley.floor(BELL.x, BELL.z).y + 1.05, BELL.z)
+    let .Some(hit) = w.room.sweep(nullblood.phys.Shape { spatial: true }, chest, chest.add(way.scale(18.0)), w.hero.walk.body) else { assert false; return w }
+    assert w.bell.has(hit.id)
+    let at = hit.point.sub(way.scale(1.2))
+    w.put(math.Vec3.new(at.x, w.valley.floor(at.x, at.z).y, at.z), std.f32.atan2(way.x, way.z))
+    w
+}
+test "a strike rings the split bell: the great tone comes one time, and again only after all is quiet" {
+    for side in [-1.0f32, 1.0] {
+        let w = at_bronze(side)
+        let (i, r) = (nullblood.Input.new(), nullblood.feel.Reader {})
+        let (great, small, last, films) = (0u32, 0u32, 0.0f32, 0u32)
+        assert w.rung_for() == 0.0
+        for t in 0u32..1010 {
+            i.signal("strike", if t == 4 || t == 300 || t == 900 { 1.0 } else { 0.0 })
+            w.tick(i)
+            i.end_tick()
+            while w.events.next(mut r) is .Some(e) {
+                if e.what is .Rang { first, .. } { if first { great += 1 } else { small += 1 } }
+                assert !(e.what is .Knocked { .. })
+            }
+            if t == 700 { assert w.rung_for() == 0.0 }
+            if t == 200 { last = w.rung_for() }
+            if w.film is .Some(_) { films += 1; assert t < 300 }
+        }
+        assert last > 2.0 && last < 4.0
+        assert great == 2 && small == 1
+        // One film for the first strike, and none for the next.
+        assert films > 160 && films < 200
+    }
+}
+/// `w` with the hero at the outer wall of the bronze, `turn` radians from the crack, with the view to the wall.
+priv fn World.at_wall(mut w: World, turn: f32) {
+    let out = nullblood.phys.way_of(BELL_YAW + turn)
+    let chest = math.Vec3.new(BELL.x, 0.0, BELL.z).add(out.scale(20.0))
+    chest.y = w.valley.floor(chest.x, chest.z).y + 1.05
+    let to = math.Vec3.new(BELL.x, chest.y + 1.0, BELL.z)
+    let .Some(hit) = w.room.sweep(nullblood.phys.Shape { spatial: true }, chest, to, w.hero.walk.body) else { assert false; return }
+    let at = hit.point.add(out.scale(1.1))
+    w.put(math.Vec3.new(at.x, w.valley.floor(at.x, at.z).y, at.z), std.f32.atan2(-out.x, -out.z))
+}
+test "after the film of a strike on the outer wall, the hero looks to the open crack on their side" {
+    let start = World.open(BELL_SEED)
+    for turn in [1.5708f32, -0.7] {
+        let w = start.clone()
+        // The crack is at 0 and at half a turn.
+        w.at_wall(turn)
+        let i = nullblood.Input.new()
+        for t in 0u32..240 {
+            i.signal("strike", if t == 4 { 1.0 } else { 0.0 })
+            w.tick(i)
+            i.end_tick()
+        }
+        assert w.heard && w.film is .None
+        let (here, mouth) = (w.hero.at(), crack_mouth(w.hero.at()))
+        let to = mouth.sub(here)
+        assert nullblood.phys.way_of(w.hero.walk.facing).dot(math.Vec3.new(to.x, 0.0, to.z).normalize_or_zero()) > 0.95
+        // One light goes there, and it does not call back a hero who looks to another side. The next light goes along the road to the shrine.
+        assert w.pull.since < 200 && w.pull.ahead == mouth
+        // It flies around the bronze and not through it.
+        for k in 0u32..21 {
+            let p = w.on_way(here, k.to_f32() / 20.0, FAR_AWAY)
+            assert std.f32.hypot(p.x - BELL.x, p.z - BELL.z) > LIP + 0.2
+        }
+        w.aim.yaw += std.f32.PI
+        i.signal("strike", 0.0)
+        w.run(mut i, 60)
+        assert w.pull.side == 0.0 && w.pull.ahead == mouth
+        w.run(mut i, 600)
+        assert w.pull.ahead != mouth && w.guided() == .Some(TO_SHRINE) && goal_of(w).0 == w.wild.wells[1]
+        w.put(here, std.f32.atan2(to.x, to.z))
+        // The bronze is a little in the way, and the hero goes along it: with the stick straight forward they come to the crack.
+        let near = here.distance(mouth)
+        for t in 0u32..360 {
+            i.signal("walkY", -1.0)
+            w.tick(i)
+            i.end_tick()
+            let h = w.hero.at()
+            near = std.f32.min(near, std.f32.hypot(h.x - mouth.x, h.z - mouth.z))
+        }
+        assert near < 3.0
+    }
+}
+test "a lost player at the bell gets one light to the crack, and then the lights along the road" {
+    let w = World.open(BELL_SEED)
+    w.at_wall(1.5708)
+    let (i, r) = (nullblood.Input.new(), nullblood.feel.Reader {})
+    let (finds, ways) = (0u32, 0u32)
+    for t in 0u32..1200 {
+        // The player searches for a long time before and after the strike.
+        w.pull.lost = std.num.max(w.pull.lost, 6000)
+        i.signal("strike", if t == 4 { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        while w.events.next(mut r) is .Some(e) { if e.what is .Beckoned { .. } && w.heard { if w.pull.find is .Some(_) { finds += 1 } else { ways += 1 } } }
+    }
+    dbg("$finds to the crack, $ways along the road")
+    assert w.heard && finds == 1 && ways >= 3
+}
+test "a hero who goes back to the last fire just after the first strike sees no film of the bell there" {
+    let w = at_bronze(1.0)
+    let i = nullblood.Input.new()
+    for t in 0u32..120 {
+        i.signal("strike", if t == 4 { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        if w.rung == 5 { w.again() }
+        assert w.film is .None
+    }
+    assert !w.heard && w.rung == RUNG
+}
+test "in the bell that nobody struck one light goes to the bronze and stays, and the button of the staff shows" {
+    let w = World.open(BELL_SEED)
+    w.enter(.Play)
+    let i = nullblood.Input.new()
+    let way = nullblood.phys.way_of(BELL_YAW)
+    let from = BELL.at().add(way.scale(-20.0))
+    w.put(math.Vec3.new(from.x, w.valley.floor(from.x, from.z).y, from.z), BELL_YAW)
+    w.run(mut i, 5)
+    assert !w.may_ring() && w.pull.find is .None
+    i.signal("walkY", -1.0)
+    let (lights, shows, holds, was) = (0u32, 0u32, 0u32, 0u32)
+    // The hero walks through and out at the other side.
+    for _ in 0u32..600 {
+        w.run(mut i, 1)
+        if w.pull.find is .Some(place) {
+            if w.pull.since == 0 {
+                lights += 1
+                // It is in the picture of an upright phone, and at the wall.
+                let to = place.sub(w.hero.at())
+                assert nullblood.feel.wrap_angle(std.f32.atan2(to.x, to.z) - w.aim.yaw).abs() < 0.50 && w.pull.ahead == place
+            }
+            if w.pull.since == was { holds += 1 }
+        }
+        if w.may_ring() { shows += 1 }
+        was = w.pull.since
+    }
+    dbg("$lights lights, it stays $holds ticks, the button shows $shows ticks")
+    assert lights == 1 && holds >= 50 && shows > 60 && !w.may_ring()
+    // After the first strike there is no sign.
+    w.heard = true
+    w.put(BELL.at(), BELL_YAW)
+    i.signal("walkY", 0.0)
+    w.run(mut i, 60)
+    assert !w.may_ring() && w.pull.find is .None
+}
+test "the road goes through the crack of the bell, and it is not steep" {
+    let w = World.open(BELL_SEED)
+    let i = nullblood.Input.new()
+    let way = nullblood.phys.way_of(BELL_YAW)
+    i.signal("walkY", -1.0)
+    w.run(mut i, 600)
+    // The hero went in a straight line through it, from 26 m before the middle to 15 m behind it.
+    let on = w.hero.at().sub(BELL.at())
+    assert on.dot(way) > 15.0
+    assert (on.x * way.z - on.z * way.x).abs() < 3.0
+    let old = w.valley.height(-90.0, 226.0)
+    let from = math.Vec2.new(-90.0, 226.0)
+    for (x, z) in [(-46.0f32, 231.0f32), (-14.0, 231.0), (6.0, 201.0), (24.0, 174.0), (96.0, 166.0)] {
+        let to = math.Vec2.new(x, z)
+        let steps = from.distance(to).ceil().to_u32()
+        for k in 1u32..=steps {
+            let p = from.lerp(to, k.to_f32() / steps.to_f32())
+            let high = w.valley.height(p.x, p.y)
+            assert (high - old).abs() < 0.5
+            old = high
+        }
+        from = to
+    }
+}
+test "the split bell shows itself 40 m after the first well, from the camp, from the road and from the shore of the shrine" {
+    let v = Valley.new()
+    let (all, m) = (trees(v), landmarks(v)[BELL_MARK])
+    for (x, z, least) in [(-223.6f32, 88.2f32, 5.0f32), (-220.0, 90.0, 5.0), (-205.0, 108.0, 5.0), (-190.0, 124.0, 5.0), (-172.0, 214.0, 7.0), (-120.0, 222.0, 9.0), (-90.0, 226.0, 9.0), (-46.0, 231.0, 18.0), (96.0, 166.0, 9.0)] {
+        assert sees(v, all, v.eyes(x, z), m) > least
+    }
+}
+test "the bell is solid where the bronze is, and open where it is lost" {
+    let v = Valley.new()
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 64)
+    let _ = solid_bell(mut room, v)
+    let (foot, turn) = (bell_foot(v), bell_turn())
+    let (solid, free) = (0u32, 0u32)
+    for side in [-1.0f32, 1.0] { for i in 1u32..20 { for k in 1u32..14 {
+        let (part, t) = (i.to_f32() / 20.0, k.to_f32() * 0.05)
+        let (out, _, _, y) = bronze_at(side, part, t, false)
+        let (inner, _, _, _) = bronze_at(side, part, t, true)
+        let at = foot.add(turn.mul_vec3(out.lerp(inner, 0.5)))
+        let hit = room.overlap(nullblood.phys.sphere(0.25), at) is .Some(_)
+        // A body is a flat block, so its lower end is up to 1.5 m from the broken edge.
+        if y > bell_line(lost_high(side, part)).0 + 1.5 || lost_high(side, part) == 0.0 { assert hit; solid += 1 }
+        // A person stands below the broken edge. The posts of the crack are at part 1.
+        if part > 0.8 && part < 0.95 && y < 1.8 && t < lost_high(side, part) - 0.05 { assert !hit; free += 1 }
+    } } }
+    assert solid > 300 && free > 1
+}
+/// True if a body of half a meter at this place on the land is in the bronze.
+priv fn in_bronze(room: nullblood.phys.World, v: Valley, bell: BellBody, at: math.Vec3) -> bool {
+    if room.overlap(nullblood.phys.sphere(0.5), math.Vec3.new(at.x, v.height(at.x, at.z) + 1.0, at.z)) is .Some(hit) { bell.has(hit.id) } else { false }
+}
+test "a cairn and the stag do not go into the bronze" {
+    let v = Valley.new()
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 64)
+    let bell = solid_bell(mut room, v)
+    let moved = 0u32
+    for k in 0u32..72 { for r in 0u32..12 {
+        let (sin, cos) = (k.to_f32() * std.f32.TAU / 72.0).sin_cos()
+        let far = 9.0 + r.to_f32() * 0.6
+        let at = math.Vec3.new(BELL.x + sin * far, 0.0, BELL.z + cos * far)
+        if in_bronze(room, v, bell, at) { moved += 1 }
+        assert !in_bronze(room, v, bell, beside_bronze(at))
+    } }
+    assert moved > 50
+}
+test "no body as wide as a hero fits between the bronze and the wall around it" {
+    let v = Valley.new()
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 64)
+    let _ = solid_bell(mut room, v)
+    let (foot, turn, tried) = (bell_foot(v), bell_turn(), 0u32)
+    // The side of the lost piece has no bronze near the ground.
+    for (side, last) in [(-1.0f32, 24u32), (1.0, 39)] { for i in 1u32..last { for k in 4u32..38 {
+        let y = k.to_f32() * 0.25
+        let (from, to) = (bell_radius(y).1, bell_skirt(y))
+        let (first, end) = half_turns(y, (from + to) * 0.5, side)
+        let (sin, cos) = (first + (end - first) * i.to_f32() / 40.0).sin_cos()
+        for r in 0u32..5 {
+            let far = from + (to - from) * r.to_f32() / 4.0
+            if far + 0.3 > to || far - 0.3 < from { continue }
+            tried += 1
+            assert room.overlap(nullblood.phys.sphere(0.3), foot.add(turn.mul_vec3(math.Vec3.new(sin * far, y, cos * far)))) is .Some(_)
+        }
+    } } }
+    assert tried > 1000
+}

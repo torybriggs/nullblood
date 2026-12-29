@@ -1,0 +1,371 @@
+/// How a part becomes color: its distance field, the height of its form, then light, rim, line and shade.
+namespace nullblood.draw
+
+/// The texels of one part.
+@derive(Copy)
+struct Area { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+/// Numbers of four sides in `Pen.sides`: the start (2), the way to the end (2), 1 / length², and two that `sides_of` explains.
+const FOUR: u64 = 28
+
+/// The sides of a tube or a loop in groups of four, for `distance`. A tube ends with its radius at the start and the change of it.
+/// A loop ends with the `y` of the end and the slope of the side.
+fn sides_of(mut out: Vec<f32>, points: [f32], closed: bool) -> u64 {
+    let n = points.len() / 3
+    let count = if closed { n } else { n - 1 }
+    let groups = (count + 3) / 4
+    for g in 0..groups {
+        let at = out.len()
+        for _ in 0..FOUR { out.push(0.0) }
+        for k in 0u64..4 {
+            let i = g * 4 + k
+            // A side that is not there is a point far away.
+            let v: [f32; 7] = if i >= count { [FAR, FAR, 0.0, 0.0, 1.0, if closed { FAR } else { 0.0 }, 0.0] } else {
+                let (a, b) = (i * 3, if closed { (i + n - 1) % n * 3 } else { i * 3 + 3 })
+                let (ex, ey) = (points[b] - points[a], points[b + 1] - points[a + 1])
+                let near = 1.0 / std.f32.max(ex * ex + ey * ey, 0.000001)
+                if closed { [points[a], points[a + 1], ex, ey, near, points[b + 1], if ey == 0.0 { 0.0 } else { ex / ey }] }
+                else { [points[a], points[a + 1], ex, ey, near, points[a + 2], points[b + 2] - points[a + 2]] }
+            }
+            for j in 0u64..7 { out[at + j * 4 + k] = v[j] }
+        }
+    }
+    groups
+}
+
+/// The distance to the border of a shape, below 0 inside.
+@inline
+priv fn distance(s: Shape, sides: [f32], x: f32, y: f32) -> f32 {
+    if s.kind == OVAL {
+        let (px, py) = (x - s.x, y - s.y)
+        let (u, v) = (s.m[0] * px + s.m[1] * py, s.m[2] * px + s.m[3] * py)
+        let n = (u * u + v * v).sqrt()
+        // The value over its slope. It is exact on the border.
+        let (gx, gy) = (s.m[0] * u + s.m[2] * v, s.m[1] * u + s.m[3] * v)
+        let slope = (gx * gx + gy * gy).sqrt()
+        return if slope < 0.000001 { -1.0 / std.f32.max((s.m[0] * s.m[0] + s.m[1] * s.m[1]).sqrt(), (s.m[2] * s.m[2] + s.m[3] * s.m[3]).sqrt()) } else { (n - 1.0) * n / slope }
+    }
+    let (px, py) = (std.simd.f32x4.splat(x), std.simd.f32x4.splat(y))
+    let (none, one) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(1.0))
+    let best = std.simd.f32x4.splat(FAR * FAR)
+    let hits = none
+    for g in 0..s.count {
+        let at = s.first + g * FOUR
+        let (ax, ay) = (std.simd.f32x4.load_slice(sides, at), std.simd.f32x4.load_slice(sides, at + 4))
+        let (ex, ey) = (std.simd.f32x4.load_slice(sides, at + 8), std.simd.f32x4.load_slice(sides, at + 12))
+        let (u, v) = (std.simd.f32x4.load_slice(sides, at + 20), std.simd.f32x4.load_slice(sides, at + 24))
+        let (wx, wy) = (px - ax, py - ay)
+        let t = std.simd.f32x4.min(std.simd.f32x4.max((wx * ex + wy * ey) * std.simd.f32x4.load_slice(sides, at + 16), none), one)
+        let (qx, qy) = (wx - ex * t, wy - ey * t)
+        let far = qx * qx + qy * qy
+        if s.kind == TUBE { best = std.simd.f32x4.min(best, std.simd.f32x4.sqrt(far) - u - v * t) } else {
+            best = std.simd.f32x4.min(best, far)
+            // After Inigo Quilez, sdPolygon (MIT): the sides at the right of the point.
+            let (low, high) = (std.simd.f32x4.select(ay > py, one, none), std.simd.f32x4.select(u > py, one, none))
+            let right = std.simd.f32x4.select(px < v * wy + ax, one, none)
+            hits = hits + (low - high) * (low - high) * right
+        }
+    }
+    let least = std.simd.f32x4.reduce_min(best)
+    if s.kind == TUBE { return least }
+    (if std.simd.f32x4.reduce_add(hits).to_u32() % 2 == 1 { -least.sqrt() } else { least.sqrt() }) - s.x
+}
+
+/// The smaller of two distances, with a round corner of the size `k`.
+@inline
+priv fn joined(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.0 { return std.f32.min(a, b) }
+    let h = std.f32.max(k - (a - b).abs(), 0.0) / k
+    std.f32.min(a, b) - h * h * k * 0.25
+}
+
+/// Paints the open part.
+fn Pen.finish(mut p: Pen) {
+    if p.paint is .Some(a) {
+        p.paint = .None
+        p.fill(a)
+    }
+    p.shapes.clear()
+    p.sides.clear()
+    p.cutting = false
+}
+
+priv fn Pen.fill(mut p: Pen, a: Paint) {
+    // A part with no form on the picture also takes the place of the one before it.
+    let old = p.masked
+    if !a.on { p.masked = Area { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    p.form_of(a)
+    if a.on { return }
+    let (w, r) = (p.w, p.masked)
+    for j in old.y0..old.y1 { for i in old.x0..old.x1 { p.mask[j * w + i] = 0.0 } }
+    for j in r.y0..r.y1 { for at in j * w + r.x0..j * w + r.x1 { p.mask[at] = cover(p.field[at], a.soft, p.scale) } }
+}
+
+priv fn Pen.form_of(mut p: Pen, a: Paint) {
+    let (left, low, right, high) = (FAR, FAR, -FAR, -FAR)
+    for s in p.shapes {
+        if s.cut { continue }
+        left = std.f32.min(left, s.x0)
+        right = std.f32.max(right, s.x1)
+        low = std.f32.min(low, s.y0)
+        high = std.f32.max(high, s.y1)
+    }
+    if left > right { return }
+    let pixel = 1.0 / p.scale
+    let reach = std.f32.max(std.f32.max(a.outline * (1.0 + a.weight), a.soft), a.drop * 1.5) + a.join * 0.25 + a.rough * 0.5 + pixel * 2.0
+    let r = Area {
+        x0: texel((left - reach - p.box.left) * p.scale, p.w), x1: texel((right + reach - p.box.left + pixel) * p.scale, p.w)
+        y0: texel((p.box.top - high - reach) * p.scale, p.h), y1: texel((p.box.top - low + reach + pixel) * p.scale, p.h)
+    }
+    if r.x0 >= r.x1 || r.y0 >= r.y1 { return }
+    p.measure(r, a.join, reach)
+    if a.rough > 0.0 {
+        for j in r.y0..r.y1 { for i in r.x0..r.x1 {
+            let at = j * p.w + i
+            // Far from the border the bites change nothing.
+            if p.field[at].abs() > a.rough + a.bevel { continue }
+            let (x, y) = (i.to_f32() * pixel / a.rough, j.to_f32() * pixel / a.rough)
+            p.field[at] += a.rough * (noise(x * 0.16, y * 0.16) * 0.7 + noise(x * 0.55, y * 0.55) * 0.3 - 0.5)
+        } }
+    }
+    if a.bevel > 0.0 { p.raise(r, a.bevel) }
+    if a.drop > 0.0 { p.shade(r, a) }
+
+    let l = p.light
+    let long = std.f32.max(0.0001, (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt())
+    // Less than 1, because a light from straight ahead has no lighter side.
+    let (lx, ly, lz) = (l[0] / long, l[1] / long, std.f32.min(l[2] / long, 0.999))
+    let (wide, tall) = (std.f32.max(right - left, pixel), std.f32.max(high - low, pixel))
+    let (mild, steep) = (0.05 + 0.10 * (1.0 - a.blur), 0.05 + a.blur * 0.55)
+    let w = p.w
+    for j in r.y0..r.y1 {
+        let y = p.box.top - (j.to_f32() + 0.5) * pixel
+        let row = j * w
+        for i in r.x0..r.x1 {
+            let at = row + i
+            let d = p.field[at]
+            if d > reach || a.on && p.mask[at] <= 0.0 { continue }
+            let x = p.box.left + (i.to_f32() + 0.5) * pixel
+            let inside = cover(d, a.soft, p.scale)
+            // The slopes of the distance and of the form.
+            let (dx, dy): (f32, f32) = if a.rim_width > 0.0 || a.outline > 0.0 && inside < 1.0 { slope(p.field, w, r, i, j, at, p.scale) } else { (0.0, 0.0) }
+            let c = a.fill
+            match a.gradient {
+                .None => {}
+                .Vertical => c = c.mix(a.to, std.f32.clamp((high - y) / tall, 0.0, 1.0))
+                .Horizontal => c = c.mix(a.to, std.f32.clamp((x - left) / wide, 0.0, 1.0))
+                .Radial => {
+                    let (u, v) = ((x * 2.0 - left - right) / wide, (y * 2.0 - low - high) / tall)
+                    c = c.mix(a.to, std.f32.clamp((u * u + v * v).sqrt(), 0.0, 1.0))
+                }
+            }
+            if a.bevel > 0.0 {
+                let (gx, gy) = slope(p.form, w, r, i, j, at, p.scale)
+                let n = (gx * gx + gy * gy + 1.0).sqrt()
+                // 0 on a flat place, 1 to the light, -1 away from it.
+                let tone = (lz - gx * lx - gy * ly) / n - lz
+                let day = std.f32.smoothstep(mild, mild + steep, tone / (1.0 - lz)) * a.light.a
+                let dusk = std.f32.smoothstep(mild, mild + steep, -tone / (1.0 - lz)) * a.dark.a
+                c = c.mix(a.light.alpha(c.a / std.f32.max(a.light.a, 0.001)), day).mix(a.dark.alpha(c.a / std.f32.max(a.dark.a, 0.001)), dusk)
+            }
+            if a.plates > 0.0 { c = c.times(plate(x / a.plates, y / a.plates)) }
+            if a.grain > 0.0 { c = c.times(1.0 + a.grain * (dry(x, y) - 0.5)) }
+            if a.rim_width > 0.0 {
+                let side = std.f32.smoothstep(0.1, 0.6, -(dx * lx + dy * ly) / std.f32.max((lx * lx + ly * ly).sqrt(), 0.001))
+                let near = std.f32.smoothstep(-a.rim_width, -a.rim_width * 0.4, d)
+                c = c.mix(a.rim.alpha(c.a / std.f32.max(a.rim.a, 0.001)), side * near * a.rim.a)
+            }
+            let alpha = inside * c.a
+            if a.outline > 0.0 && inside < 1.0 {
+                let wide = a.outline * (1.0 + a.weight * std.f32.clamp(-(dx * lx + dy * ly) * 1.4, -0.8, 1.0))
+                let outer = cover(d - wide, a.soft, p.scale)
+                c = a.edge.mix(c, inside)
+                alpha = outer * (a.edge.a + (c.a - a.edge.a) * inside)
+            }
+            if a.on { alpha *= p.mask[at] }
+            p.lay(at, c, alpha)
+        }
+    }
+    if !a.on { p.masked = r }
+}
+
+priv fn texel(v: f32, most: u64) -> u64 { std.f32.clamp(v, 0.0, most.to_f32()).to_u64() }
+
+/// How much of a texel is inside, from the distance at its center.
+@inline
+priv fn cover(d: f32, soft: f32, scale: f32) -> f32 {
+    if soft > 0.0 { std.f32.smoothstep(-soft, soft, -d) } else { std.f32.clamp(0.5 - d * scale, 0.0, 1.0) }
+}
+
+@inline
+priv fn Pen.lay(mut p: Pen, at: u64, c: nullblood.r2d.Color, alpha: f32) {
+    let (q, keep) = (at * 4, 1.0 - alpha)
+    p.ink[q] = p.ink[q] * keep + c.r * alpha
+    p.ink[q + 1] = p.ink[q + 1] * keep + c.g * alpha
+    p.ink[q + 2] = p.ink[q + 2] * keep + c.b * alpha
+    p.ink[q + 3] = p.ink[q + 3] * keep + alpha
+}
+
+/// Writes the distance to the part in `field`. A distance above `reach` has no exact value. Each fourth texel gets its true
+/// distance. Then the texels between get the mean of their neighbors, or their true distance if a border can be near.
+fn Pen.measure(mut p: Pen, r: Area, join: f32, reach: f32) {
+    let w = p.w
+    // A thin line between two of the first texels must not stay unseen.
+    let far = std.f32.max(reach, 3.0 / p.scale)
+    let j = r.y0
+    while j < r.y1 {
+        let i = r.x0
+        while i < r.x1 { p.field[j * w + i] = p.distance_at(i, j, join, far); i += 4 }
+        j += 4
+    }
+    for step in [2u64, 1] {
+        let band = (step.to_f32() + 1.0) / p.scale
+        let j = r.y0
+        while j < r.y1 {
+            let odd = (j - r.y0) / step % 2 == 1
+            let i = if odd { r.x0 } else { r.x0 + step }
+            while i < r.x1 {
+                let side = (i - r.x0) / step % 2 == 1
+                let at = j * w + i
+                // The neighbors that have their value: at the corners, above and below, or at the sides.
+                let (down, over) = (if odd { step * w } else { 0 }, if side { step } else { 0 })
+                let whole = (!odd || j + step < r.y1) && (!side || i + step < r.x1)
+                let mean = if !whole { 0.0 }
+                    else if odd && side { (p.field[at - down - over] + p.field[at - down + over] + p.field[at + down - over] + p.field[at + down + over]) * 0.25 }
+                    else { (p.field[at - down - over] + p.field[at + down + over]) * 0.5 }
+                p.field[at] = if mean.abs() < band || (mean > reach && mean < FAR * 0.9) { p.distance_at(i, j, join, far) } else { mean }
+                i += if odd { step } else { step * 2 }
+            }
+            j += step
+        }
+    }
+}
+
+@inline
+fn Pen.distance_at(p: Pen, i: u64, j: u64, join: f32, reach: f32) -> f32 {
+    let pixel = 1.0 / p.scale
+    let (x, y) = (p.box.left + (i.to_f32() + 0.5) * pixel, p.box.top - (j.to_f32() + 0.5) * pixel)
+    let d = FAR
+    for s in p.shapes {
+        // The box of a shape is never farther than the shape.
+        let out = std.f32.max(std.f32.max(s.x0 - x, x - s.x1), std.f32.max(s.y0 - y, y - s.y1))
+        if s.cut {
+            if out < std.f32.max(-d, reach) { d = std.f32.max(d, -distance(s, p.sides, x, y)) }
+        } else if out < std.f32.min(d + join, reach + join) { d = joined(d, distance(s, p.sides, x, y), join) }
+    }
+    d
+}
+
+/// Makes the height of a round form from the distance. Two blurs take away the sharp ridge in the middle.
+priv fn Pen.raise(mut p: Pen, r: Area, bevel: f32) {
+    let w = p.w
+    for j in r.y0..r.y1 {
+        let row = j * w
+        for i in r.x0..r.x1 {
+            let t = 1.0 - std.f32.clamp(-p.field[row + i] / bevel, 0.0, 1.0)
+            p.form[row + i] = bevel * (1.0 - t * t).sqrt()
+        }
+    }
+    let wide = (bevel * 0.32 * p.scale).to_u64()
+    if wide == 0 { return }
+    for _ in 0..2 {
+        blur(mut p.form, mut p.spare, r, w, wide)
+    }
+}
+
+/// The mean over `wide` texels to each side, along the rows and then along the columns.
+priv fn blur(mut a: [f32], mut b: [f32], r: Area, w: u64, wide: u64) {
+    let k = 1.0 / (wide * 2 + 1).to_f32()
+    for j in r.y0..r.y1 {
+        let sum: f32 = 0.0
+        let (from, to) = (j * w + r.x0, j * w + r.x1)
+        for at in from..std.num.min(from + wide, to) { sum += a[at] }
+        for at in from..to {
+            if at + wide < to { sum += a[at + wide] }
+            b[at] = sum * k
+            if at >= from + wide { sum -= a[at - wide] }
+        }
+    }
+    // Row after row, with one sum for each column: a walk down a column is slow for the memory.
+    let sums = Vec.filled<f32>(r.x1 - r.x0, 0.0)
+    for j in r.y0..std.num.min(r.y0 + wide, r.y1) { for i in r.x0..r.x1 { sums[i - r.x0] += b[j * w + i] } }
+    for j in r.y0..r.y1 {
+        let row = j * w
+        if j + wide < r.y1 { for i in r.x0..r.x1 { sums[i - r.x0] += b[row + wide * w + i] } }
+        for i in r.x0..r.x1 { a[row + i] = sums[i - r.x0] * k }
+        if j >= r.y0 + wide { for i in r.x0..r.x1 { sums[i - r.x0] -= b[row - wide * w + i] } }
+    }
+}
+
+/// The slope of a field in units, with y up.
+@inline
+priv fn slope(f: [f32], w: u64, r: Area, i: u64, j: u64, at: u64, scale: f32) -> (f32, f32) {
+    let (a, b) = (if i > r.x0 { at - 1 } else { at }, if i + 1 < r.x1 { at + 1 } else { at })
+    let (c, d) = (if j > r.y0 { at - w } else { at }, if j + 1 < r.y1 { at + w } else { at })
+    let (nx, ny) = (if b - a > 1 { scale * 0.5 } else { scale }, if d - c > w { scale * 0.5 } else { scale })
+    ((f[b] - f[a]) * nx, (f[c] - f[d]) * ny)
+}
+
+/// A soft shade around the part on what is already there, more on the side away from the light.
+priv fn Pen.shade(mut p: Pen, r: Area, a: Paint) {
+    let (sx, sy) = ((p.light[0] * a.drop * 0.5 * p.scale).round(), (p.light[1] * a.drop * 0.5 * p.scale).round())
+    for j in r.y0..r.y1 {
+        for i in r.x0..r.x1 {
+            // The place that keeps the light away is on the way to the light.
+            let (u, v) = (i.to_f32() + sx, j.to_f32() - sy)
+            if u < r.x0.to_f32() || v < r.y0.to_f32() || u >= r.x1.to_f32() || v >= r.y1.to_f32() { continue }
+            let from = v.to_u64() * p.w + u.to_u64()
+            if a.on && p.mask[from] <= 0.0 { continue }
+            let d = p.field[from]
+            let k = 1.0 - 0.6 * std.f32.smoothstep(a.drop, -a.drop, d)
+            let q = (j * p.w + i) * 4
+            // Shade is not gray: red stays longest.
+            p.ink[q] *= k.sqrt()
+            p.ink[q + 1] *= k
+            p.ink[q + 2] *= k * 0.5 + k.sqrt() * 0.5
+        }
+    }
+}
+
+/// Long soft marks, 0 to 1.
+priv fn dry(x: f32, y: f32) -> f32 {
+    let (u, v) = (x * 0.9 + y * 0.35, y * 0.9 - x * 0.35)
+    0.6 * noise(u * 0.16, v * 0.55) + 0.4 * noise(u * 0.5 + 9.0, v * 1.3)
+}
+
+/// Smooth noise with one value for each unit, 0 to 1.
+pub fn noise(x: f32, y: f32) -> f32 {
+    let (i, j) = (x.floor(), y.floor())
+    let (u, v) = (x - i, y - j)
+    let (s, t) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let (a, b) = (i.to_i32(), j.to_i32())
+    std.f32.lerp(std.f32.lerp(chance(a, b), chance(a + 1, b), s), std.f32.lerp(chance(a, b + 1), chance(a + 1, b + 1), s), t)
+}
+
+/// The tone of a surface of plates with a size of about 1. It is dark in the line between two plates.
+priv fn plate(x: f32, y: f32) -> f32 {
+    let (i, j) = (x.floor(), y.floor())
+    let (first, second, tone) = (9.0f32, 9.0f32, 0u32)
+    for v in -1i32..2 {
+        for u in -1i32..2 {
+            let (a, b) = (i.to_i32() + u, j.to_i32() + v)
+            let h = scramble(a, b)
+            let (dx, dy) = (i + u.to_f32() + (h & 0x3ff).to_f32() * 0.00088 - x, j + v.to_f32() + (h >> 10 & 0x3ff).to_f32() * 0.00088 - y)
+            // Plates are wider than high, as layers of stone are.
+            let d = dx * dx + dy * dy * 1.7
+            if d < first { second = first; first = d; tone = h >> 20 } else if d < second { second = d }
+        }
+    }
+    (0.87 + tone.to_f32() * 0.000064 * 1.0) * (0.78 + 0.22 * std.f32.smoothstep(0.01, 0.09, second.sqrt() - first.sqrt()))
+}
+
+/// 0 to 1 from two whole numbers.
+fn chance(a: i32, b: i32) -> f32 { (scramble(a, b) & 0xffff).to_f32() / 65535.0 }
+
+@inline
+@overflow(wrap)
+priv fn scramble(a: i32, b: i32) -> u32 {
+    let h = (a.cast_unsigned() * 2654435761) ^ (b.cast_unsigned() * 2246822519)
+    let k = (h ^ (h >> 15)) * 3266489917
+    k ^ (k >> 16)
+}

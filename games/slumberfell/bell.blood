@@ -1,0 +1,350 @@
+/// The split bell: a bronze bell of 25 m on the ridge above the lake road. The road goes through its crack. In the crack stand the lily shrine
+/// and the head of the giant. The crook of the traveller is its clapper: a strike rings it, and the light of the giant answers.
+namespace slumberfell
+
+pub const BELL: Place = Place { x: 6.0, z: 201.0, y: 14.0 }
+/// The way through the crack. It goes to a point between the shrine and the head.
+const BELL_YAW: f32 = 2.557
+/// The bell leans a little to one side, and its lip is this deep in the ground.
+const BELL_LEAN: f32 = 0.05
+const BELL_DEEP: f32 = 1.2
+/// Its outer line from the lip to the crown: height and radius.
+const BELL_LINE: [(f32, f32); 11] = [
+    (0.0, 13.0), (0.9, 13.1), (2.4, 12.2), (5.0, 10.7), (8.4, 9.4), (12.0, 8.5), (15.6, 7.9), (18.4, 7.1), (20.4, 5.5), (21.5, 3.3), (22.0, 0.3)
+]
+/// The radius at the lip, where it is widest.
+const LIP: f32 = 13.1
+/// Half of the crack at the lip, and the height where it ends.
+const CRACK_WIDE: f32 = 3.5
+const CRACK_TOP: f32 = 18.4
+/// How far the edge of the crack goes to the side, in meters: one number for each 1.6 m of height. The two edges have the same line, because they
+/// were one piece. The first list is the side where the road comes in.
+const CRACK_LINE: [[f32; 14]; 2] = [
+    [0.0, 0.3, -0.5, 0.2, 0.7, -0.2, 0.3, 0.9, 0.5, 0.9, 0.2, 0.4, -0.1, 0.0]
+    [0.0, -0.4, 0.3, 0.8, 0.0, 0.5, -0.4, -0.1, -0.7, -0.2, -0.5, 0.0, 0.1, 0.0]
+]
+
+/// Open lanes to the bell, as `LANES`: from the way after the first well, from the camp, from two places on the road and from the shore. `BELL_VIEW`: from the bell to the shrine.
+const BELL_LANES: [[f32; 3]; 5] = [[-226.0, 84.0, 10.0], [-160.0, 216.0, 5.0], [-90.0, 226.0, 6.0], [-46.0, 231.0, 6.0], [96.0, 166.0, 7.0]]
+const BELL_VIEW: [Place; 2] = [Place { x: 110.0, z: 72.0, y: 1.0 }, Place { x: 60.0, z: 98.0, y: 1.0 }]
+fn hides_bell(x: f32, z: f32) -> bool {
+    for l in BELL_LANES { if in_lane(x, z, l, BELL, 11.0) { return true } }
+    for to in BELL_VIEW { if in_lane(x, z, [BELL.x, BELL.z, 9.0], to, 3.0) { return true } }
+    std.f32.hypot(x - BELL.x, z - BELL.z) < 26.0
+}
+
+priv fn bell_knot(i: u64) -> math.Vec3 { math.Vec3.new(BELL_LINE[i].0, BELL_LINE[i].1, 0.0) }
+/// The height and the radius of the outer side. `t`: 0 at the lip, 1 at the crown.
+fn bell_line(t: f32) -> (f32, f32) {
+    let last = BELL_LINE.len() - 1
+    let on = std.f32.clamp(t, 0.0, 1.0) * last.to_f32()
+    let i = std.num.min(on.to_u64(), last - 1)
+    let at = curve(bell_knot(if i == 0 { 0 } else { i - 1 }), bell_knot(i), bell_knot(i + 1), bell_knot(std.num.min(i + 2, last)), on - i.to_f32())
+    (at.x, std.f32.max(at.y, 0.05))
+}
+/// Its bronze is thick at the lip and thin above it.
+priv fn bell_thick(y: f32) -> f32 { 1.45 - 0.60 * std.f32.smoothstep(0.5, 8.0, y) }
+
+/// The place of an edge of the crack across the way. `out`: the side where the road goes out. `side`: -1 or 1.
+priv fn crack_edge(y: f32, out: bool, side: f32) -> f32 {
+    let line = CRACK_LINE[if out { 1 } else { 0 }]
+    let on = std.f32.clamp(y / 1.6, 0.0, 12.99)
+    let i = on.to_u64()
+    let bend = line[i] + (line[i + 1] - line[i]) * (on - i.to_f32())
+    let open = std.f32.max(1.0 - y / CRACK_TOP, 0.0)
+    side * CRACK_WIDE * (open * (1.25 - 0.25 * open)) + bend * std.f32.smoothstep(0.0, 0.12, open)
+}
+/// The turns around the bell where one half starts and ends, at a height and a radius. 0 is the way out.
+priv fn half_turns(y: f32, radius: f32, side: f32) -> (f32, f32) {
+    let (a, b) = (std.f32.clamp(crack_edge(y, true, side) / radius, -0.97, 0.97).asin(), std.f32.clamp(crack_edge(y, false, side) / radius, -0.97, 0.97).asin())
+    (a, side * std.f32.PI - b)
+}
+
+/// The half on the right side of the road lost a piece of its lip beside the crack. How high the break is, in parts of the line. `part`: 0 at the way
+/// out, 1 at the way in.
+const BROKEN_FROM: f32 = 0.66
+fn lost_high(side: f32, part: f32) -> f32 {
+    if side > 0.0 || part <= BROKEN_FROM { return 0.0 }
+    let on = (part - BROKEN_FROM) / (1.0 - BROKEN_FROM)
+    0.34 * on.sqrt() * (1.0 + 0.10 * (on * 13.0).sin())
+}
+/// A point of the bronze: its place, its direction out, its turn and its height.
+fn bronze_at(side: f32, part: f32, t: f32, inner: bool) -> (math.Vec3, math.Vec3, f32, f32) {
+    let ((y, r), (y0, r0), (y1, r1)) = (bell_line(t), bell_line(t - 0.004), bell_line(t + 0.004))
+    let long = std.f32.max(std.f32.hypot(y1 - y0, r1 - r0), 0.0001)
+    let (up, flat) = ((r0 - r1) / long, (y1 - y0) / long)
+    let thick = if inner { bell_thick(y) } else { 0.0 }
+    let radius = std.f32.max(r - flat * thick, 0.02)
+    let (from, to) = half_turns(y, radius, side)
+    let turn = from + (to - from) * part
+    let (sin, cos) = turn.sin_cos()
+    (math.Vec3.new(sin * radius, y - up * thick, cos * radius), math.Vec3.new(sin * flat, up, cos * flat), turn, y)
+}
+/// A plate of the bell between `from` and 1 across, and from the break up, or below it (`lost`). `uv.y` is the height. `uv.x` is the turn on the
+/// outer side, 20 more on the inner side, and 40 on the broken faces. `edge` is 1 at the crack.
+priv fn plate(side: f32, from: f32, lost: bool, columns: u32, rows: u32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let w = columns + 1
+    for inner in [false, true] {
+        let first = s.count()
+        for row in 0..=rows { for k in 0..w {
+            let part = from + (1.0 - from) * k.to_f32() / columns.to_f32()
+            let (cut, on) = (lost_high(side, part), row.to_f32() / rows.to_f32())
+            let (p, n, turn, y) = bronze_at(side, part, if lost { cut * on } else { cut + (1.0 - cut) * on }, inner)
+            let _ = s.vertex(p, if inner { n.scale(-1.0) } else { n }, if inner { turn + 20.0 } else { turn }, y, (part * 2.0 - 1.0).abs())
+        } }
+        for row in 0..rows { for k in 0..columns {
+            let a = first + row * w + k
+            if inner == (side > 0.0) { s.quad(a, a + w, a + 1, a + w + 1) } else { s.quad(a, a + 1, a + w, a + w + 1) }
+        } }
+    }
+    // Around the plate, from the outer to the inner side: the two sides, the lower and the upper edge.
+    let inside = (rows + 1) * w
+    for (start, step, count) in [(0u32, w, rows), (columns, w, rows), (0, 1, columns), (rows * w, 1, columns)] {
+        for i in 0..count {
+            let (a, b) = (start + i * step, start + (i + 1) * step)
+            let (pa, pb, pc) = (s.position(a), s.position(b), s.position(a + inside))
+            let n = pb.sub(pa).cross(pc.sub(pa)).normalize_or_zero()
+            // It looks away from the middle of the plate.
+            let mid = s.position((rows / 2) * w + columns / 2)
+            let out = n.dot(pa.sub(mid)) > 0.0
+            let n = if out { n } else { n.scale(-1.0) }
+            let first = s.count()
+            for k in [a, b, a + inside, b + inside] { let p = s.position(k); let _ = s.vertex(p, n, 40.0, s.uv(k).1, 1.0) }
+            if out { s.quad(first, first + 1, first + 2, first + 3) } else { s.quad(first, first + 2, first + 1, first + 3) }
+        }
+    }
+    s
+}
+/// Where the lost piece lies in the grass, from the foot of the bell: beside the road in front of the crack. It stands half in the ground, with its outer side to the road.
+const LOST_AT: [f32; 2] = [-10.0, -17.0]
+priv fn lost_piece() -> nullblood.r3d.Shape {
+    let s = plate(-1.0, BROKEN_FROM + 0.02, true, 9, 7)
+    let (mid, _, _, _) = bronze_at(-1.0, 0.88, 0.12, false)
+    s.warp { p => p.sub(mid) }
+    s
+}
+
+/// Somebody began to mend it: gold closes the thin end of the crack from the crown down, and two threads go over the part that is still open.
+priv fn seam(out: bool) -> nullblood.r3d.Shape {
+    let all = nullblood.r3d.Shape.new()
+    let line: Vec<nullblood.r3d.Knot> = []
+    let way: f32 = if out { 1.0 } else { -1.0 }
+    for i in 0u32..=14 {
+        let on = i.to_f32() / 14.0
+        let (y, r) = bell_line(0.965 - 0.37 * on)
+        let x = crack_edge(y, out, 1.0) * std.f32.smoothstep(0.0, 0.3, on)
+        line.push(nullblood.r3d.Knot { at: math.Vec3.new(x, y, way * std.f32.max(r * r - x * x, 0.0).sqrt()), radius: 0.20 * (1.0 - 0.75 * on * on) })
+    }
+    all.add(nullblood.r3d.sweep(line, 7, 2))
+    for high in [16.4f32, 14.7] {
+        let (_, r) = bell_radius(high)
+        let (a, b) = (crack_edge(high, out, -1.0) - 0.7, crack_edge(high, out, 1.0) + 0.7)
+        let bow: Vec<nullblood.r3d.Knot> = []
+        for i in 0u32..=6 {
+            let part = i.to_f32() / 6.0
+            let x = a + (b - a) * part
+            let end = (part * 2.0 - 1.0).abs()
+            bow.push(nullblood.r3d.Knot { at: math.Vec3.new(x, high + 0.5 * part, way * (std.f32.max(r * r - x * x, 0.0).sqrt() + 0.12 - 0.5 * std.f32.max(end - 0.75, 0.0) * 4.0)), radius: 0.10 })
+        }
+        all.add(nullblood.r3d.sweep(bow, 6, 2))
+    }
+    all
+}
+/// The loop at the top holds both halves together.
+priv fn bell_loop() -> nullblood.r3d.Shape {
+    let line: Vec<nullblood.r3d.Knot> = []
+    for i in 0u32..=10 {
+        let (sin, cos) = (i.to_f32() / 10.0 * std.f32.PI).sin_cos()
+        line.push(nullblood.r3d.Knot { at: math.Vec3.new(cos * 2.3, 21.2 + sin * 3.6, 0.0), radius: 0.62 - 0.12 * sin })
+    }
+    nullblood.r3d.sweep(line, 12, 3)
+}
+
+fn bell_turn() -> math.Quat { math.Quat.from_rotation_y(BELL_YAW).mul(math.Quat.from_rotation_z(BELL_LEAN)) }
+fn bell_foot(v: Valley) -> math.Vec3 { math.Vec3.new(BELL.x, v.height(BELL.x, BELL.z) - BELL_DEEP, BELL.z) }
+
+fn show_bell(mut s: nullblood.r3d.Scene, ruin: nullblood.r3d.Look, v: Valley) {
+    let all = plate(-1.0, 0.0, false, 30, 40)
+    all.add(plate(1.0, 0.0, false, 26, 40))
+    all.add(bell_loop())
+    let (foot, turn) = (bell_foot(v), bell_turn())
+    let _ = s.place(s.mesh(all), nullblood.r3d.Instance { at: foot, turn, data: math.Vec4.new(1.0, 0.0, 0.0, OF_BRONZE) }, ruin)
+    let gold = seam(true)
+    gold.add(seam(false))
+    let _ = s.place(s.mesh(gold), nullblood.r3d.Instance { at: foot, turn, data: math.Vec4.new(1.0, 1.0, 0.0, OF_BRONZE) }, ruin)
+    let (at, flat) = lost_place(v)
+    let _ = s.place(s.mesh(lost_piece()), nullblood.r3d.Instance { at, turn: flat, data: math.Vec4.new(1.0, 0.0, 0.0, OF_BRONZE) }, ruin)
+}
+
+/// The middle of the lost piece, and its turn from its old place in the bell.
+priv fn lost_place(v: Valley) -> (math.Vec3, math.Quat) {
+    let at = bell_foot(v).add(bell_turn().mul_vec3(math.Vec3.new(LOST_AT[0], 0.0, LOST_AT[1])))
+    at.y = v.height(at.x, at.z) + 0.9
+    let (_, n, _, _) = bronze_at(-1.0, 0.88, 0.12, false)
+    (at, math.Quat.from_rotation_arc(n, math.Vec3.new(-0.55, 0.62, 0.56).normalize_or_zero()))
+}
+
+/// A cairn and the stag have no body in the room. They go through the crack, and not through the bronze.
+fn beside_bronze(at: math.Vec3) -> math.Vec3 {
+    let (x, z) = (at.x - BELL.x, at.z - BELL.z)
+    let far = std.f32.hypot(x, z)
+    if far < BRONZE_IN || far > BRONZE_OUT { return at }
+    let (sin, cos) = BELL_YAW.sin_cos()
+    if (x * cos - z * sin).abs() < CRACK_WIDE - 1.6 { return at }
+    let to = if far < (BRONZE_IN + BRONZE_OUT) * 0.5 { BRONZE_IN } else { BRONZE_OUT }
+    math.Vec3.new(BELL.x + x * to / far, at.y, BELL.z + z * to / far)
+}
+/// The point before the crack on the side of `at`, on the road and at height 0. From the outer wall the straight way there can touch the bronze.
+fn crack_mouth(at: math.Vec3) -> math.Vec3 {
+    let way = nullblood.phys.way_of(BELL_YAW)
+    let side: f32 = if (at.x - BELL.x) * way.x + (at.z - BELL.z) * way.z < 0.0 { -18.0 } else { 18.0 }
+    math.Vec3.new(BELL.x + way.x * side, 0.0, BELL.z + way.z * side)
+}
+/// The bend of a way from the outer wall to the crack: it goes around the bronze.
+fn round_bell(from: math.Vec3, to: math.Vec3) -> math.Vec3 {
+    let out = from.add(to).scale(0.5).sub(BELL.at())
+    BELL.at().add(math.Vec3.new(out.x, 0.0, out.z).normalize_or_zero().scale(22.0))
+}
+/// The bronze that a hero at `at` can strike. Outside it is the wall beside them, and in the bell it is the wall ahead on the nearer side.
+fn bronze_near(at: math.Vec3, front: math.Vec3) -> Option<math.Vec3> {
+    let on = math.Vec3.new(at.x - BELL.x, 0.0, at.z - BELL.z)
+    if on.length() > BRONZE_OUT + 1.0 { return .None }
+    let way = nullblood.phys.way_of(BELL_YAW)
+    let across = math.Vec3.new(way.z, 0.0, -way.x)
+    let side = on.dot(across)
+    let to = if on.length() > BRONZE_IN && side.abs() > CRACK_WIDE { on.normalize_or_zero().scale(LIP) }
+        else { across.scale(if side < 0.0 { -9.0 } else { 9.0 }).add(way.scale(if front.dot(way) < 0.0 { -5.5 } else { 5.5 })) }
+    .Some(BELL.at().add(to))
+}
+const BRONZE_IN: f32 = 9.3
+const BRONZE_OUT: f32 = 14.4
+
+/// The bodies of the bell in the room: the number of the first one, and how many. A strike on one of them rings the bell.
+@derive(Copy)
+struct BellBody { first: u64 = 0, count: u64 = 0 }
+fn BellBody.has(b: BellBody, id: u64) -> bool { id >= b.first && id < b.first + b.count }
+
+/// Rings of walls that lean as the bronze does. The low ones are thin, so that the crack in them has the line of the picture: a hero stops at it, and
+/// the camera does not go behind it.
+fn solid_bell(mut room: nullblood.phys.World, v: Valley) -> BellBody {
+    let (foot, turn) = (bell_foot(v), bell_turn())
+    let b = BellBody {}
+    // The lost piece is a plate from side to side of its middle. It does not ring.
+    let ((at, flat), (_, n, around, _)) = (lost_place(v), bronze_at(-1.0, 0.88, 0.12, false))
+    let _ = room.add(nullblood.phys.box3(math.Vec3.new(2.7, 2.3, 0.6), flat.mul(math.Quat.from_rotation_y(around)).mul(math.Quat.from_rotation_x(-n.y.asin()))), at.sub(flat.mul_vec3(n).scale(0.6)), 0.0)
+    // An upright skirt as wide as the lip: no foot goes into the bronze, and there is no edge to climb on. The bronze leans away from it, so a steep roof
+    // goes from its top to the bronze. Who falls on it slides off.
+    // No space stays between them and the bronze: at the crack it is open, and a hero who glides in there does not come out again. So the skirt and the
+    // roof are thick to the inside, and the bronze is thick to the outside (`out`). More walls in place of thick ones make each tick here slower.
+    b.wall(mut room, foot, turn, (0.0, SKIRT_HIGH), (bell_skirt(0.0) - 0.25, bell_skirt(0.0) - 0.25), 0.4, 6)
+    let (mid, slope) = ((SKIRT_HIGH + ROOF_HIGH) * 0.5, std.f32.atan2(bell_skirt(SKIRT_HIGH) - bell_skirt(ROOF_HIGH), ROOF_HIGH - SKIRT_HIGH))
+    for (low, high, half) in [(SKIRT_HIGH, mid, 0.6f32), (mid, ROOF_HIGH, 0.4)] {
+        let into = (half - 0.15) / slope.cos()
+        b.wall(mut room, foot, turn, (low, high), (bell_skirt(low) - into, bell_skirt(high) - into), half, 6)
+    }
+    for (low, high, out, parts) in [(0.0f32, 2.2f32, 0.0f32, 6u32), (2.2, 4.4, 0.7, 6), (4.4, 7.0, 0.9, 6), (7.0, 11.0, 0.0, 4), (11.0, 19.0, 0.0, 4)] {
+        let half = bell_thick((low + high) * 0.5) * 0.5
+        b.wall(mut room, foot, turn, (low, high), (bell_radius(low).1 - half + out * 0.5, bell_radius(high).1 - half + out * 0.5), half + out * 0.5, parts)
+    }
+    b
+}
+const SKIRT_HIGH: f32 = 5.0
+const ROOF_HIGH: f32 = 11.4
+/// The radius of the upright skirt and of the steep roof on it, at this height over the foot of the bell.
+fn bell_skirt(y: f32) -> f32 {
+    let (low, high) = (LIP - 0.15, bell_radius(ROOF_HIGH).1 - 0.15)
+    low + (high - low) * std.f32.clamp((y - SKIRT_HIGH) / (ROOF_HIGH - SKIRT_HIGH), 0.0, 1.0)
+}
+/// One ring in two halves. `radius`: of its middle, at its foot and at its top. `half`: half of its thickness. Each half has this many parts.
+priv fn BellBody.wall(mut b: BellBody, mut room: nullblood.phys.World, foot: math.Vec3, turn: math.Quat, y: (f32, f32), radius: (f32, f32), half: f32, parts: u32) {
+    let (mid, r, lean) = ((y.0 + y.1) * 0.5, (radius.0 + radius.1) * 0.5, std.f32.atan2(radius.0 - radius.1, y.1 - y.0))
+    for side in [-1.0f32, 1.0] {
+        let (from, to) = half_turns(mid, r, side)
+        for i in 0..parts {
+            let at = from + (to - from) * (i.to_f32() + 0.5) / parts.to_f32()
+            // Below the broken edge there is no bronze: a person goes through there.
+            let lost = bell_line(lost_high(side, (i.to_f32() + 0.5) / parts.to_f32())).0
+            if lost > y.0 + std.f32.min((y.1 - y.0) * 0.5, 2.5) { continue }
+            let wide = (to - from).abs() / parts.to_f32() * 0.5
+            let (sin, cos) = at.sin_cos()
+            let one = math.Quat.from_rotation_y(at).mul(math.Quat.from_rotation_x(-lean))
+            let id = room.add(nullblood.phys.box3(math.Vec3.new(r * wide.tan(), (y.1 - y.0) * 0.5 / lean.cos(), half), turn.mul(one)), foot.add(turn.mul_vec3(math.Vec3.new(sin * r, mid, cos * r))), 0.0)
+            if b.count == 0 { b.first = id }
+            b.count = id + 1 - b.first
+        }
+    }
+}
+/// The height and the radius of the point of the line that is this high.
+fn bell_radius(y: f32) -> (f32, f32) {
+    for i in 1u64..BELL_LINE.len() {
+        let (a, b) = (BELL_LINE[i - 1], BELL_LINE[i])
+        if y <= b.0 { return (y, a.1 + (b.1 - a.1) * (y - a.0) / (b.0 - a.0)) }
+    }
+    (y, 0.1)
+}
+
+/// Ticks from a strike to the moment when the giant has answered and all is quiet again.
+const RUNG: u32 = 600
+/// A strike with the crook on the bronze. The great tone and the answer come one time, and then the bell only sounds until all is quiet.
+fn World.rings(mut w: World, at: math.Vec3, way: math.Vec3, heavy: bool) {
+    let first = w.rung >= RUNG
+    if first { w.rung = 0 }
+    w.hero.bounces()
+    w.emit(.Rang { at, way, first })
+    w.clock.world.stop(if heavy { 8 } else { 6 })
+}
+/// The strike shows first in the game, and then the film of the first strike starts.
+const STRUCK: u32 = 20
+/// Ticks from the strike to the answer of the giant.
+const ANSWER: u32 = 84
+/// Seconds after the great tone, or 0. The picture of the bell and of the giant takes it.
+fn World.rung_for(w: World) -> f32 { if w.rung < RUNG { (w.rung + 1).to_f32() * nullblood.DT } else { 0.0 } }
+
+const BRONZE_CODE: str = r"
+/// A groove around the bell.
+fn groove(y: f32, at: f32, wide: f32) -> f32 { return 1 - smoothstep(wide * 0.5, wide, abs(y - at)); }
+fn bronze(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.world;
+    let y = in.uv.y;
+    (*s).normal = in.normal;
+    let broken = step(30.0, in.uv.x) * (1 - in.data.y);
+    let inside = step(10.0, in.uv.x) * (1 - broken);
+    let big = textureSampleLevel(air_noise, around_it, p / 7.3, 0);
+    let fine = textureSampleLevel(air_noise, around_it, p / 1.1, 0);
+    let pixel = length(in.uv_dy) + length(in.uv_dx);
+    // Rings around it, and between two of them one long wave that crosses itself.
+    let rings = max(max(groove(y, 2.5, 0.16), groove(y, 3.1, 0.10)), max(max(groove(y, 6.2, 0.13), groove(y, 9.4, 0.13)), max(groove(y, 16.6, 0.14), groove(y, 17.3, 0.10))));
+    let on = (y - 7.8) / 1.15;
+    let a = sin(in.uv.x * 11.0);
+    let line = min(abs(on - a), abs(on + a)) / sqrt(1 + 6.0 * (1 - a * a));
+    let eye = abs(length(vec2f(fract(in.uv.x * 11.0 / PI) - 0.5, on * 0.42)) - 0.17);
+    let vine = (1 - smoothstep(0.05, 0.10 + pixel, min(line, eye * 1.6))) * step(abs(on), 1.15);
+    // Inside there are only the two rings above the head of the traveller.
+    let cut = mix(max(rings, vine), max(groove(y, 6.2, 0.13), groove(y, 9.4, 0.13)), inside) * (1 - broken);
+    // Rain takes the green down in long runs. Inside they are few and soft.
+    let run = textureSampleLevel(air_noise, around_it, vec3f(p.x / 1.9, p.y / 26.0, p.z / 1.9), 0).a;
+    let wide = textureSampleLevel(air_noise, around_it, vec3f(p.x / 6.0, p.y / 40.0, p.z / 6.0), 0).g;
+    let green = smoothstep(0.44, 0.74, run * 0.6 + wide * 0.4 + 0.06 * (fine.a - 0.5)) * (1 - broken) * (1 - 0.6 * cut) * mix(1.0, 0.95, inside);
+    let bare = mix(vec3f(0.105, 0.066, 0.036), vec3f(0.24, 0.150, 0.070), mix(big.a * 0.6 + 0.4 * fine.r, wide, inside));
+    let old = mix(vec3f(0.060, 0.100, 0.086), vec3f(0.150, 0.205, 0.170), mix(fine.g, 0.4, inside));
+    var c = mix(mix(bare, bare * vec3f(0.50, 0.84, 1.15), inside), old, green * 0.8);
+    // `middle.w`: seconds after a strike.
+    let rung = 1.6 * exp(-0.8 * vale.middle.w) * step(0.001, vale.middle.w);
+    // Old gold stays in the lines. The broken faces are bright as on the first day, with the grain of cast metal. `data.y` is 1 on the new gold.
+    let gold = max(cut * smoothstep(0.30, 0.55, fine.b + 0.2), in.data.y);
+    c = mix(c, vec3f(0.44, 0.36, 0.25) * (0.6 + 0.6 * fine.r), broken * (1 - in.data.y));
+    c = mix(c, vec3f(0.80, 0.50, 0.15), gold);
+    (*s).color = c * mix(1.0, 0.62, inside);
+    (*s).metal = mix(mix(0.9, 0.15, green * (1 - gold)), 0.0, inside);
+    (*s).rough = mix(mix(mix(0.42, 0.85, green), 0.80, inside), 0.34, max(gold, broken * 0.7)) - 0.12 * vale.wet.x;
+    // The light of the day comes in at the crack and goes along the wall.
+    let day = pow(in.edge, 7.0) * smoothstep(18.0, 3.0, y) + 0.10;
+    // In the dark the bronze sends the lamp of the traveller back from all sides, so a person sees a wall and not a hole.
+    let night = max(vale.zenith.w, 1 - smoothstep(0.02, 0.25, vale.sun.y));
+    let lamp = vec3f(1.0, 0.70, 0.42) * night * 0.42 * exp(-0.11 * distance(p, vale.hero.xyz + vec3f(0, 1.2, 0)));
+    (*s).glow = c * ((vale.sunlight.rgb * 0.035 + vale.horizon.rgb * 0.28) * (day + 0.25 * night) + lamp) * inside + vec3f(1.0, 0.42, 0.06) * (in.data.y * 0.10 + gold * rung);
+    (*s).occlusion = mix(1.0, 0.55, inside);
+    (*s).air = vale_air(p);
+}
+"

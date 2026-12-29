@@ -1,0 +1,118 @@
+namespace nullblood.level
+
+const YARD: str = r"
+// A test yard
+wall          at 0 0 -6     scale 8 3 0.5
+crate  heavy  at 2 0 1.25   turn 45   mass 90   wood ash
+plate         at -2 0 1     opens gate1
+gate   gate1  at 0 0 -5     turn 0 90 0   shut off   paint #FFC24a
+
+sun   high 24   around 210   color #ffd9a0
+feel  speed 7.5"
+
+fn kinds() -> Kinds {
+    let k = Kinds.new()
+    k.look()
+    k.one("feel", "How the hero moves")
+    k.number("speed", 6.0, 1.0, 12.0)
+    k.count("jumps", 1, 0, 3)
+    k.thing("wall", "Stone", 1.0, 1.0, 1.0)
+    k.thing("crate", "A box", 1.0, 1.0, 1.0)
+    k.number("mass", 40.0, 1.0, 200.0)
+    k.choice("wood", "pine oak ash")
+    k.thing("plate", "Opens a gate", 1.0, 0.1, 1.0)
+    k.link("opens")
+    k.thing("gate", "A door", 2.0, 3.0, 0.3)
+    k.switch("shut", true)
+    k.color("paint", 0x808080)
+    k
+}
+
+test "a level gives its things, their values and the start values" {
+    let level = read(YARD, kinds())
+    assert level.report() == ""
+    assert level.things.len() == 4
+    let crate = level.things[1].clone()
+    assert crate.kind == "crate" && crate.name == "heavy" && crate.line == 4
+    assert crate.at == math.Vec3.new(2.0, 0.0, 1.25) && crate.number("mass") == 90.0 && crate.choice("wood") == 2
+    assert crate.turn.mul_vec3(math.Vec3.X).z < -0.7                 // 45 degrees to the left
+    assert level.things[0].scale == math.Vec3.new(8.0, 3.0, 0.5)
+    assert level.things[2].link("opens") is .Some(3)
+    assert !level.things[3].is_on("shut") && level.things[3].color("paint").x == 1.0
+    assert level.one("feel").number("speed") == 7.5 && level.one("feel").count("jumps") == 1
+}
+
+test "the look has the values of the text and the defaults of the scene" {
+    let look = read(YARD, kinds()).look()
+    let plain = nullblood.r3d.Fog {}
+    assert look.sun.to.y > 0.40 && look.sun.to.y < 0.41 && look.sun.to.x < 0.0 && look.sun.to.z < 0.0
+    assert look.sun.power == 6.0 && look.fog.density == plain.density && look.exposure == 1.0
+}
+
+test "a fault names its line, and the rest of the level opens" {
+    let level = read("crte at 0 0 0\ncrate at 1\ncrate a at 1 2 3 mass 900 wood elm\ncrate a at 0 0 0 big 3 mass 5\nplate at 0 0 0 opens nobody\nsun high 3\nsun high x\ncrate", kinds())
+    assert level.report() == "line 1: there is no kind `crte`\nline 2: `at` needs 2 or 3 numbers\nline 2: `crate` needs a place: `at x y z`\nline 3: `mass` is 900: it goes from 1 to 200\nline 3: `wood` is one of: pine oak ash\nline 4: a second thing has the name `a`\nline 4: `crate` has no value `big`\nline 7: `high` needs a number, not `x`\nline 7: line 6 has `sun` too, and a level has one\nline 8: `crate` needs a place: `at x y z`\nline 5: there is no thing with the name `nobody`\n"
+    assert level.things.len() == 5 && level.things[2].number("mass") == 5.0
+}
+
+test "numbers and colors are exact" {
+    assert (nullblood.number_of("-12.5") ?? 0.0) == -12.5 && (nullblood.number_of("0.125") ?? 0.0) == 0.125
+    for bad in ["", "-", ".", "1e3", "1.2.3", "3m", "--1", "1-"] { assert nullblood.number_of(bad) is .None }
+    assert color_of("#ffC24a") is .Some(0xffc24a)
+    for bad in ["ffc24a", "#ffc24", "#ffc24g", "#ffc24a0"] { assert color_of(bad) is .None }
+}
+
+test "an empty text is a level with no things" {
+    let level = read("", kinds())
+    assert level.things.is_empty() && level.faults.is_empty() && level.one("sun").number("high") == 48.0
+}
+
+priv struct Hill { at: math.Vec3 = math.Vec3.ZERO }
+impl Stage for Hill {
+    fn kinds(mut k: Kinds) { k.level("hill", "tree at 3 -4\ntree at 3 1 -4"); k.one("place", ""); k.number("x", 0.0, 0.0, 99.0); k.number("y", 0.0, 0.0, 99.0); k.thing("tree", "", 1.0, 1.0, 1.0) }
+    fn enter(_seed: u32, level: Level) -> Hill { Hill { at: level.things[0].at } }
+    fn ground(x: f32, z: f32) -> f32 { x - z }
+    fn origin(level: Level) -> math.Vec3 { let p = level.one("place"); math.Vec3.new(p.number("x"), p.number("y"), 0.0) }
+}
+
+test "a place with two numbers stands on the land, and a level knows its name" {
+    let level = load<Hill>("tree at 3 -4\ntree at 3 1 -4")
+    assert level.report() == "" && level.name == "hill"
+    assert level.things[0].at == math.Vec3.new(3.0, 7.0, -4.0) && level.things[0].on_land
+    assert level.things[1].at.y == 1.0 && !level.things[1].on_land
+    assert load<Hill>("tree at 0 0", "new").name == "new"
+    let w = Hill {}
+    assert w.height(5.0, 2.0) == 3.0 && !w.restart(1, level)
+    let far = load<Hill>("place x 20 y 5\ntree at 3 -4")
+    assert far.origin == math.Vec3.new(20.0, 5.0, 0.0) && far.things[0].at == math.Vec3.new(3.0, 22.0, -4.0)
+}
+
+test "a 2D level" {
+    let k = Kinds.new()
+    k.flat()
+    k.thing("rock", "", 1.0, 1.0, 1.0)
+    k.path("line", "", "0,0 2,0 2,1")
+    k.thing("door", "", 1.0, 2.0, 1.0)
+    k.word("to")
+    let level = read("rock at 2 -1.5 turn 90 scale 2 3 line 0,0 4,0 4.5,-2\ndoor at 1 2 to hall\ndoor at 1 2 3\nrock at 0 0 line 4 turn 1 2", k)
+    assert level.report() == "line 3: `at` needs 2 numbers\nline 3: `door` needs a place: `at x y`\nline 4: `line` needs corners such as 0,0 4,0 4,-2, not `4`\nline 4: `turn` needs 1 number\n"
+    let rock = level.things[0].clone()
+    assert rock.at == math.Vec3.new(2.0, -1.5, 0.0) && rock.scale == math.Vec3.new(2.0, 3.0, 1.0)
+    assert rock.angle() > 1.5707 && rock.angle() < 1.5709
+    assert rock.points("line").len() == 3 && rock.points("line")[2] == math.Vec2.new(4.5, -2.0)
+    assert read("rock at 0 0", k).things[0].points("line")[2] == math.Vec2.new(2.0, 1.0)
+    assert level.things[1].word("to") == "hall" && level.things[2].word("to") == ""
+}
+
+// `host/tests/tiled.test.mjs` proves that the tool writes these lines.
+test "the objects of a Tiled map make a 2D level" {
+    let k = Kinds.new()
+    k.flat()
+    k.thing("gate", "", 1.0, 1.0, 1.0)
+    k.switch("open", true)
+    k.thing("start", "", 1.0, 1.0, 1.0)
+    let level = read("gate north_gate at 1.5 0 scale 1 2 open off\nstart at 0.5 1", k)
+    assert level.report() == ""
+    assert level.things[0].at == math.Vec3.new(1.5, 0.0, 0.0) && level.things[0].scale == math.Vec3.new(1.0, 2.0, 1.0) && !level.things[0].is_on("open")
+    assert level.things[1].at == math.Vec3.new(0.5, 1.0, 0.0)
+}

@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+// The screen check: is each text large and clear enough at each phone size? tools/screen <game> [--play FILE] [--at 60,600]
+//            [--devices phone,phone-land,phone-large,phone-large-land] [--all] [--built]
+// Is each button large enough for a finger? It taps a grid of points and compares the effects, so it finds buttons that nobody drew too.
+// It plays the start and each script in games/<game>/plays (or `--play`), stops at six moments of each (or at `--at`) and measures all text:
+// a size of 12 px or more, a contrast to its surroundings of 4.5 or more (3 for a text of 24 px or more), and no text that the screen cuts.
+// A button needs 44 px in each direction. The place where a finger steers can look like buttons: read the effect in the line.
+// A fault must be there two times in 0.4 s, so a text that fades in is no fault. `--all` lists the good texts too.
+// It marks the faults in .build/<game>/screen-<device>-<play>-<tick>.png. Look at them: a tool cannot know that a text is only decoration.
+// The exit code is 1 if there is a fault. It shares the GPU, as a capture.
+import { spawn } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { args } from './lib/args.mjs'
+import { openGame } from './lib/browser.mjs'
+import { root } from './lib/files.mjs'
+import { measure, WATCH } from './lib/letters.mjs'
+import { buttons, FINGER } from './harness/buttons.mjs'
+import { build, save, underGPU } from './harness/run.mjs'
+import { script, uint } from './harness/script.mjs'
+
+const { values: o, positionals: [game] } = args(import.meta.url, { allowPositionals: true, options: {
+  play: { type: 'string' }, at: { type: 'string' }, devices: { type: 'string', default: 'phone,phone-land,phone-large,phone-large-land' },
+  all: { type: 'boolean' }, built: { type: 'boolean' },
+} })
+if (!game) { console.error('Usage: tools/screen <game> [--play FILE] [--at TICK,...]'); process.exit(2) }
+build(game, o.built)
+const devices = o.devices.split(',')
+const dir = join(root, 'games', game, 'plays')
+const plays = o.play ? [o.play] : ['90 idle', ...existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.play')).map((f) => join(dir, f)) : []]
+const title = (play) => play.endsWith('.play') ? basename(play, '.play') : 'start'
+/** The device that a script names. Its touches fit only that screen. */
+const only = (play) => existsSync(play) && /^device\s+(\S+)/m.exec(readFileSync(play, 'utf8'))?.[1]
+const fits = (device) => plays.filter((play) => !only(play) || only(play) === device)
+
+/** The buttons need no picture, so they need no GPU. */
+async function small(device) {
+  let bad = 0
+  const known = new Set()
+  for (const play of fits(device)) {
+    const { ticks } = script(play, device, game)
+    const at = o.at ? o.at.split(',').map(Number) : title(play) === 'start' ? [ticks] : [ticks >> 1, ticks]
+    for (const b of await buttons(game, play, device, at)) {
+      const key = `${b.effect} ${Math.round(b.w / 4)} ${Math.round(b.h / 4)}`
+      if (known.has(key)) continue
+      known.add(key)
+      const fault = Math.min(b.w, b.h) < FINGER - 1.5
+      if (fault) bad++
+      if (fault || o.all) console.log(`${fault ? 'SMALL' : 'ok'} ${device} ${title(play)} tick ${b.tick}: a button of ${Math.round(b.w)} x ${Math.round(b.h)} px at ${Math.round(b.x)},${Math.round(b.y)} (${b.effect.slice(0, 90)})`)
+    }
+  }
+  console.log(`${game} ${device}: ${known.size} kinds of buttons, ${bad} too small`)
+  return bad
+}
+
+if (!process.env.SCREEN_TEXT) { // Each device is one short job for the GPU.
+  const text = (device) => new Promise((done) => {
+    const rest = process.argv.slice(2).filter((a, i, all) => a !== '--devices' && all[i - 1] !== '--devices' && !a.startsWith('--devices=') && a !== '--built')
+    spawn(process.execPath, [process.argv[1], ...rest, '--built', '--devices', device], { stdio: 'inherit', env: { ...process.env, SCREEN_TEXT: '1' } }).on('exit', done)
+  })
+  let bad = 0
+  for (const device of devices) { bad += await small(device); if (await text(device)) bad++ }
+  process.exit(bad ? 1 : 0)
+}
+await underGPU(o.built ? [] : ['--built'], true)
+
+const SIZE = 12, LARGE = 24, LOW = 4.5, LOW_LARGE = 3, AGAIN = 24
+
+const faults = ({ size, contrast, cut }) => [
+  size < SIZE - 0.05 && `${size.toFixed(1)} px`, contrast < (size >= LARGE ? LOW_LARGE : LOW) - 0.05 && `contrast ${contrast.toFixed(1)}`, cut && 'cut by the screen',
+].filter(Boolean)
+const same = (a, b) => a.layer === b.layer && a.letters === b.letters && Math.abs(a.size / b.size - 1) < 0.2 && Math.hypot(a.x - b.x, a.y - b.y) < 60
+
+/** Runs in the page: plays to a tick. Only the last ticks draw, for the parts of a picture that move with the frames. */
+function go({ stop, events }) {
+  let at = window.at ?? 0, i = 0
+  while (at < stop) {
+    const now = []
+    for (; events[i]?.[0] <= at; i++) now.push(events[i].slice(1))
+    const next = at >= stop - 40 ? at + 1 : Math.min(stop - 40, events[i]?.[0] ?? stop)
+    nullblood.step(next - at, now)
+    at = next
+    if (at > stop - 40) nullblood.draw()
+  }
+  window.at = stop
+}
+
+/** Runs in the page: the picture with a frame around each fault. */
+async function mark({ url, boxes }) {
+  const image = new Image()
+  image.src = url
+  await image.decode()
+  const canvas = document.createElement('canvas'), c = canvas.getContext('2d'), k = image.width / innerWidth
+  canvas.width = image.width; canvas.height = image.height
+  c.drawImage(image, 0, 0)
+  c.strokeStyle = '#ff2050'; c.fillStyle = '#ff2050'; c.lineWidth = 3; c.font = `bold ${11 * k}px system-ui`
+  for (const { x, y, w, h, text } of boxes) {
+    c.strokeRect((x - 4) * k, (y - 4) * k, (w + 8) * k, (h + 8) * k)
+    c.fillText(text, Math.max(0, (x - 4) * k), (y > 20 ? y - 7 : y + h + 16) * k)
+  }
+  return canvas.toDataURL('image/png').split(',')[1]
+}
+
+let bad = 0, count = 0
+for (const device of devices) {
+  const { page, browser, errors } = await openGame(game, { device, query: 'paused&seed=1&quality=1', init: WATCH })
+  const known = [], met = [] // The faults and the good texts.
+  try {
+    for (const play of fits(device)) {
+      const { events, ticks } = script(play, device, game)
+      const name = title(play)
+      const stops = o.at ? o.at.split(',').map((t) => uint(t, 'tick', 1)) : name === 'start' ? [ticks] : [...[0.05, 0.3, 0.55, 0.8].map((part) => Math.max(1, Math.round(part * ticks))), ticks, ticks + 120]
+      await page.evaluate(() => { nullblood.reset(1); window.at = 0 })
+      let from = 0
+      const to = async (stop) => {
+        await page.evaluate(go, { stop, events: events.filter((e) => e[0] >= from && e[0] < stop) })
+        from = stop
+        return page.evaluate(measure)
+      }
+      for (const stop of stops) {
+        if (stop <= from) continue
+        const { texts, image } = await to(stop)
+        const fresh = texts.filter((t) => !known.some((k) => same(k, t)))
+        let found = fresh.filter((t) => faults(t).length)
+        if (found.length) {
+          const later = (await to(stop + AGAIN)).texts
+          found = found.filter((t) => later.some((l) => same(l, t) && faults(l).length))
+        }
+        // A good text can be bad at another moment, in front of another ground. So only a fault is known, and each good text is measured again.
+        known.push(...found)
+        const first = fresh.filter((t) => found.includes(t) || !faults(t).length && !met.some((k) => same(k, t)))
+        met.push(...first.filter((t) => !found.includes(t)))
+        count += first.length
+        const place = (t) => `${device} ${name} tick ${stop}: ${t.letters} letters at ${Math.round(t.x)},${Math.round(t.y)}${t.hud ? '' : ' in the world'}`
+        if (o.all) for (const t of first) if (!found.includes(t)) console.log(`ok ${place(t)}, ${t.size.toFixed(1)} px, contrast ${t.contrast.toFixed(1)}`)
+        for (const t of found) console.log(`FAULT ${place(t)}: ${faults(t).join(', ')}`)
+        bad += found.length
+        if (!found.length) continue
+        const file = `.build/${game}/screen-${device}-${name}-${stop}.png`
+        save(join(root, file), Buffer.from(await page.evaluate(mark, { url: image, boxes: found.map((t) => ({ ...t, text: faults(t).join(', ') })) }), 'base64'))
+        console.log(`  ${file}`)
+      }
+    }
+    if (errors.length) { console.log(`ERROR ${device}: ${errors[0]}`); bad++ }
+  } finally { await browser.close() }
+}
+console.log(count ? `${game} ${o.devices}: ${count} texts, ${bad} faults of text` : `${game} ${o.devices}: no text. If the pictures have text, tools/lib/letters.mjs does not fit to engine/r2d.`)
+process.exitCode = bad ? 1 : 0

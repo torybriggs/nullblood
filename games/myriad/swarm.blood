@@ -1,0 +1,320 @@
+/// The game uses up to `MOTES` drops that move as one liquid. Each drop goes to a grid, the grid
+/// solves pressure and shared speed, and each drop reads the result (a particle-in-cell fluid).
+namespace myriad
+
+pub const MOTES: u64 = 32768
+
+/// Top speed in units for each second.
+pub const TOP: f32 = 138.0
+const PULL: f32 = 640.0
+/// Motes for each square unit at rest, for each cell.
+const REST: f32 = 2.3 * CELL * CELL
+/// The square of the speed of sound in the liquid. More is harder to press together.
+const STIFF: f32 = 15000.0
+
+/// The last cell with a neighbour to the right and above. The kernels test the size of each column
+/// one time and keep the cell at or below this one, so the compiler removes all other index tests.
+const LAST: u64 = CELLS - GRID - 2
+
+/// One column for each field. The live motes are always the first `alive` ones.
+pub struct Swarm {
+    pub x: Vec<f32>
+    pub y: Vec<f32>
+    pub vx: Vec<f32>
+    pub vy: Vec<f32>
+    /// Each mote is a little faster or slower than the others, so the mass has a head and a tail.
+    gain: Vec<f32>
+    pub alive: u64 = 0
+    capacity: u64
+    /// Four floats for each cell: motes, momentum x and y, sum of speed.
+    pub grid: Vec<f32>
+    // Float offsets of the last deposit and its neighbours. Other cells are already clear.
+    clear_from: u64 = 0
+    clear_to: u64 = 0
+    /// Four floats for each cell: acceleration x and y, mean speed x and y.
+    field: Vec<f32>
+    /// The pressure of each cell, and its slopes: four floats for each cell.
+    push: Vec<f32>
+    slope: Vec<f32>
+    /// The grid moves by a part of a cell in each tick. The gold then cannot lock to the cells and
+    /// make beads.
+    pub slide: Spot = Spot { x: 0.0, y: 0.0 }
+}
+
+/// What moves the swarm in one tick.
+@derive(Copy)
+pub struct Drive {
+    pub calls: bool = false
+    pub seconds: f32 = 0.0
+    /// 1 on the press tick, then it falls to 0: the nearest motes jump to the thumb.
+    pub reach: f32 = 0.0
+}
+
+pub fn Swarm.new() -> Swarm { Swarm.with_capacity(MOTES) }
+
+/// Only the last SIMD group can contain unused lanes. Keep these out of the live count.
+pub fn Swarm.with_capacity(capacity: u64) -> Swarm {
+    let room = (capacity + 3) / 4 * 4
+    let gain = Vec.filled<f32>(room, 1.0)
+    let r = nullblood.feel.Rand.stream(7, 1)
+    for i in 0..room { gain[i] = r.range(0.86, 1.12) }
+    Swarm {
+        x: Vec.filled<f32>(room, 0.0), y: Vec.filled<f32>(room, 0.0)
+        vx: Vec.filled<f32>(room, 0.0), vy: Vec.filled<f32>(room, 0.0)
+        capacity, gain: move gain, grid: Vec.filled<f32>(CELLS * 4, 0.0), field: Vec.filled<f32>(CELLS * 4, 0.0)
+        push: Vec.filled<f32>(CELLS, 0.0), slope: Vec.filled<f32>(CELLS * 4, 0.0)
+    }
+}
+
+/// Adds one mote if there is space for it.
+pub fn Swarm.add(mut s: Swarm, x: f32, y: f32, vx: f32, vy: f32) {
+    if s.alive == s.capacity { return }
+    let i = s.alive
+    s.x[i] = x
+    s.y[i] = y
+    s.vx[i] = vx
+    s.vy[i] = vy
+    s.alive += 1
+}
+
+/// Removes mote `i`. The last live mote takes its place.
+pub fn Swarm.remove(mut s: Swarm, i: u64) {
+    s.alive -= 1
+    let last = s.alive
+    s.x[i] = s.x[last]
+    s.y[i] = s.y[last]
+    s.vx[i] = s.vx[last]
+    s.vy[i] = s.vy[last]
+    std.slice.swap(mut s.gain, i, last)
+}
+
+pub fn Swarm.step(mut s: Swarm, body: Body, flow: Flow, drive: Drive) {
+    let n = s.alive
+    std.slice.fill(mut s.grid.items.slice_mut(s.clear_from, s.clear_to), 0.0)
+    // The two numbers of the even R2 sequence.
+    s.slide = Spot { x: (s.slide.x + 1.2548777).fract() - 0.5, y: (s.slide.y + 1.0698403).fract() - 0.5 }
+    if n == 0 { return }
+    let (lo, hi) = deposit(mut s.grid, s.x[0..n], s.y[0..n], s.vx[0..n], s.vy[0..n], s.slide)
+    let m = (n + 3) / 4 * 4
+    s.clear_from = lo * 4
+    s.clear_to = hi * 4
+    let open = body.open[first(body.open, lo)..first(body.open, hi)]
+    let rim = body.rim[first(body.rim, lo)..first(body.rim, hi)]
+    press(mut s.push, s.grid, body.is_open, open, rim)
+    solve(mut s.slope, s.push, mut s.field, s.grid, flow.way, flow.far, body.swirl, open, drive)
+    settle(mut s.slope, s.push, mut s.field, s.grid, rim)
+    // The last group of four can have motes that do not live. They move too, and nobody reads them.
+    advance(mut s.x.items.slice_mut(0, m), mut s.y.items.slice_mut(0, m), mut s.vx.items.slice_mut(0, m), mut s.vy.items.slice_mut(0, m), s.gain[0..m], s.field, s.slope, body.walls, s.slide)
+}
+
+@inline
+priv fn at4(xs: [f32], c: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(xs, c * 4) }
+
+/// The body stores both lists in row order. An empty row beyond the rows of
+/// interest cannot affect the interpolation or the pressure gradient.
+priv fn first(cells: [u32], target: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, cells.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cells[mid].to_u64() < target { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Add each mote to its four nearest cells. Return the cell range for the solver.
+/// A deposit at c can reach c + GRID + 1. Pressure needs one more neighbour on each side.
+@inline(always)
+pub fn deposit(mut grid: [f32], x: [f32], y: [f32], vx: [f32], vy: [f32], slide: Spot) -> (u64, u64) {
+    let n = x.len()
+    if n == 0 || grid.len() != CELLS * 4 || y.len() != n || vx.len() != n || vy.len() != n { return (0, 0) }
+    let (start, end): (u64, u64) = (CELLS, 0)
+    for i in 0..n {
+        let gx = x[i] * PER_CELL - 0.5 + slide.x
+        let gy = y[i] * PER_CELL - 0.5 + slide.y
+        let (ix, iy) = (gx.floor(), gy.floor())
+        let (fx, fy) = (gx - ix, gy - iy)
+        let c = cell_index(iy * GRID.to_f32() + ix + 8388608.0)
+        start = std.num.min(start, c)
+        end = std.num.max(end, c)
+        let speed = (vx[i] * vx[i] + vy[i] * vy[i]).sqrt()
+        let m = std.simd.f32x4.from_array([1.0, vx[i], vy[i], speed])
+        let hi = m * std.simd.f32x4.splat(fy)
+        let lo = m - hi
+        let r = std.simd.f32x4.splat(fx)
+        let (lr, hr) = (lo * r, hi * r)
+        (at4(grid, c) + lo - lr).store_slice(mut grid, c * 4)
+        (at4(grid, c + 1) + lr).store_slice(mut grid, c * 4 + 4)
+        (at4(grid, c + GRID) + hi - hr).store_slice(mut grid, (c + GRID) * 4)
+        (at4(grid, c + GRID + 1) + hr).store_slice(mut grid, (c + GRID) * 4 + 4)
+    }
+    let halo = GRID + 1
+    (std.num.max(start, halo) - halo, std.num.min(end + 2 * halo + 1, CELLS))
+}
+
+/// The pressure from the number of motes. Below the rest density it pulls a little, so a small
+/// group stays together as a drop. A wall cell takes the mean of the open cells that touch it.
+priv fn press(mut push: [f32], grid: [f32], is_open: [bool], open: [u32], rim: [u32]) {
+    if push.len() != CELLS || grid.len() != CELLS * 4 || is_open.len() != CELLS { return }
+    for o in open {
+        let c = o.to_u64()
+        if c < GRID || c > LAST { continue }
+        let p = grid[c * 4] * (1.0 / REST) - 1.0
+        push[c] = std.f32.max(p, std.f32.max(p * 0.12, -0.05))
+    }
+    for o in rim {
+        let c = o.to_u64()
+        if c < GRID || c > LAST { continue }
+        if grid[c * 4] == 0.0 { continue }
+        let (sum, n): (f32, f32) = (0.0, 0.0)
+        for k in [c - 1, c + 1, c - GRID, c + GRID] {
+            if is_open[k] {
+                sum += push[k]
+                n += 1.0
+            }
+        }
+        push[c] = if n > 0.0 { sum / n } else { 0.0 }
+    }
+}
+
+/// Read the four corners while the cell is hot. A wider gradient makes beads.
+@inline(always)
+priv fn tilt(mut slope: [f32], push: [f32], c: u64) {
+    let (p00, p10, p01, p11) = (push[c], push[c + 1], push[c + GRID], push[c + GRID + 1])
+    (std.simd.f32x4.from_array([p00 - p10, p01 - p11, p00 - p01, p10 - p11]) * all(STIFF / CELL)).store_slice(mut slope, c * 4)
+}
+
+/// Call and shared speed for each open cell.
+pub fn solve(mut slope: [f32], push: [f32], mut field: [f32], grid: [f32], way: [f32], far: [f32], swirl: [f32], open: [u32], drive: Drive) {
+    if slope.len() != CELLS * 4 || push.len() != CELLS { return }
+    if field.len() != CELLS * 4 || grid.len() != CELLS * 4 || way.len() != CELLS * 2 || far.len() != CELLS || swirl.len() != CELLS * 4 { return }
+    let (s1, c1) = (drive.seconds * 0.7).sin_cos()
+    let pull = if drive.calls { PULL } else { 0.0 }
+    let calm: f32 = if drive.calls { 14.0 } else { 34.0 }
+    for o in open {
+        let c = o.to_u64()
+        if c < GRID || c > LAST { continue }
+        let (here, l, r, d, u) = (at4(grid, c), at4(grid, c - 1), at4(grid, c + 1), at4(grid, c - GRID), at4(grid, c + GRID))
+        let sum = here + here + l + r + d + u
+        // No mote reads a cell that has no gold near it.
+        if sum.lane(0) == 0.0 { continue }
+        if here.lane(0) != 0.0 {
+            tilt(mut slope, push, c)
+        }
+        let k = 1.0 / (sum.lane(0) + 0.001)
+        let near = far[c]
+        let draw = pull * std.f32.min(near * 0.04 + 0.1, 1.0) * (1.0 + drive.reach * 60.0 / (near + 30.0))
+        field[c * 4] = way[c * 2] * draw + (swirl[c * 4] * c1 + swirl[c * 4 + 2] * s1) * calm
+        field[c * 4 + 1] = way[c * 2 + 1] * draw + (swirl[c * 4 + 1] * c1 + swirl[c * 4 + 3] * s1) * calm
+        field[c * 4 + 2] = sum.lane(1) * k
+        field[c * 4 + 3] = sum.lane(2) * k
+    }
+}
+
+/// A wall cell has no motes, so it copies the mean of its neighbours for the interpolation.
+priv fn settle(mut slope: [f32], push: [f32], mut field: [f32], grid: [f32], rim: [u32]) {
+    if slope.len() != CELLS * 4 || push.len() != CELLS { return }
+    if field.len() != CELLS * 4 || grid.len() != CELLS * 4 { return }
+    for o in rim {
+        let c = o.to_u64()
+        if c < GRID || c > LAST { continue }
+        if grid[c * 4] == 0.0 { continue }
+        tilt(mut slope, push, c)
+        let sum = at4(field, c - 1) + at4(field, c + 1) + at4(field, c - GRID) + at4(field, c + GRID)
+        (sum * std.simd.f32x4.splat(0.25)).store_slice(mut field, c * 4)
+    }
+}
+
+/// Four floats for each of four motes, turned so that one value of all four is together.
+@derive(Copy)
+struct Four { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4> }
+
+@inline(always)
+priv fn turn(p: simd<f32, 4>, q: simd<f32, 4>, r: simd<f32, 4>, s: simd<f32, 4>) -> Four {
+    Four {
+        a: std.simd.f32x4.from_array([p.lane(0), q.lane(0), r.lane(0), s.lane(0)])
+        b: std.simd.f32x4.from_array([p.lane(1), q.lane(1), r.lane(1), s.lane(1)])
+        c: std.simd.f32x4.from_array([p.lane(2), q.lane(2), r.lane(2), s.lane(2)])
+        d: std.simd.f32x4.from_array([p.lane(3), q.lane(3), r.lane(3), s.lane(3)])
+    }
+}
+
+/// The value between four cells.
+@inline(always)
+priv fn blend(xs: [f32], c: u64, fx: f32, fy: f32) -> simd<f32, 4> {
+    let k = std.simd.f32x4.splat(fx)
+    let (a, b) = (at4(xs, c), at4(xs, c + GRID))
+    let lo = a + (at4(xs, c + 1) - a) * k
+    let hi = b + (at4(xs, c + GRID + 1) - b) * k
+    lo + (hi - lo) * std.simd.f32x4.splat(fy)
+}
+
+/// Round down to a cell. At an exact odd boundary the tie goes to the cell
+/// on the left, with an interpolation weight of one. Keep this replay rule.
+@inline(always)
+priv fn floor4(v: simd<f32, 4>) -> simd<f32, 4> { (v - all(0.5) + all(8388608.0)) - all(8388608.0) }
+
+/// The cell number is a nonnegative integer below 32768. After the addition
+/// of 2^23 the low 15 bits hold that integer. This saves a conversion per lane.
+@inline(always)
+priv fn cell_index(biased: f32) -> u64 { std.num.min((biased.to_bits() & 32767).to_u64(), LAST) }
+
+@inline(always)
+priv fn pick(cells: simd<f32, 4>, i: u64) -> u64 { cell_index(cells.lane(i)) }
+
+@inline(always)
+priv fn all(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+
+/// Moves each mote by one tick, four motes at a time.
+pub fn advance(mut x: [f32], mut y: [f32], mut vx: [f32], mut vy: [f32], gain: [f32], field: [f32], slope: [f32], walls: [f32], slide: Spot) {
+    let n = x.len()
+    if n % 4 != 0 || y.len() != n || vx.len() != n || vy.len() != n || gain.len() != n { return }
+    if field.len() != CELLS * 4 || walls.len() != CELLS * 4 || slope.len() != CELLS * 4 { return }
+    let (dt, share, keep, top) = (all(nullblood.DT), all(0.10), all(1.0 - 1.7 * nullblood.DT), all(TOP))
+    let (per, half, cell, row, zero) = (all(PER_CELL), all(0.5), all(CELL), all(GRID.to_f32()), all(0.0))
+    let (sx, sy, thin, spring, hard) = (all(slide.x - 0.5), all(slide.y - 0.5), all(1.2), all(-60.0), all(90.0))
+    let k: u64 = 0
+    while k + 4 <= n {
+        let (px, py) = (std.simd.f32x4.load_slice(x, k), std.simd.f32x4.load_slice(y, k))
+        let (ox, oy) = (std.simd.f32x4.load_slice(vx, k), std.simd.f32x4.load_slice(vy, k))
+        let push = std.simd.f32x4.load_slice(gain, k)
+        let (cx, cy) = (px * per, py * per)
+        let (gx, gy) = (cx + sx, cy + sy)
+        let (ix, iy) = (floor4(gx), floor4(gy))
+        let (fx, fy) = (gx - ix, gy - iy)
+        let c = iy * row + ix + all(8388608.0)
+        let (c0, c1, c2, c3) = (pick(c, 0), pick(c, 1), pick(c, 2), pick(c, 3))
+        let f = turn(blend(field, c0, fx.lane(0), fy.lane(0)), blend(field, c1, fx.lane(1), fy.lane(1)), blend(field, c2, fx.lane(2), fy.lane(2)), blend(field, c3, fx.lane(3), fy.lane(3)))
+        let p = turn(at4(slope, c0), at4(slope, c1), at4(slope, c2), at4(slope, c3))
+        let ax = f.a + p.a + (p.b - p.a) * fy
+        let ay = f.b + p.c + (p.d - p.c) * fx
+        let ux = (ox + ax * push * dt) * keep
+        let uy = (oy + ay * push * dt) * keep
+        ux += (f.c - ux) * share
+        uy += (f.d - uy) * share
+        let most = top * push
+        let d2 = ux * ux + uy * uy
+        // Below the limit the factor is one for all four motes.
+        if !std.simd.boolx4.all(d2 < most * most) {
+            let speed = std.simd.f32x4.sqrt(d2)
+            let slow = most / std.simd.f32x4.max(speed, most)
+            ux *= slow
+            uy *= slow
+        }
+        // The wall. Near the middle of a cell the distance to it is a plane, so one cell is enough.
+        let (jx, jy) = (floor4(cx), floor4(cy))
+        let j = jy * row + jx + all(8388608.0)
+        let w = turn(at4(walls, pick(j, 0)), at4(walls, pick(j, 1)), at4(walls, pick(j, 2)), at4(walls, pick(j, 3)))
+        let bx = (cx - jx - half) * cell + ux * dt
+        let by = (cy - jy - half) * cell + uy * dt
+        // Where the mote will be, counted from the wall. `thin` keeps a thin film free of gold.
+        let gap = w.a + w.b * bx + w.c * by - thin
+        let kick = std.simd.f32x4.min(std.simd.f32x4.max(gap * spring, zero), hard)
+        ux += w.b * kick
+        uy += w.c * kick
+        std.simd.f32x4.clamp(px + ux * dt, 8.0, SIDE - 8.0).store_slice(mut x, k)
+        std.simd.f32x4.clamp(py + uy * dt, 8.0, SIDE - 8.0).store_slice(mut y, k)
+        ux.store_slice(mut vx, k)
+        uy.store_slice(mut vy, k)
+        k += 4
+    }
+}

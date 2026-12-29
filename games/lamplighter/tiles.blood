@@ -1,0 +1,108 @@
+/// The painted stones of the hall and the two tile maps.
+namespace lamplighter
+
+const TILE: f32 = 32.0
+const COLS: u32 = 110
+/// The height of the walking surface.
+const GROUND: f32 = 0.0
+
+/// Noise from 0 to 1 at a grid point.
+@overflow(wrap)
+fn hash2(x: i32, y: i32) -> f32 {
+    let h = ((x + 100000).to_u32() * 0x9e37_79b1) ^ ((y + 100000).to_u32() * 0x85eb_ca77)
+    h = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    h = (h ^ (h >> 13)) * 0x297a_2d39
+    ((h ^ (h >> 16)) >> 8).to_f32() / 16777216.0
+}
+
+/// Smooth noise from 0 to 1.
+fn noise(x: f32, y: f32) -> f32 {
+    let (ix, iy) = (x.floor(), y.floor())
+    let (fx, fy) = (x - ix, y - iy)
+    let (i, j) = (ix.to_i32(), iy.to_i32())
+    let (u, v) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy))
+    mix(mix(hash2(i, j), hash2(i + 1, j), u), mix(hash2(i, j + 1), hash2(i + 1, j + 1), u), v)
+}
+
+/// Not `std.f32.lerp`: it rounds exactly, and that is slow in WebAssembly.
+@inline
+priv fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn rough(x: f32, y: f32) -> f32 { noise(x, y) * 0.55 + noise(x * 2.3, y * 2.3) * 0.3 + noise(x * 5.1, y * 5.1) * 0.15 }
+
+/// Two courses of blocks. Kind 5 has a carved ring.
+fn brick(x: f32, y: f32, kind: u32) -> nullblood.r2d.Color {
+    let top = y > 0.0
+    let shift: f32 = if top { 0.0 } else { 1.0 }
+    let cell = ((x + shift + 1.0) * 0.5).floor()
+    let bx = ((x + shift + 1.0) * 0.5 - cell) * 2.0 - 1.0
+    let by = if top { y * 2.0 - 1.0 } else { y * 2.0 + 1.0 }
+    // The gap between the blocks is dark. The distance uses the true shape of a block.
+    let gap = std.num.min((1.0 - bx.abs()) * 2.0, 1.0 - by.abs())
+    let body = std.f32.smoothstep(0.03, 0.2, gap + (noise(x * 9.0, y * 9.0 + kind.to_f32() * 7.0) - 0.5) * 0.1)
+    // A block of the lower course continues in the next tile, so its look at the border is the same in each kind.
+    let block = if top { hash2(kind.to_i32() * 3, 1) } else { 0.5 }
+    let inner = std.f32.smoothstep(0.0, 0.5, 1.0 - x.abs())
+    let grain = std.f32.lerp(0.5, rough(x * 5.0 + kind.to_f32() * 11.0, y * 5.0 + 3.0), if top { 1.0 } else { inner })
+    let v = (0.17 + block * 0.09 + (grain - 0.5) * 0.24) * (0.25 + 0.75 * body)
+    if kind == 5 {
+        let d = ((x * x + y * y).sqrt() - 0.62).abs()
+        v *= 0.45 + 0.55 * std.f32.smoothstep(0.03, 0.12, d)
+    }
+    stone(v)
+}
+
+/// The floor: kind 0 and 1 are the top row, and kind 2 and 3 are the earth below it.
+fn slab(x: f32, y: f32, kind: u32) -> nullblood.r2d.Color {
+    let grain = rough(x * 4.0 + kind.to_f32() * 13.0, y * 4.0)
+    if kind >= 2 { return stone(0.07 + 0.045 * (grain - 0.5) * std.f32.smoothstep(0.0, 0.5, 1.0 - std.num.max(x.abs(), y.abs()))) }
+    let edge = std.num.min((1.0 - x.abs()) * 1.0, (1.0 - y.abs()) * 1.0)
+    let body = std.f32.smoothstep(0.01, 0.1, edge)
+    let lip = std.f32.smoothstep(0.7, 0.85, y) * 0.16
+    stone((0.2 + lip + (grain - 0.5) * 0.26) * (0.3 + 0.7 * body))
+}
+
+/// The stone color with a brightness.
+fn stone(v: f32) -> nullblood.r2d.Color { nullblood.r2d.Color { r: v * 1.02, g: v * 0.97, b: v * 1.16, a: 1.0 } }
+
+/// Is this wall cell a hole of an arched window? There is one window between two lamps.
+fn window(col: i32, row: i32) -> bool {
+    let x = col.to_f32() * TILE + TILE * 0.5 + WALL_X
+    let near = ((x - LAMP_X + LAMP_GAP * 0.5) / LAMP_GAP).floor()
+    let mid = LAMP_X + LAMP_GAP * (near + 0.0) + LAMP_GAP * 0.5
+    let dx = std.num.min((x - mid).abs(), (x - mid + LAMP_GAP).abs())
+    dx < 56.0 && row >= 2 && row <= 8
+}
+
+const WALL_X: f32 = -480.0
+
+fn hall_wall(move images: Vec<nullblood.r2d.Sprite>) -> nullblood.r2d.Tiles {
+    let t = nullblood.r2d.Tiles.new(COLS, 18, TILE, move images)
+    t.x = WALL_X
+    for col in 0i32..COLS.to_i32() {
+        for row in 0i32..18 {
+            let x = WALL_X + (col.to_f32() + 0.5) * TILE
+            if x < WEST || x > EAST || window(col, row) || row > 11 { continue }
+            let kind = (hash2(col, row + 40) * 5.0).to_u8()
+            t.set(col, row, if row == 8 && col % 2 == 0 { 6 } else { std.num.min(kind, 4) + 1 })
+        }
+    }
+    t
+}
+
+fn hall_floor(move images: Vec<nullblood.r2d.Sprite>) -> nullblood.r2d.Tiles {
+    let t = nullblood.r2d.Tiles.new(COLS, 10, TILE, move images)
+    t.x = WALL_X
+    t.y = GROUND - TILE * 10.0
+    for col in 0i32..COLS.to_i32() {
+        for row in 0i32..10 {
+            let pick: u8 = if hash2(col, row) > 0.5 { 1 } else { 0 }
+            // The stone floor ends some steps outside the building.
+            let x = WALL_X + (col.to_f32() + 0.5) * TILE
+            let paved = row == 9 && x > WEST - 64.0 && x < EAST + 64.0
+            if row == 9 && !paved { continue }
+            t.set(col, row, if paved { 1 + pick } else { 3 + pick })
+        }
+    }
+    t
+}

@@ -1,0 +1,343 @@
+/// The kit that covers each line where two things meet: ivy over the edge of a wall, ferns and broken blocks at its foot, small stones and
+/// reeds along the water, ferns below the trees. `Dress.of` finds the places by itself, from the land and from the solids of the rules.
+/// Nothing here is solid.
+namespace slumberfell
+
+/// Copies of each piece. `data.x` is the layer of its picture, and `data.y` is a number for its color.
+pub struct Dress {
+    ivy: Vec<nullblood.r3d.Instance> = []
+    ferns: Vec<nullblood.r3d.Instance> = []
+    reeds: Vec<nullblood.r3d.Instance> = []
+    /// Red bushes with thin branches.
+    bushes: Vec<nullblood.r3d.Instance> = []
+    /// Stones as large as a hand or a head: for the shore, for the foot of a rock.
+    pebbles: Vec<nullblood.r3d.Instance> = []
+    /// Blocks that fell from a wall.
+    rubble: Vec<nullblood.r3d.Instance> = []
+    r: nullblood.feel.Rand
+}
+
+/// The layers of the plants in `GROUND_PICTURES`.
+const IVY: f32 = 5.0
+const FERN: f32 = 6.0
+const REEDS: f32 = 7.0
+
+pub fn Dress.of(v: Valley, blocks: [Block], trees: [nullblood.land.Tree], crags: [Crag]) -> Dress {
+    let d = Dress { r: nullblood.feel.Rand.stream(61, 3) }
+    for b in blocks {
+        match b.form {
+            .Pier => { d.climb(b, 0.55); d.foot(v, b) }
+            .Road | .Wall => d.climb(b, 0.30)
+            .Fallen => d.lie(b)
+            // A column is round, and its shaft is thinner than its foot.
+            .Column => d.climb(Block { form: b.form, at: b.at, half: math.Vec3.new(b.half.x * 0.62, b.half.y, b.half.z * 0.62), turn: b.turn }, 0.45)
+            _ => {}
+        }
+    }
+    for n in NEAR_BUSHES { d.bush(math.Vec3.new(BROW.x + n[0], v.height(BROW.x + n[0], BROW.z + n[1]), BROW.z + n[1]), n[2]) }
+    for n in NEAR_ROCKS { d.ring(v, BROW.x + n[0], BROW.z + n[1], n[2]) }
+    for k in loose_rocks(v) { if k.at.y > 1.5 && v.way(k.at.x, k.at.z) < 23.0 { d.ring(v, k.at.x, k.at.z, k.size) } }
+    d.cliff(v, crags)
+    d.shore(v)
+    d.wood(v, trees)
+    d.arches()
+    d.hand(v)
+    d.isle()
+    d.root()
+    // Ferns at a few of the stones of the stream.
+    let stones = brook_stones(v)
+    for i in 0..stones.len() { if i % 5 == 3 { d.ring(v, stones[i].x, stones[i].y, stones[i].z) } }
+    d
+}
+
+/// Ivy on a wall that looks to `turn` (0 is +z). `at` is its upper end, and it hangs `long` meters down.
+pub fn Dress.hang(mut d: Dress, at: math.Vec3, turn: f32, long: f32) {
+    let scale = math.Vec3.new(long * d.r.range(0.55, 0.85), long, long * 0.6)
+    d.ivy.push(nullblood.r3d.Instance { at, turn: math.Quat.from_rotation_y(turn), scale, data: math.Vec4.new(IVY, d.r.unit(), 0.0, 0.0) })
+}
+
+/// Ivy from the upper edges of a solid. `part`: how much of the edge has some. It grows in groups.
+priv fn Dress.climb(mut d: Dress, b: Block, part: f32) {
+    for side in 0u32..4 {
+        let turn = b.turn + side.to_f32() * std.f32.PI * 0.5
+        let (out, along) = if side % 2 == 0 { (b.half.z, b.half.x) } else { (b.half.x, b.half.z) }
+        let count = (along * 2.0 / 1.1).ceil().to_u32()
+        for i in 0..count {
+            let x = (i.to_f32() + d.r.unit()) / count.to_f32() * 2.0 - 1.0
+            let place = b.at.x * 0.31 + b.at.z * 0.23 + turn * 1.9 + x * along * 0.35
+            if place.sin() * 0.5 + 0.5 > part + d.r.range(-0.12, 0.12) { continue }
+            let long = std.f32.min(d.r.range(1.6, 3.6), b.half.y * 1.8)
+            let (s, c) = turn.sin_cos()
+            let at = b.at.add(math.Vec3.new(s * (out + 0.10) + c * x * along, b.half.y + 0.12, c * (out + 0.10) - s * x * along))
+            d.hang(at, turn, long)
+            // The next piece starts in the lower half of the one above it, so the ivy is one long plant.
+            if b.half.y > 4.0 && d.r.unit() < 0.7 {
+                d.hang(at.sub(math.Vec3.Y.scale(long * 0.62)).add(math.Vec3.new(c, 0.0, -s).scale(d.r.range(-0.5, 0.5))), turn, long * d.r.range(0.7, 1.1))
+            }
+        }
+    }
+}
+
+/// Ivy over the arches of the shrine, on both sides of the wall.
+priv fn Dress.arches(mut d: Dress) {
+    let half = std.f32.PI / COLUMNS.to_f32()
+    for i in 0..COLUMNS {
+        if broken(i) || broken((i + 1) % COLUMNS) { continue }
+        for k in 0u32..7 {
+            let along = d.r.range(-0.8, 0.8)
+            if (i.to_f32() * 1.7 + along * 1.4).sin() < -0.25 { continue }
+            let turn = column_turn(i) + half
+            let side: f32 = if k % 3 == 2 { 1.0 } else { -1.0 }
+            let at = around(turn + along * half, COLUMN_AT * half.cos() / (along * half).cos() + side * 0.62, RING_FLOOR + 10.0 - d.r.range(0.0, 0.5))
+            d.hang(at, if side > 0.0 { turn } else { turn + std.f32.PI }, d.r.range(1.2, 2.6))
+        }
+    }
+}
+
+/// Red ivy on the sides of the four long fingers. It finds the stone from the wrist, along a straight way.
+priv fn Dress.hand(mut d: Dress, v: Valley) {
+    let turn = std.f32.atan2(on_hand(0.0, 0.0, -1.0).x - HAND.x, on_hand(0.0, 0.0, -1.0).z - HAND.z)
+    // Across the hand, the height of the upper end, and how far the finger leans for each meter above its knuckle.
+    for place in [(-25.5f32, 15.0f32, 0.29f32), (-12.0, 25.0, 0.15), (6.6, 24.0, 0.14), (27.0, 20.0, -0.03)] {
+        for i in 0u32..11 {
+            let k = i.to_f32() / 11.0
+            let y = place.1 - 9.0 * k + d.r.range(-0.6, 0.6)
+            let x = place.0 + std.f32.max(y - 11.0, 0.0) * place.2 + d.r.range(-1.0, 1.0) * (1.4 - k) + 0.8 * (k * 5.0).sin()
+            let z: f32 = 14.0
+            for _ in 0u32..30 {
+                let far = hand_at(v, on_hand(x, y, z))
+                if far < 0.1 { d.hang(on_hand(x, y, z), turn, d.r.range(4.5, 7.5) * (1.0 - 0.4 * k)); break }
+                z += far
+                if z > 80.0 { break }
+            }
+        }
+    }
+}
+
+/// Rocks, ferns and small bushes around the isle. A person can stand on the rocks.
+priv fn Dress.isle(mut d: Dress) {
+    for k in isle_rocks() { d.pebbles.push(nullblood.r3d.Instance { at: k.at, turn: math.Quat.from_rotation_y(k.turn), scale: k.size, data: math.Vec4.new(d.r.unit(), 0.0, 0.0, 0.0) }) }
+    for i in 0..COLUMNS {
+        let side = i.to_f32() / COLUMNS.to_f32() * std.f32.TAU + d.r.range(-0.10, 0.10)
+        if i % 3 == 0 { d.bush(around(side, ISLE + 0.2, ISLE_FLOOR - 0.1), d.r.range(0.40, 0.60)) } else { d.fern(around(side, ISLE + 0.2, ISLE_FLOOR - 0.1), d.r.range(0.55, 1.0)) }
+    }
+}
+
+/// Broken blocks and ferns around the foot of a pier.
+priv fn Dress.foot(mut d: Dress, v: Valley, b: Block) {
+    for i in 0u32..26 {
+        let turn = b.turn + d.r.range(0.0, std.f32.TAU)
+        let far = d.r.unit()
+        let (s, c) = turn.sin_cos()
+        let wide = std.f32.max(b.half.x, b.half.z)
+        let (x, z) = (b.at.x + s * (wide + 0.1 + far * far * 3.6), b.at.z + c * (wide + 0.1 + far * far * 3.6))
+        let y = v.height(x, z)
+        if y < -1.2 { continue }
+        if i % 2 == 0 {
+            let size = d.r.range(0.25, 0.95) * (1.0 - 0.55 * far)
+            let lie = math.Quat.from_rotation_y(turn * 3.0).mul(math.Quat.from_rotation_x(d.r.range(-0.7, 0.7))).mul(math.Quat.from_rotation_z(d.r.range(-0.5, 0.5)))
+            d.rubble.push(nullblood.r3d.Instance { at: math.Vec3.new(x, y + size * 0.16, z), turn: lie, scale: math.Vec3.new(size * 1.35, size * 0.72, size) })
+        } else if y > 0.8 { d.fern(math.Vec3.new(x, y, z), d.r.range(0.7, 1.25)) }
+    }
+}
+
+/// A stone that fell: it leans, and ivy grows over it.
+priv fn Dress.lie(mut d: Dress, b: Block) {
+    let turn = math.Quat.from_rotation_y(b.turn)
+    d.rubble.push(nullblood.r3d.Instance { at: b.at, turn: turn.mul(math.Quat.from_rotation_z(0.10)), scale: b.half.scale(2.0) })
+    d.ivy.push(nullblood.r3d.Instance { at: b.at.add(turn.mul_vec3(math.Vec3.new(0.0 - b.half.x * 0.4, b.half.y + 0.05, b.half.z + 0.06))), turn, scale: math.Vec3.new(b.half.x, b.half.y * 1.8, 0.5), data: math.Vec4.new(IVY, 0.3, 0.0, 0.0) })
+}
+
+priv fn Dress.fern(mut d: Dress, at: math.Vec3, size: f32) {
+    d.ferns.push(nullblood.r3d.Instance { at, turn: math.Quat.from_rotation_y(d.r.range(0.0, std.f32.TAU)), scale: math.Vec3.splat(size), data: math.Vec4.new(FERN, d.r.unit(), 0.0, 0.0) })
+}
+
+priv fn Dress.bush(mut d: Dress, at: math.Vec3, size: f32) {
+    d.bushes.push(nullblood.r3d.Instance { at, turn: math.Quat.from_rotation_y(d.r.range(0.0, std.f32.TAU)), scale: math.Vec3.splat(size), data: math.Vec4.new(IVY, d.r.unit() * 0.69, 0.0, 0.0) })
+}
+
+/// What lies around a rock: small stones that broke from it, a fern, and at some of them a bush.
+priv fn Dress.ring(mut d: Dress, v: Valley, x: f32, z: f32, size: f32) {
+    for i in 0u32..5 {
+        let (s, c) = d.r.range(0.0, std.f32.TAU).sin_cos()
+        let far = size * d.r.range(1.05, 1.7)
+        let at = math.Vec3.new(x + s * far, v.height(x + s * far, z + c * far), z + c * far)
+        let pick = d.r.unit()
+        if i == 0 && pick < 0.35 { d.bush(at, d.r.range(0.6, 1.1)) } else if pick < 0.30 { d.fern(at, d.r.range(0.45, 0.85)) } else { d.pebble(at, size * d.r.range(0.10, 0.30)) }
+    }
+}
+
+priv fn Dress.pebble(mut d: Dress, at: math.Vec3, size: f32) {
+    let flat = d.r.range(0.45, 0.80)
+    d.pebbles.push(nullblood.r3d.Instance {
+        at: at.sub(math.Vec3.Y.scale(size * flat * 0.35)), turn: math.Quat.from_rotation_y(d.r.range(0.0, std.f32.TAU)), scale: math.Vec3.new(size * d.r.range(0.9, 1.5), size * flat, size)
+        data: math.Vec4.new(d.r.unit(), 0.0, 0.0, 0.0)
+    })
+}
+
+/// The wall of the first cliff: bushes and ferns in its cracks, and most of them at its upper edge. No ivy: a flat picture of red leaves on a flat
+/// stone looks like paint.
+priv fn Dress.cliff(mut d: Dress, v: Valley, crags: [Crag]) {
+    for _ in 0u32..2600 {
+        let (x, z, pick) = (BROW.x + d.r.range(-48.0, 48.0), BROW.z + d.r.range(-52.0, 30.0), d.r.unit())
+        let s = v.at(x, z)
+        let steep = std.f32.hypot(s.gx, s.gz)
+        if steep < 0.75 || v.way(x, z) < 2.2 { continue }
+        let at = math.Vec3.new(x, s.y, z)
+        let edge = std.f32.clamp((s.y - BROW.y + 9.0) / 9.0, 0.0, 1.0)
+        if pick > 0.10 + 0.40 * edge || crags.any({ c => c.at.sub(at).length() < 4.0 * c.size }) { continue }
+        if d.r.unit() < 0.55 { d.fern(at, d.r.range(0.7, 1.3)) } else { d.bush(at, d.r.range(0.7, 1.5)) }
+    }
+}
+
+/// Along the water: groups of stones with small ones around a large one, and reeds where the bank is quiet.
+priv fn Dress.shore(mut d: Dress, v: Valley) {
+    let grass = d.reeds.len()
+    for _ in 0..60000 {
+        if d.reeds.len() - grass > 1500 { break }
+        let (x, z, pick) = (d.r.range(-440.0, 440.0), d.r.range(-440.0, 440.0), d.r.unit())
+        let dry = v.dry(x, z)
+        if dry < -3.0 || dry > 5.0 || v.way(x, z) < 2.5 { continue }
+        let y = v.unworn(x, z).y
+        if y < -1.1 || y > 1.5 { continue }
+        let group = (x * 0.071 + (z * 0.053).sin() * 2.0).sin() + (z * 0.083 + 1.1).sin()
+        if group > 0.35 && y < 0.35 && y > -0.9 && pick < 0.24 {
+            // They stand close together, and the ones at the side are small.
+            for _ in 0u32..9 {
+                let (s, c) = d.r.range(0.0, std.f32.TAU).sin_cos()
+                let far = 2.3 * d.r.unit()
+                let (a, b) = (x + s * far, z + c * far)
+                let foot = v.unworn(a, b).y
+                if foot > 0.7 || foot < -1.3 { continue }
+                let size = d.r.range(1.5, 2.5) * (1.0 - 0.16 * far)
+                d.reeds.push(nullblood.r3d.Instance { at: math.Vec3.new(a, v.height(a, b) - 0.05, b), turn: math.Quat.from_rotation_y(d.r.range(0.0, 3.14)), scale: math.Vec3.new(size * 0.8, size, size * 0.8), data: math.Vec4.new(REEDS, d.r.unit(), 0.0, 0.0) })
+            }
+        } else if group < 0.25 && pick < 0.75 {
+            let large = 0.10 + 0.50 * d.r.unit() * d.r.unit()
+            for k in 0u32..4 {
+                let (s, c) = d.r.range(0.0, std.f32.TAU).sin_cos()
+                let far = if k == 0 { 0.0 } else { large * d.r.range(0.9, 2.6) + 0.1 }
+                let (a, b) = (x + s * far, z + c * far)
+                d.pebble(math.Vec3.new(a, v.height(a, b), b), if k == 0 { large } else { large * d.r.range(0.25, 0.6) })
+            }
+        }
+    }
+}
+
+/// Ferns and stones below the trees that stand near a road: a person comes near only there.
+priv fn Dress.wood(mut d: Dress, v: Valley, trees: [nullblood.land.Tree]) {
+    for t in trees {
+        if v.way(t.x, t.z) > 22.0 || t.y < 1.5 || t.height < 5.0 { continue }
+        for _ in 0u32..5 {
+            let (s, c) = d.r.range(0.0, std.f32.TAU).sin_cos()
+            let far = 0.35 + 3.4 * d.r.unit() * d.r.unit()
+            let (x, z, pick) = (t.x + s * far, t.z + c * far, d.r.unit())
+            if v.way(x, z) < 2.2 || pick > 0.62 { continue }
+            let at = math.Vec3.new(x, v.height(x, z), z)
+            if pick < 0.42 { d.fern(at, d.r.range(0.55, 1.15)) } else { d.pebble(at, d.r.range(0.10, 0.34)) }
+        }
+    }
+}
+
+/// A sheet with a picture: `rows` pieces from `a` at v = 1 to its end at v = 0. `line` gives the place on the middle line and `wide` half of its width.
+priv fn sheet(mut out: nullblood.r3d.Shape, rows: u32, side: math.Vec3, half: f32, line: (f32) -> math.Vec3) {
+    let last: (u32, u32) = (0, 0)
+    for i in 0..rows + 1 {
+        let t = i.to_f32() / rows.to_f32()
+        let at = line(t)
+        let way = line(t + 0.05).sub(line(t - 0.05))
+        let n = side.cross(way).normalize_or_zero()
+        let row = (out.vertex(at.sub(side.scale(half)), n, 0.0, 1.0 - t), out.vertex(at.add(side.scale(half)), n, 1.0, 1.0 - t))
+        if i > 0 { out.quad(last.0, last.1, row.0, row.1) }
+        last = row
+    }
+}
+
+/// Five strands that hang over each other, 1 m wide and 1 m high, with their upper end at y = 0 and their front at +z.
+priv fn ivy_shape() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    for i in 0u32..5 {
+        let k = i.to_f32()
+        let (x, top, long) = (-0.36 + k * 0.18 + 0.05 * (k * 4.1).sin(), 0.05 - 0.13 * (k * 2.3).sin().abs(), 0.62 + 0.30 * (k * 1.7 + 0.6).sin().abs())
+        let turn = 0.5 * (k * 2.9 + 1.0).sin()
+        sheet(mut out, 3, math.Vec3.new(turn.cos(), 0.0, turn.sin()), 0.33) { t => math.Vec3.new(x, top - long * (1.0 - t), 0.03 + 0.12 * (t * 3.1).sin() + 0.02 * k) }
+    }
+    out
+}
+
+/// Seven leaves from one root, 1 m wide.
+priv fn fern_shape() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    for i in 0u32..7 {
+        let k = i.to_f32()
+        let (s, c) = (k * 0.898 + 0.25 * (k * 3.3).sin()).sin_cos()
+        let (long, up) = (0.62 + 0.12 * (k * 2.1).sin(), 0.34 + 0.10 * (k * 5.1).sin())
+        sheet(mut out, 3, math.Vec3.new(c, 0.0, -s), 0.23) { t => math.Vec3.new(s * long * t, up * (t * 2.3).sin() * 1.1, c * long * t) }
+    }
+    out
+}
+
+/// Nine thin branches that go up and out from one root, with the picture of the ivy upside down: about 1 m high.
+priv fn bush_shape() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    for i in 0u32..9 {
+        let k = i.to_f32()
+        let (s, c) = (k * 2.4 + 0.3).sin_cos()
+        let (lean, long) = (0.18 + 0.42 * (k * 0.37).fract(), 0.75 + 0.35 * (k * 0.61).fract())
+        let turn = k * 1.3
+        sheet(mut out, 3, math.Vec3.new(turn.cos(), 0.0, turn.sin()), 0.42) { t => math.Vec3.new(s * lean * (1.0 - t) * long, (1.0 - t) * long, c * lean * (1.0 - t) * long) }
+    }
+    out
+}
+
+priv fn reed_shape() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    for i in 0u32..3 {
+        let (s, c) = (i.to_f32() * 1.05).sin_cos()
+        sheet(mut out, 2, math.Vec3.new(c, 0.0, s), 0.5) { t => math.Vec3.new(-s * 0.08, t, c * 0.08) }
+    }
+    out
+}
+
+pub fn Dress.show(d: Dress, mut s: nullblood.r3d.Scene, plant: nullblood.r3d.Look, rock: nullblood.r3d.Look, ruin: nullblood.r3d.Look) {
+    let _ = s.group(s.mesh(ivy_shape()), d.ivy, plant)
+    let _ = s.group(s.mesh(fern_shape()), d.ferns, plant)
+    let _ = s.group(s.mesh(reed_shape()), d.reeds, plant)
+    let _ = s.group(s.mesh(bush_shape()), d.bushes, plant)
+    let _ = s.group(s.mesh(boulder(5.0, 0.34)), d.pebbles, rock)
+    let _ = s.group(s.mesh(slumberfell.models.hewn(1.0, 1.0, 1.0, 0.09, 2.7)), d.rubble, ruin)
+}
+
+/// A plant from `ground_map`. It moves in the wind of the valley, and the sun shines through it.
+const PLANT_CODE: str = r"
+fn bend(in: BendIn) -> vec3f {
+    let wind = vale.wet.zw;
+    let far = abs(in.world.y - in.root.y) + 0.4 * length(in.world.xz - in.root.xz);
+    let wave = sin(in.time * 1.9 + in.world.x * 0.8 + in.world.z * 0.6) + 0.6 * sin(in.time * 4.3 + in.seed * 6.28 + in.world.y * 2);
+    return in.world + vec3f(wind.x, -0.1 * length(wind), wind.y) * far * 0.012 * (1.2 + wave);
+}
+fn cut(in: CutIn) -> f32 {
+    let size = f32(textureDimensions(ground_map).x);
+    let long = max(length(in.uv_dx), length(in.uv_dy)) * size;
+    return ground_at(in.uv, in.uv_dx, in.uv_dy, i32(in.data.x)).a * (1 + max(log2(long), 0.0) * select(0.28, 0.10, in.data.x == 7));
+}
+fn through() -> f32 { return 0.5; }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let t = ground_at(in.uv, in.uv_dx, in.uv_dy, i32(in.data.x));
+    // The fern of the autumn is brown and gold, and only some of it is green.
+    var c = t.rgb;
+    let light = dot(c, vec3f(0.3, 0.6, 0.1));
+    if (in.data.x == 6) { c = mix(mix(c * vec3f(0.95, 0.75, 0.9), light * vec3f(1.9, 1.05, 0.35), smoothstep(0.35, 0.6, in.data.y)), light * vec3f(1.3, 0.55, 0.20), smoothstep(0.7, 0.9, in.data.y)); }
+    else if (in.data.x == 5) { c = mix(mix(c, vec3f(light) * vec3f(1.5, 0.9, 0.7), 0.30) * vec3f(0.44, 0.52, 0.60), light * vec3f(0.55, 0.75, 0.22), smoothstep(0.70, 0.85, in.data.y)); }
+    else {
+        // A far reed is one pixel wide, and its picture is then all pale seeds. There it takes the color of the bank.
+        let away = smoothstep(18.0, 60.0, in.distance);
+        c = mix(mix(c, light * vec3f(1.25, 0.95, 0.5), 0.6), vec3f(0.075, 0.060, 0.030), away * 0.9);
+    }
+    (*s).color = c * (0.7 + 0.5 * fract(in.data.y * 7.3));
+    (*s).metal = 0;
+    (*s).rough = mix(0.75, 0.4, vale.wet.x);
+    (*s).occlusion = 0.75;
+    (*s).air = vale_air(in.world);
+}
+"

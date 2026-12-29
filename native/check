@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// Each stored play must give the same hash in the desktop host and in `game.wasm` in Node: native/check [GAME...] [--seed 1] [--every 600] [--on HOST]
+// The hash is that of tools/play. The second number is a hash of all commands for the GPU and the sound, so the picture code is in the test too.
+// `--on` runs the desktop host on another computer, with the build of native/linux. The first fault ends it there.
+// Build first: native/build GAME and tools/build GAME. Without a game it takes each game that has both.
+import { existsSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { root } from '../tools/lib/files.mjs'
+import { changes, plan } from '../tools/harness/replay.mjs'
+import { hash } from '../host/wasm.js'
+import { acts, libraries, out, runNative, runNode, system } from './lib.mjs'
+
+const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { seed: { type: 'string', default: '1' }, every: { type: 'string', default: '600' }, on: { type: 'string' } } })
+const built = (game) => existsSync(join(out, 'games', `${game}.${libraries[system]}`)) && existsSync(join(root, 'dist', game, 'game.wasm'))
+const games = positionals.length ? positionals : readdirSync(join(root, 'games')).filter(built)
+if (!games.length) { console.error('no game is built: native/build GAME and tools/build GAME'); process.exit(2) }
+
+for (const game of games) {
+  const dir = join(root, 'games', game, 'plays')
+  const plays = existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.play')).sort() : []
+  for (const play of plays.length ? plays : [null]) {
+    const label = `${game}/${play ?? '600 idle'}`
+    try {
+      const { info, events } = plan(game, { script: play ? join(dir, play) : '600 idle', seed: o.seed })
+      const looks = Array.from({ length: Math.floor(info.ticks / o.every) }, (_, i) => (i + 1) * o.every)
+      const list = acts(info, events, looks).flatMap((act) => act[0] === 'snap' ? [['draw', 0.5], act] : [act])
+      const [node, lines] = await Promise.all([runNode(game, list), runNative(game, list, { on: o.on })])
+      const native = lines.filter((a) => a.state)
+      const sum = ({ tick, input, state }) => hash({ seed: info.seed, tick, input, state })
+      const bad = node.findIndex((a, i) => sum(a) !== sum(native[i]))
+      if (bad >= 0) throw Error(`different at tick ${node[bad].tick}: ${changes(node[bad].state, native[bad].state).slice(0, 8).join(', ')}`)
+      const drawn = node.findIndex((a, i) => a.stream !== native[i].stream)
+      if (drawn >= 0) throw Error(`the state is the same, but the commands are different before tick ${node[drawn].tick}`)
+      console.log(`PASS ${label} ${info.ticks} ticks ${sum(node.at(-1))} ${node.at(-1).stream}`)
+    } catch (e) { process.exitCode = 1; console.log(`FAIL ${label} ${e.message}`); if (o.on) process.exit() }
+  }
+}

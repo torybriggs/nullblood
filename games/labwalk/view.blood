@@ -1,0 +1,424 @@
+namespace labwalk
+
+const GOLD: math.Vec3 = math.Vec3 { x: 1.0, y: 0.62, z: 0.16 }
+
+/// The hero: an acorn child in a red coat. And the gardener.
+const HERO: nullblood.act.Costume = nullblood.act.Costume {}
+const FRIEND: nullblood.act.Costume = nullblood.act.Costume {
+    coat: math.Vec3 { x: 0.07, y: 0.20, z: 0.24 }, trim: math.Vec3 { x: 0.75, y: 0.70, z: 0.55 }, skin: math.Vec3 { x: 0.42, y: 0.20, z: 0.10 }
+    cap: .Mushroom, hat: math.Vec3 { x: 0.62, y: 0.13, z: 0.06 }, leaf: math.Vec3 { x: 0.85, y: 0.72, z: 0.30 }
+}
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    c: nullblood.r2d.Canvas
+    cast: nullblood.act.Cast
+    boom: nullblood.phys.Boom = nullblood.phys.Boom {}
+    clock: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    movers: [nullblood.r3d.Group; 3]
+    crates: nullblood.r3d.Group
+    balls: nullblood.r3d.Group
+    seeds: nullblood.r3d.Group
+    rings: nullblood.r3d.Group
+    dust: nullblood.r3d.Group
+    puffs: Vec<Puff>
+    marble: nullblood.r3d.MaterialId
+    wood: nullblood.r3d.MaterialId
+    paint: nullblood.r3d.MaterialId
+    gold: nullblood.r3d.MaterialId
+    seen: Marks = Marks {}
+}
+
+@derive(Copy)
+priv struct Puff { at: math.Vec3, way: math.Vec3, born: f32, size: f32, gold: bool = false }
+
+/// A soft ball. `data` is its light and how much it hides.
+const PUFF_CODE: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let front = saturate(dot(in.normal, in.view));
+    return vec4f(in.data.rgb, front * front * in.data.w);
+}
+"
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        s.sun = nullblood.r3d.Sun { to: v(0.75, 0.42, -0.35), color: v(1.0, 0.90, 0.74), power: 7.0, width: 0.02, reach: 46.0 }
+        s.sky = nullblood.r3d.Sky { gradient: true, top: nullblood.r3d.rgb(0x1c5fae), horizon: nullblood.r3d.rgb(0xa9d3ea), ground: nullblood.r3d.rgb(0x4d9ed6), clouds: 0.4, haze: 0.2, bright: 1.9, ambient: 0.62 }
+        s.fog = nullblood.r3d.Fog { density: 0.0022, falloff: 0.02 }
+        s.grade = nullblood.post.Settings { saturation: 1.28, contrast: 1.12, warmth: 0.06 }
+        s.bloom = 0.10
+
+        let turf = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x6f8f2e), second: nullblood.r3d.rgb(0x9aa83c), mottle: 0.8, rough: 0.95, finish: .Soil, size: 2.4, relief: 0.35 })
+        let blade = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x86a43a), rough: 0.85 })
+        let earth = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x7a5a3e), second: nullblood.r3d.rgb(0x54412f), mottle: 0.7, rough: 0.95, finish: .Stone, size: 2.6, relief: 1.5 })
+        let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xb9ac93), second: nullblood.r3d.rgb(0x8d8a68), mottle: 0.55, rough: 0.88, finish: .Stone, size: 1.7, relief: 0.8, wear: 0.3, worn: nullblood.r3d.rgb(0xe0d6c0), worn_metal: 0.0 })
+        let marble = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xe4dccb), second: nullblood.r3d.rgb(0xb8ad98), mottle: 0.3, rough: 0.55, finish: .Stone, size: 1.4, relief: 0.3 })
+        let wood = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x9c6236), second: nullblood.r3d.rgb(0x6d4022), mottle: 0.5, rough: 0.75, finish: .Wood, size: 0.9 })
+        let paint = s.material(nullblood.r3d.Material { color: math.Vec3.ONE, rough: 0.4, coat: 0.5 })
+        let gold = s.material(nullblood.r3d.Material { color: GOLD, metal: 1.0, rough: 0.22, glow: GOLD.scale(0.35) })
+
+        // The isles: a lawn on a hanging rock.
+        let rock = nullblood.r3d.Shape.new()
+        let lawn = nullblood.r3d.Shape.new()
+        for i in ISLES {
+            let r = i.radius
+            let under = nullblood.r3d.lathe([
+                math.Vec2.new(0.0, -r * 0.95), math.Vec2.new(r * 0.10, -r * 0.90), math.Vec2.new(r * 0.24, -r * 0.62), math.Vec2.new(r * 0.46, -r * 0.42)
+                math.Vec2.new(r * 0.70, -r * 0.24), math.Vec2.new(r * 0.90, -r * 0.10 - 0.3), math.Vec2.new(r * 0.985, -0.42), math.Vec2.new(r * 0.975, -0.10), math.Vec2.new(0.0, -0.10)
+            ], 64)
+            under.displace { p => if p.y > -0.2 { 0.0 } else { rough(p.scale(1.4)) * std.f32.min(-p.y, 1.6) * 0.30 } }
+            rock.add(under, i.at)
+            let top = nullblood.r3d.lathe([math.Vec2.new(r * 0.80, -0.50), math.Vec2.new(r * 0.965, -0.42), math.Vec2.new(r * 1.0, -0.26), math.Vec2.new(r * 1.0, -0.08), math.Vec2.new(r * 0.985, 0.0), math.Vec2.new(r * 0.5, 0.0), math.Vec2.new(0.0, 0.0)], 96)
+            lawn.add(top, i.at)
+        }
+        lawn.add(nullblood.r3d.heightfield(HILL_SIDE, HILL_SIDE, HILL_CELLS * 3, HILL_CELLS * 3) { x, z => hill(x, z) }, HILL)
+        let _ = s.place(s.mesh(rock), nullblood.r3d.Instance { material: earth })
+        let _ = s.place(s.mesh(lawn), nullblood.r3d.Instance { material: turf })
+
+        // Stone that does not move.
+        let walls = nullblood.r3d.Shape.new()
+        let steps = nullblood.r3d.Shape.new()
+        for b in blocks() {
+            let turn = math.Quat.from_rotation_y(b.turn)
+            let one = nullblood.r3d.box(b.size.x, b.size.y, b.size.z, if b.stuff == .Step { 0.025 } else { 0.05 }, 2)
+            if b.stuff == .Step { steps.add(one, b.at, turn) } else { walls.add(one, b.at, turn) }
+        }
+        let posts = columns()
+        for i in 0u64..6 {
+            let at = posts[i]
+            let high: f32 = if i == 1 { 1.9 } else { 3.2 }
+            steps.add(nullblood.r3d.cylinder(0.21, high, 0.18, 0.02, 24), at.add(v(0.0, high * 0.5, 0.0)))
+            steps.add(nullblood.r3d.box(0.56, 0.16, 0.56, 0.03, 2), at.add(v(0.0, 0.08, 0.0)))
+            if i != 1 { steps.add(nullblood.r3d.box(0.54, 0.16, 0.54, 0.03, 2), at.add(v(0.0, 3.26, 0.0))) }
+        }
+        let _ = s.place(s.mesh(walls), nullblood.r3d.Instance { material: stone })
+        let _ = s.place(s.mesh(steps), nullblood.r3d.Instance { material: marble })
+        plant(mut s, blade, wood, paint)
+        clouds(mut s)
+
+        let moving: [nullblood.r3d.Group; 3] = [s.place(s.mesh(slab(LIFT)), nullblood.r3d.Instance { material: marble }), s.place(s.mesh(slab(RAFT)), nullblood.r3d.Instance { material: marble }), s.place(s.mesh(bridge()), nullblood.r3d.Instance { material: wood })]
+        let nothing: Vec<nullblood.r3d.Instance> = Vec.filled<nullblood.r3d.Instance>(8, nullblood.r3d.Instance { scale: math.Vec3.ZERO })
+        let crates = s.group(s.mesh(crate_shape()), nothing)
+        let balls = s.group(s.mesh(nullblood.r3d.sphere(0.5, 40)), nothing)
+        let seeds = s.group(s.mesh(seed_shape()), nothing)
+        let rings = s.group(s.mesh(nullblood.r3d.torus(0.5, 0.012, 48)), nothing, nullblood.r3d.STANDARD, false)
+        let puff = s.look(mut g, PUFF_CODE, true)
+        let dust = s.group(s.mesh(nullblood.r3d.sphere(1.0, 12)), Vec.filled<nullblood.r3d.Instance>(64, nullblood.r3d.Instance { scale: math.Vec3.ZERO }), puff, false)
+        let cast = nullblood.act.Cast.open(mut s, 8)
+        Picture {
+            s: move s, c: nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64)), cast: move cast, movers: moving, crates, balls, seeds, rings, dust, puffs: Vec.with_capacity<Puff>(80)
+            marble, wood, paint, gold
+        }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        p.s.resize(mut g)
+        p.c.resize(mut g)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let ticks = std.f32.max(w.t.to_f32() - 1.0 + alpha, 0.0)
+        let seconds = ticks * nullblood.DT
+        let dt = p.clock.advance(seconds.to_f64())
+        p.s.time = seconds
+        if p.seen.fell != w.marks.fell { p.boom.cut(); p.s.cut = true } else { p.s.cut = false }
+        p.camera(w, g, alpha, dt)
+        p.things(w, ticks, alpha)
+        p.dust(w, seconds)
+        p.seen = w.marks
+
+        p.cast.begin()
+        if !p.boom.inside { let _ = p.cast.add(w.figure, w.figure.at(alpha), HERO, seconds) }
+        let _ = p.cast.add(w.friend, w.friend.at(alpha), FRIEND, seconds)
+        for i in 0..w.folk.len() {
+            let a = w.folk[i].actor
+            let _ = p.cast.add(a, a.at(alpha), costume(i), seconds, a.now.at.distance(p.boom.eye) < 16.0)
+        }
+        p.cast.end(mut p.s)
+        p.s.draw(mut g)
+
+        p.c.begin(g, nullblood.r2d.Camera {})
+        p.c.hud()
+        p.words(w, seconds)
+        p.c.end_over(mut g)
+    }
+
+    fn hear(mut _p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        audio.music(nullblood.audio.Song.calm())
+        audio.intensity(0.25 + 0.5 * w.count.to_f32() / SEEDS.to_f32())
+        let m = w.marks
+        if m.step == w.t {
+            let quiet = std.f32.min(w.hero.velocity.length() / w.config.run_speed, 1.0)
+            audio.play(nullblood.audio.step(match m.on { .Grass => .Grass, .Stone => .Stone, .Wood => .Wood }), 0.25 + 0.3 * quiet, 0.95 + 0.1 * (w.t % 3).to_f32())
+        }
+        if m.jump == w.t { audio.play(nullblood.audio.jump(), 0.5) }
+        if m.land == w.t { audio.play(nullblood.audio.land(m.hard), 0.7) }
+        if m.catch == w.t { audio.play(nullblood.audio.brush(0.6), 0.6) }
+        if m.seed == w.t && w.count > 0 { audio.play(nullblood.audio.pickup(w.count)) }
+        if w.done == w.t && w.done > 0 { audio.play(nullblood.audio.win()) }
+        if m.fell == w.t && w.t > 0 && m.fell > 0 { audio.play(nullblood.audio.whoosh(0.5), 0.6) }
+    }
+}
+
+priv fn Picture.camera(mut p: Picture, w: World, g: nullblood.gfx.Gpu, alpha: f32, dt: f32) {
+    // A tall screen sees less at the sides, so the arm is longer.
+    let tall = g.width.to_f32() < g.height.to_f32()
+    let config = w.boom
+    if tall { config.distance += 1.0 }
+    p.boom.step(config, w.room, w.hero, w.aim, alpha, dt)
+    p.s.camera = nullblood.r3d.Camera { eye: p.boom.eye, target: p.boom.target, fov: if tall { 1.0 } else { 0.85 }, near: 0.08 }
+}
+
+priv fn Picture.things(mut p: Picture, w: World, ticks: f32, alpha: f32) {
+    let now = moves(ticks)
+    let materials: [nullblood.r3d.MaterialId; 3] = [p.marble, p.marble, p.wood]
+    for i in 0u64..3 { p.s.set(p.movers[i], [nullblood.r3d.Instance { at: now[i].at, turn: math.Quat.from_rotation_y(now[i].turn), material: materials[i] }]) }
+
+    let crates: Vec<nullblood.r3d.Instance> = []
+    let balls: Vec<nullblood.r3d.Instance> = []
+    let all = toys()
+    let colors: [math.Vec3; 3] = [v(0.75, 0.10, 0.06), v(0.10, 0.30, 0.42), v(0.85, 0.55, 0.12)]
+    for i in 0u64..7 {
+        let b = w.room.bodies[w.toys + i]
+        // Between two ticks a loose thing goes on with its speed.
+        let at = b.position.sub(b.velocity.scale((1.0 - alpha) * nullblood.DT))
+        if all[i].ball { balls.push(nullblood.r3d.Instance { at, turn: b.rotation, material: p.paint, tint: colors[i % 3] }) }
+        else { crates.push(nullblood.r3d.Instance { at, turn: b.rotation, scale: math.Vec3.splat(all[i].size), material: p.wood }) }
+    }
+    p.s.set(p.crates, crates)
+    p.s.set(p.balls, balls)
+
+    let seeds: Vec<nullblood.r3d.Instance> = []
+    let rings: Vec<nullblood.r3d.Instance> = []
+    p.s.lights.clear()
+    let places = seeds_now()
+    for i in 0u32..SEEDS {
+        if w.found & (1 << i) != 0 { continue }
+        let time = p.s.time + i.to_f32() * 1.7
+        let at = places[i.to_u64()].add(v(0.0, 0.62 + 0.08 * std.f32.sin(time * 2.0), 0.0))
+        seeds.push(nullblood.r3d.Instance { at, turn: math.Quat.from_rotation_y(time * 1.4).mul(math.Quat.from_rotation_z(0.3)), material: p.gold })
+        rings.push(nullblood.r3d.Instance { at: at.sub(v(0.0, 0.5, 0.0)), scale: math.Vec3.splat(0.8 + 0.1 * std.f32.sin(time * 2.0)), material: p.gold, data: math.Vec4 { x: 2.5, y: 0.0, z: 0.0, w: 0.0 } })
+        p.s.lights.push(nullblood.r3d.Light { at, color: GOLD, power: 1.6, range: 4.0 })
+    }
+    p.s.set(p.seeds, seeds)
+    p.s.set(p.rings, rings)
+}
+
+priv fn seeds_now() -> [math.Vec3; 7] { seeds() }
+
+/// Small balls that go out: dust at the feet, gold at a seed.
+priv fn Picture.dust(mut p: Picture, w: World, now: f32) {
+    let feet = w.hero.at
+    let (m, old) = (w.marks, p.seen)
+    let count: u32 = 0
+    let strong: f32 = 0.5
+    let gold = false
+    if m.step != old.step && w.hero.velocity.length() > 3.5 { count = 2; strong = 0.35 }
+    if m.jump != old.jump { count = 6; strong = 0.7 }
+    if m.land != old.land { count = 4 + (m.hard * 0.7).to_u32(); strong = 0.4 + m.hard * 0.09 }
+    if m.seed != old.seed && w.count > 0 { count = 22; gold = true; strong = 1.6 }
+    let r = nullblood.feel.Rand.at(w.seed, w.t.to_u64(), 21)
+    for _ in 0..std.num.min(count, 24) {
+        if p.puffs.len() >= 64 { break }
+        let turn = r.range(0.0, std.f32.TAU)
+        let up = if gold { r.range(0.5, 2.2) } else { r.range(0.15, 0.6) }
+        let out = strong * r.range(0.6, 1.3)
+        p.puffs.push(Puff { at: feet.add(v(0.0, if gold { 0.7 } else { 0.06 }, 0.0)), way: v(std.f32.sin(turn) * out, up, std.f32.cos(turn) * out), born: now, size: if gold { 0.045 } else { r.range(0.06, 0.13) }, gold })
+    }
+    p.puffs.retain { q => now - q.born < 0.6 && now >= q.born }
+    let list: Vec<nullblood.r3d.Instance> = []
+    for q in p.puffs {
+        let t = (now - q.born) / 0.6
+        let go = 1.0 - (1.0 - t) * (1.0 - t)
+        let size = q.size * (if q.gold { 1.5 - t } else { 1.0 + 1.6 * go })
+        let data = if q.gold { math.Vec4 { x: 3.4, y: 2.0, z: 0.5, w: 1.0 - t * t } } else { math.Vec4 { x: 0.62, y: 0.58, z: 0.44, w: 0.5 * (1.0 - t) } }
+        list.push(nullblood.r3d.Instance { at: q.at.add(q.way.scale(go * 0.6)), scale: math.Vec3.splat(size), data })
+    }
+    p.s.set(p.dust, list)
+}
+
+priv fn Picture.words(mut p: Picture, w: World, seconds: f32) {
+    let (width, height) = p.c.hud_size()
+    let unit = p.c.unit()
+    let start = 1.0 - std.f32.smoothstep(10.0, 50.0, w.moved.to_f32())
+    if start > 0.0 {
+        p.c.wordmark("FOLLY", start)
+        p.c.hint(if w.touch { "LEFT THUMB WALKS" } else { "WALK WITH WASD OR THE STICK" }, seconds, start)
+    }
+    // The count: seven small seeds at the top.
+    let show = 1.0 - start
+    let gap = 20.0 * unit
+    let ended = if w.done > 0 { std.f32.smoothstep(150.0, 210.0, (w.t - w.done).to_f32()) } else { 0.0 }
+    for i in 0u32..SEEDS {
+        let x = width * 0.5 + (i.to_f32() - 3.0) * gap
+        let y = p.c.safe[0] + 30.0
+        let on = i < w.count
+        let pop = if on && i + 1 == w.count { 1.0 + 0.8 * std.f32.max(1.0 - (w.t - w.marks.seed).to_f32() / 20.0, 0.0) } else { 1.0 }
+        if on { p.c.circle(x, y, 6.0 * unit * pop, ink(nullblood.r2d.GOLD, show * (1.0 - ended))) }
+        else { p.c.ring(x, y, 5.5 * unit, 1.6, ink(nullblood.r2d.WHITE_GOLD, 0.75 * show * (1.0 - ended))) }
+    }
+    if ended > 0.0 { p.c.hint("ALL SEVEN. THE GARDEN IS YOURS", seconds, ended) }
+    if w.thumb is .Some(thumb) {
+        let (from, stick) = thumb
+        p.c.ring(from.x, from.y, 52.0, 1.6, ink(nullblood.r2d.WHITE_GOLD, 0.4))
+        p.c.circle(from.x + stick.x * 52.0, from.y + stick.y * 52.0, 20.0, ink(nullblood.r2d.WHITE_GOLD, 0.45))
+    }
+    // The button for the right thumb.
+    if w.touch {
+        let x = width * (JUMP.left + 1.0) * 0.5
+        let y = height * (JUMP.top + 1.0) * 0.5 - 8.0
+        let live = w.t - w.marks.jump < 10 && w.marks.jump > 0
+        p.c.circle(x, y, 36.0, ink(nullblood.r2d.INK, 0.62)) // The grass is almost as light as the word.
+        p.c.ring(x, y, if live { 40.0 } else { 36.0 }, 2.0, ink(nullblood.r2d.WHITE_GOLD, if live { 0.95 } else { 0.55 }))
+        let t = nullblood.r2d.Type { size: 15.0, weight: 0.12, align: .Center, look: ink(nullblood.r2d.WHITE_GOLD, 1.0) }
+        let _ = p.c.text("JUMP", x, y + 5.0, t)
+    }
+}
+
+priv fn ink(c: nullblood.r2d.Color, show: f32) -> nullblood.r2d.Style { nullblood.r2d.Style.of(c.alpha(show)) }
+
+// The shapes.
+
+priv fn rough(p: math.Vec3) -> f32 {
+    std.f32.sin(p.x * 1.7 + p.y * 0.9) * std.f32.cos(p.z * 1.3 - p.y * 0.7) + 0.5 * std.f32.sin(p.x * 3.1 - p.z * 2.3 + p.y * 2.9)
+}
+
+priv fn slab(size: math.Vec3) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.box(size.x, size.y, size.z, 0.06, 3)
+    s.add(nullblood.r3d.box(size.x * 0.72, 0.05, size.z * 0.72, 0.02, 2), v(0.0, size.y * 0.5, 0.0))
+    // A stone root below it, so it looks as if it floats.
+    s.add(nullblood.r3d.cylinder(size.x * 0.10, 0.5, size.x * 0.34, 0.04, 12), v(0.0, -size.y * 0.5 - 0.2, 0.0))
+    s
+}
+
+priv fn bridge() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let planks: u32 = 17
+    let deep = BRIDGE.z / planks.to_f32()
+    for i in 0..planks {
+        let z = (i.to_f32() + 0.5) * deep - BRIDGE.z * 0.5
+        s.add(nullblood.r3d.box(BRIDGE.x, 0.12, deep - 0.03, 0.02, 2), v(0.0, BRIDGE.y * 0.5 - 0.06, z))
+    }
+    for x in [-0.7f32, 0.7] { s.add(nullblood.r3d.box(0.16, 0.22, BRIDGE.z - 0.1, 0.03, 2), v(x, -0.05, 0.0)) }
+    s.add(nullblood.r3d.cylinder(0.34, 0.7, 0.55, 0.05, 20), v(0.0, -0.45, 0.0))
+    s
+}
+
+priv fn crate_shape() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.box(0.94, 0.94, 0.94, 0.02, 2)
+    for x in [-0.44f32, 0.44] { for y in [-0.44f32, 0.44] {
+        s.add(nullblood.r3d.box(0.12, 0.12, 1.0, 0.02, 2), v(x, y, 0.0))
+        s.add(nullblood.r3d.box(0.12, 1.0, 0.12, 0.02, 2), v(x, 0.0, y))
+        s.add(nullblood.r3d.box(1.0, 0.12, 0.12, 0.02, 2), v(0.0, x, y))
+    } }
+    s
+}
+
+priv fn seed_shape() -> nullblood.r3d.Shape {
+    nullblood.r3d.lathe([math.Vec2.new(0.0, -0.22), math.Vec2.new(0.06, -0.19), math.Vec2.new(0.13, -0.09), math.Vec2.new(0.15, 0.02), math.Vec2.new(0.12, 0.12), math.Vec2.new(0.05, 0.22), math.Vec2.new(0.0, 0.27)], 24)
+}
+
+/// Is this place on a lawn, and free?
+priv fn free(at: math.Vec3) -> bool {
+    let from = at.sub(TOWER)
+    if from.x > -3.3 && from.x < 5.0 && from.z > -3.3 && from.z < 3.0 { return false }
+    if at.x.abs() < 1.8 && at.z > 7.8 && at.z < 12.3 { return false }
+    if at.distance(FAR.at.add(v(0.0, 0.0, 0.4))) < 3.5 { return false }
+    // A path from the gate to the bridge.
+    (at.x + std.f32.sin(at.z * 0.35) * 0.6).abs() > 0.9 || at.z > 24.0
+}
+
+/// Grass, flowers and trees.
+priv fn plant(mut s: nullblood.r3d.Scene, blade: nullblood.r3d.MaterialId, wood: nullblood.r3d.MaterialId, paint: nullblood.r3d.MaterialId) {
+    let r = nullblood.feel.Rand.at(5, 0, 1)
+    let grass: Vec<nullblood.r3d.Instance> = []
+    let flowers: Vec<nullblood.r3d.Instance> = []
+    for i in ISLES {
+        let count = (i.radius * i.radius * 14.0).to_u32()
+        for _ in 0..count {
+            let far = i.radius * 0.97 * r.unit().sqrt()
+            let turn = r.range(0.0, std.f32.TAU)
+            let at = i.at.add(v(std.f32.sin(turn) * far, 0.0, std.f32.cos(turn) * far))
+            if !free(at) { continue }
+            let near = at.sub(HILL)
+            if i.radius == LAWN.radius && near.x.abs() < HILL_SIDE * 0.5 && near.z.abs() < HILL_SIDE * 0.5 { at.y = std.f32.max(hill(near.x, near.z), 0.0) }
+            let size = r.range(0.6, 1.25)
+            let light = r.range(0.75, 1.2)
+            let one = nullblood.r3d.Instance { at, turn: math.Quat.from_rotation_y(r.range(0.0, std.f32.TAU)), scale: v(1.0, size, 1.0), material: blade, tint: v(light, light * r.range(0.92, 1.05), light * 0.8) }
+            if r.chance(0.045) {
+                let color = if r.chance(0.5) { v(0.95, 0.80, 0.30) } else if r.chance(0.5) { v(0.92, 0.90, 0.86) } else { v(0.85, 0.22, 0.16) }
+                flowers.push(nullblood.r3d.Instance { at: at.add(v(0.0, 0.22 * size, 0.0)), turn: one.turn.mul(math.Quat.from_rotation_x(0.35)), material: paint, tint: color })
+            }
+            grass.push(one)
+        }
+    }
+    let _ = s.group(s.mesh(tuft()), grass, nullblood.r3d.STANDARD, false)
+    let flower = nullblood.r3d.Shape.new()
+    for k in 0u32..5 {
+        let turn = math.Quat.from_rotation_y(k.to_f32() / 5.0 * std.f32.TAU)
+        flower.add(nullblood.r3d.cylinder(0.028, 0.012, 0.028, 0.004, 8), turn.mul_vec3(v(0.0, 0.0, 0.035)), turn.mul(math.Quat.from_rotation_x(-0.3)))
+    }
+    flower.add(nullblood.r3d.sphere(0.02, 8), v(0.0, 0.01, 0.0))
+    let _ = s.group(s.mesh(flower), flowers, nullblood.r3d.STANDARD, false)
+
+    // Trees with round crowns.
+    let trunks: Vec<nullblood.r3d.Instance> = []
+    let crowns: Vec<nullblood.r3d.Instance> = []
+    for tree in [v(-11.0, 0.0, 6.6), v(11.6, 0.0, -4.4), v(-4.6, 0.0, 12.6), v(-3.4, 0.0, -13.0), v(12.6, 0.0, 6.0), v(3.9, 0.0, 32.6), v(-8.6, 4.5, 14.7), v(5.6, 0.0, 13.0)] {
+        let size = r.range(0.75, 1.15) * (if tree.y > 1.0 { 0.6 } else { 1.0 })
+        let turn = math.Quat.from_rotation_y(r.range(0.0, std.f32.TAU))
+        trunks.push(nullblood.r3d.Instance { at: tree, turn, scale: math.Vec3.splat(size), material: wood, tint: v(0.6, 0.6, 0.62) })
+        let warm = r.unit()
+        crowns.push(nullblood.r3d.Instance { at: tree, turn, scale: math.Vec3.splat(size), material: blade, tint: v(0.55 + 1.1 * warm, 0.72 - 0.08 * warm, 0.55 - 0.2 * warm) })
+    }
+    let trunk = nullblood.r3d.cylinder(0.17, 2.0, 0.10, 0.02, 12)
+    let base = nullblood.r3d.Shape.new()
+    base.add(trunk, v(0.0, 1.0, 0.0))
+    base.add(nullblood.r3d.cylinder(0.08, 0.9, 0.04, 0.01, 8), v(0.25, 1.75, 0.0), math.Quat.from_rotation_z(-0.8))
+    let _ = s.group(s.mesh(base), trunks)
+    let crown = nullblood.r3d.Shape.new()
+    for ball in [(v(0.0, 2.7, 0.0), 0.95f32), (v(0.65, 2.3, 0.2), 0.62), (v(-0.6, 2.35, 0.35), 0.66), (v(-0.1, 2.3, -0.65), 0.62), (v(0.15, 3.3, 0.1), 0.6)] {
+        let leaves = nullblood.r3d.sphere(ball.1, 28)
+        leaves.displace { p => 0.09 * rough(p.scale(5.0)) }
+        crown.add(leaves, ball.0)
+    }
+    let _ = s.group(s.mesh(crown), crowns)
+}
+
+/// A sea of round clouds below and around the garden.
+priv fn clouds(mut s: nullblood.r3d.Scene) {
+    let white = s.material(nullblood.r3d.Material { color: v(0.92, 0.90, 0.88), rough: 1.0, glow: v(0.34, 0.33, 0.36) })
+    let r = nullblood.feel.Rand.at(11, 0, 2)
+    let list: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..34 {
+        let turn = (i.to_f32() + r.range(-0.4, 0.4)) / 34.0 * std.f32.TAU * 2.0
+        let far = r.range(44.0, 120.0)
+        let at = v(std.f32.sin(turn) * far, r.range(-26.0, -13.0) - far * 0.06, 8.0 + std.f32.cos(turn) * far)
+        let size = r.range(5.0, 10.0) * (0.6 + far * 0.008)
+        for k in 0u32..5 {
+            let side = (k.to_f32() - 2.0) * size * 0.75
+            let ball = size * (1.0 - 0.22 * (k.to_f32() - 2.0).abs()) * r.range(0.8, 1.1)
+            list.push(nullblood.r3d.Instance { at: at.add(v(std.f32.cos(turn) * side, r.range(-0.1, 0.1) * size, -std.f32.sin(turn) * side)), scale: v(ball, ball * 0.72, ball), material: white })
+        }
+    }
+    let _ = s.group(s.mesh(nullblood.r3d.sphere(1.0, 28)), list, nullblood.r3d.STANDARD, false)
+}
+
+/// Seven blades that lean out.
+priv fn tuft() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for k in 0u32..7 {
+        let turn = math.Quat.from_rotation_y(k.to_f32() * 2.4)
+        let out = 0.02 + 0.012 * k.to_f32()
+        let high = 0.15 + 0.03 * (k * 5 % 7).to_f32()
+        for face in [1.0f32, -1.0] {
+            let normal = turn.mul_vec3(v(0.0, 0.8, 0.6 * face))
+            let a = s.vertex(turn.mul_vec3(v(-0.014 * face, 0.0, out)), normal)
+            let b = s.vertex(turn.mul_vec3(v(0.014 * face, 0.0, out)), normal)
+            let c = s.vertex(turn.mul_vec3(v(0.0, high, out + 0.07 + 0.01 * k.to_f32())), normal)
+            s.triangle(a, b, c)
+        }
+    }
+    s
+}

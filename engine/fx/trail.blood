@@ -1,0 +1,81 @@
+/// Ribbons: the trail of a sword, a comet or a wheel, and a beam between points.
+namespace nullblood.fx
+
+@derive(Copy)
+pub struct Ribbon {
+    /// Meters.
+    pub wide: f32 = 0.1
+    /// The color at its head, and at its tail.
+    pub color: math.Vec4 = math.Vec4.ONE
+    pub end: math.Vec4 = math.Vec4.ZERO
+    /// Seconds that a place of a trail stays.
+    pub life: f32 = 0.5
+    /// 1 adds light, and 0 covers.
+    pub shine: f32 = 0.0
+    /// The direction that its flat side looks to. Zero is the camera, and Y lies on the ground.
+    pub face: math.Vec3 = math.Vec3.ZERO
+    /// How much of its width is gone at the tail of `ribbon`, 0 to 1.
+    pub thin: f32 = 0.0
+}
+
+/// The last places of a thing, and their times.
+struct Tail { id: u32, at: Vec<(math.Vec3, f32)>, ribbon: Ribbon }
+
+/// A ribbon behind a thing that moves. Give each thing its own `id`, and call it in each frame. With no call the ribbon goes away.
+pub fn Effects.trail(mut e: Effects, id: u32, at: math.Vec3, ribbon: Ribbon) {
+    let now = e.now
+    for t in mut e.tails {
+        if t.id != id { continue }
+        t.ribbon = ribbon
+        let n = t.at.len()
+        // A jump of the thing, or a pause, starts a new ribbon.
+        if n > 0 && (now - t.at[n - 1].1 > 0.15 || t.at[n - 1].0.sub(at).length() > 6.0) { t.at.clear() }
+        // The time can stop.
+        if n > 0 && t.at.len() == n && t.at[n - 1].1 == now { t.at[n - 1] = (at, now) } else { t.at.push((at, now)) }
+        t.at.retain({ p => now - p.1 < ribbon.life })
+        return
+    }
+    e.tails.push(Tail { id, at: [(at, now)], ribbon })
+}
+
+/// A ribbon through points for one frame: a beam, a rope of light, the arc of a jump.
+pub fn Effects.ribbon(mut e: Effects, points: [math.Vec3], ribbon: Ribbon) {
+    let list = std.mem.take(mut e.heap.line)
+    list.clear()
+    let last = std.num.max(points.len(), 2) - 1
+    for i in 0..points.len() {
+        let k = i.to_f32() / last.to_f32()
+        list.push((points[i], ribbon.wide * (1.0 - ribbon.thin * k), ribbon.color.lerp(ribbon.end, k)))
+    }
+    band(list, ribbon, mut e.heap)
+    e.heap.line = move list
+}
+
+fn Tail.draw(t: Tail, now: f32, mut heap: Heap) {
+    let list = std.mem.take(mut heap.line)
+    list.clear()
+    for (at, born) in t.at {
+        let k = (now - born) / t.ribbon.life
+        if k < 1.0 { list.push((at, t.ribbon.wide * (1.0 - 0.7 * k), t.ribbon.color.lerp(t.ribbon.end, k))) }
+    }
+    band(list, t.ribbon, mut heap)
+    heap.line = move list
+}
+
+/// Quads that share their edges, so that a bend has no hole.
+priv fn band(list: [(math.Vec3, f32, math.Vec4)], ribbon: Ribbon, mut heap: Heap) {
+    let n = list.len()
+    if n < 2 { return }
+    let last: Option<(math.Vec3, math.Vec3, math.Vec4)> = .None
+    for i in 0..n {
+        let (at, wide, color) = list[i]
+        let way = list[std.num.min(i + 1, n - 1)].0.sub(list[if i > 0 { i - 1 } else { 0 }].0)
+        let out = if ribbon.face == math.Vec3.ZERO { heap.eye.sub(at) } else { ribbon.face }
+        let side = way.cross(out).normalize_or_zero().scale(wide * 0.5)
+        if last is .Some((from, old, before)) {
+            // The middle of the soft light, so the ribbon is bright inside and soft at both sides.
+            heap.put(Quad { from, to: at, side: old, end_side: side, color: before, end_color: color, rect: [0.0, 0.5, 1.0, 0.5], page: 0.0, shine: ribbon.shine, soft: std.f32.max(wide * 0.3, 0.01) })
+        }
+        last = .Some((at, side, color))
+    }
+}

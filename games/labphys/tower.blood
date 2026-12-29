@@ -1,0 +1,115 @@
+namespace labphys
+
+const FLOOR: f32 = -4.7
+const CENTER: f32 = 1.65
+const START: math.Vec3 = math.Vec3 { x: -4.45, y: -1.6 }
+const RADIUS: f32 = 0.62
+const CAMERA: nullblood.r2d.Camera = nullblood.r2d.Camera { see_w: 12.0, see_h: 13.6 }
+const GRAVITY: f32 = 19.0
+const REBUILD: u32 = 244
+const TRAIL: u64 = 14
+const BLOCKS: u64 = 42
+
+pub struct World {
+    pub tick: u32 = 0
+    scene: nullblood.phys.World
+    ball: u64
+    shots: u32 = 0
+    age: u32 = 0
+    trail: [math.Vec3; 14] = [START; 14]
+    hits: u32 = 0
+    contact: math.Vec3 = math.Vec3.ZERO
+    flash: u32 = 0
+}
+
+priv fn setup() -> World {
+    let scene = nullblood.phys.World.new(nullblood.phys.xy(0.0,-GRAVITY),BLOCKS+2)
+    let _ = scene.add(nullblood.phys.box2(80.0,1.0,0.0),nullblood.phys.xy(0.0,FLOOR-1.0),0.0)
+    for level in 0..10 {
+        let n: u32 = if level < 7 { 5 } else if level < 9 { 3 } else { 1 }
+        for col in 0..n {
+            let x = CENTER+(col.to_f32()-(n-1).to_f32()*0.5)*1.025
+            let y = FLOOR+0.5+level.to_f32()
+            let _ = scene.add(nullblood.phys.box2(0.5,0.5,0.0),nullblood.phys.xy(x,y),1.0)
+        }
+    }
+    let ball = scene.add(nullblood.phys.circle(RADIUS),START,8.0)
+    scene.bodies[ball].bounce = 0.36
+    scene.bodies[ball].enabled = false
+    World { scene: move scene, ball }
+}
+
+// Aim at the tapped height. The kick in the first tick includes gravity.
+priv fn velocity(x: f32, y: f32) -> math.Vec3 {
+    let dx = std.num.clamp(x-START.x,3.4,9.0)
+    let t = dx/18.0
+    nullblood.phys.xy(18.0,(std.num.clamp(y,FLOOR+RADIUS,5.4)-START.y)/t + 0.5*GRAVITY*(t+nullblood.DT))
+}
+
+priv fn fire(mut w: World, x: f32, y: f32) {
+    w.scene.bodies[w.ball].enabled = true
+    w.scene.bodies[w.ball].position = START
+    w.scene.bodies[w.ball].velocity = velocity(x,y)
+    w.scene.bodies[w.ball].angular_velocity = math.Vec3.ZERO
+    w.trail = [START; 14]
+    w.flash = 0
+    w.age = 0
+    w.shots += 1
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { setup() }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        if input.pressed(.KeyR) || w.age >= REBUILD {
+            let tick = w.tick
+            w = setup()
+            w.tick = tick
+        }
+        w.tick += 1
+        if input.pressed(.Space) { fire(mut w,CENTER,0.1) }
+        for p in input.pointers {
+            if p.pressed {
+                let (x,y) = CAMERA.world_at(input.width,input.height,p.at.px,p.at.py)
+                fire(mut w,x,y)
+                break
+            }
+        }
+        if w.flash > 0 { w.flash -= 1 }
+        if w.shots > 0 {
+            for n in 1..TRAIL { w.trail[TRAIL-n] = w.trail[TRAIL-n-1] }
+            w.trail[0] = w.scene.bodies[w.ball].position
+            w.age += 1
+        }
+        w.scene.step(nullblood.DT)
+        // Let the burst expand even if the ball stays in contact for several ticks.
+        if w.flash > 6 { return }
+        let strongest: f32 = 3.5
+        for hit in w.scene.events {
+            if hit.a != 0 && hit.b == w.ball && hit.impulse > strongest {
+                strongest = hit.impulse
+                w.contact = hit.point
+                w.flash = 26
+            }
+        }
+        if w.flash == 26 { w.hits += 1 }
+    }
+
+    fn state(w: World) -> str {
+        let p = w.scene.bodies[w.ball].position
+        let top = w.scene.bodies[BLOCKS].position
+        "{\"tick\":${w.tick},\"shots\":${w.shots},\"age\":${w.age},\"flash\":${w.flash},\"bodies\":\"${poses(w.scene)}\",\"hits\":${w.hits},\"x\":${p.x},\"y\":${p.y},\"top\":${top.y}}"
+    }
+}
+
+// A displaced block changes the replay even if the ball and crown do not move.
+@overflow(wrap)
+priv fn poses(scene: nullblood.phys.World) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in scene.bodies {
+        for x in [b.position.x,b.position.y,b.rotation.z,b.rotation.w,b.velocity.x,b.velocity.y,b.angular_velocity.z] {
+            h = (h ^ x.to_bits().to_u64())*1099511628211
+        }
+    }
+    h
+}

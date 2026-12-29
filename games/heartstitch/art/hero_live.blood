@@ -1,0 +1,381 @@
+/// The live parts of the Mender: the needle and its light, the slash, the three strips that the air moves, and how one act goes into the next.
+namespace heartstitch
+
+/// What to show of the hero in one frame. All places are in tiles.
+@derive(Copy)
+pub struct HeroShow {
+    pub act: Act = .Idle
+    /// Seconds in the act. For `.Run` it is cycles: the distance / 3.1 tiles.
+    pub t: f32 = 0.0
+    /// The ground between the feet.
+    pub x: f32
+    pub y: f32
+    /// 1 looks to the right, -1 to the left.
+    pub side: f32 = 1.0
+    /// The hero takes the light of the canvas.
+    pub lit: bool = true
+    /// The speed of the hero in tiles each second, and the seconds since the last picture: they move the cloak.
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub dt: f32 = 0.0
+    /// The second of two side strokes.
+    pub odd: bool = false
+    /// No ground below the feet.
+    pub air: bool = false
+    /// 1 at a landing, and 0 after it.
+    pub landed: f32 = 0.0
+    /// 0 to 1: white after a hit.
+    pub flash: f32 = 0.0
+    /// 0 to 1: a line of gold around the dark body.
+    pub rim: f32 = 0.0
+}
+
+/// What the body remembers: 1 in the air, how far it fell (1 is far), how low it is after a landing in a run,
+/// 1 at the end of a dash, 1 after a turn in a run, and 1 after a jump from a wall.
+@derive(Copy)
+struct Memory { air: f32 = 0.0, drop: f32 = 0.0, sink: f32 = 0.0, brake: f32 = 0.0, turn: f32 = 0.0, kick: f32 = 0.0 }
+
+const LINKS: u64 = 7
+
+/// A strip of cloth or a thread: links with an angle each. The points are in tiles.
+@derive(Copy)
+struct Strip {
+    x: [f32; 7] = [0.0; 7]
+    y: [f32; 7] = [0.0; 7]
+    turn: [f32; 7] = [0.0; 7]
+}
+
+/// How a strip hangs: the length of a link in tiles, its weight, how fast it follows, its flutter, and the angle between it and
+/// the wind. So the two tails of the cloak stay apart.
+@derive(Copy)
+struct Hang { link: f32, weight: f32, quick: f32, flutter: f32, phase: f32, spread: f32 = 0.0 }
+
+const HANGS: [Hang; 3] = [
+    Hang { link: 0.275, weight: 2.6, quick: 24.0, flutter: 0.36, phase: 0.0, spread: 0.20 }
+    Hang { link: 0.245, weight: 2.6, quick: 29.0, flutter: 0.42, phase: 1.7, spread: -0.22 }
+    Hang { link: 0.11, weight: 2.0, quick: 30.0, flutter: 0.35, phase: 4.0 }
+]
+
+/// The state of the strips.
+@derive(Copy)
+struct Live {
+    strips: [Strip; 3] = [Strip {}; 3]
+    /// The back of the neck and the eye of the needle, in tiles from the feet, for a hero that looks to the right.
+    neck_x: f32 = -0.16
+    neck_y: f32 = 1.06
+    eye_x: f32 = 0.1
+    eye_y: f32 = 0.6
+    /// The wind that a fast move of the body leaves. It dies in about 0.2 s.
+    gust_x: f32 = 0.0
+    gust_y: f32 = 0.0
+    time: f32 = 0.0
+    set: bool = false
+    /// The pose of the last picture. After a new act the body comes from `from`, and `blend` goes from 1 to 0.
+    act: Act = .Idle
+    odd: bool = false
+    pose: Pose = Pose {}
+    from: Pose = Pose {}
+    blend: f32 = 0.0
+    mood: Memory = Memory {}
+    /// The highest place since the last ground, and the speed of the last picture.
+    top: f32 = 0.0
+    vx: f32 = 0.0
+    side: f32 = 1.0
+    /// These parts are late: the lean of a start and a stop, the head, the point of the hood, and the ends of the coat.
+    tilt: f32 = 0.0
+    nod: f32 = 0.0
+    tip: f32 = 0.0
+    sweep: f32 = 0.0
+    lift: f32 = 0.0
+}
+
+/// The body for this picture. A new act starts from the pose that the player saw last.
+priv fn Live.move_to(mut l: Live, h: HeroShow) -> Pose {
+    l.mood.brake = std.f32.max(l.mood.brake - h.dt * 3.6, 0.0)
+    // The rules turn a run in two ticks. The picture holds the turn a little longer.
+    l.mood.turn = if h.side != l.side && !h.air && l.vx.abs() > 3.0 { 1.0 } else { std.f32.max(l.mood.turn - h.dt * 6.5, 0.0) }
+    l.side = h.side
+    l.mood.kick = if h.act != .Jump { 0.0 } else if l.act == .Wall || l.act == .Fall && h.vx * h.side > 6.0 { 1.0 } else { std.f32.max(l.mood.kick - h.dt * 5.5, 0.0) }
+    if h.act != l.act || h.odd != l.odd {
+        // The body goes back, and the cloak stays: it flies to the front around the hero.
+        if h.act == .Hurt { l.gust_x = -h.side * 14.0 }
+        if l.act == .Dash && h.act != .Hurt {
+            // The body stops, and the cloth does not: it flies past the hero.
+            l.mood.brake = 1.0
+            l.gust_x = -h.side * 17.0
+        }
+        l.act = h.act
+        l.odd = h.odd
+        l.from = l.pose
+        l.blend = if blend_of(h.act) > 0.0 { 1.0 } else { 0.0 }
+    }
+    if h.air { l.top = std.f32.max(l.top, h.y) } else {
+        if l.mood.air > 0.5 { l.mood.drop = std.f32.smoothstep(2.6, 6.5, l.top - h.y) }
+        l.top = h.y
+    }
+    l.mood.air = late(l.mood.air, if h.air { 1.0 } else { 0.0 }, 45.0, h.dt)
+    l.mood.sink = late(l.mood.sink, h.landed, 45.0, h.dt)
+    // The feet hold for a moment, and then the body comes up.
+    let hold = std.f32.smoothstep(0.0, 0.7, l.mood.brake)
+    let pose = pose_of(h, Memory { brake: hold, ..l.mood }, l.time)
+    if l.blend > 0.0 {
+        l.blend = std.f32.max(l.blend - h.dt / blend_of(h.act), 0.0)
+        pose = pose.mix(l.from, l.blend * l.blend)
+    }
+    l.pose = pose
+    // A start leans into the run, and a stop leans back.
+    let push = if h.dt > 0.0 && l.set { std.f32.clamp((h.vx - l.vx) / h.dt * h.side * 0.0024, -0.24, 0.24) } else { 0.0 }
+    l.vx = h.vx
+    l.tilt = late(l.tilt, if h.act == .Run || h.act == .Idle { push } else { 0.0 }, 16.0, h.dt)
+    l.nod = if l.set { late(l.nod, pose.nod, 32.0, h.dt) } else { pose.nod }
+    Pose { lean: pose.lean + l.tilt, nod: l.nod - l.tilt * 0.6, ..pose }
+}
+
+/// A value that follows `goal`. The time to it is about 1 / `rate` seconds.
+priv fn late(now: f32, goal: f32, rate: f32, dt: f32) -> f32 { goal + (now - goal) * (-dt * rate).exp() }
+
+/// Moves the strips. Each link turns to the wind, and it turns later than the link before it. So a strip cannot knot or stretch.
+priv fn Art.follow(mut a: Art, h: HeroShow) {
+    let (x, y, vx, vy, side, dt) = (h.x, h.y, h.vx, h.vy, h.side, h.dt)
+    let time = a.live.time + dt
+    a.live.time = time
+    // After a jump to a new place the cloth starts again.
+    if (x - a.live.strips[0].x[0]).abs() + (y - a.live.strips[0].y[0]).abs() > 3.5 { a.live.set = false }
+    if a.live.set && dt > 0.0 {
+        // How fast the neck goes in the body: a strike from a stand also throws the cloak.
+        let fade = (-dt * 9.0).exp()
+        // Only a move to the front throws it. On the way back the cloth falls, so it does not wrap around the legs.
+        a.live.gust_x = a.live.gust_x * fade + side * std.f32.max(pull(x + a.live.neck_x * side - a.live.strips[0].x[0], vx, dt) * side, 0.0)
+        a.live.gust_y = a.live.gust_y * fade + pull(y + a.live.neck_y - a.live.strips[0].y[0], vy, dt)
+    }
+    let l = a.live
+    let (ax, ay) = (vx * 0.6 + l.gust_x, vy * 0.6 + l.gust_y)
+    // Between the back and the wall the cloak goes up and out.
+    let (ax, ay) = if h.act == .Wall { (-side * 2.0, ay - 5.0) } else { (ax, ay) }
+    // The air that the head feels moves the point of the hood, and the air at the hip moves the coat.
+    a.live.tip = late(a.live.tip, std.f32.clamp(-ay * 0.8, -TIP, TIP), 15.0, dt)
+    a.live.sweep = late(a.live.sweep, std.f32.clamp(ax * side / 6.0, -0.5, 1.0), 14.0, dt)
+    a.live.lift = late(a.live.lift, std.f32.clamp(-ay / 11.0, -0.2, 0.95), 14.0, dt)
+    let speed = std.f32.min((ax * ax + ay * ay).sqrt() / 4.8, 1.5)
+    for n in 0u64..3 {
+        let hang = HANGS[n]
+        let (rx, ry): (f32, f32) = if n == 2 { (l.eye_x, l.eye_y) } else { (l.neck_x, l.neck_y - n.to_f32() * 0.05) }
+        a.live.strips[n].x[0] = x + rx * side
+        a.live.strips[n].y[0] = y + ry
+        // The air that the hero feels, and the weight, which counts less in a fast wind.
+        let (wx, wy) = (-ax - side * (0.9 + 0.5 * (time * 0.7).sin()), -ay - hang.weight / (1.0 + speed * 1.6))
+        let goal = wy.atan2(wx) + hang.spread * side * std.f32.min(speed + 0.25, 1.0)
+        // Cloth that hangs has folds, so it is shorter.
+        // It falls slowly and flies up fast.
+        let quick = hang.quick * std.f32.lerp(0.4, 1.0, std.f32.min(speed, 1.0))
+        let link = hang.link * std.f32.lerp(0.62, 1.0, std.f32.min(speed, 1.0))
+        for i in 1..LINKS {
+            let k = i.to_f32() / (LINKS - 1).to_f32()
+            let wave = (time * (3.0 + speed * 11.0) - i.to_f32() * 1.05 + hang.phase).sin() * hang.flutter * (0.22 + speed * 0.7) * (0.4 + k)
+            let before = if i == 1 { goal } else { a.live.strips[n].turn[i - 1] }
+            let turn = a.live.strips[n].turn[i]
+            let miss = std.f32.lerp(goal, goal + angle(before - goal), 0.7) + wave - turn
+            let next = if l.set { turn + angle(miss) * (1.0 - (-dt * quick * (1.2 - 0.6 * k)).exp()) } else { goal }
+            a.live.strips[n].turn[i] = next
+            a.live.strips[n].x[i] = a.live.strips[n].x[i - 1] + next.cos() * link
+            a.live.strips[n].y[i] = std.f32.max(a.live.strips[n].y[i - 1] + next.sin() * link, y + 0.05)
+        }
+    }
+    a.live.set = true
+}
+
+/// A part of the speed that the pose adds to the speed `v` of the body. A jump to a new place has a limit.
+priv fn pull(step: f32, v: f32, dt: f32) -> f32 { std.f32.clamp((step / dt - v) * 0.3, -6.0, 6.0) }
+
+/// The same angle between -PI and PI.
+fn angle(a: f32) -> f32 { a - (a / TAU + 0.5).floor() * TAU }
+
+/// Shows the hero with the needle. The body is on the present layer, and the light goes to the canvas.
+pub fn Art.hero(mut a: Art, mut c: nullblood.r2d.Canvas, h: HeroShow) {
+    let p = a.live.move_to(h)
+    let (hx, hy) = p.place(p.hand_x, p.hand_y)
+    let (nx, ny) = p.place(-2.4, 11.6)
+    let (sin, cos) = p.needle.sin_cos()
+    a.live.neck_x = nx / FINE
+    a.live.neck_y = ny / FINE
+    a.live.eye_x = (hx - cos * 4.6) / FINE
+    a.live.eye_y = (hy - sin * 4.6) / FINE
+    let blow = blow_of(h.act, h.t)
+
+    a.follow(h)
+    let l = a.live
+    if h.rim > 0.0 {
+        c.push(h.x, h.y, 0.0, h.side / FINE, 1.0 / FINE)
+        a.hero.figure(mut c, p, l.sweep, l.lift, l.tip, l.time, Ink { lit: false, white: 0.0, grow: 1.3 * h.rim })
+        c.pop()
+    }
+    cape(mut c, l.strips[1], 0.125, 0.74, l.time + 2.0, h)
+    cape(mut c, l.strips[0], 0.150, 1.0, l.time, h)
+    thread(mut c, l.strips[2])
+    c.push(h.x, h.y, 0.0, h.side / FINE, 1.0 / FINE)
+    // On a wall its point is in the stone. The needle never goes into the floor: it turns past the eye of the player, so it looks short for a moment.
+    let long = 28.0 + blow * 4.0
+    let shown = if h.act == .Wall { 13.0 } else if h.air || sin >= -0.05 { long } else { std.f32.min(long, std.f32.max(hy - 0.6, 1.0) / -sin) }
+    needle(mut c, hx, hy, cos, sin, shown, blow)
+    a.hero.figure(mut c, p, l.sweep, l.lift, l.tip, l.time, Ink { lit: h.lit, white: h.flash })
+    if blow > 0.0 { slash(mut c, h.act, h.odd, blow, hx, hy) }
+    c.pop()
+
+    // A small gold light at the needle, so the hero is never lost in the dark.
+    let gold = rgb(0xffc24a)
+    c.light(nullblood.r2d.Light {
+        x: h.x + h.side * (hx + cos * 14.0) / FINE, y: h.y + (hy + sin * 14.0) / FINE, radius: 4.2 + blow * 2.5
+        color: gold.times(0.75 + blow * 1.6), size: 0.25, height: 1.3
+    })
+}
+
+/// The body alone, as gold light: the shadow that shows a new act. It has the pose of the act and nothing of the hero before it.
+pub fn Art.shadow(mut a: Art, mut c: nullblood.r2d.Canvas, act: Act, t: f32, x: f32, y: f32, side: f32, show: f32) {
+    if show <= 0.0 { return }
+    let p = pose_of(HeroShow { act, t, x, y, side, air: act == .Jump || act == .Fall || act == .Dash }, Memory {}, t)
+    let fast: f32 = if act == .Dash { 1.0 } else if act == .Run { 0.5 } else { 0.0 }
+    c.push(x, y, 0.0, side / FINE, 1.0 / FINE)
+    a.hero.figure(mut c, p, fast, 0.0, 0.0, t, Ink { lit: false, white: 0.0, grow: 0.3, show: 0.8 * show })
+    c.pop()
+}
+
+/// The light of a needle that falls with the hero.
+const FALLS: f32 = 0.4
+
+/// 1 at the start of a blow, and 0 after it.
+priv fn blow_of(act: Act, t: f32) -> f32 {
+    match act {
+        .Side | .Up => std.f32.clamp(1.0 - (t - 1.0 / 60.0) * 10.0, 0.0, 1.0)
+        .Down => std.f32.clamp(1.0 - (t - 1.0 / 60.0) * 10.0, FALLS, 1.0)
+        .Dash => std.f32.clamp(1.2 - t * 7.0, 0.0, 1.0)
+        _ => 0.0
+    }
+}
+
+/// `push` does not scale the widths of a `Style`: `glow`, `soft` and `outline` are in tiles here.
+///
+/// The long gold needle, with its eye behind the hand. The hand of the body covers the grip.
+priv fn needle(mut c: nullblood.r2d.Canvas, x: f32, y: f32, cos: f32, sin: f32, long: f32, blow: f32) {
+    let (bx, by) = (x - cos * 4.0, y - sin * 4.0)
+    let (tx, ty) = (x + cos * long, y + sin * long)
+    let gold = rgb(0xffc24a)
+    c.taper(bx, by, tx, ty, 2.9, 1.2, nullblood.r2d.Style { fill: rgb(NIGHT), soft: 0.012 })
+    c.taper(bx, by, tx, ty, 2.0, 0.5, nullblood.r2d.Style { fill: gold.times(1.15 + blow), edge: gold, glow: 0.55 + blow * 0.5, glow_power: 0.45 + blow * 0.6 })
+    c.taper(x + cos * 3.0 - sin * 0.3, y + sin * 3.0 + cos * 0.3, tx, ty, 0.7, 0.3, nullblood.r2d.Style { fill: rgb(0xfff1c2).times(1.5 + blow) })
+    c.ring(x - cos * 4.6, y - sin * 4.6, 1.5, 1.0, nullblood.r2d.Style { fill: gold, edge: rgb(NIGHT), outline: 0.018 })
+}
+
+/// The bright shape that a blow leaves: the light of a thrust, or an arc that is wide in its middle and thin at its ends.
+priv fn slash(mut c: nullblood.r2d.Canvas, act: Act, odd: bool, blow: f32, hand_x: f32, hand_y: f32) {
+    if act == .Down {
+        // Two lines of air beside a needle that falls.
+        for side in [-1.0f32, 1.0] {
+            c.taper(hand_x + side * 4.0, 26.0, hand_x + side * 1.2, -20.0, 0.2, 1.4, nullblood.r2d.Style { fill: rgb(0xffe2a0).alpha(0.30), soft: 0.032, blend: .Add })
+        }
+        if blow > FALLS { lance(mut c, hand_x, 27.0, -std.f32.PI * 0.5, (blow - FALLS) / (1.0 - FALLS)) }
+        return
+    }
+    if act == .Dash {
+        // Torn lines of light stay behind.
+        for (y, long, wide) in [(4.5f32, 34.0f32, 1.6f32), (-1.5, 46.0, 2.2), (-8.0, 30.0, 1.4)] {
+            let from = -8.0 - (1.0 - blow) * 18.0
+            c.taper(from, hand_y + y, from - long * (0.4 + blow * 0.6), hand_y + y, wide * blow, 0.1, nullblood.r2d.Style { fill: rgb(0xffe2a0).times(1.3).alpha(blow * 0.8), soft: 0.02 })
+        }
+        return
+    }
+    // The part of a circle that the tip of the needle makes: down from above the head, up from the ground, or over the head.
+    // It is full in the first tick, and then its tail runs after its head. The shapes are not the same, so the player sees three strokes.
+    let (cx, cy, rx, ry, from, to): (f32, f32, f32, f32, f32, f32) = if act == .Up { (-1.0, 20.0, 31.0, 50.0, 0.30, 2.62) }
+        else if odd { (2.0, 16.0, 43.0, 36.0, -0.45, 1.95) } else { (2.0, 16.0, 45.0, 27.0, 2.05, -0.42) }
+    let grow = 1.0 + 0.06 * (1.0 - blow)
+    let tail = std.f32.lerp(from, to, (1.0 - blow) * 0.85)
+    let show = std.f32.min(blow * 2.0, 1.0)
+    let gold = rgb(0xffa52e)
+    crescent(mut c, cx, cy, rx * grow, ry * grow, tail, to, 0.16 + 0.30 * blow, nullblood.r2d.Style { fill: gold.alpha(show * 0.42), soft: 0.03, edge: gold, glow: 0.7, glow_power: blow * 0.6 })
+    crescent(mut c, cx, cy, rx * grow, ry * grow, tail, to, 0.05 + 0.13 * blow, nullblood.r2d.Style { fill: rgb(0xfff4cf).times(1.2 + blow * 1.2).alpha(show), soft: 0.02 })
+}
+
+/// The light of a thrust: a point in front of the needle, and long torn streaks to the back. The streaks go to the front as it dies.
+priv fn lance(mut c: nullblood.r2d.Canvas, x: f32, y: f32, turn: f32, blow: f32) {
+    let show = std.f32.min(blow * 2.0, 1.0)
+    c.push(x, y, turn)
+    let gold = rgb(0xffa52e)
+    let tip = 54.0 + 5.0 * (1.0 - blow)
+    for (size, look) in [
+        (1.0f32, nullblood.r2d.Style { fill: gold.alpha(show * 0.5), soft: 0.03, edge: gold, glow: 0.7, glow_power: blow * 0.6 })
+        (0.70, nullblood.r2d.Style { fill: rgb(0xfff4cf).times(1.2 + blow * 1.2).alpha(show), soft: 0.02 })
+    ] {
+        let points = [0.0f32; 24]
+        for i in 0u64..12 {
+            // The far end of each streak is long at the outside, and the deep points are near the needle.
+            let (back, out) = LANCE[i]
+            points[i * 2] = tip - back * size * std.f32.lerp(0.45, 1.0, blow)
+            points[i * 2 + 1] = out * size * std.f32.lerp(0.35, 1.0, blow)
+        }
+        c.polygon(points, look)
+    }
+    c.pop()
+}
+
+/// The outline of `lance`: how far each point is behind the tip and beside the line of the needle.
+const LANCE: [(f32, f32); 12] = [
+    (0.0, 0.0), (8.0, 5.0), (21.0, 9.6), (33.0, 12.4), (26.0, 8.0), (34.0, 5.0)
+    (26.0, 0.0), (36.0, -5.0), (28.0, -7.6), (39.0, -12.4), (21.0, -9.2), (8.0, -4.8)
+]
+
+/// A part of a ring that is thin at its tail and wide near its head.
+priv fn crescent(mut c: nullblood.r2d.Canvas, cx: f32, cy: f32, rx: f32, ry: f32, tail: f32, head: f32, wide: f32, look: nullblood.r2d.Style) {
+    let points = [0.0f32; 56]
+    for i in 0u64..14 {
+        let k = i.to_f32() / 13.0
+        let (s, u) = std.f32.lerp(tail, head, k).sin_cos()
+        let inner = 1.0 - wide * k * (1.0 - k.pow(6.0)) * 1.4
+        points[i * 2] = cx + u * rx
+        points[i * 2 + 1] = cy + s * ry
+        points[54 - i * 2] = cx + u * rx * inner
+        points[55 - i * 2] = cy + s * ry * inner
+    }
+    c.polygon(points, look)
+}
+
+/// One tail of the cloak: cloth around the curve of a strip. It is wide below the neck and thin at its torn end, with a gold vein.
+priv fn cape(mut c: nullblood.r2d.Canvas, s: Strip, wide: f32, tone: f32, time: f32, h: HeroShow) {
+    let line = [0.0f32; 52]
+    let vein = [0.0f32; 18]
+    let (dx, dy): (f32, f32) = (0.0, 0.0)
+    for i in 0u64..13 {
+        let (x, y) = s.curve(i)
+        let (u, v) = if i == 0 { s.curve(1) } else { s.curve(i - 1) }
+        let sign: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let long = std.f32.max(((u - x) * (u - x) + (v - y) * (v - y)).sqrt(), 0.001)
+        dx = (u - x) / long * sign
+        dy = (v - y) / long * sign
+        let t = i.to_f32() / 12.0
+        // It turns in the wind, so it is not always equally wide. Each side has its own tears near the end.
+        let half = std.f32.lerp(0.07, wide, std.f32.smoothstep(0.0, 0.3, t)) * (1.0 - 0.94 * std.f32.smoothstep(0.4, 1.0, t)) * (0.88 + 0.12 * (time * 5.0 - t * 5.0).sin())
+        let (up, low) = (half * if i == 8 { 0.5 } else { 1.0 }, half * if i == 6 { 0.65 } else if i == 9 { 0.3 } else if i == 10 { 1.5 } else { 1.0 })
+        line[i * 2] = x - dy * up
+        line[i * 2 + 1] = std.f32.max(y + dx * up, h.y + 0.02)
+        line[50 - i * 2] = x + dy * low
+        line[51 - i * 2] = std.f32.max(y - dx * low, h.y + 0.02)
+        if i >= 2 && i < 11 { vein[(i - 2) * 2] = x; vein[(i - 2) * 2 + 1] = std.f32.max(y, h.y + 0.03) }
+    }
+    let white = rgb(0xfff1c2)
+    c.polygon(line, nullblood.r2d.Style { fill: rgb(0x24324f).times(tone).alpha(1.0).mix(white, h.flash), edge: rgb(NIGHT).mix(white, h.flash), outline: 0.022, lit: h.lit })
+    c.path(vein, 0.020, nullblood.r2d.Style { fill: rgb(0xb87628).times(tone).alpha(1.0).mix(white, h.flash), lit: false })
+}
+
+/// The point `i` on the smooth curve, with two for each link.
+priv fn Strip.curve(s: Strip, i: u64) -> (f32, f32) {
+    let k = i / 2
+    if i % 2 == 0 { return (s.x[k], s.y[k]) }
+    let (a, b) = (if k == 0 { 0 } else { k - 1 }, std.num.min(k + 2, LINKS - 1))
+    ((s.x[k] + s.x[k + 1]) * 0.5625 - (s.x[a] + s.x[b]) * 0.0625, (s.y[k] + s.y[k + 1]) * 0.5625 - (s.y[a] + s.y[b]) * 0.0625)
+}
+
+/// The gold thread in the eye of the needle.
+priv fn thread(mut c: nullblood.r2d.Canvas, s: Strip) {
+    let points = [0.0f32; 14]
+    for i in 0..LINKS { points[i * 2] = s.x[i]; points[i * 2 + 1] = s.y[i] }
+    c.path(points, 0.03, nullblood.r2d.Style { fill: rgb(0xffc24a).times(1.2), edge: rgb(0xffb03a), glow: 0.12, glow_power: 0.4 })
+}

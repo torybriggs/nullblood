@@ -1,0 +1,100 @@
+namespace kernels;
+
+priv fn scatter(src: [u32], mut dst: [u32], shift: u32, mut bins: [u32; 256]) {
+    let total: u32 = 0
+    for b in mut bins {
+        let count = b
+        b = total
+        total += count
+    }
+    for key in src {
+        let d = ((key >> shift) & 255).to_u64()
+        let at = bins[d]
+        dst[at.to_u64()] = key
+        bins[d] = at + 1
+    }
+}
+
+priv fn digit(src: [u32], mut dst: [u32], shift: u32) {
+    let bins: [u32; 256] = [0; 256]
+    for key in src {
+        let d = ((key >> shift) & 255).to_u64()
+        bins[d] += 1
+    }
+    scatter(src, mut dst, shift, mut bins)
+}
+
+/// Sort unsigned keys in increasing order. Supply one scratch word and one
+/// output word per key. The input stays intact.
+@export("k_radix_soa")
+pub fn radix_soa(keys: [u32], mut tmp: [u32], mut dst: [u32]) {
+    let n = keys.len()
+    assert tmp.len() == n && dst.len() == n
+    digit(keys, mut tmp, 0)
+    digit(tmp, mut dst, 8)
+    digit(dst, mut tmp, 16)
+    digit(tmp, mut dst, 24)
+}
+
+priv fn digit4(src: [u32], mut dst: [u32], shift: u32) {
+    let bins: [u32; 256] = [0; 256]
+    let sh = std.simd.u32x4.splat(shift)
+    let mask = std.simd.u32x4.splat(255)
+    let i: u64 = 0
+    while i + 4 <= src.len() {
+        let keys = std.simd.u32x4.load_slice(src, i)
+        let ds = ((keys >> sh) & mask).to_array()
+        for d in ds { bins[d.to_u64()] += 1 }
+        i += 4
+    }
+    while i < src.len() {
+        let d = ((src[i] >> shift) & 255).to_u64()
+        bins[d] += 1
+        i += 1
+    }
+    scatter(src, mut dst, shift, mut bins)
+}
+
+@export("k_radix_simd")
+pub fn radix_simd(keys: [u32], mut tmp: [u32], mut dst: [u32]) {
+    let n = keys.len()
+    assert tmp.len() == n && dst.len() == n
+    digit4(keys, mut tmp, 0)
+    digit4(tmp, mut dst, 8)
+    digit4(dst, mut tmp, 16)
+    digit4(tmp, mut dst, 24)
+}
+
+// A one-field struct has the same stride as a bare key.
+@repr(C) @derive(Copy)
+pub struct Key { value: u32 }
+
+priv fn digit_record(src: [Key], mut dst: [Key], shift: u32) {
+    let bins: [u32; 256] = [0; 256]
+    for key in src {
+        let d = ((key.value >> shift) & 255).to_u64()
+        bins[d] += 1
+    }
+    let total: u32 = 0
+    for b in mut bins {
+        let count = b
+        b = total
+        total += count
+    }
+    for key in src {
+        let d = ((key.value >> shift) & 255).to_u64()
+        let at = bins[d]
+        dst[at.to_u64()] = key
+        bins[d] = at + 1
+    }
+}
+
+@export("k_radix_aos")
+pub fn radix_aos(keys: [Key], mut tmp: [Key], mut dst: [Key]) {
+    let n = keys.len()
+    assert tmp.len() == n && dst.len() == n
+    digit_record(keys, mut tmp, 0)
+    digit_record(tmp, mut dst, 8)
+    digit_record(dst, mut tmp, 16)
+    digit_record(tmp, mut dst, 24)
+}

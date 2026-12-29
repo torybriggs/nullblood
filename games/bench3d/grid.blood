@@ -1,0 +1,107 @@
+/// One lit cube by default. Select a grid on tick one. Hold I with the digit for one group.
+namespace bench3d
+
+pub struct World {
+    tick: u32 = 0
+    count: u32 = 1
+    side: u32 = 1
+    instanced: bool = false
+    phase: f32
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World { phase: ((seed % 360 + 359) % 360).to_f32() * 0.017453293 } }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        if w.tick == 0 {
+            w.count = if input.held(.Digit1) { 1000 }
+                else if input.held(.Digit2) { 10000 }
+                else if input.held(.Digit3) { 20000 }
+                else if input.held(.Digit4) { 100000 }
+                else { 1 }
+            w.instanced = input.held(.KeyI)
+            while w.side * w.side * w.side < w.count { w.side += 1 }
+        }
+        w.tick += 1
+    }
+
+    fn state(w: World) -> str {
+        "{\"tick\":${w.tick},\"n\":${w.count},\"side\":${w.side},\"instanced\":${w.instanced},\"phase\":${w.phase}}"
+    }
+}
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    mesh: nullblood.r3d.Mesh
+    material: nullblood.r3d.MaterialId
+    groups: Vec<nullblood.r3d.Group> = []
+}
+
+/// The reference mesh has 24 vertices and 12 triangles. Give each side its own normal.
+priv fn unit_cube() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for (x, y) in [(math.Vec3.X, math.Vec3.Y), (math.Vec3.Y, math.Vec3.Z), (math.Vec3.Z, math.Vec3.X)] {
+        for right in [x, x.scale(-1.0)] {
+            let n = right.cross(y)
+            let first = s.count()
+            for v in [-0.5f32, 0.5] {
+                for u in [-0.5f32, 0.5] {
+                    let _ = s.vertex(n.scale(0.5).add(right.scale(u)).add(y.scale(v)), n, u + 0.5, v + 0.5)
+                }
+            }
+            s.quad(first, first + 1, first + 2, first + 3)
+        }
+    }
+    move s
+}
+
+/// Match the grid and rotations in bench/rivals/pages/three.html.
+priv fn cube(i: u32, side: u32, angle: f32, material: nullblood.r3d.MaterialId) -> nullblood.r3d.Instance {
+    let half = (side - 1).to_f32()
+    let at = math.Vec3.new(
+        (i % side).to_f32() * 2.0 - half,
+        (i / side % side).to_f32() * 2.0 - half,
+        (i / side / side).to_f32() * 2.0 - half)
+    let turn = math.Quat.from_rotation_x(angle + i.to_f32()).mul(math.Quat.from_rotation_y(angle))
+    nullblood.r3d.Instance { at, turn, material }
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let scene = nullblood.r3d.Scene.open(mut gpu)
+        scene.sky.gradient = true
+        scene.sun.to = math.Vec3.new(1.0, 2.0, 3.0)
+        scene.sun.shadow = false
+        scene.smooth = false
+        scene.contact = 0.0
+        scene.bloom = 0.0
+        let mesh = scene.mesh(unit_cube())
+        let material = scene.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xcc3344) })
+        Picture { scene: move scene, mesh, material }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, _alpha: f32) {
+        let count = if w.instanced { 1 } else { w.count }
+        while p.groups.len() < count.to_u64() {
+            let group = p.scene.place(p.mesh, nullblood.r3d.Instance {}, nullblood.r3d.STANDARD, false)
+            p.groups.push(group)
+        }
+        let distance: f32 = if w.count == 1 { 2.5 } else { (w.side - 1).to_f32() * 3.0 + 10.0 }
+        p.scene.camera = nullblood.r3d.Camera { eye: math.Vec3.new(0.0, 0.0, distance), fov: 1.0471976 }
+        let angle = w.phase + w.tick.to_f32() * 0.01
+        let mat = p.material
+        if w.instanced {
+            p.scene.fill(p.groups[0], w.count) { mut out =>
+                for i in 0..w.count { cube(i, w.side, angle, mat).write(mut out, i) }
+            }
+        } else {
+            for i in 0..w.count {
+                let one: [nullblood.r3d.Instance; 1] = [cube(i, w.side, angle, mat)]
+                p.scene.set(p.groups[i.to_u64()], one)
+            }
+        }
+        p.scene.draw(mut gpu)
+    }
+}

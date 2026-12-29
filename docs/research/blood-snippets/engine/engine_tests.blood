@@ -1,0 +1,108 @@
+namespace engine
+
+test "a mut method writes in place" {
+    let b = Body { vx: 2.0 }
+    b.step(0.5)
+    assert b.x == 1.0
+}
+
+test "matrix order: b applies first" {
+    let m = M4.translate(1.0, 2.0, 3.0).mul(M4.translate(1.0, 0.0, 0.0))
+    let p = std.simd.f32x4.to_array(m.mul_vec(std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0])))
+    assert p == [2.0, 2.0, 3.0, 1.0]
+}
+
+test "a fixed array is a value" {
+    let a: [f32; 4] = [0.0; 4]
+    let b = a
+    b[1] = 5.0
+    assert a[1] == 0.0 && b[1] == 5.0
+}
+
+test "derived SoA" {
+    let s = Mote.SoA.new()
+    s.push(Mote { x: 1.0, y: 2.0 })
+    assert s.view_of().y[0] == 2.0
+}
+
+test "enum and match" {
+    assert Shape.Rect { w: 2.0, h: 3.0 }.area() == 6.0
+    assert Shape.Circle(0.0).area() == 0.0
+}
+
+test "bytes and bit casts" {
+    let b = std.bytes.Bytes.with_capacity(64)
+    write_draw(mut b, 7, 0.25)
+    assert b.len() == 12
+    assert read_depth(b.view_of()) == .Some(0.25)
+}
+
+test "one seed gives one stream" {
+    let a = std.rand.seeded(9)
+    let b = std.rand.seeded(9)
+    for _ in 0..100 { assert a.unit_f32() == b.unit_f32() }
+}
+
+/// `(seed: u64)` runs the test with seeds 0 to 7.
+test "same seed, same state" (seed: u64) {
+    let a = Engine.new(seed.to_u32(), 33)
+    let b = Engine.new(seed.to_u32(), 33)
+    for _ in 0..60 {
+        a.step(0.016)
+        b.step(0.016)
+        assert a.cmds.view_of() == b.cmds.view_of()
+    }
+}
+
+test "state lives in a box between calls" {
+    let h = std.hot.box_new(Engine.new(1, 8))
+    std.hot.with_box_mut<Engine, ()>(h) { mut e => e.step(0.016) }
+    assert std.hot.with_box<Engine, u32>(h) { e => e.frame } == 1
+    std.hot.box_drop<Engine>(h)
+}
+
+test "SIMD step equals scalar step" {
+    verify.property(seed: 1, trials: 200) { mut t =>
+        let n = t.pick(40)
+        let a = Swarm.new(n)
+        let b = Swarm.new(n)
+        for i in 0..n {
+            a.vx[i] = t.pick(1000).to_f32()
+            b.vx[i] = a.vx[i]
+        }
+        a.step(0.016)
+        b.step_simd(0.016)
+        a.x == b.x
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_steps(mut e: Engine) {
+    for _ in 0..100 { e.step(0.016) }
+}
+
+test "the hot loop makes no heap allocation" {
+    let e = Engine.new(1, 1000)
+    hot_steps(mut e)
+    assert sum(e.swarm.x) > 0.0
+}
+
+test "JSON state" {
+    let j = std.json.encode(Body { x: 1.5 })
+    assert j == r#"{"x":1.5,"y":0.0,"vx":1.0,"vy":0.0}"#
+    let b: Body = std.json.decode<Body>(j)?
+    assert b.x == 1.5
+}
+
+
+@derive(bind.Pack, Eq)
+priv struct Snapshot { frame: u32, xs: Vec<f32> }
+
+test "binary snapshot" {
+    let a = Snapshot { frame: 9, xs: [1.0, 0.1] }
+    let out = std.buf.new<u8>()
+    a.pack(mut out)
+    let r = bind.reader(out.view_of())?
+    let b = bind.Pack.unpack<Snapshot>(out.view_of(), mut r)?
+    assert a == b
+}

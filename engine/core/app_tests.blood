@@ -1,0 +1,203 @@
+namespace nullblood
+
+struct Counter { ticks: u32, presses: u32 }
+
+impl Sim for Counter {
+    fn open(seed: u32) -> Counter { Counter { ticks: seed, presses: 0 } }
+    fn tick(mut c: Counter, input: Input) {
+        c.ticks += 1
+        if input.pressed(.Space) { c.presses += 1 }
+    }
+    fn state(c: Counter) -> str { "${c.ticks} ${c.presses}" }
+}
+
+struct Blank { draws: u32 }
+
+impl View<Counter> for Blank {
+    fn open(_c: Counter, mut _gpu: nullblood.gfx.Gpu) -> Blank { Blank { draws: 0 } }
+    fn resize(mut _b: Blank, mut _gpu: nullblood.gfx.Gpu) {}
+    fn draw(mut b: Blank, _c: Counter, mut _gpu: nullblood.gfx.Gpu, _alpha: f32) { b.draws += 1 }
+}
+
+test "frames of any length give 60 ticks for each second" {
+    let app = App.open<Counter, Blank>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    for _ in 0..144 { app.frame(1.0 / 144.0) }
+    assert app.sim.ticks == 60 || app.sim.ticks == 59
+    assert app.view.draws == 144
+}
+
+/// A game with its own settings screen.
+priv struct Player { best: u32 = 0, settings: Settings = Settings {} }
+
+impl Sim for Player {
+    fn open(_seed: u32) -> Player { Player {} }
+    fn tick(mut p: Player, input: Input) {
+        if input.pressed(.Space) { p.best += 1 }
+        if input.pressed(.KeyC) { p.settings = Settings { music: 5, sound: 10, calm: true } }
+    }
+    fn state(p: Player) -> str { "${p.best}" }
+    fn saves(mut p: Player, mut s: Save) {
+        s.count("best", mut p.best)
+        s.settings(mut p.settings)
+    }
+}
+struct Dark {}
+impl View<Player> for Dark {
+    fn open(_p: Player, mut _gpu: nullblood.gfx.Gpu) -> Dark { Dark {} }
+    fn resize(mut _d: Dark, mut _gpu: nullblood.gfx.Gpu) {}
+    fn draw(mut _d: Dark, _p: Player, mut _gpu: nullblood.gfx.Gpu, _alpha: f32) {}
+}
+
+test "a change gives one text, and the next visit starts from it" {
+    let app = App.open<Player, Dark>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.step(3)
+    assert app.keep() is .None && app.audio.state.is_empty()
+    app.input.set("Space", true)
+    app.step(1)
+    let text = app.keep() ?? ""
+    assert text.ends_with("\nbest=1\n") && app.keep() is .None
+    let next = App.open<Player, Dark>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    next.recall(text)
+    assert next.sim.best == 1 && next.keep() is .None
+}
+
+test "the settings of the player reach the sound and the picture at once" {
+    let app = App.open<Player, Dark>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.input.set("KeyC", true)
+    app.step(1)
+    assert app.gpu.motion == 0.0 && !app.audio.state.is_empty()
+    let next = App.open<Player, Dark>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    next.recall("settings.calm=1\n")
+    assert next.gpu.motion == 0.0 && next.audio.state.is_empty() == false && next.sim.settings.calm
+    // The menu of the engine changes them without the game, and the game gets the change.
+    next.settings.calm = false
+    next.settle()
+    assert next.gpu.motion == 1.0 && !next.sim.settings.calm && (next.keep() ?? "").starts_with("settings.music=10\n")
+}
+
+test "a game that keeps nothing has settings too" {
+    let app = App.open<Counter, Blank>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.settings.sound = 4
+    app.step(1)
+    let text = app.keep() ?? ""
+    let next = App.open<Counter, Blank>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    next.recall(text)
+    assert next.settings.sound == 4 && next.keep() is .None && app.keep() is .None
+}
+
+test "a press counts one time, also when the key goes up before the tick" {
+    let app = App.open<Counter, Blank>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.input.set("Space", true)
+    app.input.set("Space", false)
+    app.step(3)
+    assert app.sim.presses == 1
+}
+
+test "a late frame and the short one after it keep the game time" {
+    // Safari on a phone at a tap: 35 ms, then 2 ms. Together they are more than one frame, and no tick is lost.
+    let app = App.open<Counter, Blank>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    let total: f64 = 0.0
+    for i in 0..300 {
+        let seconds: f64 = if i % 10 == 4 { 0.035 } else if i % 10 == 5 { 0.002 } else { 0.0166 }
+        app.frame(seconds)
+        total += seconds
+        let shown = app.ticks.to_f64() + app.debt
+        assert (shown - total * 60.0).abs() < 0.001
+    }
+    assert app.dropped_ticks == 0
+}
+
+test "frame reports dropped ticks and exact steps never drop ticks" {
+    let app = App.open<Counter, Blank>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.frame(0.25)
+    assert app.ticks == 8 && app.dropped_ticks == 7
+    app.step(60)
+    assert app.ticks == 68 && app.dropped_ticks == 7
+}
+
+priv struct Run { ticks: u32 = 0, presses: u32 = 0, runs: u32 = 1, next: str = "" }
+impl Sim for Run {
+    fn open(_seed: u32) -> Run { Run {} }
+    fn tick(mut r: Run, input: Input) {
+        r.ticks += 1
+        if input.pressed(.Enter) { r.presses += 1 }
+    }
+    fn state(r: Run) -> str { "{\"ticks\":${r.ticks}}" }
+    fn asks(r: Run) -> Asks { Asks { mouse: true, pause: .Play, open: r.next.clone() } }
+    fn again(mut r: Run) { r = Run { runs: r.runs + 1 } }
+}
+struct Still { quiet: u32 = 0 }
+impl View<Run> for Still {
+    fn open(_r: Run, mut _gpu: nullblood.gfx.Gpu) -> Still { Still {} }
+    fn resize(mut _s: Still, mut _gpu: nullblood.gfx.Gpu) {}
+    fn draw(mut _s: Still, _r: Run, mut _gpu: nullblood.gfx.Gpu, _alpha: f32) {}
+    fn menu(mut s: Still, _said: nullblood.ui.Said, mut _audio: nullblood.audio.Audio) { s.quiet += 1 }
+}
+
+priv fn tap(mut app: App<Run, Still>, key: str, wait: u32 = 2) {
+    app.input.set(key, true)
+    app.step(1)
+    app.input.set(key, false)
+    app.step(wait)
+}
+
+test "in a pause the World has no tick, and it gets no press of the menu" {
+    let app = App.open<Run, Still>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.step(10)
+    assert app.asks() == 3 && app.state() == "{\"ticks\":10}"
+    tap(mut app, "Escape", 30)
+    assert app.sim.ticks == 10 && app.asks() == 6
+    assert app.state().starts_with("{\"menu\":{\"sheet\":\"main\"") && app.state().ends_with(",\"ticks\":10}")
+    // Enter on "resume": the World goes on when the picture of the menu is away.
+    tap(mut app, "Enter", 40)
+    assert app.asks() == 3 && app.sim.presses == 0 && app.sim.ticks > 40 && app.sim.ticks < 50
+    assert app.view.quiet + app.sim.ticks == app.ticks.to_u32()
+}
+
+test "start again gives a new run, and the way to the gallery asks the page" {
+    let app = App.open<Run, Still>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.step(10)
+    tap(mut app, "Escape")
+    tap(mut app, "ArrowDown")
+    tap(mut app, "Enter", 30)
+    assert app.sim.runs == 2 && app.sim.ticks < 30 && app.sim.presses == 0
+    tap(mut app, "Escape")
+    tap(mut app, "ArrowUp")
+    tap(mut app, "Enter")
+    assert app.asks() == 14
+}
+
+test "a game that opens another one also asks for the way back, and the menu of the player is first" {
+    let app = App.open<Run, Still>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.step(10)
+    app.sim.next = "heartstitch"
+    assert app.asks() == 3 + 24
+    tap(mut app, "Escape")
+    tap(mut app, "ArrowUp")
+    tap(mut app, "Enter")
+    assert app.asks() == 14
+}
+
+test "a finger on the menu does not move the cursor of the World" {
+    let app = App.open<Run, Still>(0, nullblood.gfx.Gpu.new(382, 580, 0))
+    // The game, the pause and the cross.
+    for at in [[0.5f32, 0.5], [0.05, 0.03], [0.06, 0.04]] {
+        for down in [true, false] {
+            app.input.pointer(1, at[0], at[1], 382.0, 580.0, down)
+            app.step(12)
+        }
+    }
+    assert app.sim.ticks > 24 && app.asks() == 3
+    assert app.input.cursor is .Some(at) && at.x == 0.5 && at.y == 0.5
+}
+
+test "a jump in time gives the ear its values again" {
+    let app = App.open<Run, Still>(0, nullblood.gfx.Gpu.new(8, 8, 0))
+    app.step(1)
+    app.audio.state.clear()
+    app.step(1)
+    assert app.audio.state.is_empty()
+    app.input.set(":lost", true)
+    app.step(1)
+    assert !app.audio.state.is_empty()
+}

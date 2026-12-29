@@ -1,0 +1,88 @@
+namespace nullblood.post
+
+const RESOLVE: str = r"
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var motion: texture_2d<f32>;
+@group(0) @binding(3) var previous: texture_2d<f32>;
+@group(0) @binding(4) var lin: sampler;
+@group(0) @binding(5) var<uniform> controls: vec4f;
+
+fn ycocg(c: vec3f) -> vec3f {
+    let t = 0.5*(c.r+c.b);
+    return vec3f(0.5*(t+c.g),0.5*(c.r-c.b),0.5*(c.g-t));
+}
+fn rgb(c: vec3f) -> vec3f {
+    return vec3f(c.x-c.z+c.y,c.x+c.z,c.x-c.z-c.y);
+}
+
+// Separable cubic filter. Normalize the 3 by 3 footprint and limit overshoot.
+fn cubic(x: vec2f) -> f32 {
+    let d = abs(x);
+    let w = select(((2.5-0.5*d)*d-4)*d+2, (1.5*d-2.5)*d*d+1,d<vec2f(1));
+    return w.x*w.y;
+}
+
+@fragment fn resolve(v: Pixel) -> @location(0) vec4f {
+    let size = vec2i(textureDimensions(hdr));
+    let last = size-1;
+    let uv = v.uv + controls.xy;
+    let p = clamp(vec2i(uv*vec2f(size)),vec2i(0),last);
+    let z = textureLoad(depth,p,0);
+    let now = textureSampleLevel(hdr,lin,uv,0).rgb;
+    if (controls.z == 0) { return vec4f(now,z); }
+    // Expand the foreground by one pixel. Its velocity stays valid when
+    // jitter moves the center sample from the silhouette onto the sky.
+    let outputSize = vec2i(textureDimensions(previous));
+    let upscale = any(outputSize!=size);
+    let phase = uv*vec2f(size)-vec2f(p)-0.5;
+    var current = vec4f(0);
+    var front = z;
+    var back = z;
+    var closest = p;
+    var low = vec3f(65504);
+    var high = vec3f(-65504);
+    var sum = vec3f(0);
+    var squares = vec3f(0);
+    for (var j=-1; j<=1; j++) {
+        for (var i=-1; i<=1; i++) {
+            let q = clamp(p+vec2i(i,j),vec2i(0),last);
+            let d = textureLoad(depth,q,0);
+            if (d > front) { closest = q; front = d; }
+            back = min(back,d);
+            let s = ycocg(textureLoad(hdr,q,0).rgb);
+            if (upscale) { current += vec4f(s,1)*cubic(vec2f(f32(i),f32(j))-phase); }
+            low = min(low,s);
+            high = max(high,s);
+            sum += s;
+            squares += s*s;
+        }
+    }
+    var sampleColor = ycocg(now);
+    if (upscale) { sampleColor = clamp(current.xyz/max(current.w,0.01),low,high); }
+    let fresh = vec4f(max(rgb(sampleColor),vec3f(0)),front);
+    let velocity = textureLoad(motion,closest,0).xy;
+    let old = v.uv-velocity;
+    if (any(old<=vec2f(0)) || any(old>=vec2f(1))) { return fresh; }
+    let before = textureLoad(previous,min(vec2i(old*vec2f(outputSize)),outputSize-1),0).a;
+    // `STEADY`: leaves and blades are thinner than the jitter, so their nearest depth changes in each frame. An old depth between the nearest and
+    // the farthest one here is the same place, and the clamp of the color below removes a ghost.
+    let apart = select(abs(before-front),max(max(before-front,back-before),0.0),STEADY);
+    let relative = apart/max(max(before,front),1e-6);
+    if (relative > 0.035) { return fresh; }
+    let edge = smoothstep(0.035,0.25,(front-back)/max(front,1e-6));
+    let mean = sum/9;
+    let band = 1.35*sqrt(max(squares/9-mean*mean,vec3f(0)));
+    let prior = ycocg(textureSampleLevel(previous,lin,old,0).rgb);
+    let clipped = clamp(prior,max(low,mean-band),min(high,mean+band));
+    let cur = clamp(sampleColor + 0.18*(sampleColor-mean),low,high);
+    let diff = abs(prior.x-cur.x)/(0.07+max(cur.x,prior.x));
+    // Trust history most when no current sample is close to this output pixel.
+    let retention = select(0.9,0.78+0.16*smoothstep(0.0,0.38,dot(phase,phase)),upscale);
+    let weight = retention*(1.0-mix(0.65,0.20,edge)*smoothstep(0.12,0.94,diff))*(1.0-smoothstep(0.01,0.035,relative));
+    // Compress luminance for the blend so a single bright tap cannot leave a trail.
+    let a = (1-weight)/(1+max(cur.x,0.0));
+    let b = weight/(1+max(clipped.x,0.0));
+    return vec4f(max(rgb(mix(cur,clipped,b/(a+b))),vec3f(0)),front);
+}
+"

@@ -1,0 +1,318 @@
+/// What stays on this device between two visits. A game names its values one time, in `Sim.saves`:
+///
+///     fn saves(mut w: World, mut s: nullblood.Save) {
+///         s.count("best", mut w.best)
+///         s.switch("ghost", mut w.ghost)
+///     }
+///
+/// The engine reads them before the first picture and writes them after a change, with the `Settings` of the player,
+/// which it owns. The text has one line for each value, `best=12`. A value that is missing or damaged keeps what `open`
+/// gave it, so a new version of a game reads an old save, and no save can stop a start. A value with a new meaning needs
+/// a new name.
+namespace nullblood
+
+/// What a player can set in each game: `App.settings`. The engine applies the sound and `calm`, and the host applies the quality.
+@derive(Copy, Eq, std.Json)
+pub struct Settings {
+    /// 0 to 10. `sound` is all that is not music.
+    pub music: u32 = 10
+    pub sound: u32 = 10
+    /// Less motion. The picture reads it as `gpu.motion`. The first visit takes it from the device.
+    pub calm: bool = false
+    /// 0: the host selects it. 1 to 4: low, medium, high, ultra. A new value starts the page again: change it only where no run is lost.
+    pub quality: u32 = 0
+    /// The code of the language, 8 bits for each letter. `language` and `speak` read and set it as text.
+    tongue: u64 = 0
+}
+
+/// The language of the player as a code, `fr` or `zh-Hant`. Empty: no choice. The first visit takes it from the browser.
+pub fn Settings.language(x: Settings) -> str {
+    if x.tongue == 0 { return "" }
+    let code = Vec.with_capacity<u8>(8)
+    for i in 0u64..8 {
+        let c = x.tongue >> (56 - i * 8) & 255
+        if c > 0 { code.push(c.to_u8()) }
+    }
+    std.text.from_utf8_slice(code) ?? ""
+}
+/// A text that is not a code changes nothing.
+pub fn Settings.speak(mut x: Settings, code: str) { if tongue(code) is .Some(t) { x.tongue = t } }
+
+priv fn tongue(code: [u8]) -> Option<u64> {
+    if code.len() > 8 { return .None }
+    let all: u64 = 0
+    for c in code {
+        let letter = c | 32
+        if (letter < 97 || letter > 122) && c != 45 { return .None }
+        all = all << 8 | c.to_u64()
+    }
+    .Some(all)
+}
+
+@derive(Copy, Eq)
+priv enum Way { Read, Watch, Write }
+
+/// One visit of all values that stay.
+pub struct Save {
+    way: Way
+    text: str = ""
+    group: str = ""
+    /// `Watch`: a number that changes when a value changes.
+    sum: u64 = 14695981039346656037
+    /// The settings after the last visit, and now.
+    old: Settings = Settings {}
+    now: Settings = Settings {}
+}
+
+fn Save.reading(text: str, now: Settings) -> Save {
+    let s = Save { way: .Read, text: text.clone(), old: now, now }
+    let read = now
+    s.player(mut read)
+    s.now = read
+    s
+}
+/// Finds changes. It allocates nothing.
+fn Save.watching(old: Settings, now: Settings) -> Save { Save { way: .Watch, old, now } }
+fn Save.writing(now: Settings) -> Save {
+    let s = Save { way: .Write, old: now, now }
+    let same = now
+    s.player(mut same)
+    s
+}
+
+/// The settings themselves.
+fn Save.player(mut s: Save, mut x: Settings) {
+    s.count("settings.music", mut x.music, 0, 10)
+    s.count("settings.sound", mut x.sound, 0, 10)
+    s.switch("settings.calm", mut x.calm)
+    s.count("settings.quality", mut x.quality, 0, 4)
+    match s.way {
+        .Read => if s.find("settings.language") is .Some((from, to)) {
+            let all: [u8] = s.text
+            if tongue(all[from..to]) is .Some(t) { x.tongue = t }
+        }
+        .Watch => s.add(x.tongue)
+        .Write => if x.tongue != 0 { s.line("settings.language", x.language()) }
+    }
+}
+
+/// For the tests of a game: the text that the next visit of this game gets, and a new game that gets it.
+pub fn saved<S: Sim>(mut sim: S) -> str {
+    let look = Save.watching(Settings {}, Settings {})
+    Sim.saves<S>(mut sim, mut look)
+    let s = Save.writing(look.now)
+    Sim.saves<S>(mut sim, mut s)
+    s.text.clone()
+}
+pub fn restore<S: Sim>(mut sim: S, text: str) {
+    let s = Save.reading(text, Settings {})
+    Sim.saves<S>(mut sim, mut s)
+}
+
+/// Puts the next names in a group: `time` in the group `reef` is the line `reef.time`. An empty name ends the group.
+pub fn Save.within(mut s: Save, group: str) { if s.way != .Watch { s.group = group.clone() } }
+
+/// Keeps the higher of two results: `w.record = nullblood.keep_most(mut w.best, w.score)`. True: this run is better than all before it.
+pub fn keep_most(mut best: u32, now: u32) -> bool {
+    if now <= best { return false }
+    best = now
+    true
+}
+/// Keeps the lower of two results: a time. A `best` of 0 means that there is no result yet.
+pub fn keep_least(mut best: u32, now: u32) -> bool {
+    if best != 0 && now >= best { return false }
+    best = now
+    true
+}
+
+/// A number without a sign: a score, a level, a number of ticks.
+pub fn Save.count(mut s: Save, name: str, mut x: u32, lo: u32 = 0, hi: u32 = 4294967295) {
+    match s.way {
+        .Read => if s.read(name) is .Some(v) { x = std.num.clamp(v, lo.to_f64(), hi.to_f64()).to_u32() }
+        .Watch => s.add(x.to_u64())
+        .Write => s.line(name, "$x")
+    }
+}
+
+pub fn Save.number(mut s: Save, name: str, mut x: f64, lo: f64, hi: f64) {
+    match s.way {
+        .Read => if s.read(name) is .Some(v) { x = std.num.clamp(v, lo, hi) }
+        .Watch => s.add(x.to_bits())
+        .Write => s.line(name, "$x")
+    }
+}
+
+pub fn Save.switch(mut s: Save, name: str, mut x: bool) {
+    match s.way {
+        .Read => if s.read(name) is .Some(v) { x = v != 0.0 }
+        .Watch => s.add(if x { 1 } else { 0 })
+        .Write => s.line(name, if x { "1" } else { "0" })
+    }
+}
+
+/// For values that count only with one version of a level or of the rules: true if the text is from the version `now`.
+///     if s.version("edition", level.edition) { s.number("time", mut time, 0.0, 6000.0) }
+pub fn Save.version(mut s: Save, name: str, now: u32) -> bool {
+    match s.way {
+        .Read => s.read(name) == .Some(now.to_f64())
+        .Watch => true
+        .Write => {
+            s.line(name, "$now")
+            true
+        }
+    }
+}
+
+/// A list of numbers in one line: a ghost, a row of best times. One wrong number, or one out of its range, and the list
+/// keeps what `open` gave it.
+pub fn Save.counts(mut s: Save, name: str, mut x: Vec<u32>, lo: u32 = 0, hi: u32 = 4294967295) {
+    match s.way {
+        .Read => if s.items(name, lo.to_f64(), hi.to_f64()) is .Some(all) {
+            x.clear()
+            for v in all { x.push(v.to_u32()) }
+        }
+        .Watch => {
+            s.add(x.len())
+            for v in x { s.add(v.to_u64()) }
+        }
+        .Write => {
+            let all = ""
+            for v in x { item(mut all, "$v") }
+            s.line(name, all)
+        }
+    }
+}
+
+pub fn Save.numbers(mut s: Save, name: str, mut x: Vec<f64>, lo: f64, hi: f64) {
+    match s.way {
+        .Read => if s.items(name, lo, hi) is .Some(all) { x = move all }
+        .Watch => {
+            s.add(x.len())
+            for v in x { s.add(v.to_bits()) }
+        }
+        .Write => {
+            let all = ""
+            for v in x { item(mut all, "$v") }
+            s.line(name, all)
+        }
+    }
+}
+
+/// Only for a game whose own rules show or change the settings: `x` is a copy of them, and each side gets the changes of the other.
+pub fn Save.settings(mut s: Save, mut x: Settings) { if x == s.old { x = s.now } else { s.now = x } }
+
+priv fn item(mut all: str, value: str) {
+    if all != "" { all.push(",") }
+    all.push(value)
+}
+
+priv fn Save.add(mut s: Save, value: u64) {
+    let x = (s.sum ^ value).wrapping_mul(1099511628211)
+    s.sum = x ^ (x >> 32)
+}
+
+priv fn Save.line(mut s: Save, name: str, value: str) {
+    if s.group != "" {
+        s.text.push(s.group)
+        s.text.push(".")
+    }
+    s.text.push(name)
+    s.text.push("=")
+    s.text.push(value)
+    s.text.push("\n")
+}
+
+/// The place of the value of a line. A line without its end does not count: a cut text can have half of a number.
+priv fn Save.find(s: Save, name: str) -> Option<(u64, u64)> {
+    let all: [u8] = s.text
+    let from: u64 = 0
+    for at in 0..all.len() {
+        if all[at] != 10 { continue }
+        let rest = after(all[from..at], s.group, name)
+        if rest > 0 { return .Some((from + rest, at)) }
+        from = at + 1
+    }
+    .None
+}
+
+priv fn Save.read(s: Save, name: str) -> Option<f64> {
+    let (from, to) = s.find(name)?
+    let all: [u8] = s.text
+    plain_number(all[from..to])
+}
+
+priv fn Save.items(s: Save, name: str, lo: f64, hi: f64) -> Option<Vec<f64>> {
+    let (from, to) = s.find(name)?
+    let all: [u8] = s.text
+    let list: Vec<f64> = []
+    let at = from
+    for i in from..=to {
+        if i < to && all[i] != 44 { continue }
+        if i == from && i == to { return .Some(list) }
+        let v = plain_number(all[at..i])?
+        if v < lo || v > hi { return .None }
+        list.push(v)
+        at = i + 1
+    }
+    .Some(list)
+}
+
+/// The place behind `group.name=` in a row, or 0 if the row has another name.
+priv fn after(row: [u8], group: str, name: str) -> u64 {
+    let at: u64 = 0
+    if group != "" {
+        if !has(row, at, group) || !has(row, group.len(), ".") { return 0 }
+        at = group.len() + 1
+    }
+    if !has(row, at, name) || !has(row, at + name.len(), "=") { return 0 }
+    at + name.len() + 1
+}
+
+priv fn has(row: [u8], at: u64, word: str) -> bool {
+    let w: [u8] = word
+    if row.len() < at + w.len() { return false }
+    for i in 0..w.len() { if row[at + i] != w[i] { return false } }
+    true
+}
+
+/// `-12.5` or `1.25e-5`, as Blood writes a number, and nothing else.
+priv fn plain_number(text: [u8]) -> Option<f64> {
+    let value: f64 = 0.0
+    let digits: u32 = 0
+    // Tens to divide by: the digits behind the point, then the exponent.
+    let tens: i32 = 0
+    let point = false
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == 45 && i == 0 { continue }
+        if c == 46 && !point {
+            point = true
+            continue
+        }
+        if c == 101 && digits > 0 {
+            tens -= exponent(text[i + 1..text.len()])?
+            break
+        }
+        if c < 48 || c > 57 || digits == 40 { return .None }
+        value = value * 10.0 + (c - 48).to_f64()
+        if point { tens += 1 }
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    let scale: f64 = 1.0
+    for _ in 0..tens.abs() { scale *= 10.0 }
+    value = if tens > 0 { value / scale } else { value * scale }
+    .Some(if text[0] == 45 { -value } else { value })
+}
+
+priv fn exponent(text: [u8]) -> Option<i32> {
+    let minus = text.len() > 0 && text[0] == 45
+    let from: u64 = if minus { 1 } else { 0 }
+    if text.len() == from || text.len() > from + 2 { return .None }
+    let e: i32 = 0
+    for i in from..text.len() {
+        if text[i] < 48 || text[i] > 57 { return .None }
+        e = e * 10 + (text[i] - 48).to_i32()
+    }
+    .Some(if minus { -e } else { e })
+}

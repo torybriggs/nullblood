@@ -1,0 +1,73 @@
+namespace nullblood.post
+
+/// The scene shader already applies height fog. Add only the sun light that
+/// reaches the view ray through the cascades. Strength limits its part of fog color.
+@derive(Copy)
+pub struct Shafts {
+    overlay: Overlay
+    layer: Layer
+}
+
+fn shafts_inputs(shadow: nullblood.gfx.TextureView, sampler: nullblood.gfx.Sampler) -> Vec<nullblood.gfx.Bind> {
+    [nullblood.gfx.Bind.view(3, shadow), nullblood.gfx.Bind.sampler(4, sampler)]
+}
+
+pub fn Shafts.create(mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, depth: nullblood.gfx.TextureView, frame_wgsl: str,
+                     frame: nullblood.gfx.Buffer, bytes: u64, shadow: nullblood.gfx.TextureView, sampler: nullblood.gfx.Sampler, width: u32, height: u32) -> Shafts {
+    let o = overlay(mut g, "shafts", frame_wgsl, SHAFTS, [
+        nullblood.gfx.Slot.texture(3, FRAG, "depth", "2d-array")
+        nullblood.gfx.Slot.sampler(4, FRAG, "comparison")
+    ])
+    let layer = o.build(mut g, "shafts", hdr, depth, frame, bytes, width, height, shafts_inputs(shadow, sampler))
+    Shafts { overlay: move o, layer }
+}
+
+pub fn Shafts.resize(mut s: Shafts, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, depth: nullblood.gfx.TextureView, _frame_wgsl: str,
+                     frame: nullblood.gfx.Buffer, bytes: u64, shadow: nullblood.gfx.TextureView, sampler: nullblood.gfx.Sampler, width: u32, height: u32) {
+    g.destroy_texture(s.layer.half.texture)
+    s.layer = s.overlay.build(mut g, "shafts", hdr, depth, frame, bytes, width, height, shafts_inputs(shadow, sampler))
+}
+
+pub fn Shafts.prepare(s: Shafts, mut g: nullblood.gfx.Gpu, strength: f32) {
+    g.write_f32(s.overlay.data, 0, [strength, 0.0, 0.0, 0.0])
+}
+
+pub fn Shafts.draw(s: Shafts, mut g: nullblood.gfx.Gpu) { s.layer.draw(mut g) }
+
+const SHAFTS: str = r"
+@group(0) @binding(3) var shadow: texture_depth_2d_array;
+@group(0) @binding(4) var cmp: sampler_comparison;
+
+fn receive(_p: vec2i) -> bool { return true; }
+
+@fragment fn gather_light(v: Pixel) -> @location(0) vec4f {
+    let p = fullPixel(v);
+    let z = textureLoad(zmap,p,0);
+    let count = i32(frame.sunlight.w);
+    if (count == 0 || frame.fog.x <= 0.0) { return vec4f(vec3f(0),z); }
+    let ray = eyeRay(p);
+    let mu = saturate(dot(normalize(ray),frame.sun.xyz));
+    let phase = 0.06 + 0.94 * pow(mu,5.0);
+    let stop = min(frame.splits[count-1],frame.eye.w/max(z,1e-7));
+    let ds = stop/16.0;
+    let noise = fract(52.982*fract(dot(v.pos.xy,vec2f(0.06711,0.005837))) + frame.time.y*frame.tune.w*0.618034);
+    let base = frame.eye.y - frame.fog.z;
+    var transmittance = 1.0;
+    var lit = 0.0;
+    for (var i=0; i<16; i++) {
+        let d = (f32(i)+noise)*ds;
+        let pos = frame.eye.xyz + ray*d;
+        let density = frame.fog.x*exp(clamp(-frame.fog.y*(base+ray.y*d),-15.0,8.0));
+        let through = exp(-density*ds*length(ray));
+        let layer = min(count-1, i32(d>frame.splits.x)+i32(d>frame.splits.y));
+        let clip = frame.sun_clip[layer]*vec4f(pos,1);
+        let uv = clip.xy*vec2f(0.5,-0.5)+0.5;
+        let exposed = textureSampleCompareLevel(shadow,cmp,uv,layer,clip.z-0.00005);
+        lit += transmittance * (1-through) * exposed;
+        transmittance *= through;
+    }
+    let source = frame.sunlight.rgb;
+    let tint = source/max(1.0,max(source.r,max(source.g,source.b)));
+    return vec4f(settings.x * frame.fog_color.rgb * tint * phase * lit,z);
+}
+"

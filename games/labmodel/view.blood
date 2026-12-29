@@ -1,0 +1,98 @@
+namespace labmodel
+
+/// The stump of the owl is one real size, so the model needs no scale.
+const OWL: math.Vec3 = math.Vec3 { x: 1.3, y: 0.0, z: -0.7 }
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    models: nullblood.asset.Models
+    foxes: [nullblood.asset.Body; 3]
+    owl: nullblood.asset.Body
+    robot: nullblood.asset.Body
+    stride: nullblood.asset.Stride
+    look: math.Vec3 = math.Vec3 { x: 0.0, y: 0.5, z: 0.0 }
+    away: f32 = 11.0
+    before: f32 = 0.0
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let models = nullblood.asset.Models.open(mut gpu, mut s, 2, 1)
+        let foxes = [models.body(mut gpu, "fox.glb"), models.body(mut gpu, "fox.glb"), models.body(mut gpu, "fox.glb")]
+        let owl = models.body(mut gpu, "owl.glb")
+        let robot = models.body(mut gpu, "robot.glb")
+        snow(mut s)
+        s.sun = nullblood.r3d.Sun { to: math.Vec3.new(0.7, 0.34, 0.5), power: 9.0, reach: 40.0 }
+        s.sky = nullblood.r3d.Sky { clouds: 0.35, haze: 0.5, ground: nullblood.r3d.rgb(0xC9D4E6) }
+        s.fog = nullblood.r3d.Fog { density: 0.012, falloff: 0.25 }
+        s.exposure = 0.7
+        Picture { scene: move s, models: move models, foxes, owl, robot, stride: nullblood.asset.Stride.new("Walking", STEP_WALK, "Running", STEP_RUN) }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = w.seconds + alpha * nullblood.DT
+        p.models.update(mut gpu, mut p.scene)
+        let (run, run_at) = on_circle(RUN_CIRCLE, RUN_SPEED * time, 1.0, SIZE)
+        let (walk, walk_at) = on_circle(WALK_CIRCLE, WALK_SPEED * time, -1.0, SIZE)
+        p.models.show(mut p.scene, p.foxes[0], run, "Run", time)
+        p.models.show(mut p.scene, p.foxes[1], walk, "Walk", time)
+        p.models.show(mut p.scene, p.foxes[2], math.Mat4.from_scale(math.Vec3.splat(SIZE)), "Survey", time)
+        p.models.show(mut p.scene, p.owl, math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(0.9), OWL), "Look", time)
+        let (robot, robot_at) = on_circle(ROBOT_CIRCLE, w.robot_way + w.robot_speed * alpha * nullblood.DT, 1.0, ROBOT_SIZE)
+        // A still picture can be earlier than the last live one.
+        let dt = std.f32.clamp(time - p.before, 0.0, 0.1)
+        p.models.stride(mut p.scene, p.robot, robot, mut p.stride, w.robot_speed, dt)
+
+        // The camera goes softly to the fox that the player selects.
+        let (goal, far): (math.Vec3, f32) = match w.who {
+            1 => (run_at, 3.6), 2 => (walk_at, 3.4), 3 => (math.Vec3.ZERO, 3.2), 4 => (OWL.add(math.Vec3.new(0.0, 0.15, 0.0)), 2.2), 5 => (robot_at.add(math.Vec3.new(0.0, 0.2, 0.0)), 5.0), _ => (math.Vec3.ZERO, if gpu.width > gpu.height { 10.0 } else { 15.0 })
+        }
+        let soft = 1.0 - std.f32.exp(-5.0 * dt)
+        p.before = time
+        p.look = p.look.lerp(goal.add(math.Vec3.new(0.0, 0.55, 0.0)), if w.who == 1 || w.who == 2 || w.who == 5 { std.f32.min(1.0, soft * 2.0) } else { soft })
+        p.away += (far - p.away) * soft
+        let (up, side) = (w.height.sin(), w.height.cos())
+        p.scene.camera = nullblood.r3d.Camera {
+            eye: p.look.add(math.Vec3.new(w.turn.sin() * side, up, w.turn.cos() * side).scale(p.away)), target: p.look, fov: 0.75
+        }
+        p.scene.draw_extra(mut gpu, nullblood.r3d.skin_part)
+    }
+}
+
+/// The place of a figure that went `way` meters around the center. The model looks to +Z. `side`: 1 or -1, the way around.
+priv fn on_circle(radius: f32, way: f32, side: f32, size: f32) -> (math.Mat4, math.Vec3) {
+    let angle = side * way / radius
+    let at = math.Vec3.new(angle.sin() * radius, 0.0, angle.cos() * radius)
+    let turn = angle + side * 1.5707963
+    (math.Mat4.from_scale_rotation_translation(math.Vec3.splat(size), math.Quat.from_rotation_y(turn), at), at)
+}
+
+/// A field of snow with stones around it.
+priv fn snow(mut s: nullblood.r3d.Scene) {
+    let white = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0xE8EEF6), second: nullblood.r3d.rgb(0xC4D2E8), mottle: 0.5, rough: 0.75, finish: .Sand, size: 2.5, relief: 0.7
+    })
+    let field = s.mesh(nullblood.r3d.heightfield(160.0, 160.0, 120, 120) { x, z =>
+        let far = std.f32.smoothstep(8.0, 60.0, std.f32.hypot(x, z))
+        far * (3.0 + 5.0 * (x * 0.07).sin() * (z * 0.06 + 1.0).cos()) + std.f32.smoothstep(7.0, 12.0, std.f32.hypot(x, z)) * 0.25 * (x * 0.6).sin() * (z * 0.5).cos()
+    })
+    let _ = s.place(field, nullblood.r3d.Instance { material: white })
+    let rock = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x6A7078), second: nullblood.r3d.rgb(0x3E444C), mottle: 0.7, rough: 0.85, finish: .Stone, size: 1.5, relief: 1.4
+    })
+    let stones: Vec<nullblood.r3d.Instance> = []
+    for i in 0..22 {
+        let k = i.to_f32()
+        let (angle, away) = (k * 2.399, 8.5 + (k * 7.31 % 9.0))
+        let size = 0.4 + (k * 3.77 % 1.0) * 1.3
+        stones.push(nullblood.r3d.Instance {
+            at: math.Vec3.new(angle.sin() * away, size * 0.15, angle.cos() * away)
+            turn: math.Quat.from_rotation_y(k * 1.7).mul(math.Quat.from_rotation_x(k * 0.9))
+            scale: math.Vec3.new(size, size * 0.7, size * 1.2), material: rock
+        })
+    }
+    let _ = s.group(s.mesh(nullblood.r3d.box(1.0, 1.0, 1.0, 0.18)), stones)
+}

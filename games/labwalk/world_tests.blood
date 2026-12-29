@@ -1,0 +1,141 @@
+namespace labwalk
+
+/// Where the pilot goes next, and what it waits for there.
+@derive(Copy)
+priv struct Leg { to: math.Vec3, wait: Wait = .None, jump: bool = false }
+
+@derive(Copy, Eq)
+priv enum Wait { None, LiftDown, LiftUp, RaftNear, RaftFar, Bridge, BridgeEnd }
+
+/// A player made of rules. It gives input only: it finds all seeds over the stairs, the raft, the lift, the bridge and the hill.
+@derive(Copy)
+priv struct Pilot { leg: u64 = 0, stuck: u32 = 0 }
+
+priv fn tower(x: f32, y: f32, z: f32) -> math.Vec3 { TOWER.add(v(x, y, z)) }
+
+priv fn course() -> [Leg; 24] {
+    [
+        Leg { to: v(0.0, 0.0, -4.0) }
+        // Up the lift, one seed on top, over to the high isle and back.
+        Leg { to: tower(5.6, 0.0, 0.5), wait: .LiftDown }
+        Leg { to: tower(3.7, 0.0, 0.5), wait: .LiftUp }
+        Leg { to: tower(0.9, TOP, 0.9) }
+        Leg { to: tower(0.5, TOP, 2.2), wait: .RaftNear }
+        Leg { to: tower(0.5, TOP, 3.8), wait: .RaftFar }
+        Leg { to: HIGH.at.add(v(0.3, 0.0, 0.5)) }
+        // Down to the lawn with a jump, and through the passage.
+        Leg { to: HIGH.at.add(v(4.6, -4.5, -3.4)) }
+        Leg { to: v(-3.4, 0.0, 6.6) }
+        Leg { to: v(0.0, 0.0, 7.0) }
+        Leg { to: v(0.0, 0.0, 13.6), wait: .Bridge }
+        Leg { to: v(0.0, 0.0, 19.2) }
+        Leg { to: v(0.0, 0.0, 22.6), wait: .BridgeEnd }
+        Leg { to: FAR.at.add(v(0.0, 0.4, 0.4)) }
+        Leg { to: v(0.0, 0.0, 24.6), wait: .Bridge }
+        Leg { to: v(0.0, 0.0, 15.8), wait: .BridgeEnd }
+        Leg { to: v(0.0, 0.0, 12.6) }
+        Leg { to: v(0.0, 0.0, 6.6) }
+        Leg { to: HILL.add(v(0.0, 2.4, 0.0)) }
+        // The stairs, only to use them.
+        Leg { to: tower(3.6, 0.0, -2.3) }
+        Leg { to: tower(-2.3, 2.25, -2.3) }
+        Leg { to: tower(-2.3, TOP, 2.1) }
+        // Over the broken wall, and to the high block from the crates.
+        Leg { to: v(3.0, 0.0, -9.8) }
+        Leg { to: v(4.6, 2.0, -5.4), jump: true }
+    ]
+}
+
+/// Whole tenths keep the stored play short.
+priv fn tenth(x: f32) -> f32 { (x * 10.0).round() / 10.0 }
+
+impl nullblood.Bot<World> for Pilot {
+    fn input(mut p: Self, w: World, _tick: u32, mut controls: nullblood.Input) {
+        let all = course()
+        let leg = all[std.num.min(p.leg, 23)]
+        let now = moves(w.t.to_f32())
+        // On the raft it stays in the middle.
+        let way = (if leg.wait == .RaftFar { now[1].at } else { leg.to }).sub(w.hero.at)
+        let far = std.f32.hypot(way.x, way.z)
+        let open = match leg.wait {
+            .None => true
+            .LiftDown => now[0].at.y < 0.05
+            .LiftUp => now[0].at.y > TOP - 0.2
+            .RaftNear => now[1].at.z < tower(0.0, 0.0, 3.82).z
+            .RaftFar => now[1].at.z > tower(0.0, 0.0, 13.48).z
+            .Bridge => std.f32.sin(now[2].turn).abs() < 0.001 && std.f32.sin(moves(w.t.to_f32() + 90.0)[2].turn).abs() < 0.001
+            .BridgeEnd => std.f32.sin(now[2].turn).abs() < 0.01
+        }
+        if far < 0.35 && open { p.leg += 1 }
+        let size = if far < 0.25 { 0.0 } else { std.f32.min(far * 1.2, 1.0) }
+        // The stick is relative to the view.
+        let ahead = nullblood.phys.way_of(w.aim.yaw)
+        let part = size / std.f32.max(far, 0.001)
+        controls.signal("x", tenth((-ahead.z * way.x + ahead.x * way.z) * part))
+        controls.signal("y", tenth(-(ahead.x * way.x + ahead.z * way.z) * part))
+        // It jumps if it does not come nearer.
+        p.stuck = if size > 0.5 && std.f32.hypot(w.hero.velocity.x, w.hero.velocity.z) < 2.0 { p.stuck + 1 } else { 0 }
+        controls.key(.Space, p.stuck > 12 || (leg.jump && !w.hero.grounded && w.hero.velocity.y > 0.0))
+    }
+    fn done(_p: Self, w: World) -> bool { w.done > 0 }
+}
+
+/// `plays/win.play` is the full walk of this bot: `tools/bot labwalk 'Pilot {}'` makes it again.
+test "a player rides the lift and goes on the raft" {
+    let w = World.open(1)
+    let bot = Pilot {}
+    let _ = nullblood.solve(mut w, mut bot, 1000)
+    assert w.marks.fell == 0 && bot.leg > 4
+}
+
+test "a tick makes no heap allocation" {
+    let w = World.open(1)
+    let controls = nullblood.Input.new()
+    controls.key(.KeyW, true)
+    nullblood.no_alloc(mut w, mut controls, 600)
+    assert w.t == 600
+}
+
+test "a fall ends at a safe place, and the crates come back too" {
+    let w = World.open(1)
+    let controls = nullblood.Input.new()
+    controls.key(.KeyS, true)
+    let fell = false
+    for _ in 0..400 {
+        w.tick(controls)
+        controls.end_tick()
+        if w.marks.fell > 0 { fell = true; break }
+    }
+    assert fell && w.hero.at.y >= -0.01
+    w.room.bodies[w.toys].position = v(40.0, -20.0, 0.0)
+    w.tick(controls)
+    assert w.room.bodies[w.toys].position.y > 0.0
+}
+
+test "the villagers walk between their places, and stop for the hero" {
+    let p = Villager.new(1)
+    let turns: u32 = 0
+    let last = p.goal
+    for _ in 0..1500 {
+        p.tick(v(0.0, 0.0, -30.0))
+        if p.goal != last { turns += 1; last = p.goal }
+    }
+    assert turns > 1
+    let p = Villager.new(1)
+    let nearest: f32 = 9.0
+    for _ in 0..1500 {
+        p.tick(p.ends[p.goal].add(p.ends[1 - p.goal]).scale(0.5))
+        nearest = std.f32.min(nearest, p.actor.now.at.distance(p.ends[0].add(p.ends[1]).scale(0.5)))
+    }
+    assert nearest > 1.6 && p.actor.now.pace < 0.01
+}
+
+test "a villager that is not there stops nobody" {
+    let w = World.open(1)
+    let controls = nullblood.Input.new()
+    for crowd in [3u32, 0, 2] {
+        w.crowd = crowd
+        w.tick(controls)
+        for i in 0..3 { assert w.room.bodies[w.guests + i].enabled == (i < crowd.to_u64()) }
+    }
+}

@@ -1,0 +1,123 @@
+/// Pictures from files as sprites, and sheets of pictures that play.
+///
+///     let atlas = nullblood.r2d.Atlas.new()                                  // In `View.open`.
+///     let ship = atlas.load("ship.png", 64, 48)
+///     let hero = atlas.sheet("hero.png", 8, 2, 48, 48)                   // 8 columns and 2 rows of pictures.
+///     p.canvas = nullblood.r2d.Canvas.open(mut gpu, atlas)
+///     ...
+///     p.canvas.sprite(hero.play(seconds, 12.0, 0, 8), x, y, 2.0, 2.0, nullblood.r2d.Style {})
+///
+/// The page waits for the files, and so does a capture.
+namespace nullblood.r2d
+
+/// The pictures of one file, all with one size.
+pub struct Sheet { pub frames: Vec<Sprite> }
+
+/// The picture at a time: `speed` pictures each second, `count` of them from `first`. 0 is all. With `once` it stops at the last one.
+pub fn Sheet.play(s: Sheet, seconds: f32, speed: f32 = 12.0, first: u32 = 0, count: u32 = 0, once: bool = false) -> Sprite {
+    let all = s.frames.len().to_u32()
+    let from = std.num.min(first, all - 1)
+    let n = if count == 0 { all - from } else { std.num.min(count, all - from) }
+    let step = (std.f32.max(seconds, 0.0) * speed).to_u32()
+    s.frames[(from + if once { std.num.min(step, n - 1) } else { step % n }).to_u64()]
+}
+
+/// A picture file that goes to the atlas when the canvas opens. It brings the shader, so a game without files does not have that text.
+struct PictureFile {
+    name: str
+    width: u32
+    height: u32
+    columns: u32
+    cells: Vec<Sprite>
+    shader: str
+}
+
+/// Keeps an area of the atlas for the picture `games/<name>/assets/<file>`, `w` × `h` texels. Another size of the file becomes this one.
+pub fn Atlas.load(mut a: Atlas, file: str, w: u32, h: u32) -> Sprite { a.sheet(file, 1, 1, w, h).frames[0] }
+
+/// The same for a file with `columns` × `rows` pictures with no space between them. Each one gets `w` × `h` texels.
+/// The order is as you read: from the left, then down. The host changes the size of the full file, so a file with another size
+/// needs some clear texels between its pictures.
+pub fn Atlas.sheet(mut a: Atlas, file: str, columns: u32, rows: u32, w: u32, h: u32) -> Sheet {
+    let cells: Vec<Sprite> = []
+    // The last level needs a full texel around each picture, so a picture keeps one more on the right and below.
+    let last: u32 = 1 << (ATLAS_MIPS - 1)
+    for _ in 0..columns * rows { cells.push(Sprite { at: a.keep(w + last, h + last, last).at, size: w | (h << 16) }) }
+    a.files.push(PictureFile { name: file.clone(), width: columns * w, height: rows * h, columns, cells: cells.clone(), shader: SHEET_CODE.clone() })
+    Sheet { frames: move cells }
+}
+
+/// Copies the pictures to all levels of the atlas. A small level is the mean of its texels, weighted by alpha, so a clear texel
+/// gives no dark border. A place starts at a multiple of 8, so no texel of the last level has two pictures.
+fn put_file(mut gpu: nullblood.gfx.Gpu, atlas: nullblood.gfx.Texture, side: u32, f: PictureFile) {
+    let layout = gpu.bind_layout("sheet", [
+        nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float"), nullblood.gfx.Slot.buffer(1, nullblood.gfx.STAGE_VERTEX, "read-only-storage")
+    ])
+    let module = gpu.shader("sheet", f.shader.clone())
+    let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "sheet", layout: gpu.pipeline_layout([layout]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm-srgb" }] })
+        primitive: nullblood.gfx.Primitive { topology: "triangle-strip" }
+    })
+    let from = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "sheet", size: nullblood.gfx.Extent { width: f.width, height: f.height }, format: "rgba8unorm-srgb"
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | nullblood.gfx.TEXTURE_TARGET
+    })
+    gpu.load_image(from, f.name)
+    // For each level and cell: the place in the atlas, the place in the file, the size, the level and the side of the atlas.
+    let words: Vec<u32> = []
+    for mip in 0..ATLAS_MIPS {
+        for i in 0..f.cells.len().to_u32() {
+            let c = f.cells[i.to_u64()]
+            let (w, h) = (c.size & 0xffff, c.size >> 16)
+            for x in [c.at & 0xffff, c.at >> 16, i % f.columns * w, i / f.columns * h, w, h, mip, side] { words.push(x) }
+        }
+    }
+    let cells = gpu.buffer(nullblood.gfx.BufferDesc {
+        label: "sheet", size: words.len() * 4, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
+    })
+    gpu.write_u32(cells, 0, words)
+    let group = gpu.bind_group("sheet", layout, [
+        nullblood.gfx.Bind.view(0, gpu.view(nullblood.gfx.ViewDesc { texture: from })), nullblood.gfx.Bind.buffer(1, cells, 0, words.len() * 4)
+    ])
+    let count = f.cells.len().to_u32()
+    for mip in 0..ATLAS_MIPS {
+        let to = gpu.view(nullblood.gfx.ViewDesc { texture: atlas, base_mip_level: mip, mip_level_count: .Some(1) })
+        gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "sheet", color_attachments: [nullblood.gfx.ColorAttachment { view: to, load_op: "load" }] }))
+        gpu.use_render(pipeline)
+        gpu.bind(0, group)
+        gpu.draw(4, count, 0, count * mip)
+        gpu.end()
+    }
+    gpu.destroy_texture(from)
+    gpu.destroy_buffer(cells)
+}
+
+/// The border texels repeat in half of the gap, as in `Atlas.spread`, and in one texel of the last level.
+const SHEET_CODE: str = r"
+struct Cell { at: vec2u, start: vec2u, size: vec2u, mip: u32, side: u32 }
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> cells: array<Cell>;
+struct Varying { @builtin(position) clip: vec4f, @location(0) @interpolate(flat) at: vec2u, @location(1) @interpolate(flat) start: vec2u, @location(2) @interpolate(flat) size: vec2u, @location(3) @interpolate(flat) step: u32 }
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Varying {
+    let c = cells[id];
+    let step = 1u << c.mip;
+    let corner = vec2f(f32(v & 1), f32(v >> 1));
+    let rim = f32(max(4u, step));
+    let p = (vec2f(c.at) - rim + corner * (vec2f(c.size) + 2 * rim)) / f32(c.side);
+    return Varying(vec4f(p * vec2f(2, -2) + vec2f(-1, 1), 0, 1), c.at, c.start, c.size, step);
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let first = vec2i(v.clip.xy) * i32(v.step) - vec2i(v.at);
+    var sum = vec4f(0);
+    var plain = vec3f(0);
+    for (var i = 0u; i < v.step * v.step; i++) {
+        let p = clamp(first + vec2i(i32(i % v.step), i32(i / v.step)), vec2i(0), vec2i(v.size) - 1);
+        let t = textureLoad(source, vec2u(p) + v.start, 0);
+        sum += vec4f(t.rgb * t.a, t.a);
+        plain += t.rgb;
+    }
+    let n = f32(v.step * v.step);
+    return vec4f(select(plain / n, sum.rgb / max(sum.a, 1e-4), sum.a > 0), sum.a / n);
+}
+"

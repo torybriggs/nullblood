@@ -1,0 +1,92 @@
+/// The figures and the things. The painted parts are in `art/`.
+namespace heartstitch
+
+/// Seconds since the first knock of the heart that the player hears. The rule of `World.beat`.
+fn World.knock(w: World, part: f32) -> f32 {
+    let (time, pace): (u32, u32) = if w.won > 0 { (w.won, nullblood.audio.SLEEPER_BAR) } else { (w.tick.to_u32(), if !w.duel() { nullblood.audio.SLEEPER_BAR } else if w.cairn.angry() { 60 } else { 120 }) }
+    ((time % pace).to_f32() + part) * nullblood.DT
+}
+
+/// The light of the rooms, and the small pale animals that carry it. They stay behind the stone and have one color, because they do
+/// nothing: gold is for things that help, and red is for things that hurt.
+fn Picture.lamps(mut p: Picture, w: World, view: nullblood.feel.Box2) {
+    for l in w.lamps {
+        if l.x + l.reach < view.x0 || l.x - l.reach > view.x1 || l.y + l.reach < view.y0 || l.y - l.reach > view.y1 { continue }
+        let tone = match l.tone { 0 => GOLD, 1 => TEAL, _ => EMBER }
+        p.c.light(nullblood.r2d.Light { x: l.x, y: l.y, radius: l.reach, color: tone.mix(PALE, 0.6).times(1.2), size: 0.3, height: 2.2 })
+        p.art.lamp(mut p.c, l.x, l.y, PALE, p.seconds)
+    }
+}
+
+fn Picture.things(mut p: Picture, w: World, view: nullblood.feel.Box2, part: f32) {
+    p.c.on(5)
+    for t in w.props {
+        // The heart lives after the last stitch, and a shrine stays when its gift is gone.
+        let alive = t.kind == .Heart && t.gone && (w.won > 0 || w.woke)
+        // The veins of the heart and the stem of a lily go far out of their box.
+        let far: f32 = if alive { 14.0 } else if t.kind == .Lily { 3.5 } else { 0.0 }
+        if t.gone && !alive && t.kind != .Dash && t.kind != .Climb || t.x + t.half_w + far < view.x0 || t.x - t.half_w - far > view.x1 || t.y + t.half_h < view.y0 || t.y - t.half_h - far > view.y1 { continue }
+        let awake: f32 = if alive { if w.won > 0 { std.f32.min(w.won.to_f32() / 260.0, 1.0) } else { 1.0 } } else if t.kind == .Knot && t.x == w.rest_x && t.y - t.half_h == w.rest_y { 1.0 } else { 0.0 }
+        p.art.thing(mut p.c, ThingShow { kind: t.kind, x: t.x, y: t.y, half_w: t.half_w, half_h: t.half_h, hits: t.hits, ring: t.ring.left.to_f32() / 30.0, awake, gone: t.gone && !alive, time: p.seconds, knock: w.knock(part) })
+    }
+    if w.heap.gold > 0 { p.art.heap(mut p.c, w.heap.x, w.heap.y + 0.4, p.seconds) }
+}
+
+/// The white of a contact: two pictures at full strength, then the dark shape is back. A hit stop does not make it longer.
+priv fn Picture.white(p: Picture) -> f32 { std.f32.clamp(1.0 - (p.seconds - p.contact - 0.034) * 40.0, 0.0, 1.0) }
+
+fn Picture.foe(mut p: Picture, f: Foe, hero_x: f32, part: f32) {
+    // The blow throws it away from the hero. A bud has no speed, but it bends.
+    let away: f32 = if f.vx.abs() > 0.2 { f.vx } else { f.x - hero_x }
+    p.c.on(6)
+    p.art.foe(mut p.c, FoeShow {
+        kind: f.kind, state: f.state, t: f.t.to_f32() + part, x: std.f32.lerp(f.from_x, f.x, part), y: std.f32.lerp(f.from_y, f.y, part)
+        side: f.side, hangs: f.hangs, ax: f.ax, ay: f.ay, flash: if f.flash.live() { p.white() } else { 0.0 }, time: p.seconds
+        hit: (f.flash.left.to_f32() - part).max(0.0) / FLASH.to_f32(), away: if away < 0.0 { -1.0 } else { 1.0 }
+        broken: if f.fall.live() { 1.0 - (f.fall.left.to_f32() - part) / FALL.to_f32() } else { 0.0 }
+    })
+}
+
+fn Picture.shards(mut p: Picture, w: World, part: f32) {
+    p.c.on(8)
+    for s in w.shards { p.art.shard(mut p.c, std.f32.lerp(s.from_x, s.x, part), std.f32.lerp(s.from_y, s.y, part), s.vx, s.vy, s.back, p.seconds) }
+}
+
+/// The hero. The rules give the act and its time.
+fn Picture.hero(mut p: Picture, w: World, x: f32, y: f32, dt: f32, part: f32) {
+    let h = w.hero
+    let (act, ticks) = w.hero.act()
+    if act != p.act || h.stroke != p.stroke {
+        p.act = act
+        p.act_from = p.seconds
+        p.stroke = h.stroke
+    }
+    let t = match act {
+        .Run => x * h.run.facing / 3.1
+        // The time of the picture goes on in the stop of a hit: the body opens before it flies.
+        .Wall | .Idle | .Jump | .Fall | .Land | .Skid | .Hurt | .Caught => p.seconds - p.act_from
+        _ => (ticks.to_f32() + part) * nullblood.DT
+    }
+    // After a hit a line of gold blinks around the hero, and nothing can hurt them. The shape stays dark.
+    let blink = h.mercy.live() && !h.hurt.live() && h.mercy.left / 5 % 2 == 0
+    p.c.on(7)
+    p.art.hero(mut p.c, HeroShow { act, t: if act == .Run { t - t.floor() } else { t }, x, y, side: if act == .Wall { -h.run.wall } else { h.run.facing }, vx: h.run.vx, vy: h.run.vy, dt, odd: h.stroke % 2 == 0
+        air: !h.run.grounded && !h.back.live(), landed: h.landed.left.to_f32() / 10.0, rim: if blink { 0.7 } else { 0.0 }, flash: if h.hurt.live() { p.white() } else { 0.0 } })
+}
+
+/// What the figure does now, and the ticks since it started for an act that the rules count.
+fn Hero.act(h: Hero) -> (Act, u32) {
+    let r = h.run
+    if h.dead > 0 || h.back.left > BACK / 2 { return (.Caught, 0) }
+    if h.back.live() { return (.Return, BACK / 2 - h.back.left) }
+    if h.hurt.live() { return (.Hurt, HURT - h.hurt.left) }
+    if h.rest.live() { return (.Rest, REST - std.num.min(REST, h.rest.left)) }
+    if h.strike.live() { return (match h.way { .Side => .Side, .Up => .Up, .Down => .Down }, STRIKE - h.strike.left) }
+    if r.dash.live() { return (.Dash, RUN.dash_ticks - r.dash.left) }
+    if h.kneel > 0 { return (.Heal, h.kneel) }
+    if r.sliding { return (.Wall, 0) }
+    if !r.grounded { return (if r.vy > 0.0 { .Jump } else { .Fall }, 0) }
+    if r.vx.abs() > 1.0 { return (if r.vx * r.facing < 0.0 { .Skid } else { .Run }, 0) }
+    if h.landed.live() { return (.Land, 0) }
+    (.Idle, 0)
+}

@@ -1,0 +1,320 @@
+/// The border between Blood and JavaScript. `tools/build` writes the exports of each game
+/// (`web/<game>/`), and they call the functions below. A handle is one running game.
+namespace nullblood.host
+
+pub extern service Host {
+    /// Runs one command buffer. JavaScript reads both slices in place and keeps no reference.
+    fn submit(words: [u32], staging: [f32]) = "nullblood_submit";
+    /// Gives JavaScript a UTF-8 answer to the call that is in progress.
+    fn reply(text: [u8]) = "nullblood_reply";
+    /// Gives JavaScript the audio commands of `nullblood.audio.Audio`: `state` and `cues`.
+    fn sound(state: [u8], cues: [u8]) = "nullblood_sound";
+    /// `Audio.rumble`: the strong and the weak motor from 0 to 1, and the time.
+    fn rumble(strong: f32, weak: f32, seconds: f32) = "nullblood_rumble";
+}
+
+pub fn open<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(seed: u32, quality: u32, screen: [f32], caps: [u32], debug: [u8]) -> u64 needs { Host } {
+    let gpu = nullblood.gfx.Gpu.new(0, 0, quality)
+    gpu.set_screen(screen)
+    gpu.caps = nullblood.gfx.Caps.from_words(caps)
+    let app = nullblood.App.open<S, V>(seed, move gpu, std.text.from_utf8_slice(debug) ?? "")
+    flush(mut app.gpu, mut app.audio)
+    std.hot.box_new<nullblood.App<S, V>>(move app)
+}
+
+pub fn close<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) {
+    let _ = std.hot.try_box_drop<nullblood.App<S, V>>(handle)
+}
+
+/// `work`: the time of the processor for the frame before, in ms. -1: the host worked beside the game, so that frame says nothing.
+pub fn frame<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, seconds: f64, work: f32) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.gpu.pace.work = work
+    app.frame(seconds)
+    flush(mut app.gpu, mut app.audio)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn step<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, ticks: u32) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.step(ticks)
+    flush_sound(mut app.audio)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn resize<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, screen: [f32]) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.resize(screen)
+    flush(mut app.gpu, mut app.audio)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn draw<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, alpha: f32) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.draw(alpha)
+    flush(mut app.gpu, mut app.audio)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// The debug menu. Call it after each frame when `open` had a debug text. `facts`: `name=value;name=value`, or nothing. The answer: 1 save the text,
+/// 2 save it and start again, 4 put it on the clipboard, 8 make a picture. With 1, 2 or 4 it replies with the text.
+pub fn debug<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, facts: [u8]) -> u32 needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let (bits, text) = app.debug_orders(std.text.from_utf8_slice(facts) ?? "")
+    if bits & 7 != 0 { Host.reply(text) }
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    bits
+}
+
+/// Counts one displayed frame of a page that draws with `step` and `draw`. `ms` 0 counts none. Gives the scale of the 3D picture.
+pub fn pace<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, ms: f32) -> f32 {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    if ms > 0.0 { app.gpu.pace.frame(ms) }
+    let scale = app.gpu.pace.scale()
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    scale
+}
+
+/// The pixels of the 3D picture in the last frame: width * 65536 + height. 0: the game has no 3D picture.
+pub fn scene_size<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) -> u32 {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let size = app.gpu.pace.width * 65536 + app.gpu.pace.height
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    size
+}
+
+/// `Gpu.skins`: the bodies that moved in the last frame. Web only: the desktop host sends no record of a visit.
+pub fn skins<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) -> u32 {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let count = app.gpu.skins
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    count
+}
+
+pub fn pace_start<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, ms: f32) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.gpu.pace.start(ms)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn state<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let text = app.state()
+    Host.reply(text)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// Gives the saved text of earlier visits to the game.
+pub fn recall<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, saved: [u8]) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.recall(std.text.from_utf8_slice(saved) ?? "")
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// Replies with the text to save, or does not reply.
+pub fn keep<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    if app.keep() is .Some(text) { Host.reply(text) }
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// What the game wants from the page: the bits of `nullblood.App.asks`. With 16 it replies with the name of the game to open.
+pub fn asks<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) -> u32 needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let bits = app.asks()
+    if bits & 16 != 0 { Host.reply(nullblood.Sim.asks<S>(app.sim).open) }
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    bits
+}
+
+pub fn key<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, code: [u8], down: bool) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.input.set(std.text.from_utf8_slice(code) ?? "", down)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// Gives the words of a finished `Gpu.read` to the game.
+pub fn result<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, id: u32, words: [u32]) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.gpu.deliver(id, words)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+priv fn flush(mut g: nullblood.gfx.Gpu, mut a: nullblood.audio.Audio) needs { Host } {
+    Host.submit(g.words, g.staging_view())
+    g.clear()
+    flush_sound(mut a)
+}
+
+priv fn flush_sound(mut a: nullblood.audio.Audio) needs { Host } {
+    if a.shakes[2] > 0.0 {
+        Host.rumble(a.shakes[0], a.shakes[1], a.shakes[2])
+        a.shakes = [0.0; 3]
+    }
+    if a.state.is_empty() && a.cues.is_empty() { return }
+    Host.sound(a.state, a.cues)
+    a.state.clear()
+    a.cues.clear()
+}
+
+pub fn pointer<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, id: u32, x: f32, y: f32, width: f32, height: f32, down: bool) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.input.pointer(id, x, y, width, height, down)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn ticks<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) -> u64 {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let count = app.ticks
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    count
+}
+
+pub fn tune<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, name: [u8], value: f32) -> bool {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let found = app.tune(std.text.from_utf8_slice(name) ?? "", value)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    found
+}
+
+pub fn knobs<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    Host.reply(app.knobs())
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn input<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    Host.reply(std.json.encode(app.input))
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn dropped<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64) -> u64 {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let count = app.dropped_ticks
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    count
+}
+
+// A match of two devices (`nullblood.duel`). Only a game with that trait gets these exports. `link` is a second handle.
+
+/// Starts a match in a running game. The answer is the handle of its link.
+pub fn link_open<S: nullblood.Sim + nullblood.duel.Duel + std.Clone + std.Storable, V: nullblood.View<S> + nullblood.duel.Seat + std.Storable>(handle: u64, seat: u32, seed: u32) -> u64 {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let start = nullblood.duel.Duel.meet<S>(seed)
+    app.sim = start.clone()
+    app.ticks = 0
+    app.input = nullblood.Input.new()
+    app.gpu.pause = nullblood.ui.Menu {} // Two players cannot stop the time.
+    app.audio.hold(false)
+    nullblood.duel.Seat.sit<V>(mut app.view, seat)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+    std.hot.box_new<nullblood.duel.Link<S>>(nullblood.duel.Link.new<S>(seat, move start))
+}
+
+/// The person at the other device left: the game goes back to its title.
+pub fn link_close<S: nullblood.Sim + nullblood.duel.Duel + std.Clone + std.Storable, V: nullblood.View<S> + nullblood.duel.Seat + std.Storable>(handle: u64, link: u64, seed: u32) {
+    let _ = std.hot.try_box_drop<nullblood.duel.Link<S>>(link)
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    app.sim = nullblood.Sim.open<S>(seed)
+    nullblood.duel.Seat.sit<V>(mut app.view, 0)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn link_take<S: nullblood.duel.Duel + std.Storable>(link: u64, words: [u32]) {
+    let l = std.hot.box_take<nullblood.duel.Link<S>>(link)
+    l.take(words)
+    std.hot.box_put<nullblood.duel.Link<S>>(link, move l)
+}
+
+pub fn link_frame<S: nullblood.Sim + nullblood.duel.Duel + std.Clone + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, link: u64, seconds: f64) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let l = std.hot.box_take<nullblood.duel.Link<S>>(link)
+    l.frame(mut app, seconds)
+    flush(mut app.gpu, mut app.audio)
+    std.hot.box_put<nullblood.duel.Link<S>>(link, move l)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn link_step<S: nullblood.Sim + nullblood.duel.Duel + std.Clone + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, link: u64, ticks: u32) needs { Host } {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let l = std.hot.box_take<nullblood.duel.Link<S>>(link)
+    l.run(mut app, ticks)
+    flush_sound(mut app.audio)
+    std.hot.box_put<nullblood.duel.Link<S>>(link, move l)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// Gives the message for the other side as a JSON list.
+pub fn link_message<S: std.Storable>(link: u64) needs { Host } {
+    let l = std.hot.box_take<nullblood.duel.Link<S>>(link)
+    Host.reply(std.json.encode(l.message()))
+    std.hot.box_put<nullblood.duel.Link<S>>(link, move l)
+}
+
+/// Gives the numbers of the link and the state of the world that is final.
+pub fn link_report<S: nullblood.Sim + std.Storable>(link: u64) needs { Host } {
+    let l = std.hot.box_take<nullblood.duel.Link<S>>(link)
+    Host.reply("{\"seat\":${l.seat},\"tick\":${l.tick},\"settled\":${l.settled},\"stats\":${std.json.encode(l.stats)},\"firm\":${l.state()}}")
+    std.hot.box_put<nullblood.duel.Link<S>>(link, move l)
+}
+
+// The level editor (`nullblood.level`). Only a game with `Stage` gets these exports.
+
+/// `origin`: where the zero of the level stands in the world. `taken`: the run has the new settings.
+@derive(std.Json)
+priv struct LevelReply { faults: Vec<nullblood.level.Fault>, origin: Vec<f32>, taken: bool }
+
+priv fn answer(level: nullblood.level.Level, taken: bool) needs { Host } {
+    let o = level.origin
+    Host.reply(std.json.encode(LevelReply { faults: level.faults.clone(), origin: [o.x, o.y, o.z], taken }))
+}
+
+/// Gives the kinds, their values and the levels of the game as JSON.
+pub fn level_kinds<S: nullblood.level.Stage>() needs { Host } {
+    let k = nullblood.level.Kinds.new()
+    nullblood.level.Stage.kinds<S>(mut k)
+    Host.reply(std.json.encode(k))
+}
+
+pub fn level_check<S: nullblood.level.Stage>(text: [u8]) needs { Host } {
+    Host.reply(std.json.encode(nullblood.level.load<S>(std.text.from_utf8_slice(text) ?? "").faults))
+}
+
+/// Starts a run in the level of this text, and gives a `LevelReply` as JSON.
+pub fn level_load<S: nullblood.Sim + nullblood.level.Stage + std.Storable, V: nullblood.View<S> + nullblood.level.Shown<S> + std.Storable>(handle: u64, text: [u8], seed: u32, which: u32) needs { Host } {
+    let level = nullblood.level.load<S>(std.text.from_utf8_slice(text) ?? "", nullblood.level.name_of<S>(which))
+    answer(level, true)
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    if !nullblood.level.Stage.restart<S>(mut app.sim, seed, level) { app.sim = nullblood.level.Stage.enter<S>(seed, level) }
+    app.ticks = 0
+    app.input = nullblood.Input.new()
+    nullblood.level.Shown.place<V>(mut app.view, app.sim, mut app.gpu)
+    app.audio.hold(true) // A person can edit now, and then no tick comes. The first tick of a play ends it.
+    flush(mut app.gpu, mut app.audio)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+pub fn level_ground<S: nullblood.Sim + nullblood.level.Stage + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, mut points: [f32]) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    for i in 0..points.len() / 2 { points[i * 2 + 1] = nullblood.level.Stage.height<S>(app.sim, points[i * 2], points[i * 2 + 1]) }
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// Gives the settings of this text to the run, which continues. The answer is a `LevelReply`.
+pub fn level_adjust<S: nullblood.Sim + nullblood.level.Stage + std.Storable, V: nullblood.View<S> + std.Storable>(handle: u64, text: [u8]) needs { Host } {
+    let level = nullblood.level.load<S>(std.text.from_utf8_slice(text) ?? "")
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    answer(level, nullblood.level.Stage.adjust<S>(mut app.sim, level))
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}
+
+/// The camera of the editor: eye, target and field of view. No numbers: the game has its own camera again.
+pub fn level_eye<S: nullblood.Sim + std.Storable, V: nullblood.View<S> + nullblood.level.Shown<S> + std.Storable>(handle: u64, e: [f32]) {
+    let app = std.hot.box_take<nullblood.App<S, V>>(handle)
+    let eye: Option<nullblood.r3d.Camera> = if e.len() < 7 { .None } else {
+        .Some(nullblood.r3d.Camera { eye: math.Vec3.new(e[0], e[1], e[2]), target: math.Vec3.new(e[3], e[4], e[5]), fov: e[6] })
+    }
+    nullblood.level.Shown.eye<V>(mut app.view, eye)
+    std.hot.box_put<nullblood.App<S, V>>(handle, move app)
+}

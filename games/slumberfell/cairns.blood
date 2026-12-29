@@ -1,0 +1,219 @@
+/// The small cairns in motion. Each stone has a place in the heap and a place in the standing body, and it goes between them.
+namespace slumberfell
+
+/// The parts of the model: the eight stones of a cairn, and one splinter.
+const PARTS: [str; 9] = ["body", "head", "heart", "foot_left", "foot_right", "arm", "plate_left", "plate_right", "loose"]
+const HEAP: [math.Vec3; 8] = [
+    math.Vec3 { x: 0.0, y: 0.20, z: -0.08 }, math.Vec3 { x: 0.52, y: 0.10, z: 0.34 }, math.Vec3 { x: 0.10, y: 0.12, z: 0.26 }
+    math.Vec3 { x: 0.50, y: 0.30, z: -0.36 }, math.Vec3 { x: -0.52, y: 0.28, z: -0.22 }, math.Vec3 { x: -0.42, y: 0.18, z: 0.10 }
+    math.Vec3 { x: 0.16, y: 0.42, z: 0.02 }, math.Vec3 { x: -0.10, y: 0.46, z: -0.10 }
+]
+
+/// The place of the loose stone in `PARTS`.
+const LOOSE: u64 = 8
+/// The places of the light and of the arm that strikes.
+const COAL: u64 = 2
+const STRIKES: u64 = 5
+
+/// The first moments of a blow: the light in the stone around `at`, and how far the enemy trembles, -1 to 1.
+@derive(Copy)
+pub struct Shiver { pub white: f32 = 0.0, pub shake: f32 = 0.0, pub at: math.Vec3 = math.Vec3.ZERO }
+/// The light of a stone at `p`: strong at the hook, and almost nothing an arm away.
+fn Shiver.near(h: Shiver, p: math.Vec3) -> f32 { let d = h.at.distance(p) / 0.42; h.white * (0.04 + 0.5 * (-d * d).exp()) }
+/// Meters.
+const TREMBLE: f32 = 0.035
+/// How high a blow lifts a cairn from the ground.
+const HOP: f32 = 0.42
+
+/// How far a blow bends the body away: at once a half, the most after 5 ticks, and then it swings until it stands.
+priv fn thrown(t: f32) -> f32 {
+    if t < 5.0 { 0.55 + 0.45 * std.f32.smoothstep(0.0, 5.0, t) } else { ((5.0 - t) * 0.10).exp() * ((t - 5.0) * 0.21).cos() * (1.0 - std.f32.smoothstep(26.0, 34.0, t)) }
+}
+/// The height of a cairn over the ground, `t` ticks after a blow. It lands at tick 18.
+fn hop_of(t: f32) -> f32 { HOP * std.f32.max(4.0 * (t - 1.0) / 17.0 * (1.0 - (t - 1.0) / 17.0), 0.0) }
+/// A turn that takes the head along `blow`.
+fn topple(blow: math.Vec3, angle: f32) -> math.Quat { math.Quat.from_axis_angle(math.Vec3.new(blow.z, 0.0, -blow.x), angle) }
+
+pub struct Cairns {
+    prop: nullblood.model.Prop
+    pivots: [math.Vec3; 8]
+    lists: [Vec<nullblood.r3d.Instance>; 9]
+    /// One for each cairn of the herd.
+    forms: Vec<ShardPose> = []
+}
+
+/// `stone` is the look `slumberfell.models.STONE_SURFACE`. With `slumberfell.models.great_stone` a cairn before the camera opens (`view` of `Cairns.step`).
+pub fn Cairns.open(mut s: nullblood.r3d.Scene, stone: nullblood.r3d.Look) -> Cairns {
+    let prop = slumberfell.models.shard().open(mut s, stone)
+    let pivots = [math.Vec3.ZERO; 8]
+    for i in 0..8 { pivots[i] = prop.pivot(PARTS[i]) }
+    Cairns { prop: move prop, pivots, lists: [[], [], [], [], [], [], [], [], []] }
+}
+
+/// `eye`: cairns far from it are not drawn.
+pub fn Cairns.step(mut c: Cairns, mut s: nullblood.r3d.Scene, herd: [Shard], wicks: [Wick], shots: [Shot], eye: math.Vec3, part: f32, time: f32, blow: Shiver = Shiver {}, view: Sight = Sight {}) {
+    for i in 0..9 { c.lists[i].clear() }
+    while c.forms.len() < herd.len() { c.forms.push(ShardPose {}) }
+    for k in 0..herd.len() {
+        let h = herd[k]
+        if std.f32.hypot(h.at.x - eye.x, h.at.z - eye.z) < 170.0 { c.one(h, k, part, time, if h.since == 0 && (h.mood == .Reel || h.mood == .Fallen) { blow } else { Shiver {} }, view) } else { c.forms[k].new = true }
+    }
+    for k in wicks { if std.f32.hypot(k.at.x - eye.x, k.at.z - eye.z) < 170.0 { c.ring(k, part, time, if k.since == 0 && (k.glow == .Reel || k.glow == .Out) { blow } else { Shiver {} }) } }
+    for k in 0..shots.len() {
+        let h = shots[k]
+        if !h.live { continue }
+        // It flies with its tip in front, and two small ones follow it.
+        let way = h.velocity.normalize_or_zero()
+        let turn = math.Quat.from_rotation_y(std.f32.atan2(way.x, way.z)).mul(math.Quat.from_rotation_x(std.f32.acos(std.f32.clamp(way.y, -1.0, 1.0)))).mul(math.Quat.from_rotation_y((h.since.to_f32() + part) * 0.35))
+        let at = h.at.sub(h.velocity.scale(nullblood.DT * (1.0 - part)))
+        let light: f32 = if h.back { 6.0 } else { 3.0 }
+        let loose = std.f32.smoothstep(0.0, 8.0, h.since.to_f32() + part)
+        for i in 0..3 {
+            let (back, side, size) = [(0.70f32, 0.0f32, 1.05f32), (1.75, 0.20, 0.50), (2.35, -0.16, 0.34)][i]
+            c.lists[LOOSE].push(nullblood.r3d.Instance { at: at.sub(way.scale(if i == 0 { back } else { back * loose })).add(turn.mul_vec3(math.Vec3.X).scale(side)), turn, scale: math.Vec3.new(size, size * 1.45, size), data: math.Vec4.new(light, 0.0, 0.0, 0.0) })
+        }
+    }
+    for i in 0..9 { c.prop.put(mut s, PARTS[i], c.lists[i]) }
+}
+
+/// A wick: the head of a cairn with its fire behind it, in a bud of splinters. The next splinter goes back and up before it flies.
+priv fn Cairns.ring(mut c: Cairns, k: Wick, part: f32, time: f32, hit: Shiver) {
+    let t = k.since.to_f32() + part
+    let at = k.at.sub(k.velocity.scale(nullblood.DT * (1.0 - part))).add(k.blow.scale(TREMBLE * hit.shake))
+    let away = if k.glow == .Reel { thrown(t) } else { 0.0 }
+    let seed = k.home.x
+    let (shape, aim) = bud(k, t)
+    let (up, light): (f32, f32) = match k.glow {
+        .Sleep => (0.0, 0.10 + 0.05 * (time * 1.1 + seed).sin())
+        .Rise => (std.f32.smoothstep(6.0, 44.0, t), std.f32.smoothstep(0.0, 30.0, t))
+        .Spent => (1.0, 0.35 + 0.65 * std.f32.smoothstep(110.0, SPENT.to_f32(), t))
+        .Reel => (1.0, 3.0 - 2.0 * std.f32.smoothstep(0.0, 26.0, t))
+        .Out => (1.0 - std.f32.smoothstep(0.0, 16.0, t), 1.0 - std.f32.smoothstep(0.0, 40.0, t))
+        _ => (1.0, 1.0 + 1.6 * aim)
+    }
+    let bob = 0.09 * (time * 1.9 + seed).sin() * up
+    let facing = topple(k.blow, 0.9 * away).mul(math.Quat.from_rotation_y(k.facing))
+    let high = if k.glow == .Out { std.f32.max(k.high - 0.0032 * t * t, 0.12) } else { k.high + bob }
+    let fire = at.add(math.Vec3.Y.scale(high)).add(facing.mul_vec3(math.Vec3.Z.scale(shape.ahead)))
+    c.lists[2].push(nullblood.r3d.Instance { at: fire.sub(facing.mul_vec3(math.Vec3.new(0.0, 0.05, 0.16))), turn: facing.mul(math.Quat.from_rotation_z(time * 0.7)), scale: math.Vec3.splat(1.7), data: math.Vec4.new(light * 2.2, hit.near(fire), 0.0, 0.0) })
+    // The head looks at the person, also when the bud leans. Asleep it lies on its back.
+    let nod = math.Quat.from_rotation_x(-0.9 * (1.0 - up) + shape.lean + shape.nod)
+    c.lists[1].push(nullblood.r3d.Instance { at: fire.sub(math.Vec3.Y.scale(0.22 * up)), turn: facing.mul(nod), scale: math.Vec3.splat(1.25), data: math.Vec4.new(light * 1.4, hit.near(fire), 0.0, 0.0) })
+    let middle = at.add(math.Vec3.Y.scale(high + 0.28 * (1.0 - up)))
+    for i in 0u32..STONES * 2 {
+        let (stone, small) = (i % STONES, i >= STONES)
+        let n = stone.to_f32()
+        // A splinter that flew away comes back from the ground, one after the other.
+        let come: f32 = if stone < k.stones { 1.0 } else if k.glow == .Spent { std.f32.smoothstep(60.0 + n * 18.0, 96.0 + n * 18.0, t) } else { 0.0 }
+        if come == 0.0 && k.glow != .Out { continue }
+        // From the back to the two sides, so that the last ones are behind the head.
+        let place = 0.5 + [0.0f32, 0.22, -0.22, 0.44, -0.44][stone.to_u64()] + (if small { 0.11 } else { 0.0 })
+        let leaf = shape.leaf(place, small, 0.10 * (time * 1.3 + seed + n).sin() * up)
+        let next = k.glow == .Aim && stone + 1 == k.stones
+        // It stands up high behind the head, so a person sees all its length. In the last moment the tip comes down to them, and it trembles.
+        if next {
+            let pull = std.f32.smoothstep(k.aims.to_f32() - 16.0, k.aims.to_f32() - 3.0, t)
+            let shake = 0.012 * pull * (t * 2.9).sin()
+            let over = Piece { at: math.Vec3.new((if small { 0.17 } else { 0.0 }) + shake, 0.62 + 0.22 * pull + (if small { 0.10 } else { 0.0 }), -0.35 - 0.75 * pull), turn: math.Quat.from_rotation_x(0.30 + 1.36 * pull) }
+            leaf = Piece { at: leaf.at.lerp(over.at, aim), turn: leaf.turn.slerp(over.turn, aim) }
+        }
+        let q = facing.mul_vec3(leaf.at)
+        // A blow opens the bud, and the splinters come back.
+        if away != 0.0 { q = q.add(k.blow.scale(0.3 * away)) }
+        let spot = middle.add(q)
+        spot.y = at.y + 0.06 + (spot.y - at.y - 0.06) * come
+        let glow = if next { 0.4 + 3.4 * aim } else { light * 0.8 }
+        c.lists[LOOSE].push(nullblood.r3d.Instance { at: spot, turn: facing.mul(leaf.turn), scale: math.Vec3.splat([1.0f32, 0.90, 1.06, 0.80, 0.92][stone.to_u64()] * (if small { 0.8 } else { 1.3 }) * (if next { 1.0 + 0.25 * aim } else { 1.0 })), data: math.Vec4.new(glow, hit.near(spot), 0.0, 0.0) })
+    }
+    // Chips go around it.
+    for i in 0u32..6 {
+        let n = i.to_f32()
+        let a = n * 2.4 + seed + time * (0.7 + 0.13 * n)
+        let far = 0.72 + 0.10 * (n * 1.7).sin() + 0.35 * std.f32.max(shape.open, 0.0) * up
+        c.lists[LOOSE].push(nullblood.r3d.Instance { at: middle.add(math.Vec3.new(a.cos() * far, (0.34 * (n * 2.1 + time * 0.8).sin() - 0.05) * up - 0.2 * (1.0 - up), a.sin() * far)), turn: math.Quat.from_rotation_y(a + n).mul(math.Quat.from_rotation_x(time + n * 1.9)), scale: math.Vec3.splat(0.16 + 0.03 * (n * 3.1).sin()), data: math.Vec4.new(light * 0.5, 0.0, 0.0, 0.0) })
+    }
+}
+
+/// The stones of a cairn in the world, `part` of a tick after its last tick. `pieces` is its shape.
+fn Shard.placed(s: Shard, pieces: [Piece; 8], seed: f32, part: f32, time: f32) -> [Piece; 8] {
+    let t = s.since.to_f32() + part
+    let at = s.at.sub(s.velocity.scale(nullblood.DT * (1.0 - part)))
+    // The blow takes the body with it: it leans away and turns to the side that the staff went to.
+    // In the stop the feet still stand, and only the chest and the head bend. Then the feet leave the ground.
+    let struck = s.mood == .Reel || s.mood == .Fallen
+    let away = if s.mood == .Reel && s.since > 0 { thrown(t) } else { 0.0 }
+    let buckle = if struck { 1.0 - std.f32.smoothstep(3.0, 16.0, t) } else { 0.0 }
+    if s.mood == .Reel { at.y += hop_of(t) }
+    let side = nullblood.phys.way_of(s.facing).cross(s.blow).y
+    let facing = topple(s.blow, 0.85 * away).mul(math.Quat.from_rotation_y(s.facing + 1.5 * side * away))
+    let out = [Piece {}; 8]
+    for i in 0..8 {
+        let k = i.to_f32()
+        // Each stone starts a little later than the one before it, from the feet up.
+        let order: f32 = [2.0f32, 5.0, 3.0, 0.0, 1.0, 4.0, 4.4, 4.7][i]
+        let up: f32 = match s.mood {
+            .Heap => 0.0
+            .Rise => std.f32.smoothstep(order * 4.0, order * 4.0 + 18.0, t)
+            .Fallen => 1.0 - std.f32.smoothstep(0.0, 13.0 + order * 1.5, t)
+            _ => 1.0
+        }
+        let place = pieces[i].at
+        let turn = pieces[i].turn
+        if i != 3 && i != 4 && i != 5 { place.y += 0.015 * (time * 2.2 + seed + k).sin() }
+        let heap = HEAP[i]
+        let lie = math.Quat.from_rotation_y(seed + k * 2.1).mul(math.Quat.from_rotation_x(if i == 5 { -1.45 } else { 0.5 * (seed * 3.0 + k).sin() }))
+        // On its way up or down a stone makes a small arc around the middle.
+        let arc = (up * std.f32.PI).sin()
+        // The last blow throws the stones along its way, the upper ones farther. The higher stones also lean more.
+        let thrown_far = if s.mood == .Fallen { std.f32.smoothstep(if i == 3 || i == 4 { 1.0 } else { -6.0 }, 20.0, t) } else if s.mood == .Rise { 1.0 - up } else { 0.0 }
+        let off = s.blow.scale((0.35 + 0.30 * order) * thrown_far + 0.05 * order * away)
+        let q = heap.lerp(place, up).add(math.Vec3.new((k * 2.4).sin() * 0.22 * arc, 0.18 * arc, (k * 2.4).cos() * 0.22 * arc))
+        let (spot, whole) = (facing.mul_vec3(q), facing.mul(lie.slerp(turn, up)))
+        // The chest goes back 20 degrees, the head 34, and the heavy arm flies up.
+        let bend: f32 = if i == 3 || i == 4 { 0.0 } else { [0.35f32, 0.60, 0.35, 0.0, 0.0, 0.75, 0.40, 0.40][i] * buckle }
+        let snap = topple(s.blow, bend)
+        let hips = math.Vec3.new(0.0, 0.42, 0.0)
+        let spot = at.add(hips).add(topple(s.blow, 0.35 * buckle * (if bend > 0.0 { 1.0f32 } else { 0.0 })).mul_vec3(spot.sub(hips))).add(off)
+        out[i] = Piece { at: spot, turn: snap.mul(whole) }
+    }
+    out
+}
+
+/// How bright the coal in a heap is, 0 to 1: it breathes slowly, and each heap at its own time.
+fn coal(time: f32, home: math.Vec3) -> f32 { 0.6 + 0.4 * (time * 1.5 + home.x).sin() }
+
+/// How much of a cairn is open: most of it between the camera and the hero, and all of it at the lens.
+fn Shard.veil(s: Shard, view: Sight) -> f32 {
+    if view.eye == view.hero { return 0.0 }
+    let high: f32 = if s.awake() { 1.5 } else { 0.5 }
+    let to = view.eye.sub(s.at)
+    let lens = math.Vec3.new(to.x, to.y - std.f32.clamp(to.y, 0.0, high), to.z).length()
+    std.f32.max(veil_of(nullblood.r3d.Instance { at: s.at }, math.Vec2.new(-high, 0.5), view), 1.0 - std.f32.smoothstep(1.0, 1.6, lens))
+}
+/// The part of the veil that stone `i` takes. In a blow the light and the arm stay whole, because the player must see the warning.
+/// `lens`: from the camera to this stone.
+fn Shard.takes(s: Shard, i: u64, t: f32, lens: f32) -> f32 {
+    if i != COAL && i != STRIKES { return 1.0 }
+    let calm: f32 = match s.mood { .Lift => 1.0 - std.f32.smoothstep(0.0, 8.0, t), .Slam => 0.0, .Tired => std.f32.smoothstep(0.0, 12.0, t), _ => 1.0 }
+    std.f32.max(calm, 1.0 - std.f32.smoothstep(0.5, 0.9, lens))
+}
+
+priv fn Cairns.one(mut c: Cairns, s: Shard, number: u64, part: f32, time: f32, hit: Shiver, view: Sight) {
+    let t = s.since.to_f32() + part
+    let light: f32 = match s.mood {
+        .Heap => 0.16 + 0.44 * coal(time, s.home)
+        .Rise => 0.5 + 0.8 * std.f32.smoothstep(0.0, 12.0, t) - 0.3 * std.f32.smoothstep(16.0, 34.0, t)
+        .Lift => 1.0 + 2.6 * std.f32.smoothstep(0.0, 26.0, t)
+        .Slam => 3.6
+        .Tired => 0.5 + 0.5 * std.f32.smoothstep(24.0, 46.0, t)
+        .Reel => 1.0 + 4.0 * (1.0 - std.f32.smoothstep(0.0, 26.0, t))
+        .Fallen => 1.0 - std.f32.smoothstep(0.0, 40.0, t)
+        _ => 1.0
+    }
+    let veil = s.veil(view)
+    let stones = s.placed(c.forms[number].step(s, c.pivots, part), number.to_f32(), part, time)
+    for i in 0..8 {
+        let at = stones[i].at.add(s.blow.scale(TREMBLE * hit.shake))
+        c.lists[i].push(nullblood.r3d.Instance { at, turn: stones[i].turn, data: math.Vec4.new(light, hit.near(at), 1.0, veil * s.takes(i, t, view.eye.distance(at))) })
+    }
+}

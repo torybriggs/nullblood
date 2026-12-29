@@ -1,0 +1,259 @@
+/// The rules, and the promise to the netcode: the same pads always give the same world.
+namespace claim
+
+/// Pads that look like a person: a new direction from time to time, and sometimes no finger.
+fn wild(seed: u32, tick: u32, seat: u32) -> u32 {
+    let r = nullblood.feel.Rand.at(seed, (tick / 13).to_u64(), seat)
+    let dir = r.below(64)
+    if r.chance(0.15) { 0 } else { STEERS | dir | (if r.chance(0.4) { PRESS } else { 0 }) }
+}
+
+fn run(mut w: World, seed: u32, from: u32, to: u32) {
+    for i in from..to { w.step([wild(seed, i, 0), wild(seed, i, 1)]) }
+}
+
+test "a match starts with a countdown, and nobody moves in it" {
+    let w = World.meet(3)
+    assert w.phase == .Ready && w.two
+    for _ in 0..READY - 1 { w.step([STEERS, STEERS | 20]) }
+    assert w.phase == .Ready && w.drops[0].x == 12.0 && w.drops[1].y == 36.0
+    w.step([STEERS, STEERS | 20])
+    assert w.phase == .Play
+    for _ in 0..60 { w.step([STEERS, STEERS | 20]) }
+    assert w.drops[0].x > 20.0
+}
+
+test "a round ends with a winner, and a new press of one player starts the next one" (seed: u64) {
+    let w = World.meet(seed.to_u32())
+    run(mut w, seed.to_u32(), 0, READY + ROUND)
+    assert w.phase == .End
+    assert w.winner == (if w.score[0] == w.score[1] { 2 } else if w.score[0] > w.score[1] { 0u32 } else { 1 })
+    // A finger that stays down since the round is not a new press.
+    for _ in 0..AGAIN + 30 { w.step([PRESS, w.last[1] & PRESS]) }
+    assert w.phase == .End
+    w.step([0, 0])
+    w.step([0, PRESS])
+    assert w.phase == .Ready && w.round == 2 && w.two
+    assert w.score[0] == w.score[1]
+}
+
+test "the score is the count of the cells" (seed: u64) {
+    let w = World.meet(seed.to_u32())
+    run(mut w, seed.to_u32(), 0, 1500)
+    let count: [u32; 3] = [0; 3]
+    for c in w.cells { count[c.to_u64()] += 1 }
+    assert count[1] == w.score[0] && count[2] == w.score[1]
+    assert count[1] > 200 && count[2] > 200
+}
+
+test "the same pads give the same state" (seed: u64) {
+    let a = World.meet(seed.to_u32())
+    let b = World.meet(seed.to_u32())
+    for i in 0..2700 {
+        let k = i.to_u32()
+        a.step([wild(9, k, 0), wild(9, k, 1)])
+        b.step([wild(9, k, 0), wild(9, k, 1)])
+        if i % 50 == 0 { assert a.state() == b.state() }
+    }
+    assert a.state() == b.state()
+}
+
+/// The netcode copies a world through this bound.
+fn copy_of<S: std.Clone>(s: S) -> S { s.clone() }
+
+test "a copy at tick 300 goes on in the same way" (seed: u64) {
+    let a = World.meet(seed.to_u32())
+    run(mut a, 5, 0, 300)
+    let b = copy_of<World>(a)
+    assert a.state() == b.state()
+    run(mut a, 5, 300, 900)
+    // A wrong guess of the netcode in a copy does not change the first world.
+    let wrong = b.clone()
+    run(mut wrong, 77, 300, 315)
+    run(mut b, 5, 300, 900)
+    assert a.state() == b.state() && a.events.total == b.events.total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_steps(mut w: World, from: u32, to: u32) { run(mut w, 4, from, to) }
+
+test "a step does not allocate, also at the start of a round" {
+    let w = World.meet(1)
+    check_steps(mut w, 0, READY + ROUND + 200)
+    let alone = World.open(1)
+    let controls = nullblood.Input.new()
+    nullblood.no_alloc(mut alone, mut controls, 120)
+}
+
+fn on_plate(d: Drop) -> bool { d.x >= WALL && d.y >= WALL && d.x <= 48.0 - WALL && d.y <= 48.0 - WALL }
+
+test "a drop never leaves the plate, and it flows again after a wall or a corner" {
+    for dir in 0..64 {
+        let w = World.meet(1)
+        for _ in 0..READY + 200 {
+            w.step([STEERS | dir.to_u32(), 0])
+            assert on_plate(w.drops[0]) && on_plate(w.drops[1])
+        }
+        let way: f32 = 0.0
+        for _ in 0..90 {
+            let old = w.drops[0]
+            w.step([0, 0])
+            way += (w.drops[0].x - old.x).abs() + (w.drops[0].y - old.y).abs()
+        }
+        assert way > 8.0
+    }
+}
+
+test "the drop on its own metal wins the bump" {
+    let w = World.meet(1)
+    for _ in 0..READY { w.step([0, 0]) }
+    w.drops = [Drop { x: 20.0, y: 24.0, heading: 0 }, Drop { x: 32.0, y: 24.0, heading: 32768 }]
+    w.claim(0, 20.0, 24.0, 9.0)
+    for _ in 0..30 { w.step([STEERS, STEERS | 32]) }
+    assert w.drops[1].slow > 0 && w.drops[0].slow == 0
+    assert w.drops[1].x - w.drops[0].x > TOUCH
+}
+
+test "both drops bounce on free ground" {
+    let w = World.meet(1)
+    for _ in 0..READY { w.step([0, 0]) }
+    w.drops = [Drop { x: 16.0, y: 24.0, heading: 0 }, Drop { x: 32.0, y: 24.0, heading: 32768 }]
+    let slow = (false, false)
+    for _ in 0..40 {
+        w.step([STEERS, STEERS | 32])
+        slow = (slow.0 || w.drops[0].slow > 0, slow.1 || w.drops[1].slow > 0)
+    }
+    assert slow.0 && slow.1
+}
+
+test "each idol has the same distance from both drops, and its flood is large" (seed: u64) {
+    let w = World.meet(seed.to_u32())
+    let (seen, fair, bursts): (u32, u32, u32) = (0, 0, 0)
+    // The score of the seat before the flood, and the smallest gain of a flood.
+    let (before, least) = (0u32, 1000000u32)
+    for i in 0..READY + ROUND {
+        let age = w.idol.age
+        w.step([wild(seed.to_u32(), i, 0), w.bot(1)])
+        if age == 0 && w.idol.age == 1 {
+            let far: [f32; 2] = [0.0; 2]
+            for k in 0..2 { far[k] = math.Vec2.new(w.drops[k].x - w.idol.x, w.drops[k].y - w.idol.y).length() }
+            seen += 1
+            if (far[0] - far[1]).abs() < 1.0 { fair += 1 }
+        }
+        if w.flood.age == 1 { before = w.score[w.flood.seat.to_u64()] }
+        if w.flood.age == FLOOD_TICKS {
+            bursts += 1
+            least = std.num.min(least, w.score[w.flood.seat.to_u64()] - before)
+        }
+    }
+    assert seen >= 3 && bursts >= 2
+    assert least >= 40
+    assert fair * 3 >= seen * 2
+}
+
+/// The finger turns around the first contact. A steady finger gives a steady pad.
+test "a pad is steady near the border of two directions" {
+    let input = nullblood.Input.new()
+    input.pointer(1, 0.5, 0.5, 400.0, 400.0, true)
+    assert read_pad(0, input) & 255 == PRESS
+    let edge: f32 = std.f32.TAU * 5.5 / 64.0
+    let pad: u32 = 0
+    for i in 0..40 {
+        let a = edge + (if i % 2 == 0 { 0.02f32 } else { -0.02 })
+        input.pointer(1, 0.5 + 0.1 * a.cos(), 0.5 - 0.1 * a.sin(), 400.0, 400.0, true)
+        let now = read_pad(pad, input)
+        if i > 0 { assert now & 255 == pad & 255 }
+        pad = now
+    }
+    assert pad & STEERS != 0 && (pad & 63 == 5 || pad & 63 == 6)
+}
+
+test "the centre of the stick follows the thumb" {
+    let input = nullblood.Input.new()
+    let pad: u32 = 0
+    input.pointer(1, 0.2, 0.5, 400.0, 400.0, true)
+    pad = read_pad(pad, input)
+    // 200 px to the right, then 60 px back: a stick with a fixed centre still says right.
+    for i in 1..27 {
+        input.end_tick()
+        let x = 80.0 + (if i <= 20 { i.to_f32() * 10.0 } else { 200.0 - (i - 20).to_f32() * 10.0 })
+        input.pointer(1, x / 400.0, 0.5, 400.0, 400.0, true)
+        pad = read_pad(pad, input)
+        if i == 20 { assert pad & 127 == STEERS }
+    }
+    assert pad & 127 == STEERS | 32
+    input.end_tick()
+    input.pointer(1, 0.6, 0.5, 400.0, 400.0, false)
+    input.end_tick()
+    assert read_pad(pad, input) == 0
+}
+
+test "the bot wins some rounds and loses some against a greedy player" {
+    let wins: [u32; 3] = [0; 3]
+    for seed in 0..16 {
+        let w = World.meet(seed.to_u32())
+        let pad: u32 = 0
+        for i in 0..READY + ROUND {
+            if i % 8 == 0 {
+                let r = nullblood.feel.Rand.at(1, i.to_u64(), 0)
+                pad = if w.idol.age > 20 { w.toward(0, w.idol.x, w.idol.y) } else { w.greedy(0, 0.3, mut r) }
+            }
+            w.step([pad, w.bot(1)])
+        }
+        wins[w.winner.to_u64()] += 1
+    }
+    assert wins[0] >= 10 && wins[1] >= 1
+}
+
+fn count_kinds(mut e: Ears, w: World) -> [u32; 8] {
+    let n: [u32; 8] = [0; 8]
+    while e.next(w) is .Some(x) { n[kind(x.what)] += 1 }
+    n
+}
+
+test "the picture gets each fact one time, also when the netcode runs ticks again" {
+    let w = World.meet(2)
+    let ears = Ears {}
+    let heard: [u32; 8] = [0; 8]
+    for i in 0..600 {
+        let k = i.to_u32()
+        let before = w.clone()
+        w.step([wild(2, k, 0), wild(2, k, 1)])
+        // A wrong guess: ten ticks with facts that did not happen.
+        let guess = w.clone()
+        run(mut guess, 50 + k % 7, k, k + 10)
+        for a in [count_kinds(mut ears, w), count_kinds(mut ears, before)] { for j in 0..8 { heard[j] += a[j] } }
+        assert guess.t == w.t + 10
+    }
+    assert heard[0] == 3 && heard[1] == 1
+    let all: u32 = 0
+    for n in heard { all += n }
+    assert all.to_u64() == w.events.total
+}
+
+test "a fact that takes the place of a wrong one is heard, and old facts stay quiet" {
+    let w = World.meet(2)
+    run(mut w, 2, 0, 300)
+    let ears = Ears {}
+    let _ = count_kinds(mut ears, w)
+    let wrong = w.clone()
+    wrong.tell(.Bump { x: 1.0, y: 1.0, loser: 2 })
+    assert count_kinds(mut ears, wrong)[5] == 1
+    w.tell(.Burst { x: 1.0, y: 1.0, seat: 0 })
+    let n = count_kinds(mut ears, w)
+    assert n[4] == 1 && n[5] == 0 && n[0] == 0
+}
+
+test "a win against the bot keeps the best part of the plate, and a duel does not" {
+    for two in [false, true] {
+        let w = World.new(3, two)
+        w.start(.Ready)
+        for _ in 0..READY + ROUND { w.step([w.bot(0), 0]) }
+        assert w.phase == .End && w.winner == 0
+        assert w.best == (if two { 0 } else { w.share(0) })
+        if two { continue }
+        let next = World.open(4)
+        nullblood.restore(mut next, nullblood.saved(mut w))
+        assert next.best == w.best && next.best > 500
+    }
+}

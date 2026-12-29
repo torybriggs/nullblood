@@ -1,0 +1,30 @@
+#!/bin/sh
+# Build games, the gallery page and the score page to dist/, five at a time: tools/publish [game...]. Default: each game.
+# tools/build gives each build its own store, so they do not stop each other. `BUILT=1` uses the games that are in dist/.
+set -u
+. "$(dirname "$0")/lib/help.sh"
+cd "$(dirname "$0")/.."
+[ $# -gt 0 ] || set -- $(ls games)
+mkdir -p .build/publish
+# Five builds at a time, at low priority, so that the Mac stays usable for the person and the other threads.
+[ -n "${BUILT:-}" ] || printf '%s\n' "$@" | xargs -P 5 -n 1 nice -n 10 sh -c 'tools/build "$1" > ".build/publish/$1.log" 2>&1 || echo "FAILED $1" >> ".build/publish/$1.log"' sh
+# The kernels and the particles of the phone benchmark page.
+rm -f .build/publish/kernels-failed
+for part in build 'fx --build'; do
+  (nice -n 10 bench/kernels/$part > ".build/publish/kernels-${part%% *}.log" 2>&1 || echo "FAILED bench/kernels/$part: $(head -3 ".build/publish/kernels-${part%% *}.log")" >> .build/publish/kernels-failed) &
+done
+wait
+bad=0
+[ ! -e .build/publish/kernels-failed ] || { cat .build/publish/kernels-failed; bad=1; }
+[ -n "${BUILT:-}" ] || for game in "$@"; do tail -1 ".build/publish/$game.log"; grep -q '^FAILED' ".build/publish/$game.log" && { head -20 ".build/publish/$game.log"; bad=1; }; done
+tools/score --html || bad=1
+tools/gallery || bad=1
+
+# The phone benchmark page. It tests each game that has a build.
+mkdir -p dist/bench
+cp site/bench/* dist/bench/ || bad=1
+node tools/lib/plays.mjs > dist/bench/plays.json || bad=1
+cp bench/kernels/suite.mjs dist/bench/suite.js
+cp bench/kernels/out/*.wasm dist/bench/
+(cd dist && ls -d */game.wasm) | sed 's|/game.wasm||' | node -e 'console.log(JSON.stringify(require("fs").readFileSync(0,"utf8").trim().split("\n")))' > dist/bench/games.json || bad=1
+exit $bad

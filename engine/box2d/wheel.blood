@@ -1,0 +1,138 @@
+namespace nullblood.box2d
+
+/// Holds the wheel on a line of body A, with a spring along the line.
+@derive(Copy)
+struct Wheel {
+    pair: Pair
+    motor: Motor
+    local_x: V2
+    local_y: V2
+    hz: f64
+    damping: f64
+    mass: f64 = 0.0
+    impulse: f64 = 0.0
+    spring_mass: f64 = 0.0
+    spring_impulse: f64 = 0.0
+    bias: f64 = 0.0
+    gamma: f64 = 0.0
+    ax: V2 = V2 {}
+    ay: V2 = V2 {}
+    sax: f64 = 0.0
+    sbx: f64 = 0.0
+    say: f64 = 0.0
+    sby: f64 = 0.0
+}
+
+fn Wheel.of(d: WheelDef) -> Wheel {
+    Wheel {
+        pair: Pair { a: d.a.index, b: d.b.index, anchor_a: d.anchor_a, anchor_b: d.anchor_b },
+        motor: Motor { on: d.motor, speed: d.motor_speed, max_torque: d.max_motor_torque },
+        local_x: d.axis, local_y: spin(1.0, d.axis), hz: d.frequency_hz, damping: d.damping_ratio,
+    }
+}
+
+fn Wheel.prepare(mut j: Wheel, mut states: [State], step: Step) {
+    let p = j.pair
+    let sa = states[p.a]
+    let sb = states[p.b]
+    let qa = Rot.of(sa.a)
+    let ra = p.arm_a(qa)
+    let rb = p.arm_b(Rot.of(sb.a))
+    let d = sb.c.add(rb).sub(sa.c.add(ra))
+    j.ay = qa.turn(j.local_y)
+    j.say = d.add(ra).cross(j.ay)
+    j.sby = rb.cross(j.ay)
+    j.mass = p.ma + p.mb + p.ia * j.say * j.say + p.ib * j.sby * j.sby
+    if j.mass > 0.0 { j.mass = 1.0 / j.mass }
+
+    j.spring_mass = 0.0
+    j.bias = 0.0
+    j.gamma = 0.0
+    if j.hz > 0.0 {
+        j.ax = qa.turn(j.local_x)
+        j.sax = d.add(ra).cross(j.ax)
+        j.sbx = rb.cross(j.ax)
+        let inv = p.ma + p.mb + p.ia * j.sax * j.sax + p.ib * j.sbx * j.sbx
+        if inv > 0.0 {
+            let mass = 1.0 / inv
+            let omega = 2.0 * std.f64.PI * j.hz
+            let damp = 2.0 * mass * j.damping * omega
+            let k = mass * omega * omega
+            let h = step.dt
+            j.gamma = h * (damp + h * k)
+            if j.gamma > 0.0 { j.gamma = 1.0 / j.gamma }
+            j.bias = d.dot(j.ax) * h * k * j.gamma
+            j.spring_mass = inv + j.gamma
+            if j.spring_mass > 0.0 { j.spring_mass = 1.0 / j.spring_mass }
+        }
+    } else {
+        j.spring_impulse = 0.0
+    }
+    if j.motor.on {
+        j.motor.mass = p.ia + p.ib
+        if j.motor.mass > 0.0 { j.motor.mass = 1.0 / j.motor.mass }
+    } else {
+        j.motor.mass = 0.0
+        j.motor.impulse = 0.0
+    }
+    // The impulses of the last step.
+    j.impulse *= step.ratio
+    j.spring_impulse *= step.ratio
+    j.motor.impulse *= step.ratio
+    let push = mix(j.impulse, j.ay, j.spring_impulse, j.ax)
+    sa.v = sa.v.sub(push.scale(p.ma))
+    sa.w -= p.ia * (j.impulse * j.say + j.spring_impulse * j.sax + j.motor.impulse)
+    sb.v = sb.v.add(push.scale(p.mb))
+    sb.w += p.ib * (j.impulse * j.sby + j.spring_impulse * j.sbx + j.motor.impulse)
+    states[p.a] = sa
+    states[p.b] = sb
+}
+
+fn Wheel.solve_velocity(mut j: Wheel, mut states: [State], dt: f64) {
+    let p = j.pair
+    let sa = states[p.a]
+    let sb = states[p.b]
+
+    let speed = j.ax.dot(sb.v) - j.ax.dot(sa.v) + j.sbx * sb.w - j.sax * sa.w
+    let spring = -j.spring_mass * (speed + j.bias + j.gamma * j.spring_impulse)
+    j.spring_impulse += spring
+    push_line(p, mut sa, mut sb, spring, j.ax, j.sax, j.sbx)
+
+    j.motor.solve(p, mut sa, mut sb, dt)
+
+    let side = -j.mass * (j.ay.dot(sb.v) - j.ay.dot(sa.v) + j.sby * sb.w - j.say * sa.w)
+    j.impulse += side
+    push_line(p, mut sa, mut sb, side, j.ay, j.say, j.sby)
+    states[p.a] = sa
+    states[p.b] = sb
+}
+fn push_line(p: Pair, mut sa: State, mut sb: State, impulse: f64, axis: V2, arm_a: f64, arm_b: f64) {
+    let push = axis.scale(impulse)
+    sa.v = sa.v.sub(push.scale(p.ma))
+    sa.w -= p.ia * (impulse * arm_a)
+    sb.v = sb.v.add(push.scale(p.mb))
+    sb.w += p.ib * (impulse * arm_b)
+}
+
+fn Wheel.solve_position(j: Wheel, mut states: [State]) -> bool {
+    let p = j.pair
+    let sa = states[p.a]
+    let sb = states[p.b]
+    let qa = Rot.of(sa.a)
+    let ra = p.arm_a(qa)
+    let rb = p.arm_b(Rot.of(sb.a))
+    let d = sb.c.add(rb).sub(sa.c.add(ra))
+    let ay = qa.turn(j.local_y)
+    let error = d.dot(ay)
+    // Planck uses the arms from the start of the step in the mass, and the new arms in the push.
+    let k = p.ma + p.mb + p.ia * j.say * j.say + p.ib * j.sby * j.sby
+    let impulse = if k != 0.0 { -error / k } else { 0.0 }
+    let push = ay.scale(impulse)
+    sa.c = sa.c.sub(push.scale(p.ma))
+    sa.a -= p.ia * (impulse * d.add(ra).cross(ay))
+    sb.c = sb.c.add(push.scale(p.mb))
+    sb.a += p.ib * (impulse * rb.cross(ay))
+    states[p.a] = sa
+    states[p.b] = sb
+    error.abs() <= LINEAR_SLOP
+}

@@ -1,0 +1,131 @@
+/// Grass and flowers: tiles of 1.5 m with blades of two to four triangles, so no pixel is drawn for nothing.
+namespace nullblood.plant
+
+/// A field with grass. `wide` is along X and `deep` along Z, in meters.
+@derive(Copy)
+pub struct Meadow {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub wide: f32 = 20.0
+    pub deep: f32 = 20.0
+    pub tall: f32 = 0.45
+    /// 1 is thick grass. More costs more time.
+    pub thick: f32 = 1.0
+    pub color: math.Vec3 = math.Vec3 { x: 0.10, y: 0.19, z: 0.035 }
+    pub other: math.Vec3 = math.Vec3 { x: 0.36, y: 0.37, z: 0.09 }
+    /// The part of the blades that are high and carry an ear.
+    pub ears: f32 = 0.06
+    /// The part of the blades that have a flower, from 0 to 1, and two colors for them.
+    pub flowers: f32 = 0.05
+    pub petals: math.Vec3 = math.Vec3 { x: 0.85, y: 0.62, z: 0.12 }
+    pub more_petals: math.Vec3 = math.Vec3 { x: 0.86, y: 0.80, z: 0.86 }
+    pub seed: u32 = 1
+}
+
+/// The land at a place: its height, and how much grass it has from 0 (none, a path) to 1.
+@derive(Copy)
+pub struct Ground { pub y: f32, pub grass: f32 = 1.0 }
+
+const TILE: f32 = 1.5
+
+/// Grows grass on the land. `land(x, z)` gives the ground at a place in the world.
+pub fn Plants.meadow(mut p: Plants, mut s: nullblood.r3d.Scene, field: Meadow, land: (f32, f32) -> Ground) -> nullblood.r3d.Group {
+    let shapes: Vec<nullblood.r3d.Shape> = []
+    for level in 0u32..4 { shapes.push(tile(field, level)) }
+    let mesh = s.mesh_levels(shapes)
+    let material = s.material(nullblood.r3d.Material { color: field.color, second: field.other, worn: field.petals, glow: field.more_petals, rough: 0.9, relief: 0.0, grain: 0.0 })
+    let (columns, rows) = (std.f32.ceil(field.wide / TILE).to_u32(), std.f32.ceil(field.deep / TILE).to_u32())
+    let rand = nullblood.feel.Rand.stream(field.seed, 72)
+    let list = Vec.with_capacity<nullblood.r3d.Instance>((columns * rows).to_u64())
+    for j in 0..rows {
+        for i in 0..columns {
+            let x = field.at.x + (i.to_f32() + 0.5 - columns.to_f32() * 0.5) * TILE
+            let z = field.at.z + (j.to_f32() + 0.5 - rows.to_f32() * 0.5) * TILE
+            let turn = rand.below(4).to_f32() * 1.5707963
+            let high = rand.range(0.8, 1.2)
+            // The grass of a tile is the mean of five places, so a path has a soft border.
+            let part: f32 = 0.0
+            for (a, b) in [(0.0f32, 0.0f32), (0.4f32, 0.4f32), (-0.4f32, 0.4f32), (0.4f32, -0.4f32), (-0.4f32, -0.4f32)] { part += land(x + a * TILE, z + b * TILE).grass * 0.2 }
+            if part < 0.12 { continue }
+            let up = math.Vec3.new(land(x - 0.4, z).y - land(x + 0.4, z).y, 0.8, land(x, z - 0.4).y - land(x, z + 0.4).y).normalize_or_zero()
+            let size = high * std.f32.clamp(part, 0.3, 1.0)
+            list.push(nullblood.r3d.Instance {
+                at: math.Vec3.new(x, field.at.y + land(x, z).y, z), turn: math.Quat.from_rotation_arc(math.Vec3.Y, up).mul(math.Quat.from_rotation_y(turn))
+                scale: math.Vec3.new(1.0, size, 1.0), material, data: math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: field.tall * size }
+            })
+        }
+    }
+    p.keep(mut s, mesh, p.grass, move list, false)
+}
+
+@derive(Copy)
+struct Blade { at: math.Vec3, side: math.Vec3, ahead: math.Vec3, tall: f32, lean: f32 }
+
+/// The place at the part `k` of the height, and `a` meters to the side.
+priv fn Blade.at(b: Blade, k: f32, a: f32) -> math.Vec3 {
+    b.at.add(b.side.scale(a)).add(b.ahead.scale(b.lean * b.tall * k * k)).add(math.Vec3.Y.scale(b.tall * k * (1.0 - 0.2 * b.lean * k)))
+}
+
+/// The blades of one tile. U has a number for each blade (1 and 2 more: a flower), and V is the height from 0 to 1.
+fn tile(field: Meadow, level: u32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let r = nullblood.feel.Rand.stream(field.seed, 73)
+    let most = (240.0 * field.thick).to_u32()
+    let (every, wide, parts) = [(1u32, 1.0f32, 2u32), (2, 1.7, 1), (5, 3.2, 1), (12, 6.0, 1)][level.to_u64()]
+    for i in 0..most {
+        let (x, z) = ((r.unit() - 0.5) * TILE * 1.06, (r.unit() - 0.5) * TILE * 1.06)
+        let (turn, tall, lean) = (r.range(0.0, 6.2832), field.tall * r.range(0.55, 1.15), r.range(0.1, 0.5))
+        let (kind, hue) = (r.unit(), r.unit() * 0.98)
+        let flower = kind < field.flowers
+        // Each level takes the same random numbers, so a flower stays at its place.
+        let (tip_over, petal) = (r.spread(), r.unit())
+        if i % every != 0 && !(flower && level == 1) { continue }
+        let side = math.Vec3.new(turn.cos(), 0.0, turn.sin())
+        let ahead = math.Vec3.new(0.0 - turn.sin(), 0.0, turn.cos())
+        let normal = math.Vec3.Y.add(ahead.scale(0.35)).add(side.scale(tip_over * 0.3))
+        let half = field.tall * 0.026 * wide
+        let ear = !flower && kind > 1.0 - field.ears
+        let u = hue + if flower { if petal < 0.6 { 1.0 } else { 2.0 } } else { 0.0 }
+        if ear {
+            // A thin stem that hangs over, and the ear at its end.
+            let stem = Blade { at: math.Vec3.new(x, 0.0, z), side, ahead, tall: tall * 1.75, lean: lean + 0.35 }
+            let last: Option<(u32, u32)> = .None
+            for (k, w) in [(0.0f32, 0.35f32), (0.45f32, 0.25f32), (0.7f32, 0.3f32), (0.82f32, 1.15f32), (1.0f32, 0.15f32)] {
+                if level > 0 && k == 0.45 { continue }
+                let c = s.vertex(stem.at(k, 0.0 - half * w), normal, u, k * 0.92)
+                let d = s.vertex(stem.at(k, half * w), normal, u, k * 0.92)
+                if last is .Some((a, b)) { s.quad(a, b, c, d) }
+                last = .Some((c, d))
+            }
+            continue
+        }
+        let blade = Blade { at: math.Vec3.new(x, 0.0, z), side, ahead, tall, lean }
+        let a = s.vertex(blade.at(0.0, 0.0 - half), normal, u, 0.0)
+        let b = s.vertex(blade.at(0.0, half), normal, u, 0.0)
+        for j in 1..parts {
+            let k = j.to_f32() / parts.to_f32()
+            let c = s.vertex(blade.at(k, 0.0 - half * 0.8), normal, u, k * 0.92)
+            let d = s.vertex(blade.at(k, half * 0.8), normal, u, k * 0.92)
+            s.quad(a, b, c, d)
+            a = c
+            b = d
+        }
+        let tip = s.vertex(blade.at(1.0, 0.0), normal, u, 0.92)
+        s.triangle(a, b, tip)
+        if flower {
+            // Six petals around the tip.
+            let top = blade.at(1.0, 0.0)
+            let up = math.Vec3.Y.add(ahead.scale(0.5)).normalize_or_zero()
+            let across = up.cross(side).normalize_or_zero()
+            let size = field.tall * 0.075 * wide.sqrt()
+            let center = s.vertex(top.add(up.scale(size * 0.1)), up, u, 0.97)
+            for j in 0u32..6 {
+                let (sn, cs) = (j.to_f32() * 1.0472).sin_cos()
+                let (sm, cm) = (j.to_f32() * 1.0472 + 0.8).sin_cos()
+                let p = s.vertex(top.add(side.scale(cs * size)).add(across.scale(sn * size)).add(up.scale(size * 0.3)), up, u, 1.0)
+                let q = s.vertex(top.add(side.scale(cm * size)).add(across.scale(sm * size)).add(up.scale(size * 0.3)), up, u, 1.0)
+                s.triangle(center, p, q)
+            }
+        }
+    }
+    s
+}

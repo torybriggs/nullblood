@@ -1,0 +1,235 @@
+namespace nullblood.r3d
+
+/// A closed mesh with bumps. Each place is one vertex, also at the poles.
+priv fn bumpy(rings: u32, sides: u32) -> Shape {
+    let s = Shape.new()
+    bump(mut s, math.Vec3.NEG_Y)
+    for j in 1..rings {
+        let (sin, cos) = (PI * j.to_f32() / rings.to_f32()).sin_cos()
+        for i in 0..sides {
+            let (z, x) = (TAU * i.to_f32() / sides.to_f32()).sin_cos()
+            bump(mut s, math.Vec3.new(x * sin, 0.0 - cos, 0.0 - z * sin))
+        }
+    }
+    bump(mut s, math.Vec3.Y)
+    let top = s.count() - 1
+    for i in 0..sides {
+        let n = (i + 1) % sides
+        s.triangle(0, 1 + n, 1 + i)
+        for j in 0..rings - 2 { s.quad(1 + j * sides + i, 1 + j * sides + n, 1 + (j + 1) * sides + i, 1 + (j + 1) * sides + n) }
+        s.triangle(top, top - sides + i, top - sides + n)
+    }
+    s.smooth()
+    s
+}
+
+priv fn bump(mut s: Shape, d: math.Vec3) {
+    let r = 1.0 + 0.06 * (d.x * 9.0).sin() * (d.y * 11.0).sin() + 0.02 * (d.z * 31.0).sin()
+    let _ = s.vertex(d.scale(r), d)
+}
+
+/// Edges with no partner in the picture that this eye gets, and the number of triangles. Vertices `k` and
+/// `k + places` have the same place.
+priv fn open_edges(t: DenseTree, eye: math.Vec3, limit: f32, places: u32) -> (u64, u64) {
+    let edges: Map<u64, i32> = Map.new()
+    let count: u64 = 0
+    for n in 0..t.clusters.len() {
+        let c = t.clusters[n]
+        if c.own.shows(c.own_error, eye, limit, 0.1) > 1.0 || c.parent.shows(c.parent_error, eye, limit, 0.1) <= 1.0 { continue }
+        // The GPU must not skip the level of a cluster that it needs.
+        for l in t.levels { if n >= l.first.to_u64() && n < (l.first + l.count).to_u64() { assert t.needs(l, eye, limit, 0.1) } }
+        count += c.count.to_u64()
+        for i in c.first..c.first + c.count {
+            for k in 0..3u32 {
+                let a = (t.triangles[(i * 3 + k).to_u64()] % places).to_u64()
+                let b = (t.triangles[(i * 3 + (k + 1) % 3).to_u64()] % places).to_u64()
+                let (key, step): (u64, i32) = if a < b { (a << 32 | b, 1) } else { (b << 32 | a, -1) }
+                edges.insert(key, (edges.get_cloned(key) ?? 0) + step)
+            }
+        }
+    }
+    let open: u64 = 0
+    for (_, n) in edges.entries() { if n != 0 { open += 1 } }
+    (open, count)
+}
+
+test "clusters of all levels fit with no crack" {
+    let shape = bumpy(120, 240)
+    let t = DenseTree.build(shape)
+    let source = shape.indices.len() / 3
+    let last: u64 = 0
+    for limit in [0.00001f32, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1] {
+        for eye in [math.Vec3.new(0.0, 0.0, 1.3), math.Vec3.new(2.0, 1.0, 0.0), math.Vec3.new(9.0, -20.0, 4.0)] {
+            let (open, count) = open_edges(t, eye, limit, shape.count())
+            assert open == 0
+            assert count > 0 && count <= source
+            last = count
+        }
+    }
+    // From far away one cluster is sufficient.
+    assert last <= 256
+}
+
+test "a hard edge stays closed" {
+    let shape = bumpy(60, 90)
+    let places = shape.count()
+    // One side of the mesh gets its own vertices.
+    for k in 0..places { let _ = shape.vertex(shape.position(k), shape.normal(k)) }
+    for i in 0..shape.indices.len() / 3 {
+        if shape.position(shape.indices[i * 3]).x + shape.position(shape.indices[i * 3 + 1]).x < 0.3 { continue }
+        for k in 0u64..3 { shape.indices[i * 3 + k] += places }
+    }
+    let t = DenseTree.build(shape)
+    for limit in [0.0003f32, 0.003, 0.01, 0.03, 0.1] {
+        let (open, count) = open_edges(t, math.Vec3.new(2.0, 1.0, 0.0), limit, places)
+        assert open == 0 && count > 0
+    }
+}
+
+test "level 0 has each source triangle one time" {
+    let shape = bumpy(60, 90)
+    let t = DenseTree.build(shape)
+    let sum: u64 = 0
+    for c in 0..t.levels[0].count.to_u64() {
+        assert t.clusters[c].count <= CLUSTER_TRIANGLES.to_u32()
+        sum += t.clusters[c].count.to_u64()
+    }
+    assert sum == shape.indices.len() / 3
+    let (open, count) = open_edges(t, math.Vec3.ZERO, 0.0000001, shape.count())
+    assert open == 0 && count == sum
+}
+
+test "the values of a parent hold the values of its children" {
+    let t = DenseTree.build(bumpy(60, 90))
+    for c in t.clusters {
+        if c.parent_error == NO_PARENT { continue }
+        assert c.parent_error > c.own_error
+        assert c.parent.at.sub(c.own.at).length() + c.own.radius <= c.parent.radius * 1.0001
+    }
+    for l in t.levels { assert l.least < l.most }
+}
+
+test "each level has about half the triangles, also with holes, and the last is one cluster" {
+    let shape = bumpy(60, 90)
+    // Holes, and places where two holes touch.
+    let kept: Vec<u32> = []
+    for i in 0..shape.indices.len() / 3 {
+        if i % 97 < 3 { continue }
+        for k in 0u64..3 { kept.push(shape.indices[i * 3 + k]) }
+    }
+    shape.indices = kept
+    let t = DenseTree.build(shape)
+    for i in 1..t.levels.len() { assert t.levels[i].count * 10 <= t.levels[i - 1].count * 7 }
+    let root = t.levels[t.levels.len() - 1]
+    assert root.count == 1
+    // The largest error of a ball with a radius of 1 m.
+    assert t.clusters[root.first.to_u64()].own_error < 0.12
+}
+
+test "a cone hides a cluster only if each triangle turns away" {
+    let shape = bumpy(60, 90)
+    let t = DenseTree.build(shape)
+    let hidden: u32 = 0
+    for eye in [math.Vec3.new(3.0, 1.0, 0.5), math.Vec3.new(-1.2, 0.2, 0.3), math.Vec3.new(0.0, -8.0, 0.0)] {
+        for c in t.clusters {
+            let away = c.bound.at.sub(eye)
+            if away.dot(c.axis) < c.cutoff * away.length() + c.bound.radius { continue }
+            hidden += 1
+            for i in c.first..c.first + c.count {
+                let k = i.to_u64() * 3
+                let a = shape.position(t.triangles[k])
+                let face = shape.position(t.triangles[k + 1]).sub(a).cross(shape.position(t.triangles[k + 2]).sub(a))
+                assert face.dot(eye.sub(a)) <= 0.0000001
+            }
+        }
+    }
+    assert hidden > 20
+}
+
+test "a vertex keeps its best move only while a new search finds the same one" {
+    let s = bumpy(16, 24)
+    let (at, normal, owner): (Vec<math.Vec3>, Vec<math.Vec3>, Vec<u32>) = ([], [], [])
+    for i in 0..s.count() {
+        at.push(s.position(i))
+        normal.push(s.normal(i))
+        owner.push(NOWHERE)
+    }
+    let r = Reducer { local: Vec.filled<u32>(at.len(), NOWHERE) }
+    // Triangles that are lines go away in the first step, and their corners lose a neighbor.
+    let lines: Vec<u32> = []
+    for i in 1u32..300 { for v in [i, i + 2, i + 2] { lines.push(v) } }
+    let kept: u32 = 0
+    for left in [1018u64, 600, 500, 400, 300, 200, 100] {
+        r.clear()
+        r.take(lines, at, normal, owner)
+        r.take(s.indices, at, normal, owner)
+        let _ = r.reduce(left)
+        for v in 0..r.global.len() {
+            if r.stale[v] || r.starts[v] == r.starts[v + 1] { continue }
+            let (least, goal) = (r.least[v], r.goal[v])
+            r.look(v)
+            assert r.least[v] == least && r.goal[v] == goal
+            kept += 1
+        }
+    }
+    assert kept > 100
+}
+
+/// The permitted error for a ball of a copy at `at` with 0.001 for each meter.
+priv fn error_at(b: Ball, at: math.Vec3, size: f32, eye: math.Vec3) -> f32 {
+    0.001 * std.f32.max(at.add(b.at.scale(size)).sub(eye).length() - b.radius * size, 0.1)
+}
+
+test "the count of a direct draw is never less than what the GPU can select" {
+    let shape = bumpy(60, 90)
+    let t = DenseTree.build(shape)
+    let d = Dense {}
+    let _ = d.add(t, 0)
+    // Two copies that differ in place and size, with a shadow.
+    d.blocks = [0, 2, 0, 1]
+    let copies: [f32; 40] = [0.0; 40]
+    for (k, size) in [(0u64, 1.0f32), (20, 3.0)] { for r in 0u64..3 { copies[k + r * 5] = size } }
+    copies[23] = 30.0
+    let frame: [f32; 140] = [0.0; 140]
+    let set = DenseSettings {}
+    let less = false
+    for away in [1.3f32, 3.0, 12.0, 80.0, 600.0] {
+        for (k, x) in [(98u64, away), (99, 0.1), (107, 0.5), (115, 0.001), (136, 0.002), (137, 0.02)] { frame[k] = x }
+        let most = d.most(copies, frame, set, 2)
+        let camera: u32 = 0
+        let shadows: [u32; 2] = [0; 2]
+        for (at, size) in [(math.Vec3.ZERO, 1.0f32), (math.Vec3.new(30.0, 0.0, 0.0), 3.0)] {
+            let eye = math.Vec3.new(0.0, 0.0, away)
+            for c in t.clusters {
+                // `clusters_of`, without its tests of the field of view and the cone.
+                let (own, parent) = (error_at(c.own, at, size, eye), error_at(c.parent, at, size, eye))
+                if c.own_error * size <= own && c.parent_error * size > parent { camera += 1 }
+                for v in 0u64..2 {
+                    let texel = frame[136 + v]
+                    if c.own_error * size <= 2.0 * std.f32.max(own, texel) && c.parent_error * size > 2.0 * std.f32.max(parent, texel) { shadows[v] += 1 }
+                }
+            }
+        }
+        assert camera > 0 && camera <= most[3] && most[4] == most[3]
+        for v in 0u64..2 { assert shadows[v] > 0 && shadows[v] <= most[v] }
+        assert most[2] == 0
+        if most[3] < t.clusters.len().to_u32() { less = true }
+    }
+    // It is not all clusters of the mesh each time.
+    assert less
+}
+
+test "the count of a direct draw has room for the rounding of the GPU" {
+    // A level that is needed only up to the near distance. The GPU gets 0.10498 m for `away - reach`, and the processor 0.10522 m.
+    let d = Dense { blocks: [0, 1, 0, 0] }
+    let words: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 3.232235]
+    for x in words { d.meshes.push(x.to_bits()) }
+    for x in [1u32, 0, 0, 0, 2] { d.meshes.push(x) }
+    for x in [0.0f32, 1.025e-7] { d.meshes.push(x.to_bits()) }
+    while d.meshes.len() < DENSE_MESH_WORDS { d.meshes.push(0) }
+    let one: [f32; 20] = [0.0; 20]
+    for r in 0u64..3 { one[r * 5] = 1024.0 }
+    let frame: [f32; 140] = [0.0; 140]
+    for (k, x) in [(98u64, 3309.9139f32), (99, 0.1), (107, 0.5), (115, 0.001)] { frame[k] = x }
+    assert d.most(one, frame, DenseSettings {}, 0)[3] == 2
+}

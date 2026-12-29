@@ -1,0 +1,82 @@
+namespace kernels;
+
+// Store four adjacent items together. Pad the last batch and ignore the
+// extra lanes. Each field covers the same four items. Align batches to 16 B.
+@repr(C)
+pub struct Instance4 {
+    px: simd<f32, 4>, py: simd<f32, 4>, pz: simd<f32, 4>,
+    x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, w: simd<f32, 4>,
+    sx: simd<f32, 4>, sy: simd<f32, 4>, sz: simd<f32, 4>,
+}
+
+@repr(C)
+pub struct Matrix4 { rows: [simd<f32, 4>; 12] }
+
+/// Four affine matrices per batch. Each of the twelve row-major elements
+/// holds one value per instance. Supply unit quaternions.
+@export("k_transform_batch")
+pub fn transform_batch(a: [Instance4], mut dst: [Matrix4]) {
+    assert dst.len() == a.len()
+    let one = std.simd.f32x4.splat(1.0)
+    for i in 0..a.len() {
+        let s = a[i]
+        let dx = s.x + s.x
+        let dy = s.y + s.y
+        let dz = s.z + s.z
+        let xx = s.x * dx
+        let yy = s.y * dy
+        let zz = s.z * dz
+        let xy = s.x * dy
+        let xz = s.x * dz
+        let yz = s.y * dz
+        let wx = s.w * dx
+        let wy = s.w * dy
+        let wz = s.w * dz
+        dst[i] = Matrix4 { rows: [
+            (one - (yy+zz))*s.sx, (xy-wz)*s.sy, (xz+wy)*s.sz, s.px,
+            (xy+wz)*s.sx, (one - (xx+zz))*s.sy, (yz-wx)*s.sz, s.py,
+            (xz-wy)*s.sx, (yz+wx)*s.sy, (one - (xx+yy))*s.sz, s.pz,
+        ] }
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct Sphere4 { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, r: simd<f32, 4> }
+
+@repr(C) @derive(Copy)
+pub struct Flags4 { bits: simd<u32, 4> }
+
+/// Test exactly six inward planes. Keep tangent spheres. Supply finite inputs.
+@export("k_cull_batch")
+pub fn cull_batch(a: [Sphere4], planes: [Plane], mut dst: [Flags4]) {
+    assert dst.len() == a.len()
+    assert planes.len() == 6
+    for i in 0..a.len() {
+        let s = a[i]
+        let keep = std.simd.boolx4.splat(true)
+        for j in 0..6 {
+            let p = planes[j]
+            let dot = s.x * std.simd.f32x4.splat(p.x) + s.y * std.simd.f32x4.splat(p.y) + s.z * std.simd.f32x4.splat(p.z)
+            keep = keep & (dot + std.simd.f32x4.splat(p.d) >= -s.r)
+        }
+        dst[i] = Flags4 { bits: std.simd.u32x4.select(keep, std.simd.u32x4.splat(1), std.simd.u32x4.splat(0)) }
+    }
+}
+
+@repr(C)
+pub struct Particle4 {
+    x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>,
+    vx: simd<f32, 4>, vy: simd<f32, 4>, vz: simd<f32, 4>,
+}
+
+@export("k_particle_batch")
+pub fn particle_batch(mut ps: [Particle4], dt: f32) {
+    let d = std.simd.f32x4.splat(dt)
+    let g = std.simd.f32x4.splat(9.81 * dt)
+    for p in mut ps {
+        p.vy = p.vy - g
+        p.x = p.x + p.vx*d
+        p.y = p.y + p.vy*d
+        p.z = p.z + p.vz*d
+    }
+}

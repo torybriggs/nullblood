@@ -1,0 +1,311 @@
+/// Pictures from code: a character, a prop or a plant that you draw one time in `View.open`.
+///
+/// A picture has parts, from the back to the front. A part has one `Paint` and some shapes that join to one form.
+/// The pen makes the light, the shade, the rim and the line of that form. So you give a silhouette and three
+/// colors, and you do not draw shadows by hand.
+///
+///     let box = nullblood.draw.Box { left: -20.0, bottom: -2.0, right: 20.0, top: 44.0 }
+///     let pear = nullblood.draw.paint(mut atlas, "pear", box, 4.0) { mut p, _ =>
+///         p.part(nullblood.draw.Paint { fill: GREEN, light: LIME, dark: PINE, bevel: 12.0, join: 8.0 })
+///         p.circle(0.0, 14.0, 14.0)
+///         p.circle(0.0, 30.0, 8.0)
+///     }
+///     ...
+///     pear.show(mut c, x, y)                              // In `draw`. (0, 0) of the picture goes to (x, y).
+namespace nullblood.draw
+
+/// How one part looks. All widths are in the units of the picture.
+/// `fill`, `to`, `gradient`, `edge`, `outline`, `soft` and `bevel` have the same meaning as in `nullblood.r2d.Style`.
+@derive(Copy)
+pub struct Paint {
+    pub fill: nullblood.r2d.Color
+    /// The color where the light falls and the color in the shade. A clear color changes nothing.
+    pub light: nullblood.r2d.Color = nullblood.r2d.CLEAR
+    pub dark: nullblood.r2d.Color = nullblood.r2d.CLEAR
+    /// How far the form is round from its border to the inside. 0 is flat, and then `light` and `dark` do nothing.
+    pub bevel: f32 = 0.0
+    /// The border between the three colors: 0 is a hard cut as in a cartoon, and 1 is soft as in a photo.
+    pub blur: f32 = 0.5
+    /// The second color of a gradient over the part.
+    pub to: nullblood.r2d.Color = nullblood.r2d.WHITE
+    pub gradient: nullblood.r2d.Gradient = .None
+    /// A line around the part. `weight` is how much wider it is on the side away from the light, 0 to 1.
+    pub edge: nullblood.r2d.Color = nullblood.r2d.BLACK
+    pub outline: f32 = 0.0
+    pub weight: f32 = 0.0
+    /// A thin light on the side away from the main light. It takes the figure off a dark ground.
+    pub rim: nullblood.r2d.Color = nullblood.r2d.CLEAR
+    pub rim_width: f32 = 0.0
+    /// How far the part throws a soft shade on what is behind it in the picture.
+    pub drop: f32 = 0.0
+    /// Width of the soft border, for a glow, a cheek or a shadow.
+    pub soft: f32 = 0.0
+    /// Marks of a dry brush in the color, 0 to 1.
+    pub grain: f32 = 0.0
+    /// The size of the flat plates in the surface, each with its own tone and a dark line around it: stone, bark, ice, scales.
+    pub plates: f32 = 0.0
+    /// How deep the border has bites, as broken stone or torn cloth has.
+    pub rough: f32 = 0.0
+    /// The shapes of the part flow together over this distance.
+    pub join: f32 = 0.0
+    /// The part shows only on the last part that is not `on`: a stripe on a shirt, a cheek on a face.
+    pub on: bool = false
+    /// Each shape comes also with -x.
+    pub mirror: bool = false
+}
+
+/// The area of a picture in its own units, with y up. Put (0, 0) where the thing stands.
+@derive(Copy)
+pub struct Box { pub left: f32, pub bottom: f32, pub right: f32, pub top: f32 }
+
+const OVAL: u32 = 0
+const TUBE: u32 = 1
+const LOOP: u32 = 2
+const FAR: f32 = 1000000.0
+
+/// One shape of a part. An oval has its center and the matrix from a point to the unit circle.
+@derive(Copy)
+struct Shape {
+    kind: u32
+    cut: bool
+    /// Groups of four sides of a tube or a loop, from this number of `Pen.sides`. A loop has its radius in `x`.
+    first: u64 = 0
+    count: u64 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    m: [f32; 4] = [0.0; 4]
+    /// The border box.
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+@derive(Copy)
+struct Turn { x: f32 = 0.0, y: f32 = 0.0, ax: f32 = 1.0, ay: f32 = 0.0, bx: f32 = 0.0, by: f32 = 1.0 }
+
+pub struct Pen {
+    /// The direction to the light. The length does not matter. A small `z` gives more shade.
+    pub light: [f32; 3] = [-0.5, 0.7, 0.55]
+    box: Box
+    /// Texels for each unit.
+    scale: f32
+    w: u64
+    h: u64
+    /// The picture so far: linear color with its alpha multiplied into it.
+    ink: Vec<f32>
+    /// Where the last full part is, for `on`.
+    mask: Vec<f32>
+    /// The area of `mask` that is not 0.
+    masked: Area = Area { x0: 0, y0: 0, x1: 0, y1: 0 }
+    field: Vec<f32>
+    form: Vec<f32>
+    spare: Vec<f32>
+    shapes: Vec<Shape>
+    sides: Vec<f32>
+    paint: Option<Paint> = .None
+    cutting: bool = false
+    frame: Turn = Turn {}
+    stack: Vec<Turn>
+}
+
+fn Pen.new(box: Box, scale: f32) -> Pen {
+    let (w, h) = (((box.right - box.left) * scale).ceil().to_u64(), ((box.top - box.bottom) * scale).ceil().to_u64())
+    let n = w * h
+    Pen {
+        box, scale, w, h
+        ink: Vec.filled<f32>(n * 4, 0.0), mask: Vec.filled<f32>(n, 0.0), field: Vec.filled<f32>(n, 0.0)
+        form: Vec.filled<f32>(n, 0.0), spare: Vec.filled<f32>(n, 0.0)
+        shapes: [], sides: [], stack: []
+    }
+}
+
+/// An empty page for the next frame.
+fn Pen.clear(mut p: Pen) {
+    for v in mut p.ink { v = 0.0 }
+    for v in mut p.mask { v = 0.0 }
+    p.masked = Area { x0: 0, y0: 0, x1: 0, y1: 0 }
+    p.frame = Turn {}
+    p.stack.clear()
+}
+
+/// Starts a part. It covers the parts before it. The shapes that follow make its form.
+pub fn Pen.part(mut p: Pen, paint: Paint) {
+    p.finish()
+    p.paint = .Some(paint)
+}
+
+/// The shapes that follow take material away from this part: a hole, a mouth, a bite.
+pub fn Pen.cut(mut p: Pen) { p.cutting = true }
+
+/// Lets the picture so far go away to nothing from the height `high` down to `low`: the foot of a cliff in the mist.
+/// With `high` below `low` its top goes away.
+pub fn Pen.fade(mut p: Pen, high: f32, low: f32) {
+    p.finish()
+    for j in 0..p.h {
+        let y = p.box.top - (j.to_f32() + 0.5) / p.scale
+        let keep = std.f32.smoothstep(0.0, 1.0, (y - low) / (high - low))
+        if keep < 1.0 { for at in j * p.w * 4..(j + 1) * p.w * 4 { p.ink[at] *= keep } }
+    }
+}
+
+/// Moves the origin of the next shapes to (x, y), turns it and scales it, until `pop`. The same as `Canvas.push`.
+/// Use one for each joint: a body, then an arm in it, then a hand in that.
+pub fn Pen.push(mut p: Pen, x: f32, y: f32, turn: f32 = 0.0, scale_x: f32 = 1.0, scale_y: f32 = 1.0) {
+    let f = p.frame
+    p.stack.push(f)
+    let (s, k) = turn.sin_cos()
+    p.frame = Turn {
+        x: f.x + f.ax * x + f.bx * y, y: f.y + f.ay * x + f.by * y
+        ax: (f.ax * k + f.bx * s) * scale_x, ay: (f.ay * k + f.by * s) * scale_x
+        bx: (f.bx * k - f.ax * s) * scale_y, by: (f.by * k - f.ay * s) * scale_y
+    }
+}
+
+pub fn Pen.pop(mut p: Pen) { p.frame = p.stack.pop() catch { NotFound { .. } => Turn {} } }
+
+// Shapes. The names and the order of the values are those of the canvas.
+
+pub fn Pen.circle(mut p: Pen, x: f32, y: f32, r: f32) { p.ellipse(x, y, r, r) }
+
+pub fn Pen.ellipse(mut p: Pen, x: f32, y: f32, rx: f32, ry: f32, turn: f32 = 0.0) {
+    let (s, k) = turn.sin_cos()
+    let f = p.frame
+    for copy in 0..p.copies() {
+        let side: f32 = if copy == 0 { 1.0 } else { -1.0 }
+        // The two half axes in the picture.
+        let (ux, uy) = (side * (f.ax * k + f.bx * s) * rx, (f.ay * k + f.by * s) * rx)
+        let (vx, vy) = (side * (f.bx * k - f.ax * s) * ry, (f.by * k - f.ay * s) * ry)
+        let det = ux * vy - uy * vx
+        if det.abs() < 0.000001 { return }
+        let (cx, cy) = (side * (f.x + f.ax * x + f.bx * y), f.y + f.ay * x + f.by * y)
+        let (ex, ey) = ((ux * ux + vx * vx).sqrt(), (uy * uy + vy * vy).sqrt())
+        p.shapes.push(Shape {
+            kind: OVAL, cut: p.cutting, x: cx, y: cy, m: [vy / det, -vx / det, -uy / det, ux / det]
+            x0: cx - ex, y0: cy - ey, x1: cx + ex, y1: cy + ey
+        })
+    }
+}
+
+/// A limb: a line with round ends and a width at each end.
+pub fn Pen.taper(mut p: Pen, x0: f32, y0: f32, x1: f32, y1: f32, width0: f32, width1: f32) {
+    p.lines(TUBE, [x0, y0, width0 * 0.5, x1, y1, width1 * 0.5])
+}
+
+pub fn Pen.round_rect(mut p: Pen, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+    let r = std.num.min(radius, std.num.min(w, h) * 0.5)
+    let (a, b) = (w * 0.5 - r, h * 0.5 - r)
+    p.lines(LOOP, [x - a, y - b, r, x + a, y - b, r, x + a, y + b, r, x - a, y + b, r])
+}
+
+/// A closed shape with straight sides, from `x, y` pairs.
+pub fn Pen.polygon(mut p: Pen, points: [f32], rounding: f32 = 0.0) {
+    let list: Vec<f32> = []
+    for i in 0..points.len() / 2 { list.push(points[i * 2]); list.push(points[i * 2 + 1]); list.push(rounding) }
+    p.lines(LOOP, list)
+}
+
+/// A closed smooth curve through `x, y` pairs: a body, a leaf, a cloud, hair. A pair that comes two times is a corner.
+pub fn Pen.blob(mut p: Pen, points: [f32], rounding: f32 = 0.0) {
+    let list: Vec<f32> = []
+    for i in 0..points.len() / 2 { list.push(points[i * 2]); list.push(points[i * 2 + 1]); list.push(rounding) }
+    p.lines(LOOP, smooth(list, true, p.scale))
+}
+
+/// A brush stroke through `x, y, width` triples: a tail, a scarf, a branch, a line of ink. A place that comes two times is a corner.
+pub fn Pen.stroke(mut p: Pen, points: [f32]) {
+    let list: Vec<f32> = []
+    for i in 0..points.len() / 3 { list.push(points[i * 3]); list.push(points[i * 3 + 1]); list.push(points[i * 3 + 2] * 0.5) }
+    p.lines(TUBE, smooth(list, false, p.scale))
+}
+
+/// Pixel art from text. Each character is a square of 1 unit, and (x, y) is the low left corner. The first character of `keys`
+/// has the first color, and so on. Each other character is clear. It is a part of its own, and `push` does not move it.
+/// Give `paint` a whole number for `scale`, so that all squares have the same size and hard borders.
+///
+///     p.pixels(-2.0, 0.0, [".##.", "#oo#", "####"], "#o", [INK, GOLD])
+pub fn Pen.pixels(mut p: Pen, x: f32, y: f32, rows: [str], keys: str, colors: [nullblood.r2d.Color]) {
+    p.finish()
+    for row in 0..rows.len() {
+        let top = p.box.top - y - (rows.len() - row).to_f32()
+        let (j0, j1) = (p.texel(top, p.h), p.texel(top + 1.0, p.h))
+        let left = x - p.box.left
+        for code in rows[row].chars() {
+            let (i0, i1) = (p.texel(left, p.w), p.texel(left + 1.0, p.w))
+            left += 1.0
+            let n: u64 = 0
+            for key in keys.chars() {
+                if key == code && n < colors.len() {
+                    let c = colors[n]
+                    for j in j0..j1 {
+                        for i in i0..i1 {
+                            let at = (j * p.w + i) * 4
+                            p.ink[at] = c.r * c.a
+                            p.ink[at + 1] = c.g * c.a
+                            p.ink[at + 2] = c.b * c.a
+                            p.ink[at + 3] = c.a
+                        }
+                    }
+                }
+                n += 1
+            }
+        }
+    }
+}
+
+/// The texel at a distance from the left or the top of the picture.
+priv fn Pen.texel(p: Pen, far: f32, most: u64) -> u64 { std.f32.clamp((far * p.scale).round(), 0.0, most.to_f32()).to_u64() }
+
+/// 1 or 2 copies of each shape. The second one has -x.
+priv fn Pen.copies(p: Pen) -> u32 { if p.paint is .Some(a) && a.mirror { 2 } else { 1 } }
+
+priv fn Pen.lines(mut p: Pen, kind: u32, points: [f32]) {
+    let n = points.len() / 3
+    if n < 2 { return }
+    let f = p.frame
+    let k = (f.ax * f.by - f.ay * f.bx).abs().sqrt()
+    for copy in 0..p.copies() {
+        let side: f32 = if copy == 0 { 1.0 } else { -1.0 }
+        let line: Vec<f32> = Vec.with_capacity<f32>(points.len())
+        let s = Shape { kind, cut: p.cutting, first: p.sides.len(), x: points[2] * k, x0: FAR, y0: FAR, x1: -FAR, y1: -FAR }
+        for i in 0..n {
+            let (a, b, r) = (points[i * 3], points[i * 3 + 1], points[i * 3 + 2] * k)
+            let (x, y) = (side * (f.x + f.ax * a + f.bx * b), f.y + f.ay * a + f.by * b)
+            for v in [x, y, r] { line.push(v) }
+            s.x0 = std.f32.min(s.x0, x - r)
+            s.x1 = std.f32.max(s.x1, x + r)
+            s.y0 = std.f32.min(s.y0, y - r)
+            s.y1 = std.f32.max(s.y1, y + r)
+        }
+        s.count = sides_of(mut p.sides, line, kind == LOOP)
+        p.shapes.push(s)
+    }
+}
+
+/// The first number of point `i + k - 1`.
+priv fn near(i: u64, k: u64, n: u64, closed: bool) -> u64 {
+    (if closed { (i + n + k - 1) % n } else { std.num.min(std.num.max(i + k, 1) - 1, n - 1) }) * 3
+}
+
+/// A Catmull-Rom curve through x, y, radius triples, as lines that are not more than a small part of a texel from it.
+priv fn smooth(points: [f32], closed: bool, scale: f32) -> Vec<f32> {
+    let n = points.len() / 3
+    if n < 3 { return points.to_vec() }
+    let out: Vec<f32> = []
+    for i in 0..if closed { n } else { n - 1 } {
+        let (a, b, c, d) = (near(i, 0, n, closed), near(i, 1, n, closed), near(i, 2, n, closed), near(i, 3, n, closed))
+        let long = (points[c] - points[b]).abs() + (points[c + 1] - points[b + 1]).abs()
+        if long < 0.0001 { continue }
+        let steps = std.f32.clamp((long * scale).sqrt() * 0.75, 2.0, 10.0).to_u32()
+        for s in 0..steps {
+            let t = s.to_f32() / steps.to_f32()
+            for j in 0u64..3 {
+                let (v0, v1, v2, v3) = (points[a + j], points[b + j], points[c + j], points[d + j])
+                let v = v1 + 0.5 * t * (v2 - v0 + t * (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3 + t * (3.0 * (v1 - v2) + v3 - v0)))
+                out.push(if j == 2 { std.f32.max(v, 0.0) } else { v })
+            }
+        }
+    }
+    if !closed { for j in 0u64..3 { out.push(points[(n - 1) * 3 + j]) } }
+    out
+}

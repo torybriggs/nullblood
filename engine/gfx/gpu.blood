@@ -1,0 +1,438 @@
+/// The command buffer. Each command is `u32` words: `op | word_count << 8`, then operands.
+/// Commands that run each frame have fixed words. Commands that create an object carry a
+/// JSON descriptor (`desc.blood`), because they are rare. `host/gpu.js` is the decoder.
+///
+/// The GPU sees the commands in the order of the code. An upload after a pass makes the host submit
+/// that pass first, which costs time: put the uploads of a frame before its first pass.
+/// An upload between `begin` and `end` is an error.
+namespace nullblood.gfx
+
+const OP_CREATE: u32 = 1
+const OP_DESTROY: u32 = 2
+const OP_WRITE_BUFFER: u32 = 3
+const OP_WRITE_TEXTURE: u32 = 4
+const OP_BEGIN_RENDER: u32 = 5
+const OP_BEGIN_COMPUTE: u32 = 6
+const OP_END: u32 = 7
+const OP_PIPELINE: u32 = 8
+const OP_BIND: u32 = 9
+const OP_VERTEX_BUFFER: u32 = 10
+const OP_INDEX_BUFFER: u32 = 11
+const OP_DRAW: u32 = 12
+const OP_DRAW_INDEXED: u32 = 13
+const OP_DRAW_INDIRECT: u32 = 14
+const OP_DRAW_INDEXED_INDIRECT: u32 = 15
+const OP_DISPATCH: u32 = 16
+const OP_DISPATCH_INDIRECT: u32 = 17
+const OP_VIEWPORT: u32 = 18
+const OP_SCISSOR: u32 = 19
+const OP_LOG: u32 = 20
+const OP_COPY_BUFFER: u32 = 21
+const OP_COPY_TEXTURE: u32 = 22
+const OP_READ: u32 = 23
+const OP_LOAD_FILE: u32 = 24
+const OP_LOAD_IMAGE: u32 = 25
+const OP_LOAD_PART: u32 = 26
+const OP_PIPELINE_OR: u32 = 27
+const OP_COMPILE_REST: u32 = 28
+const OP_NEED: u32 = 29
+const OP_LETTERS: u32 = 30
+
+// What `OP_CREATE` makes. The order is the `CREATE` list in `host/gpu.js`.
+const NEW_BUFFER: u32 = 0
+const NEW_TEXTURE: u32 = 1
+const NEW_VIEW: u32 = 2
+const NEW_SAMPLER: u32 = 3
+const NEW_SHADER: u32 = 4
+const NEW_BIND_LAYOUT: u32 = 5
+const NEW_PIPELINE_LAYOUT: u32 = 6
+const NEW_BIND_GROUP: u32 = 7
+const NEW_RENDER_PIPELINE: u32 = 8
+const NEW_COMPUTE_PIPELINE: u32 = 9
+const NEW_PASS: u32 = 10
+const NEW_COMPUTE_PASS: u32 = 11
+
+pub struct Gpu {
+    /// The commands that the host has not seen yet.
+    pub words: Vec<u32>
+    /// Upload memory. It keeps its length, so a warm frame does not clear or grow it.
+    staging: Vec<f32>
+    staged: u64
+    /// Canvas size in pixels. A rotation or a new window size changes it, and then `View.resize` runs.
+    pub width: u32
+    pub height: u32
+    /// Canvas pixels for each CSS pixel. Multiply the size of text and buttons by it.
+    pub dpr: f32
+    /// Top, right, bottom and left CSS pixels that the phone hardware can cover.
+    pub safe: [f32; 4]
+    /// The smoothed time between two displayed frames, in ms. It is 0 in a capture. For the picture only.
+    pub frame_ms: f32
+    /// 1, or 0 if the player wants less motion: no shake, no flash of the full screen, no kick of the camera. `nullblood.Settings` sets it.
+    pub motion: f32 = 1.0
+    /// The menu of the player. The picture draws it last in its HUD: `gpu.pause.draw`.
+    pub pause: nullblood.ui.Menu = nullblood.ui.Menu {}
+    /// The language of the player as a code, `fr`, or empty: `Settings.language`. Read it in `draw`: a save comes after `open`.
+    pub language: str = ""
+    /// The size of the 3D picture during play.
+    pub pace: Pace
+    /// The bodies with bones that moved in the last frame. A `Scene` with `skin_part` sets it, for the record of a visit.
+    pub skins: u32 = 0
+    /// What the picture may cost. The level of the player fills it, and nothing changes the level after `View.open`.
+    pub graphics: Graphics
+    /// What the debug menu asks of the picture, and which parts the game has. With debug off nobody reads it.
+    pub lens: nullblood.debug.Lens = nullblood.debug.Lens {}
+    pub caps: Caps
+    next_id: u32
+    results: Vec<Result>
+}
+
+/// What the device has more than the smallest WebGPU device. The defaults are that smallest device.
+/// A renderer needs a path that works with the defaults.
+pub struct Caps {
+    /// Without it, `first_instance` in the arguments of an indirect draw must be 0, or nothing shows.
+    pub indirect_first_instance: bool = false
+    pub float32_filterable: bool = false
+    /// `rg11b10ufloat` can be a render target.
+    pub rg11b10_target: bool = false
+    pub shader_f16: bool = false
+    pub subgroups: bool = false
+    /// The browser runs a pixel shader for each sample, so 4 samples cost 4 times the light (WebKit). Use 1 sample and `grade.smooth`.
+    pub sample_shading: bool = false
+    /// The processor draws the picture.
+    pub software: bool = false
+    /// An indirect draw can stop this GPU (NVIDIA on Linux, in the desktop host). Give a direct draw the largest count, and let the
+    /// vertex shader drop the rest.
+    pub direct_draws: bool = false
+    /// A phone or a tablet. Its browser stops a page that takes too much memory.
+    pub handheld: bool = false
+    /// Invocations in one compute workgroup, and the bytes that they share.
+    pub workgroup_invocations: u32 = 256
+    pub workgroup_bytes: u32 = 16384
+    pub storage_buffers_per_stage: u32 = 8
+    pub storage_binding_bytes: u32 = 134217728
+    pub texture_size: u32 = 8192
+    /// Bytes of one pixel in all color targets of a pass.
+    pub color_bytes_per_sample: u32 = 32
+    /// Textures in the groups of one pipeline that a pixel shader reads.
+    pub textures_per_stage: u32 = 16
+}
+
+/// The order is `CAPS` in `host/main.js`: feature bits, then the limits.
+pub fn Caps.from_words(w: [u32]) -> Caps {
+    if w.len() == 0 { return Caps {} }
+    Caps {
+        indirect_first_instance: w[0] & 1 != 0, float32_filterable: w[0] & 2 != 0, rg11b10_target: w[0] & 4 != 0
+        shader_f16: w[0] & 8 != 0, subgroups: w[0] & 16 != 0, sample_shading: w[0] & 32 != 0, software: w[0] & 64 != 0, direct_draws: w[0] & 128 != 0
+        handheld: w[0] & 256 != 0
+        workgroup_invocations: w[1], workgroup_bytes: w[2], storage_buffers_per_stage: w[3]
+        storage_binding_bytes: w[4], texture_size: w[5], color_bytes_per_sample: w[6], textures_per_stage: w[7]
+    }
+}
+
+struct Result { id: u32, words: Vec<u32> }
+
+/// `level`: 0 low, 1 medium, 2 high, 3 ultra.
+pub fn Gpu.new(width: u32, height: u32, level: u32) -> Gpu {
+    // Id 0 is "nothing" and id 1 is `CANVAS`.
+    Gpu {
+        words: Vec.with_capacity<u32>(4096), staging: [], staged: 0
+        width, height, dpr: 1.0, safe: [0.0, 0.0, 0.0, 0.0], frame_ms: 0.0, pace: Pace {}, graphics: Graphics.of(level)
+        caps: Caps {}, next_id: 2, results: []
+    }
+}
+
+/// Width, height, dpr and the four safe insets, in the order of `screen()` in `host/main.js`.
+pub fn Gpu.set_screen(mut g: Gpu, s: [f32]) {
+    let (width, height) = (s[0].to_u32(), s[1].to_u32())
+    if width != g.width || height != g.height { g.pace.turn() }
+    g.width = width
+    g.height = height
+    g.dpr = s[2]
+    g.safe = [s[3], s[4], s[5], s[6]]
+}
+
+/// The upload memory that this frame uses.
+pub fn Gpu.staging_view(g: Gpu) -> [f32] from { g } { g.staging.view_of()[0..g.staged] }
+
+/// Starts the next command buffer. The host calls it after each submit.
+pub fn Gpu.clear(mut g: Gpu) {
+    g.words.clear()
+    g.staged = 0
+}
+
+// Objects. Make them once, at load or on a resize, not in each frame.
+
+pub fn Gpu.buffer(mut g: Gpu, desc: BufferDesc) -> Buffer { Buffer { id: g.create(NEW_BUFFER, desc) } }
+pub fn Gpu.texture(mut g: Gpu, desc: TextureDesc) -> Texture { Texture { id: g.create(NEW_TEXTURE, desc) } }
+pub fn Gpu.view(mut g: Gpu, desc: ViewDesc) -> TextureView { TextureView { id: g.create(NEW_VIEW, desc) } }
+pub fn Gpu.sampler(mut g: Gpu, desc: SamplerDesc) -> Sampler { Sampler { id: g.create(NEW_SAMPLER, desc) } }
+
+pub fn Gpu.shader(mut g: Gpu, move label: str, move code: str) -> Shader {
+    Shader { id: g.create(NEW_SHADER, ShaderDesc { label: move label, code: move code }) }
+}
+
+pub fn Gpu.bind_layout(mut g: Gpu, move label: str, move entries: Vec<Slot>) -> BindLayout {
+    BindLayout { id: g.create(NEW_BIND_LAYOUT, BindLayoutDesc { label: move label, entries: move entries }) }
+}
+
+pub fn Gpu.pipeline_layout(mut g: Gpu, move groups: Vec<BindLayout>) -> PipelineLayout {
+    PipelineLayout { id: g.create(NEW_PIPELINE_LAYOUT, PipelineLayoutDesc { bind_group_layouts: move groups }) }
+}
+
+pub fn Gpu.bind_group(mut g: Gpu, move label: str, layout: BindLayout, move entries: Vec<Bind>) -> BindGroup {
+    BindGroup { id: g.create(NEW_BIND_GROUP, BindGroupDesc { label: move label, layout, entries: move entries }) }
+}
+
+pub fn Gpu.render_pipeline(mut g: Gpu, desc: RenderPipelineDesc) -> RenderPipeline {
+    RenderPipeline { id: g.create(NEW_RENDER_PIPELINE, desc) }
+}
+
+pub fn Gpu.compute_pipeline(mut g: Gpu, move label: str, layout: PipelineLayout, module: Shader, move entry_point: str) -> ComputePipeline {
+    let compute = ComputeState { module, entry_point: move entry_point }
+    ComputePipeline { id: g.create(NEW_COMPUTE_PIPELINE, ComputePipelineDesc { label: move label, layout, compute: move compute }) }
+}
+
+/// The frame waits until this pipeline is compiled, also if the frame does not draw with it. In `View.open`, the browser compiles it
+/// while the first `draw` runs: so make slow meshes in that draw.
+pub fn Gpu.need(mut g: Gpu, pipeline: RenderPipeline) { g.emit(OP_NEED, [pipeline.id]) }
+
+/// `false`: no pipeline that no frame waits for compiles now. A compile can hold up the frames in Safari, so play turns it off.
+pub fn Gpu.compile_rest(mut g: Gpu, on: bool) { g.emit(OP_COMPILE_REST, [if on { 1 } else { 0 }]) }
+
+/// A render pass is an object too: `begin` then costs one word and no garbage in JavaScript.
+/// Its label names it in the GPU times of `nullblood.perf()`.
+pub fn Gpu.pass(mut g: Gpu, desc: PassDesc) -> Pass { Pass { id: g.create(NEW_PASS, desc) } }
+pub fn Gpu.compute_pass(mut g: Gpu, move label: str) -> ComputePass {
+    ComputePass { id: g.create(NEW_COMPUTE_PASS, ComputePassDesc { label: move label }) }
+}
+
+// WebGPU frees the memory of a dropped buffer or texture late, so destroy the large ones.
+// The host destroys them after the submit, so a pass before this command can use them.
+pub fn Gpu.destroy_buffer(mut g: Gpu, buffer: Buffer) { g.emit(OP_DESTROY, [buffer.id]) }
+pub fn Gpu.destroy_texture(mut g: Gpu, texture: Texture) { g.emit(OP_DESTROY, [texture.id]) }
+
+priv fn Gpu.create<D: std.Json>(mut g: Gpu, kind: u32, desc: D) -> u32 {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit_text(OP_CREATE, [id, kind], std.json.encode<D>(desc))
+    id
+}
+
+// Uploads. They go through one upload memory, which keeps the size of the largest frame.
+
+pub fn Gpu.write_f32(mut g: Gpu, buffer: Buffer, offset: u32, data: [f32]) {
+    g.stage(buffer, offset, data.len()) { mut out => let _ = std.slice.copy_from(mut out, data) }
+}
+
+pub fn Gpu.write_u32(mut g: Gpu, buffer: Buffer, offset: u32, data: [u32]) {
+    let from = g.put_words(data)
+    g.emit(OP_WRITE_BUFFER, [buffer.id, offset, from, data.len().to_u32()])
+}
+
+/// Lends `count` floats of upload memory to `fill`, and copies them to `buffer` at `offset` bytes.
+/// Build large instance data here: the GPU reads it from this place, with no other copy.
+/// The memory has old values, so write each float. For an integer lane use `std.f32.from_bits(x)`.
+pub fn Gpu.stage(mut g: Gpu, buffer: Buffer, offset: u32, count: u64, fill: (mut [f32]) -> ()) {
+    let from = g.take_staging(count)
+    fill(mut g.staging.items.slice_mut(from, from + count))
+    g.emit(OP_WRITE_BUFFER, [buffer.id, offset, from.to_u32(), count.to_u32()])
+}
+
+/// Takes `count` lanes of upload memory and gives the index of the first one.
+priv fn Gpu.take_staging(mut g: Gpu, count: u64) -> u64 {
+    let from = g.staged
+    g.staged = from + count
+    if g.staging.len() < g.staged { g.grow_staging(g.staged) }
+    from
+}
+
+priv fn Gpu.put_words(mut g: Gpu, data: [u32]) -> u32 {
+    let from = g.take_staging(data.len())
+    copy_bits(mut g.staging.items.slice_mut(from, g.staged), data)
+    from.to_u32()
+}
+
+priv fn copy_bits(mut out: [f32], data: [u32]) {
+    for i in 0..data.len() { out[i] = std.f32.from_bits(data[i]) }
+}
+
+@inline(never)
+priv fn Gpu.grow_staging(mut g: Gpu, to: u64) {
+    let size = std.num.max(to, g.staging.len() * 2)
+    g.staging.reserve(size - g.staging.len())
+    while g.staging.len() < size { g.staging.push(0.0) }
+}
+
+// Copies and reads. Use them outside a pass.
+
+pub fn Gpu.copy_buffer(mut g: Gpu, from: Buffer, from_offset: u32, to: Buffer, to_offset: u32, bytes: u32) {
+    g.emit(OP_COPY_BUFFER, [from.id, from_offset, to.id, to_offset, bytes])
+}
+
+/// Copies mip 0 of all layers. The two textures have the same size and format.
+pub fn Gpu.copy_texture(mut g: Gpu, from: Texture, to: Texture, size: Extent) {
+    g.emit(OP_COPY_TEXTURE, [from.id, to.id, size.width, size.height, size.depth_or_array_layers])
+}
+
+/// Asks for `bytes` of a buffer that has `BUFFER_COPY_SRC`. The answer comes some frames later:
+/// call `result` in each `draw` until it gives the words.
+pub fn Gpu.read(mut g: Gpu, buffer: Buffer, offset: u32, bytes: u32) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit(OP_READ, [id, buffer.id, offset, bytes])
+    Readback { id }
+}
+
+/// Asks for the file `games/<name>/assets/<file>`. `result` gives its words. The last word has zeros at its end
+/// if the size is not a multiple of 4.
+/// The words come after the first `draw`, or some frames later: call `result` in each `draw` until it gives them.
+/// The loading picture of the page stays until the files that `View.open` asks for are there.
+pub fn Gpu.load_file(mut g: Gpu, file: str) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit_text(OP_LOAD_FILE, [id], file)
+    Readback { id }
+}
+
+/// Puts the picture `games/<name>/assets/<file>` (PNG, JPEG or WebP) in mip level 0 of `layer`. The host decodes it, changes its size to
+/// the size of the texture and gives it to the GPU, so Blood has no copy. The texture must have the format `rgba8unorm` or
+/// `rgba8unorm-srgb`, and the usage `TEXTURE_COPY_DST | TEXTURE_TARGET`. A pass after this command sees the picture: the
+/// frame waits for the file, and the game stands still. So load in `View.open`.
+pub fn Gpu.load_image(mut g: Gpu, texture: Texture, file: str, layer: u32 = 0) {
+    g.emit_text(OP_LOAD_IMAGE, [texture.id, layer], file)
+}
+
+/// Puts a picture that is a part of the file `games/<name>/assets/<file>` in mip level 0 of `layer`: `bytes` bytes from `offset`.
+/// The browser changes its size to the size of the texture. `result` gives one word when that is done: 1, or 0 for a bad
+/// picture. The texture is as for `load_image`.
+pub fn Gpu.load_part(mut g: Gpu, texture: Texture, layer: u32, file: str, offset: u32, bytes: u32) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit_text(OP_LOAD_PART, [id, texture.id, layer, offset, bytes], file)
+    Readback { id }
+}
+
+/// Asks the host to draw a letter or a word with `size` texels for each em, and the distance to its edge for `margin` texels
+/// around it. `what` is the code of the language, the font file of the game (or nothing), `A` for capitals (or nothing) and the text,
+/// with a tab between them. `nullblood.r2d` uses it: `host/letters.js` explains the answer.
+pub fn Gpu.draw_letters(mut g: Gpu, what: str, size: f32, margin: u32) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit_text(OP_LETTERS, [id, size.to_bits(), margin], what)
+    Readback { id }
+}
+
+/// The words of a finished read, which `result` still gives.
+pub fn Gpu.answer(g: Gpu, read: Readback) -> Option<Vec<u32>> {
+    for r in g.results { if r.id == read.id { return .Some(r.words.clone()) } }
+    .None
+}
+
+/// The words of a finished `read`, `load_file` or `load_part`. It gives them one time.
+/// Do not let a result change the simulation: its frame is not deterministic.
+pub fn Gpu.result(mut g: Gpu, read: Readback) -> Option<Vec<u32>> {
+    for i in 0..g.results.len() {
+        if g.results[i].id == read.id {
+            let r = g.results.swap_remove(i) catch { NotFound { .. } => return .None }
+            return .Some(std.mem.take(mut r.words))
+        }
+    }
+    .None
+}
+
+/// The host gives the answer of a `read` or a load here.
+pub fn Gpu.deliver(mut g: Gpu, id: u32, words: [u32]) {
+    let copy = Vec.with_capacity<u32>(words.len())
+    for x in words { copy.push(x) }
+    g.results.push(Result { id, words: move copy })
+}
+
+/// Writes one mip level or one layer. `bytes_per_row` counts the bytes of one row in `texels`.
+/// `y` is the first row, so that a large texture can load in parts.
+pub fn Gpu.write_texture(mut g: Gpu, texture: Texture, mip: u32, layer: u32, size: Extent, bytes_per_row: u32, texels: [u32], y: u32 = 0) {
+    let from = g.put_words(texels)
+    g.emit(OP_WRITE_TEXTURE, [texture.id, mip, layer, size.width, size.height, size.depth_or_array_layers, bytes_per_row, from, y, texels.len().to_u32()])
+}
+
+// Passes and draws.
+
+pub fn Gpu.begin(mut g: Gpu, pass: Pass) { g.emit(OP_BEGIN_RENDER, [pass.id]) }
+pub fn Gpu.begin_compute(mut g: Gpu, pass: ComputePass) { g.emit(OP_BEGIN_COMPUTE, [pass.id]) }
+pub fn Gpu.end(mut g: Gpu) { g.emit(OP_END, []) }
+
+pub fn Gpu.use_render(mut g: Gpu, pipeline: RenderPipeline) { g.emit(OP_PIPELINE, [pipeline.id]) }
+/// Until `best` is compiled, `other` draws, and the frame does not wait for `best`. The two must give the same picture.
+pub fn Gpu.use_render_or(mut g: Gpu, best: RenderPipeline, other: RenderPipeline) { g.emit(OP_PIPELINE_OR, [best.id, other.id]) }
+pub fn Gpu.use_compute(mut g: Gpu, pipeline: ComputePipeline) { g.emit(OP_PIPELINE, [pipeline.id]) }
+pub fn Gpu.bind(mut g: Gpu, index: u32, group: BindGroup) { g.emit(OP_BIND, [index, group.id]) }
+/// Binds a group that has one dynamic buffer offset, in bytes (a multiple of 256).
+pub fn Gpu.bind_at(mut g: Gpu, index: u32, group: BindGroup, offset: u32) { g.emit(OP_BIND, [index, group.id, offset]) }
+pub fn Gpu.vertex_buffer(mut g: Gpu, slot: u32, buffer: Buffer, offset: u32 = 0) { g.emit(OP_VERTEX_BUFFER, [slot, buffer.id, offset]) }
+/// `wide` selects 32-bit indices.
+pub fn Gpu.index_buffer(mut g: Gpu, buffer: Buffer, wide: bool = false, offset: u32 = 0) {
+    g.emit(OP_INDEX_BUFFER, [buffer.id, if wide { 1 } else { 0 }, offset])
+}
+
+pub fn Gpu.draw(mut g: Gpu, vertices: u32, instances: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0) {
+    g.emit(OP_DRAW, [vertices, instances, first_vertex, first_instance])
+}
+pub fn Gpu.draw_indexed(mut g: Gpu, indices: u32, instances: u32 = 1, first_index: u32 = 0, base_vertex: u32 = 0, first_instance: u32 = 0) {
+    g.emit(OP_DRAW_INDEXED, [indices, instances, first_index, base_vertex, first_instance])
+}
+pub fn Gpu.draw_indirect(mut g: Gpu, buffer: Buffer, offset: u32) { g.emit(OP_DRAW_INDIRECT, [buffer.id, offset]) }
+pub fn Gpu.draw_indexed_indirect(mut g: Gpu, buffer: Buffer, offset: u32) { g.emit(OP_DRAW_INDEXED_INDIRECT, [buffer.id, offset]) }
+pub fn Gpu.dispatch(mut g: Gpu, x: u32, y: u32 = 1, z: u32 = 1) { g.emit(OP_DISPATCH, [x, y, z]) }
+pub fn Gpu.dispatch_indirect(mut g: Gpu, buffer: Buffer, offset: u32) { g.emit(OP_DISPATCH_INDIRECT, [buffer.id, offset]) }
+
+/// In pixels, with the origin at the top left.
+pub fn Gpu.viewport(mut g: Gpu, x: u32, y: u32, width: u32, height: u32) { g.emit(OP_VIEWPORT, [x, y, width, height]) }
+pub fn Gpu.scissor(mut g: Gpu, x: u32, y: u32, width: u32, height: u32) { g.emit(OP_SCISSOR, [x, y, width, height]) }
+
+/// Prints to the browser console. `dbg` prints nothing in WebAssembly.
+pub fn Gpu.log(mut g: Gpu, text: str) { g.emit_text(OP_LOG, [], text) }
+
+// Encoding.
+
+@inline
+priv fn Gpu.head(mut g: Gpu, op: u32, count: u64) {
+    assert count < 0x100_0000
+    g.words.push(op | (count.to_u32() << 8))
+}
+
+/// The draws in a command buffer, their triangles, and the draws with a count that only the GPU knows.
+pub fn count(words: [u32]) -> (u32, u64, u32) {
+    let (draws, triangles, unknown, at) = (0u32, 0u64, 0u32, 0u64)
+    while at < words.len() {
+        let (op, size) = (words[at] & 255, (words[at] >> 8).to_u64())
+        if op == OP_DRAW || op == OP_DRAW_INDEXED {
+            draws += 1
+            triangles += (words[at + 1] / 3).to_u64() * words[at + 2].to_u64()
+        }
+        if op == OP_DRAW_INDIRECT || op == OP_DRAW_INDEXED_INDIRECT { draws += 1; unknown += 1 }
+        at += std.num.max(size, 1)
+    }
+    (draws, triangles, unknown)
+}
+
+@inline
+priv fn Gpu.emit(mut g: Gpu, op: u32, operands: [u32]) {
+    g.head(op, operands.len() + 1)
+    for x in operands { g.words.push(x) }
+}
+
+/// Appends `text` as a byte length and then UTF-8, four bytes in each word.
+priv fn Gpu.emit_text(mut g: Gpu, op: u32, operands: [u32], text: str) {
+    let bytes: [u8] = text
+    let packed = (bytes.len() + 3) / 4
+    g.head(op, operands.len() + 2 + packed)
+    for x in operands { g.words.push(x) }
+    g.words.push(bytes.len().to_u32())
+    for w in 0..packed {
+        let word: u32 = 0
+        for b in 0..4 {
+            let at = w * 4 + b
+            if at < bytes.len() { word |= bytes[at].to_u32() << (b.to_u32() * 8) }
+        }
+        g.words.push(word)
+    }
+}

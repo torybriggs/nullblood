@@ -1,0 +1,155 @@
+namespace nullblood.r2d
+
+priv fn paper(mut gpu: nullblood.gfx.Gpu, lang: Lang) -> Canvas {
+    let c = Canvas.open(mut gpu, Atlas.new(64))
+    c.speak(lang)
+    c.begin(gpu, Camera {})
+    c
+}
+
+/// The parts of a text, with a line between them.
+priv fn parts(c: Canvas, text: str, t: Type) -> str {
+    let (out, at) = ("", 0u64)
+    while at < text.len() {
+        let u = c.unit_at(text, at, t)
+        out = "${out}${if at > 0 { "|" } else { "" }}${text[at..at + u.len]}"
+        at += u.len
+    }
+    out
+}
+
+/// An answer of the host: a box of `w` x `h` texels with the pen at its left bottom corner.
+priv fn block(w: u32, h: u32, advance: f32) -> Vec<u32> {
+    let words: Vec<u32> = [w | (h << 16), advance.to_bits(), 0, h.to_f32().to_bits()]
+    for i in 0..w * h { words.push((if i % w == 0 { 20.0f32 } else { -2.0 }).to_bits()) }
+    words
+}
+
+/// Gives the same block for each letter that the canvas asks for.
+priv fn answer(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, words: [u32]) {
+    for a in c.script.asked { gpu.deliver(a.read.id, words) }
+}
+
+test "a text falls into letters with their marks, and into whole words where letters join" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = paper(mut gpu, .English)
+    let t = Type {}
+    assert parts(c, "Hi é…", t) == "H|i| |é|…"
+    assert parts(c, "かが か\u{3099}x", t) == "か|が| |か\u{3099}|x"
+    assert parts(c, "नमस्ते दुनिया", t) == "नमस्ते| |दुनिया"
+    assert parts(c, "سلام 12", t) == "سلام| |1|2"
+    assert parts(c, "👩\u{200d}🚀👍🏽🇯🇵🇫🇷", t) == "👩\u{200d}🚀|👍🏽|🇯🇵|🇫🇷"
+    assert parts(c, "e\u{301}a ١٢ क१", t) == "e\u{301}|a| |١|٢| |क|१"
+    // The font of the engine keeps its letters, and a font file of the game has all of them.
+    assert c.unit_at("é", 0, t).key == 0 && c.unit_at("я", 0, t).key != 0
+    let own = Type { face: c.face("a.woff2") }
+    assert c.unit_at("e", 0, own).key != 0 && c.unit_at(" ", 0, own).key == 0
+    assert c.unit_at("я", 0, t).key != c.unit_at("я", 0, own).key
+}
+
+test "a new letter comes from the host one time, and the next picture has it" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = paper(mut gpu, .Japanese)
+    let t = Type { size: 14.0 }
+    let _ = c.text("夜夜", 0.0, 0.0, t)
+    assert c.drawn(0) == 0 && c.script.wanted.len() == 1 && c.script.wanted[0].text == "ja\t\t\t夜"
+    // The estimate is a full em, so the lines do not move later.
+    assert (c.text_width("夜夜", t) - 28.0).abs() < 0.01
+    c.end(mut gpu)
+    assert c.script.wanted.len() == 0 && c.script.asked.len() == 1
+    answer(mut c, mut gpu, block(50, 40, DENSITY * EM))
+    c.begin(gpu, Camera {})
+    let _ = c.text("夜夜", 0.0, 0.0, t)
+    assert c.drawn(0) == 2 && (c.text_width("夜夜", t) - 28.0).abs() < 0.01
+    // The middle of the box: 25 and 20 texels from the pen, in a letter with 14 units for each em.
+    let (x, y) = c.place(0, 0)
+    assert (x - 25.0 / DENSITY / 10.0).abs() < 0.01 && (y - 20.0 / DENSITY / 10.0).abs() < 0.01
+    // The sheet has the distance to the middle of a stroke, at most `REACH`.
+    let g = c.script.glyphs[0]
+    let at = ((g.at >> 16) * SHEET_W + (g.at & 0xffff)).to_u64() / 2
+    assert c.font.sheet[at] == half2(REACH, REGULAR - 2.0 / DENSITY)
+    c.end(mut gpu)
+    assert c.script.asked.len() == 0 && gpu.answer(nullblood.gfx.Readback { id: 0 }).is_none()
+}
+
+test "each letter has its place in the table when the table grows" {
+    let s = Script {}
+    for i in 0..3000u64 { let _ = s.add(i * 512 + 7, Glyph { advance: i.to_f32() }) }
+    for i in 0..3000u64 { assert s.find(i * 512 + 7) == .Some(i) }
+    assert s.find(3).is_none()
+}
+
+test "a line of Japanese breaks between letters, but not before a full stop or after a bracket" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = paper(mut gpu, .Japanese)
+    let t = Type { size: 10.0 }
+    let text = "道は「寒い」夜。"
+    // Two letters and the start of the bracket have room.
+    assert text[0..c.next_line(text, 0, 30.5, t, false).to] == "道は"
+    assert text[0..c.next_line(text, 0, 50.5, t, false).to] == "道は「寒"
+    assert text[0..c.next_line(text, 0, 70.5, t, false).to] == "道は「寒い」"
+    // Korean has spaces, so a word stays whole.
+    assert c.next_line("밤은 길었고", 0, 40.0, t, false).to == "밤은".len()
+}
+
+test "Arabic goes from right to left, and the numbers in it do not" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = paper(mut gpu, .Arabic)
+    let t = Type { size: 10.0 }
+    let _ = c.text("(ab) سلام", 0.0, 0.0, t)
+    assert c.drawn(0) == 4
+    c.begin(gpu, Camera {})
+    let _ = c.text("سلام 12!", 0.0, 0.0, t)
+    // From the left: `!`, 1, 2 and the word, which is not there yet.
+    let one = c.font.glyphs[c.font.slot(49)]
+    let mark = c.font.glyphs[c.font.slot(33)]
+    assert c.drawn(0) == 3
+    assert c.buckets[0][0 * STRIDE + 6] != 0
+    let ((a, _), (b, _), (d, _)) = (c.place(0, 0), c.place(0, 1), c.place(0, 2))
+    assert a < b && b < d && one.at != mark.at
+    assert direction("ab سلام") == .Mixed && direction("سلام ab") == .Leftward && direction("Größe — 夜") == .Rightward
+}
+
+test "a bracket in Arabic turns around, also with a font file" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = paper(mut gpu, .Arabic)
+    let own = Type { face: c.face("a.woff2") }
+    let _ = c.text("سلام (", 0.0, 0.0, own)
+    assert c.script.wanted[0].text == "ar\ta.woff2\t\t)" && c.script.wanted[1].text == "ar\ta.woff2\t\tسلام"
+    // A face of a different canvas has no file here.
+    let _ = c.text("A", 0.0, 0.0, Type { face: Face { id: 9 } })
+    assert c.script.wanted[2].text == "ar\t\t\tA"
+}
+
+test "a full sheet starts again, and the letters of the engine stay" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = paper(mut gpu, .Chinese)
+    let words = block(90, 90, DENSITY * EM)
+    let made: u64 = 0
+    while !c.font.full {
+        let _ = c.font.ink(words)
+        made += 1
+    }
+    assert made > 380 && c.font.rows == SHEET_MOST
+    let _ = c.text("Größe", 0.0, 0.0, Type {})
+    let _ = c.text("夜", 0.0, 0.0, Type {})
+    c.end(mut gpu)
+    c.script.age = REST
+    c.begin(gpu, Camera {})
+    assert c.script.asked.len() == 1 && c.script.asked[0].place == NOWHERE && c.script.keys.len() == 0
+    assert c.font.sheet[c.font.sheet.len() - 1] == half2(REACH, REACH)
+    assert !c.font.full && c.font.y == c.font.kept
+    let _ = c.text("Größe", 0.0, 0.0, Type {})
+    assert c.drawn(0) == 5
+    c.end(mut gpu)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_line(mut c: Canvas) -> f32 { c.text("שלום 12 Nullblood", 10.0, 70.0, Type { size: 20.0 }) }
+
+test "a warm line with words to the left makes no heap allocation" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let c = paper(mut gpu, .English)
+    let first = c.text("שלום 12 Nullblood", 10.0, 70.0, Type { size: 20.0 })
+    assert check_line(mut c) == first
+}

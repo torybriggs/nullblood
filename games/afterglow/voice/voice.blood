@@ -1,0 +1,144 @@
+/// Voice: the motor, the wheels, the machines and the music. It reads the ride and changes nothing in it.
+/// Loops follow the state (`motor`, `ground`, `place`). Single sounds answer the facts (`cues`). `score` has the songs.
+namespace afterglow.voice
+
+/// The level of the song in a pause. The ride has about 0.5.
+priv const HUSH: f32 = 0.2
+
+pub struct Voice {
+    open: bool = false
+    /// The menus in the last tick, and the ticks of music that are left in a pause.
+    desk: Option<Desk> = .None
+    taste: u32 = 0
+    /// Ticks since the result came.
+    result: u32 = 0
+    /// The step and the level of the ride in the last tick. A smaller step or another level is a new run.
+    step: u32 = 0
+    level: str = ""
+    beds: Beds = Beds {}
+    motor: Motor = Motor {}
+    tires: Tires = Tires {}
+    place: Place = Place {}
+    dice: Dice = Dice {}
+    /// 1 at a relay, then it falls: the music swells.
+    glow: f32 = 0.0
+    /// The level of the music now, and the last one that the synth knows.
+    music: f32 = 0.6
+    told: f32 = -1.0
+    /// The song that plays: its chapter, and true at home. A song has a list, so it is made only for a change.
+    song: Option<(afterglow.ride.Theme, bool)> = .None
+    /// Seconds until the next hit can sound.
+    rest: f32 = 0.0
+    crashes: u32 = 0
+    /// Seconds in a kiss of death.
+    held: f32 = 0.0
+}
+
+pub fn Voice.new() -> Voice { Voice {} }
+
+/// After each tick. `facts` happened in this tick. `running` is false in a menu or a pause.
+pub fn Voice.hear(mut v: Voice, mut audio: nullblood.audio.Audio, level: afterglow.ride.Level, ride: afterglow.ride.State, facts: [afterglow.ride.Fact], running: bool) {
+    if !v.open {
+        v.open = true
+        // Open land at night: a long, dark answer.
+        audio.room(nullblood.audio.Room { decay: 2.1, size: 1.6, damp: 0.68, level: 0.6 })
+    }
+    let moved = v.level != level.id
+    if moved { v.level = level.id.clone() }
+    if moved || ride.step < v.step { v.fresh() }
+    v.step = ride.step
+    v.rest -= DT
+    let theme = level.theme
+    for f in facts { v.fact(mut audio, theme, ride, f) }
+
+    let lit = if running && level.relays.len() > 0 { std.f32.clamp((ride.relay + 1).to_f32() / level.relays.len().to_f32(), 0.0, 1.0) } else { 0.0 }
+    v.motor.hear(mut v.beds, mut v.dice, mut audio, ride, running)
+    v.tires.hear(mut v.beds, mut v.dice, mut audio, ride, running)
+    v.place.hear(mut v.beds, mut v.dice, mut audio, level, ride, lit, running)
+    v.held_tricks(mut audio, theme, ride, running)
+    v.score(mut audio, theme, ride, lit, running)
+}
+
+/// A new run keeps nothing of the last one. The loops go on, so there is no gap.
+priv fn Voice.fresh(mut v: Voice) {
+    v.motor = Motor {}
+    v.tires.seam = 0.0
+    v.place.forget()
+    v.glow = 0.0
+    v.rest = 0.0
+    v.held = 0.0
+}
+
+/// The song and its level. A crash pushes it far away. A long jump leaves you alone with the wind.
+priv fn Voice.score(mut v: Voice, mut audio: nullblood.audio.Audio, theme: afterglow.ride.Theme, ride: afterglow.ride.State, lit: f32, running: bool) {
+    let home = running && ride.phase == .Finished
+    if v.song != .Some((theme, home)) {
+        v.song = .Some((theme, home))
+        audio.music(song(theme, home))
+    }
+    let speed = if running && ride.phase == .Riding { unit(ride.speed / 22.0) } else { 0.0 }
+    audio.intensity(if !running { 0.1 } else if home { 0.3 } else { heat(theme, lit, speed) })
+    v.glow = std.num.max(0.0, v.glow - DT / 4.0)
+    let air = if running { unit((ride.air_time - 0.5) / 0.7) } else { 0.0 }
+    let crashed = running && ride.phase == .Crashed
+    let quiet = v.beds.quiet
+    let goal: f32 = if quiet { HUSH } else if crashed { 0.2 } else if !running { 0.7 } else { mix(0.52 + 0.3 * v.glow, 0.3, air) }
+    v.music += (goal - v.music) * (if crashed { 0.18 } else if quiet { 0.1 } else { 0.05 })
+    if (v.music - v.told).abs() > 0.004 {
+        v.told = v.music
+        audio.levels(1.0, v.music)
+    }
+}
+
+/// A held wheelie slowly opens a soft chord. A held kiss of death hums higher and higher, with a heartbeat.
+priv fn Voice.held_tricks(mut v: Voice, mut audio: nullblood.audio.Audio, theme: afterglow.ride.Theme, ride: afterglow.ride.State, running: bool) {
+    let key = nullblood.audio.note(tonic(theme)) / nullblood.audio.note(50.0)
+    let kiss = ride.phase == .Riding && ride.stunt == .Some(.Kiss) && ride.trick > 0.5
+    // A pause keeps the time.
+    if running { v.held = if kiss { v.held + DT } else { 0.0 } }
+    let beat = 0.6 + 0.4 * std.num.max(0.0, (v.held * 21.0).sin())
+    v.beds.set(mut audio, .Danger, if running && kiss { ride.trick.to_f32() * beat * 0.26 } else { 0.0 }, key * std.f32.pow(2.0, std.num.min(5.0, v.held * 5.0) / 12.0))
+    v.beds.set(mut audio, .Shimmer, if running { unit((ride.wheelie - 0.5) / 2.0) * 0.12 } else { 0.0 }, key, 0.0, 0.1)
+}
+
+priv fn Voice.fact(mut v: Voice, mut audio: nullblood.audio.Audio, theme: afterglow.ride.Theme, ride: afterglow.ride.State, f: afterglow.ride.Fact) {
+    let me = afterglow.ride.v(ride.chassis.x, ride.chassis.y)
+    let root = tonic(theme)
+    match f {
+        .Land { impact, clean, .. } => audio.play(landing(unit(impact / 11.0), clean, root + 12.0), 0.8)
+        .Hit { at, impact, stuff } => if v.rest <= 0.0 {
+            v.rest = 0.07
+            audio.play(knock(std.f32.clamp((impact / 9.0).to_f32(), 0.14, 1.0), stuff == .Metal || stuff == .Mag), 1.0, 1.0, side(me, at.x))
+        }
+        .Smash { count, .. } => audio.play(smash(count, mut v.dice))
+        .Crash { impact, head, .. } => {
+            v.crashes += 1 + v.dice.roll(0.0, 2.99).to_u32()
+            if head { audio.play(crash(unit(impact / 12.0), v.crashes, mut v.dice)) } else { audio.play(lost()) }
+        }
+        .Respawn(_) => audio.play(again(root + 12.0))
+        .Cell { index, .. } => audio.play(cell(index, theme))
+        .Flip { back, count, .. } => audio.play(flip(count, back, theme))
+        .Hop { power, .. } => audio.play(hop(unit(power)))
+        .Reach { trick, .. } => audio.play(reach(trick, root))
+        .Stretch { trick, .. } => audio.play(stretch(trick, theme))
+        .Close(_) => audio.play(close())
+        // The tricks of one jump come together: one line answers all of them.
+        .Trick { trick, seconds, index, of, .. } => if index == 0 {
+            let n = if trick == .NoHander && of == 1 { 2 } else { std.num.min(6, 2 + of + (std.f64.clamp(seconds, 0.0, 4.0) / 0.5).to_u32()) }
+            audio.play(cue(ladder(theme, 1, n, 0.065, 0.28), 0.45, 0.0, 0.0))
+        }
+        .Wheelie { seconds } => audio.play(cue(ladder(theme, 1, 2, 0.08, 0.2 + 0.03 * std.num.min(seconds.to_f32(), 4.0)), 0.45, 0.0, 0.0))
+        .Launch { at, .. } => audio.play(launch(), 1.0, 1.0, side(me, at.x))
+        .Fall { at, .. } => audio.play(fall(), near(me, at.x, at.y), 1.0, side(me, at.x))
+        .Zap { at, hit, .. } => audio.play(zap(hit), if hit { 1.0 } else { 0.7 * near(me, at.x, at.y) }, 1.0, side(me, at.x))
+        .Surge { on } => audio.play(if on { surge_on() } else { surge_off(root + 12.0) })
+        .Relay { .. } => {
+            v.glow = 1.0
+            audio.play(breaker(), 0.85)
+            audio.play(waking(theme), 0.85)
+            audio.play_on(.Beat, dawn(theme))
+        }
+        .Finish { .. } => audio.play(finish(theme), 0.75)
+        _ => {}
+    }
+}

@@ -1,0 +1,44 @@
+#!/bin/sh
+# The proof of the merge gate, for the tree of this checkout: tools/prove. `tools/merge` runs it in its own worktree.
+# With `--documents` it tests only the documents for agents and compiles their examples.
+# It runs the check, all native tests, the build of each game, all plays, the shaders and the pages. It takes no GPU:
+# the pictures (`goldens/`) and the browser tests of Spin are only in `tools/test`.
+set -u
+. "$(dirname "$0")/lib/help.sh"
+cd "$(dirname "$0")/.."
+# All threads wait for a merge, so it has its own processor slots, and it goes before the other jobs, but behind the programs of the person at
+# this Mac. Five slots with 2 workers each leave 2 of the 12 fast cores free.
+. tools/lib/os.sh
+export CPU_SLOTS="$(lock_path cpu)-merge" CPU_COUNT=5 BLOOD_JOBS="${BLOOD_JOBS:-2}"
+. tools/lib/memory.sh
+polite 5
+while quiet; do sleep 1; done
+hold "$PROOF" $(($(date +%s) + 1200)) $$
+if [ "${1:-}" = --documents ]; then
+  export PATH="$HOME/.blood/bin:$PATH"
+  node tools/harness/docs.mjs --text && tools/native-tests --documents
+  exit
+fi
+mkdir -p .build
+# `tools/test` keeps the games whose sources did not change. All other things in dist/ are new.
+rm -f .build/prove-games.txt
+touch .build/prove-games.txt
+for old in dist/* dist/.[!.]*; do [ -f "games/${old#dist/}/package.blood" ] || rm -rf "$old"; done
+# The line `time` says where the seconds went.
+since() { echo "$1=$(( $(date +%s) - $2 ))s"; }
+start=$(date +%s)
+# The check writes `web/`, so it is first.
+tools/check || exit 1
+check=$(since check "$start")
+start=$(date +%s)
+(tools/test --plays && { since games "$start" > .build/prove-games.txt; tools/cpu tools/shaders && BUILT=1 tools/publish; } && since games-and-pages "$start" >> .build/prove-games.txt) > .build/prove.txt 2>&1 &
+games=$!
+bad=0
+tools/native-tests --stop || bad=$?
+# A fault ends the proof at once, because all threads wait. `tools/merge` ends what still runs.
+[ $bad -ne 3 ] || { cat .build/prove.txt; echo "time $check $(since native "$start") stopped at the first fault"; exit 1; }
+native=$(since native "$start")
+wait $games || bad=1
+cat .build/prove.txt
+echo "time $check $native $(tr '\n' ' ' < .build/prove-games.txt)load=$(load_now)"
+exit $bad

@@ -1,0 +1,89 @@
+namespace nullblood.box2d
+
+/// The proxies are `World.proxies[first_proxy..]`: one leaf of the tree for each child of the shape.
+struct Fixture {
+    shape: Shape
+    body: u32
+    next: u32
+    first_proxy: u32
+    proxies: u32
+    friction: f64
+    restitution: f64
+    density: f64
+    sensor: bool
+    group: i32
+    category: u32
+    mask: u32
+    tag: u32
+}
+fn Fixture.should_collide(a: Fixture, b: Fixture) -> bool {
+    if a.group == b.group && a.group != 0 { return a.group > 0 }
+    (b.mask & a.category) != 0 && (b.category & a.mask) != 0
+}
+
+pub fn World.create_fixture(mut w: World, b: BodyId, move def: FixtureDef) -> FixtureId {
+    let m = w.bodies[b.index].xf
+    let id = w.fixtures.len().to_u32()
+    let first = w.proxies.len().to_u32()
+    let count = def.shape.children()
+    for child in 0..count {
+        let node = w.tree.add_proxy(def.shape.aabb(m, child), id, child)
+        w.proxies.push(node)
+    }
+    let FixtureDef { shape, friction, restitution, density, sensor, group, category, mask, tag } = move def
+    w.fixtures.push(Fixture {
+        shape: move shape, body: b.index, next: w.bodies[b.index].fixtures, first_proxy: first, proxies: count,
+        friction, restitution, density, sensor, group, category, mask, tag,
+    })
+    w.bodies[b.index].fixtures = id
+    if density > 0.0 { w.reset_mass(b.index) }
+    w.new_fixture = true
+    FixtureId { index: id }
+}
+/// The newest fixture of a body (`getFixtureList`), and the one before it.
+pub fn World.fixture_list(w: World, b: BodyId) -> FixtureId { FixtureId { index: w.bodies[b.index].fixtures } }
+pub fn World.next_fixture(w: World, f: FixtureId) -> FixtureId { FixtureId { index: w.fixtures[f.index].next } }
+pub fn World.fixture_body(w: World, f: FixtureId) -> BodyId { BodyId { index: w.fixtures[f.index].body } }
+pub fn World.tag(w: World, f: FixtureId) -> u32 { w.fixtures[f.index].tag }
+pub fn World.is_sensor(w: World, f: FixtureId) -> bool { w.fixtures[f.index].sensor }
+pub fn World.category(w: World, f: FixtureId) -> u32 { w.fixtures[f.index].category }
+pub fn World.set_sensor(mut w: World, f: FixtureId, on: bool) {
+    if w.fixtures[f.index].sensor == on { return }
+    w.bodies[w.fixtures[f.index].body].wake()
+    w.fixtures[f.index].sensor = on
+}
+/// As in planck, a contact that exists keeps its old friction.
+pub fn World.set_friction(mut w: World, f: FixtureId, k: f64) { w.fixtures[f.index].friction = k }
+pub fn World.set_filter(mut w: World, f: FixtureId, group: i32, category: u32, mask: u32) {
+    w.fixtures[f.index].group = group
+    w.fixtures[f.index].category = category
+    w.fixtures[f.index].mask = mask
+    let e = w.bodies[w.fixtures[f.index].body].contacts
+    while e != NONE {
+        let c = e >> 1
+        if w.contacts[c].fixture_a == f.index || w.contacts[c].fixture_b == f.index { w.contacts[c].filter = true }
+        e = w.contact_links[e].next
+    }
+    w.touch_proxies(f.index)
+}
+
+/// The next step looks for new contacts of this fixture.
+fn World.touch_proxies(mut w: World, f: u32) {
+    let first = w.fixtures[f].first_proxy
+    for k in 0..w.fixtures[f].proxies { w.tree.moved.push(w.proxies[first + k]) }
+}
+/// The boxes of a body cover its way from `from` to its place now.
+fn World.move_proxies(mut w: World, i: u32, from: Xf) {
+    let to = w.bodies[i].xf
+    let by = to.p.sub(from.p)
+    let f = w.bodies[i].fixtures
+    while f != NONE {
+        let first = w.fixtures[f].first_proxy
+        for child in 0..w.fixtures[f].proxies {
+            let box = w.fixtures[f].shape.aabb(from, child).join(w.fixtures[f].shape.aabb(to, child))
+            w.tree.move_proxy(w.proxies[first + child], box, by)
+        }
+        f = w.fixtures[f].next
+    }
+}
+fn World.sweep_proxies(mut w: World, i: u32) { w.move_proxies(i, w.bodies[i].sweep.xf(0.0)) }

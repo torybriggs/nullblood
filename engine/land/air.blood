@@ -1,0 +1,273 @@
+/// The sky, and the air between the camera and the land: far haze, and layers of mist with beams of the sun in them.
+///
+/// The sky is in the pass of the scene. The mist is a pass at half size: each pixel walks along its ray. A second pass at
+/// full size puts the mist and the haze on the picture, before the smooth image of many frames. A scene without a prepass
+/// (`Scene.open(mut gpu)` at quality 0 and 1) has no such pass: there each surface has `VALE_AIR`.
+namespace nullblood.land
+
+@derive(Copy)
+pub struct Air {
+    sky: nullblood.gfx.RenderPipeline
+    data: nullblood.gfx.BindLayout
+    shadow: nullblood.gfx.BindGroup
+    march: nullblood.gfx.RenderPipeline
+    lay: nullblood.gfx.RenderPipeline
+    lay_layout: nullblood.gfx.BindLayout
+    /// The images of the scene that the groups name. A resize makes new ones, also at the same size.
+    hdr: nullblood.gfx.TextureView
+    half: Option<nullblood.gfx.Texture> = .None
+    march_group: nullblood.gfx.BindGroup
+    march_pass: nullblood.gfx.Pass
+    lay_group: nullblood.gfx.BindGroup
+    lay_pass: nullblood.gfx.Pass
+}
+
+pub fn Air.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale: Vale) -> Air {
+    s.backdrop = false
+    let format = s.format()
+    let targets: Vec<nullblood.gfx.Target> = [nullblood.gfx.Target { format: "rgba16float" }]
+    if format.mirror { targets.push(nullblood.gfx.Target { format: "rgba8unorm", write_mask: 0 }) }
+    let sky = gpu.shader("sky", join([nullblood.r3d.WGSL_FRAME, nullblood.r3d.WGSL_NOISE, nullblood.r3d.WGSL_SCREEN, VALE, air_code(format), SKY_PIXELS]))
+    let data = gpu.bind_layout("air", [nullblood.gfx.Slot.buffer(0, PIXEL, "uniform"), nullblood.gfx.Slot.texture(1, PIXEL, "depth")])
+    let cover = gpu.bind_layout("air shadow", [nullblood.gfx.Slot.texture(0, PIXEL, "depth", "2d-array"), nullblood.gfx.Slot.sampler(1, PIXEL, "comparison")])
+    let lay_layout = gpu.bind_layout("air lay", [nullblood.gfx.Slot.texture(0, PIXEL, "float")])
+    let march = gpu.shader("air", join([nullblood.r3d.WGSL_FRAME, nullblood.r3d.WGSL_SCREEN, VALE, AIR_RAY, AIR_MARCH]))
+    let lay = gpu.shader("air lay", join([nullblood.r3d.WGSL_FRAME, nullblood.r3d.WGSL_SCREEN, VALE, AIR_RAY, AIR_LAY]))
+    Air {
+        sky: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "sky", layout: gpu.pipeline_layout([s.world_layout, s.light_layout, vale.layout]), vertex: nullblood.gfx.VertexState { module: sky }
+            fragment: .Some(nullblood.gfx.FragmentState { module: sky, targets: move targets })
+            depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: "equal", depth_write_enabled: false }), multisample: nullblood.gfx.Multisample { count: format.samples }
+        })
+        data, lay_layout, hdr: nullblood.gfx.TextureView { id: 0 }
+        shadow: gpu.bind_group("air shadow", cover, [nullblood.gfx.Bind.view(0, s.shadow_pass.view), nullblood.gfx.Bind.sampler(1, s.shadow_pass.sampler)])
+        // The mist needs the depth of a prepass.
+        march: if !format.equal_depth { nullblood.gfx.RenderPipeline { id: 0 } } else { gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "air", layout: gpu.pipeline_layout([data, cover, vale.layout]), vertex: nullblood.gfx.VertexState { module: march }
+            fragment: .Some(nullblood.gfx.FragmentState { module: march, targets: [nullblood.gfx.Target { format: "rgba16float" }] })
+        }) }
+        lay: if !format.equal_depth { nullblood.gfx.RenderPipeline { id: 0 } } else { gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "air lay", layout: gpu.pipeline_layout([data, lay_layout, vale.layout]), vertex: nullblood.gfx.VertexState { module: lay }
+            fragment: .Some(nullblood.gfx.FragmentState { module: lay, targets: [nullblood.gfx.Target {
+                format: "rgba16float", write_mask: 7
+                blend: .Some(nullblood.gfx.Blend { color: nullblood.gfx.BlendPart { dst_factor: "src-alpha" }, alpha: nullblood.gfx.BlendPart {} })
+            }] })
+        }) }
+        march_group: nullblood.gfx.BindGroup { id: 0 }, march_pass: nullblood.gfx.Pass { id: 0 }, lay_group: nullblood.gfx.BindGroup { id: 0 }, lay_pass: nullblood.gfx.Pass { id: 0 }
+    }
+}
+
+/// Makes the images again after a change of the size.
+fn Air.fit(mut a: Air, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.inputs(mut gpu) is .Some(i) {
+        if a.hdr == i.hdr { return }
+        a.hdr = i.hdr
+        if a.half is .Some(old) { gpu.destroy_texture(old) }
+        let half = tex(mut gpu, "air", "rgba16float", (i.width + 1) / 2, (i.height + 1) / 2, nullblood.gfx.TEXTURE_TARGET)
+        let view = eye_of(mut gpu, half)
+        a.half = .Some(half)
+        a.march_group = gpu.bind_group("air", a.data, [nullblood.gfx.Bind.buffer(0, i.frame, 0, nullblood.r3d.FRAME_BYTES), nullblood.gfx.Bind.view(1, i.depth)])
+        a.march_pass = gpu.pass(nullblood.gfx.PassDesc { label: "air", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+        a.lay_group = gpu.bind_group("air lay", a.lay_layout, [nullblood.gfx.Bind.view(0, view)])
+        a.lay_pass = gpu.pass(nullblood.gfx.PassDesc { label: "air lay", color_attachments: [nullblood.gfx.ColorAttachment { view: i.hdr, load_op: "load" }] })
+    }
+}
+
+fn Air.lay_down(a: Air, mut gpu: nullblood.gfx.Gpu, vale: nullblood.gfx.BindGroup) {
+    gpu.begin(a.march_pass)
+    gpu.use_render(a.march)
+    gpu.bind(0, a.march_group)
+    gpu.bind(1, a.shadow)
+    gpu.bind(2, vale)
+    gpu.draw(3)
+    gpu.end()
+    gpu.begin(a.lay_pass)
+    gpu.use_render(a.lay)
+    gpu.bind(0, a.march_group)
+    gpu.bind(1, a.lay_group)
+    gpu.bind(2, vale)
+    gpu.draw(3)
+    gpu.end()
+}
+
+const SKY_PIXELS: str = r"
+/// The milky way is around this axis.
+const MILKY = vec3f(0.62, 0.45, 0.64);
+/// A soft curve through 16 texels: a texel of the dome is larger than a pixel.
+fn dome_soft(uv: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(dome));
+    let q = uv * size - 0.5;
+    let i = floor(q); let f = q - i;
+    let w0 = (1 - f) * (1 - f) * (1 - f) / 6;
+    let w1 = (4 - 6 * f * f + 3 * f * f * f) / 6;
+    let w3 = f * f * f / 6;
+    let w2 = 1 - w0 - w1 - w3;
+    let a = (i - 0.5 + w1 / (w0 + w1)) / size;
+    let b = (i + 1.5 + w3 / (w2 + w3)) / size;
+    let k = w0 + w1;
+    return mix(mix(dome_at(b), dome_at(vec2f(a.x, b.y)), k.x), mix(dome_at(vec2f(b.x, a.y)), dome_at(a), k.x), k.y);
+}
+/// The stars of one size on a grid. `some` is the part of the cells that has a star.
+fn star_grid(p: vec2f, some: f32, sharp: f32) -> vec3f {
+    let cell = floor(p);
+    let at = p - cell - 0.5 - 0.35 * vec2f(hash21(cell + 7.1) * 2 - 1, hash21(cell + 3.7) * 2 - 1);
+    let light = step(1 - some, hash21(cell)) * exp(-dot(at, at) * sharp) * (0.25 + pow(hash21(cell + 5.5), 3));
+    return mix(vec3f(0.6, 0.75, 1), vec3f(1, 0.82, 0.60), hash21(cell + 1.3)) * light;
+}
+/// Many small stars, some larger ones, a few bright ones, and the milky way with its dark lanes.
+fn stars(d: vec3f) -> vec3f {
+    let p = d.xz / (1 + d.y);
+    let side = dot(d, MILKY);
+    let wide = textureSampleLevel(air_noise, around_it, d * 1.3, 0).a - 0.5;
+    let fine = textureSampleLevel(air_noise, around_it, d * 6.1, 0).a - 0.5;
+    // The middle is bright, and a thin dark lane goes along it with soft arms.
+    let lane = exp(-pow(side + wide * 0.16 + fine * 0.10, 2) * 900) * 0.8;
+    let river = exp(-pow(side + wide * 0.10, 2) * 45) * saturate(0.62 + wide * 0.7 + fine * 0.6) * (1 - lane);
+    let sum = star_grid(p * 420, 0.05 + 0.35 * river, 38) * 0.5 + star_grid(p * 170, 0.022, 80) * 2.2 + star_grid(p * 46, 0.030, 640) * 9;
+    return (sum + river * vec3f(0.026, 0.028, 0.042)) * smoothstep(0.0, 0.25, d.y);
+}
+@fragment fn fs(v: Screen) -> @location(0) vec4f {
+    let q = (v.clip.xy * frame.size.zw * 2 - 1) * vec2f(1, -1) - frame.jitter.xy * vec2f(2, -2);
+    let d = normalize(frame.ahead.xyz + frame.right.xyz * (q.x * frame.right.w) + frame.up.xyz * (q.y * frame.up.w));
+    let air = sky_clear(d);
+    var c = clouds_of(dome_soft(dome_uv(d)), air);
+    var sky = air + sun_disk(d);
+    // The moon shines through thin clouds, and their edges near it are bright.
+    if (vale.zenith.w > 0.01) {
+        let mu = saturate(dot(d, vale.sun.xyz));
+        let near = pow(mu, 60) * vale.zenith.w;
+        // They open in front of it, so a cloud never takes the moon away.
+        let open = smoothstep(0.9972, 0.9994, mu) * vale.zenith.w * 0.94;
+        c = vec4f(c.rgb * (1 + 7 * near * (0.25 + 3 * c.a * (1 - c.a))), mix(c.a, sqrt(c.a), near)) * (1 - open) + vec4f(0, 0, 0, open);
+    }
+    // A thin cloud hides the stars before it hides the sky.
+    if (vale.zenith.w > 0.01 && d.y > 0) { sky += stars(d) * vale.zenith.w * c.a * c.a; }
+    return vec4f(min(aired_sky(sky * c.a + c.rgb, d), vec3f(frame.jitter.w)), 1);
+}
+"
+
+const AIR_RAY: str = r"
+@group(0) @binding(1) var depth_map: texture_depth_2d;
+/// Along the view axis its length is 1.
+fn ray_of(pixel: vec2f) -> vec3f {
+    let q = (pixel * frame.size.zw * 2 - 1) * vec2f(1, -1) - frame.jitter.xy * vec2f(2, -2);
+    return frame.ahead.xyz + frame.right.xyz * (q.x * frame.right.w) + frame.up.xyz * (q.y * frame.up.w);
+}
+fn deep_at(p: vec2i) -> f32 { return frame.eye.w / max(textureLoad(depth_map, p, 0), 1e-7); }
+"
+const AIR_MARCH: str = r"
+@group(1) @binding(0) var sun_map: texture_depth_2d_array;
+@group(1) @binding(1) var sun_sampler: sampler_comparison;
+fn mist_at(p: vec3f) -> f32 {
+    // Layers: the mist lies in sheets with clear air between them, and it moves slowly.
+    let w = p.xz + vale.drift.xy * 0.35;
+    let a = textureSampleLevel(air_noise, around_it, vec3f(w.x / 420, p.y / 160 + vale.drift.w * 0.0012, w.y / 420), 0);
+    let b = textureSampleLevel(air_noise, around_it, vec3f(w.x / 118, p.y / 46 - vale.drift.w * 0.003, w.y / 118), 0);
+    let sheet = smoothstep(0.36, 0.72, a.a * 0.72 + b.a * 0.28);
+    let top = vale.mist_shape.x + (a.r - 0.4) * 26;
+    return exp(-max(p.y - top, 0) * vale.mist_shape.y) * (0.05 + 2.0 * sheet * sheet);
+}
+@fragment fn fs(v: Screen) -> @location(0) vec4f {
+    let pixel = floor(v.clip.xy) * 2 + 0.5;
+    let ray = ray_of(pixel);
+    let long = length(ray);
+    let d = ray / long;
+    // Only the low air has mist: the ray starts and ends at the height where it is gone.
+    let roof = vale.mist_shape.x + 14 + 4.5 / vale.mist_shape.y;
+    var start = 0.0;
+    var end = min(deep_at(vec2i(pixel)) * long, 2600.0);
+    let cross = (roof - frame.eye.y) / select(d.y, 1e-5, abs(d.y) < 1e-5);
+    if (frame.eye.y > roof) { start = select(cross, 1e9, d.y >= 0); } else if (d.y > 0) { end = min(end, cross); }
+    if (start >= end) { return vec4f(0, 0, 0, 1); }
+    let noise = fract(52.9829189 * fract(dot(v.clip.xy + 5.588238 * (frame.time.y % 64), vec2f(0.06711056, 0.00583715))));
+    let mu = dot(d, vale.sun.xyz);
+    let phase = 0.30 + 1.1 * pow(saturate(mu), 6) + 2.2 * pow(saturate(mu), 40);
+    let count = 18;
+    var shade = 1.0;
+    var sum = vec3f(0);
+    var clear = 1.0;
+    var before = start;
+    for (var i = 0; i < count; i++) {
+        let k = (f32(i) + 1) / f32(count);
+        let t1 = start + (end - start) * k * mix(k, 1.0, saturate(start / 400));
+        let step = t1 - before;
+        let t = before + step * noise;
+        before = t1;
+        let p = frame.eye.xyz + d * t;
+        let thick = vale.mist.w * mist_at(p) + vale.haze.w * 0.22 * smoothstep(roof, roof * 0.5, p.y);
+        if (thick < 1e-6) { continue; }
+        if (i % 3 == 0) { shade = cloud_sun(p); }
+        var sun = far_sun(p).y * shade;
+        let along = t / long;
+        let layers = i32(frame.sunlight.w);
+        if (sun > 0.01 && layers > 0 && along < frame.splits[layers - 1]) {
+            let l = min(layers - 1, i32(along > frame.splits.x) + i32(along > frame.splits.y));
+            let c = frame.sun_clip[l] * vec4f(p, 1);
+            sun *= textureSampleCompareLevel(sun_map, sun_sampler, c.xy * vec2f(0.5, -0.5) + 0.5, l, c.z - 0.0002);
+        }
+        let gone = 1 - exp(-thick * step);
+        sum += clear * gone * (vale.mist.rgb + vale.sunlight.rgb * sun * phase * 0.16);
+        clear *= 1 - gone;
+        if (clear < 0.01) { break; }
+    }
+    return vec4f(sum, clear);
+}
+"
+const AIR_LAY: str = r"
+@group(1) @binding(0) var mist: texture_2d<f32>;
+@fragment fn fs(v: Screen) -> @location(0) vec4f {
+    let pixel = v.clip.xy;
+    let ray = ray_of(pixel);
+    let long = length(ray);
+    let d = ray / long;
+    let here = deep_at(vec2i(pixel));
+    // The four nearest pixels of the half image: the ones at the same distance count.
+    let q = (pixel - 0.5) * 0.5;
+    let i = vec2i(floor(q));
+    let f = fract(q);
+    let last = vec2i(textureDimensions(mist)) - 1;
+    var sum = vec4f(0);
+    var weight = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let o = vec2i(k & 1, k >> 1);
+        let at = clamp(i + o, vec2i(0), last);
+        let s = deep_at(at * 2);
+        let w = (mix(1 - f.x, f.x, f32(o.x)) * mix(1 - f.y, f.y, f32(o.y)) + 0.02) / (0.02 + abs(s - here) / here);
+        sum += textureLoad(mist, at, 0) * w;
+        weight += w;
+    }
+    let m = sum / weight;
+    let far = min(here * long, 2600.0);
+    let lamp = halo(frame.eye.xyz, d, far);
+    if (here > 100000) { return vec4f(m.rgb + lamp, m.a); }
+    let clear = haze_clear(frame.eye.y, d, far);
+    return vec4f(m.rgb + haze_color(d) * (1 - clear) * m.a + lamp, clear * m.a);
+}
+"
+
+/// Draws the parts of a vale at the moments of a frame of the scene.
+pub fn vale_part(s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, moment: nullblood.r3d.Moment, group: nullblood.gfx.BindGroup, terrain: Terrain, turf: Turf, mut forest: Forest, air: Air, hide: u32) {
+    match moment {
+        .Select => forest.select(mut gpu, s)
+        .Shadow(cascade) => {
+            gpu.bind(2, group)
+            if hide & 1 == 0 { forest.shadow(mut gpu, cascade) }
+        }
+        .Prepass => {
+            gpu.bind_at(1, s.shadow_pass.group, 0)
+            gpu.bind(2, group)
+            if hide & 1 == 0 { forest.draw(mut gpu, false) }
+            if hide & 8 == 0 { turf.draw(mut gpu, false) }
+            if hide & 2 == 0 { terrain.draw(mut gpu, false) }
+        }
+        .Solid => {
+            gpu.bind(2, group)
+            if hide & 1 == 0 { forest.draw(mut gpu, true) }
+            if hide & 8 == 0 { turf.draw(mut gpu, true) }
+            if hide & 2 == 0 { terrain.draw(mut gpu, true) }
+            gpu.use_render(air.sky)
+            gpu.draw(3)
+        }
+        _ => {}
+    }
+}

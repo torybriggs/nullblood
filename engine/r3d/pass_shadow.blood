@@ -1,0 +1,92 @@
+/// Depth of the scene from the sun, one layer for each cascade, and then the layers of the lamps (`pass_lamps.blood`).
+/// Normal Z: 0 is at the light and 1 is far.
+namespace nullblood.r3d
+
+const MAX_CASCADES: u32 = 3
+
+struct ShadowPass {
+    size: u32
+    view: nullblood.gfx.TextureView
+    sampler: nullblood.gfx.Sampler
+    texture: nullblood.gfx.Texture
+    layers: Vec<nullblood.gfx.Pass>
+    lamps: Vec<nullblood.gfx.Pass> = []
+    pipeline: nullblood.gfx.RenderPipeline
+    group: nullblood.gfx.BindGroup
+    /// Bind group 1 of a shadow pipeline: which view it is, 256 bytes for each. The first ones are the cascades.
+    layout: nullblood.gfx.BindLayout
+    which: nullblood.gfx.Buffer
+}
+
+fn ShadowPass.open(mut gpu: nullblood.gfx.Gpu, world: nullblood.gfx.BindLayout, size: u32, cascades: u32) -> ShadowPass {
+    let texture = shadow_texture(mut gpu, size, MAX_CASCADES)
+    let which = gpu.buffer(nullblood.gfx.BufferDesc { label: "shadow views", size: ((MAX_CASCADES + MAX_CELLS) * 256).to_u64(), usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    for i in 0..MAX_CASCADES { gpu.write_u32(which, i * 256, [i, 0, 0, 0]) }
+    let layout = gpu.bind_layout("cascade", [nullblood.gfx.Slot.buffer(10, nullblood.gfx.STAGE_VERTEX, "uniform", true)])
+    let module = gpu.shader("shadow", shader_text([WGSL_FRAME, WGSL_WORLD, WGSL_CASCADE, SHADOW_SHADER]))
+    ShadowPass {
+        size, layout, which, texture
+        view: gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" })
+        sampler: gpu.sampler(nullblood.gfx.SamplerDesc {
+            label: "sun shadow", compare: "less-equal", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge"
+        })
+        layers: shadow_layers(mut gpu, texture, 0, cascades)
+        group: gpu.bind_group("cascade", layout, [nullblood.gfx.Bind.buffer(10, which, 0, 80)])
+        pipeline: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "shadow"
+            layout: gpu.pipeline_layout([world, layout])
+            vertex: nullblood.gfx.VertexState { module, buffers: [vertex_layout(), number_layout()] }
+            primitive: nullblood.gfx.Primitive { cull_mode: "none" }
+            depth_stencil: .Some(shadow_depth())
+        })
+    }
+}
+
+/// Makes the texture again with layers for the lamps. The pipelines stay.
+fn ShadowPass.add_lamps(mut p: ShadowPass, mut gpu: nullblood.gfx.Gpu, cells: u32) {
+    let cascades = p.layers.len().to_u32()
+    gpu.destroy_texture(p.texture)
+    p.texture = shadow_texture(mut gpu, p.size, cascades + cells / LAYER_CELLS)
+    p.view = gpu.view(nullblood.gfx.ViewDesc { texture: p.texture, dimension: "2d-array" })
+    p.layers = shadow_layers(mut gpu, p.texture, 0, cascades)
+    p.lamps = shadow_layers(mut gpu, p.texture, cascades, cells / LAYER_CELLS)
+}
+
+priv fn shadow_texture(mut gpu: nullblood.gfx.Gpu, size: u32, layers: u32) -> nullblood.gfx.Texture {
+    gpu.texture(nullblood.gfx.TextureDesc {
+        label: "shadows", size: nullblood.gfx.Extent { width: size, height: size, depth_or_array_layers: layers }
+        format: "depth32float", usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+}
+
+priv fn shadow_layers(mut gpu: nullblood.gfx.Gpu, texture: nullblood.gfx.Texture, first: u32, count: u32) -> Vec<nullblood.gfx.Pass> {
+    let out: Vec<nullblood.gfx.Pass> = []
+    for i in first..(first + count) {
+        let view = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d", base_array_layer: i, array_layer_count: .Some(1) })
+        out.push(gpu.pass(nullblood.gfx.PassDesc {
+            label: "shadow", color_attachments: []
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view, depth_clear_value: 1.0 })
+        }))
+    }
+    out
+}
+
+priv fn shadow_depth() -> nullblood.gfx.DepthState { nullblood.gfx.DepthState { depth_compare: "less", depth_bias: 2, depth_bias_slope_scale: 1.6 } }
+
+/// Binding 10 is free in the light group, so one shader can have the code of both passes.
+const WGSL_CASCADE: str = r"
+struct ShadowView { cascade: u32, lamp: u32, clip: mat4x4f }
+@group(1) @binding(10) var<uniform> shadow_view: ShadowView;
+fn to_shadow(world: vec3f) -> vec4f {
+    if (shadow_view.lamp > 0) { return shadow_view.clip * vec4f(world, 1); }
+    var clip = frame.sun_clip[shadow_view.cascade] * vec4f(world, 1);
+    clip.z = max(clip.z, 0.0);  // A caster behind the near plane still makes a shadow.
+    return clip;
+}
+"
+
+const SHADOW_SHADER: str = r"
+@vertex fn vs(@location(0) position: vec3f, @location(3) id: u32) -> @builtin(position) vec4f {
+    return to_shadow(to_world(instances[id], position));
+}
+"

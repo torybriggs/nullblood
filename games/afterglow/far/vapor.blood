@@ -1,0 +1,67 @@
+/// What floats: smoke, dust, snow that the wind takes from a ridge, and banks of mist. Soft cards that look at the camera.
+/// Unlike the halos they are there before the relay too. The beams of searchlights wait for the light.
+namespace afterglow.far
+
+@derive(Copy, Eq)
+enum Vapor { Plume, Drift, Bank, Beam }
+
+/// `at`: the foot of a plume or a beam, the peak of a drift, the middle of a bank. `power`: how much it covers.
+fn Stage.vapor(mut st: Stage, kind: Vapor, at: math.Vec3, w: f32, h: f32, color: math.Vec3, power: f32) {
+    let (code, middle): (f32, math.Vec3) = match kind {
+        .Plume => (0.0, at.add(v3(0.0, h * 0.5, 0.0)))
+        .Drift => (1.0, at.add(v3(w * 0.5, h * 0.1, 0.0)))
+        .Bank => (2.0, at)
+        .Beam => (3.0, at.add(v3(0.0, h * 0.5, 0.0)))
+    }
+    let seed = st.r.unit_f32()
+    st.vapors.push(nullblood.r3d.Instance { at: middle, scale: v3(w * 0.5, h * 0.5, 1.0), data: math.Vec4.new(ink_of(color), seed, code, power) })
+}
+
+const VAPOR: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+  let q = in.uv * 2.0 - 1.0;
+  let kind = i32(in.data.z + 0.5);
+  let seed = in.data.y;
+  let t = frame.time.x;
+  let far = far_amount(in.distance);
+  var a = 0.0;
+  var light = 0.5;
+  var glare = 0.0;
+  let at = in.world.xz;
+  let on = relit((in.world - in.object).xz);
+  if (kind == 0) {
+    // The wind bends it to the right while it gets wide.
+    let y = in.uv.y;
+    let side = (q.x + 0.55 - 1.1 * pow(y, 1.4)) / mix(0.09, 0.5, y);
+    let n = soft_fbm(vec2f(q.x * 1.6 + seed * 31.0 - t * 0.05, y * 3.2 - t * 0.2), 3);
+    a = smoothstep(1.0, 0.1, abs(side) + (n - 0.42) * 1.6) * pow(1.0 - y, 1.3) * smoothstep(0.0, 0.04, y);
+    light = saturate(0.5 - side * 0.45 * sign(-frame.sun.x) + (n - 0.44));
+  } else if (kind == 1) {
+    let x = in.uv.x;
+    let n = soft_fbm(vec2f(x * 2.2 - t * 0.42 + seed * 17.0, q.y * 2.0 - x * 1.5 + seed * 5.0), 3);
+    a = smoothstep(0.0, 0.05, x) * pow(1.0 - x, 1.5) * smoothstep(1.0, 0.0, abs(q.y - 0.35 * x) / (0.1 + 0.6 * x)) * smoothstep(0.25, 0.7, n) * 1.5;
+    light = 0.8;
+  } else if (kind == 3) {
+    // A searchlight goes slowly from side to side.
+    if (on < 0.1) { return vec4f(0); }
+    let turn = sin(t * 0.33 + seed * 20.0) * 0.55;
+    let p = vec2f(q.x * 0.7, in.uv.y);
+    let along = dot(p, vec2f(sin(turn), cos(turn)));
+    let across = abs(dot(p, vec2f(cos(turn), -sin(turn)))) / (0.006 + 0.07 * max(along, 0.0));
+    a = smoothstep(1.0, 0.0, across) * pow(saturate(1.0 - along), 1.4) * step(0.0, along) * 0.5 * on;
+    glare = 0.5;
+  } else {
+    let r = dot(q, q);
+    if (r >= 1.0) { return vec4f(0); }
+    let n = soft_fbm(vec2f(in.world.x * 0.03 - t * 0.03 + seed * 9.0, q.y * 0.9 + seed * 5.0), 3);
+    a = (1.0 - r) * smoothstep(0.2, 0.75, n + 0.3 * (1.0 - r));
+    light = 0.5 + 0.4 * q.y;
+  }
+  a *= in.data.w;
+  if (a <= 0.004) { return vec4f(0); }
+  var c = mix(far_ink(in.data.x), far_ramp(min(1.0, far + 0.2)), far * 0.6) * (0.65 + 0.7 * light);
+  c += far_color(4) * (select(0.06, 0.02, kind == 0) * relit(at) + 0.5 * relight_front(at)) * (1.0 - far * 0.5);
+  c += far_color(4) * glare;
+  return vec4f(far_out(in, c).rgb, saturate(a));
+}
+"

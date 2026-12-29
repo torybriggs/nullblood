@@ -1,0 +1,115 @@
+namespace calls
+
+/// The alternative to the command buffer: one import for each WebGPU call.
+pub extern service Direct {
+    fn nothing(a: u32, b: u32) -> u32 = "calls_nothing";
+    fn bind_at(index: u32, group: u32, offset: u32) = "calls_bind_at";
+    fn draw_indexed(indices: u32, instances: u32, first_index: u32, base_vertex: u32, first_instance: u32) = "calls_draw_indexed";
+}
+
+@export("calls_loop")
+pub fn calls_loop(n: u32) -> u32 needs { Direct } {
+    let sum: u32 = 0
+    for i in 0..n { sum = sum ^ Direct.nothing(i, sum) }
+    sum
+}
+
+pub struct Scene {
+    gpu: nullblood.gfx.Gpu
+    pass: nullblood.gfx.Pass
+    group: nullblood.gfx.BindGroup
+    pipeline: nullblood.gfx.RenderPipeline
+    indices: nullblood.gfx.Buffer
+}
+
+@export("calls_open")
+pub fn calls_open() -> u64 needs { nullblood.host.Host } {
+    let g = nullblood.gfx.Gpu.new(256, 256, 0)
+    let uniforms = g.buffer(nullblood.gfx.BufferDesc { label: "u", size: 65536, usage: nullblood.gfx.BUFFER_UNIFORM })
+    let indices = g.buffer(nullblood.gfx.BufferDesc { label: "i", size: 64, usage: nullblood.gfx.BUFFER_INDEX })
+    let layout = g.bind_layout("u", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX, "uniform", true)])
+    let group = g.bind_group("u", layout, [nullblood.gfx.Bind.buffer(0, uniforms, 0, 256)])
+    let module = g.shader("tiny", SHADER.clone())
+    let pipeline = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "tiny", layout: g.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
+    })
+    let target = g.texture(nullblood.gfx.TextureDesc {
+        label: "t", size: nullblood.gfx.Extent { width: 256, height: 256 }, format: "rgba8unorm", usage: nullblood.gfx.TEXTURE_TARGET
+    })
+    let view = g.view(nullblood.gfx.ViewDesc { texture: target })
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "t", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+    nullblood.host.Host.submit(g.words, g.staging_view())
+    g.clear()
+    std.hot.box_new<Scene>(Scene { gpu: move g, pass, group, pipeline, indices })
+}
+
+/// `n` draws, each with one dynamic uniform offset, as one command buffer.
+@export("calls_buffered")
+pub fn calls_buffered(scene: u64, n: u32) needs { nullblood.host.Host } {
+    let s = std.hot.box_take<Scene>(scene)
+    s.gpu.begin(s.pass)
+    s.gpu.use_render(s.pipeline)
+    s.gpu.index_buffer(s.indices)
+    for i in 0..n {
+        s.gpu.bind_at(0, s.group, (i % 256) * 256)
+        s.gpu.draw_indexed(3, 1, 0, 0, i)
+    }
+    s.gpu.end()
+    nullblood.host.Host.submit(s.gpu.words, s.gpu.staging_view())
+    s.gpu.clear()
+    std.hot.box_put<Scene>(scene, move s)
+}
+
+const SHADER: str = r"
+@group(0) @binding(0) var<uniform> u: vec4f;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return u + vec4f(f32(i), 0, 0, 1); }
+@fragment fn fs() -> @location(0) vec4f { return vec4f(1); }
+"
+
+/// The same draws as direct calls.
+@export("calls_direct")
+pub fn calls_direct(n: u32) needs { Direct } {
+    for i in 0..n {
+        Direct.bind_at(0, 3, (i % 256) * 256)
+        Direct.draw_indexed(3, 1, 0, 0, i)
+    }
+}
+
+/// Fills `count` floats of upload memory in place.
+@export("calls_stage")
+pub fn calls_stage(scene: u64, count: u32) needs { nullblood.host.Host } {
+    let s = std.hot.box_take<Scene>(scene)
+    s.gpu.stage(s.indices, 0, count.to_u64()) { mut out =>
+        for i in 0..out.len() { out[i] = 1.5 }
+    }
+    nullblood.host.Host.submit(s.gpu.words, s.gpu.staging_view())
+    s.gpu.clear()
+    std.hot.box_put<Scene>(scene, move s)
+}
+
+/// Four `f32` lanes: the build must give v128 code for this.
+@export("calls_simd")
+pub fn calls_simd(mut xs: [f32], k: f32) {
+    let scale = std.simd.f32x4.splat(k)
+    let i: u64 = 0
+    while i + 4 <= xs.len() {
+        let v = std.simd.f32x4.load_slice(xs, i)
+        std.simd.f32x4.store_slice(v * scale + v, mut xs, i)
+        i += 4
+    }
+}
+
+/// The same work as a plain loop: does the compiler vectorize it?
+@export("calls_scalar")
+pub fn calls_scalar(mut xs: [f32], k: f32) {
+    for i in 0..xs.len() { xs[i] = xs[i] * k + xs[i] }
+}
+
+/// Allocates `n` words, so that the memory must grow.
+@export("calls_grow")
+pub fn calls_grow(n: u32) -> u32 {
+    let v = Vec.filled<u32>(n.to_u64(), 7)
+    v[n.to_u64() - 1]
+}

@@ -1,0 +1,379 @@
+/// The Nullblood font: a geometric sans with one stroke and round ends, made by code.
+///
+/// Each glyph is a set of lines and arcs (`letters.blood`). The sheet has the distance to the nearest stroke, so
+/// the shader can select any weight, outline and glow for each text, at any size.
+/// The letters of `SHAPES` are on the sheet from the start. A different letter goes on it when a text first shows it.
+namespace nullblood.r2d
+
+/// Glyph units: the capital height is 100, and the em is 140.
+const EM: f32 = 140.0
+/// Space on each side of a glyph for weight 0 and the added space for the stroke.
+const SIDE: f32 = 13.0
+/// The baked distance reaches this far from a stroke, in glyph units.
+const REACH: f32 = 44.0
+/// Texels for each glyph unit.
+const DENSITY: f32 = 0.44
+const SHEET_W: u32 = 1024
+/// The sheet starts with this many rows and grows by as many, to `SHEET_MOST`.
+const SHEET_H: u32 = 640
+const SHEET_MOST: u32 = 3840
+/// The bake tests only the strokes near a block of this many texels.
+const BLOCK: u32 = 8
+/// A mark is this far above its base.
+const LIFT: f32 = 18.0
+
+@derive(Copy)
+struct Glyph {
+    /// The pen moves by this much, in glyph units.
+    advance: f32
+    /// Position and size on the sheet, 16 bits each. The size is 0 until the letter is on the sheet.
+    at: u32 = 0
+    size: u32 = 0
+    /// The center and half size of the box.
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+    hw: f32 = 0.0
+    hh: f32 = 0.0
+}
+
+/// How to make a letter: a line of `MORE`, or a base and a line of `MARKS`.
+@derive(Copy)
+struct Recipe {
+    code: u32
+    from: u64
+    to: u64
+    /// 0: the letter is a whole shape. The mark is at `place` of the width of the base.
+    base: u32 = 0
+    place: f32 = 0.0
+}
+
+struct Font {
+    glyphs: Vec<Glyph>
+    /// For the glyphs after the first `COUNT`.
+    recipes: Vec<Recipe>
+    /// The slots of the code points from `TABLE`. 0 is none, because `!` needs no table.
+    table: Vec<u32>
+    /// Two half floats in each word, `rows` rows.
+    sheet: Vec<u32>
+    rows: u32 = SHEET_H
+    /// The place of the next glyph.
+    x: u32 = 0
+    y: u32 = 0
+    row: u32 = 0
+    /// The GPU does not have the rows from here. `CLEAN`: it has all of them.
+    fresh: u32 = 0
+    /// A letter had no place. The letters of the first bake end at the row `kept`.
+    full: bool = false
+    kept: u32 = 0
+}
+
+const FIRST: u32 = 33
+const UNKNOWN: u64 = 30
+const SPACE_WIDTH: f32 = 40.0
+const TABLE: u32 = 0xa1
+const TABLE_END: u32 = 0x240
+const CLEAN: u32 = 0xffff_ffff
+
+/// The slot of a code point. An unknown one gives `?`.
+fn Font.slot(f: Font, code: u32) -> u64 {
+    if code >= FIRST && code < 127 { return (code - FIRST).to_u64() }
+    if code >= TABLE && code < TABLE_END {
+        let at = f.table[(code - TABLE).to_u64()]
+        return if at == 0 { UNKNOWN } else { at.to_u64() }
+    }
+    // A hyphen that does not break.
+    if code == 0x2011 { return (45u32 - FIRST).to_u64() }
+    // No recipe is in these ranges, so a Greek, Cyrillic or Chinese letter needs no search.
+    if (code >= TABLE_END && code < 0x1e9e) || code > 0x2212 { return UNKNOWN }
+    for i in 0..f.recipes.len() { if f.recipes[i].code == code { return 94 + i } }
+    UNKNOWN
+}
+
+/// If the engine draws this letter itself.
+fn Font.has(f: Font, code: u32) -> bool { code == 63 || f.slot(code) != UNKNOWN }
+
+/// The width of a space, with 0 for a code point that is not a space.
+@inline
+fn space_of(code: u32) -> f32 {
+    if code == 32 || code == 0xa0 { SPACE_WIDTH } else if code == 0x202f || code == 0x2009 { SPACE_WIDTH * 0.5 } else { 0.0 }
+}
+
+/// Without `now`, each letter goes on the sheet at its first use.
+fn Font.bake(now: bool = true) -> Font {
+    let f = Font {
+        glyphs: Vec.filled<Glyph>(94, Glyph { advance: SPACE_WIDTH }), recipes: Vec.with_capacity<Recipe>(320)
+        table: Vec.filled<u32>((TABLE_END - TABLE).to_u64(), 0)
+        sheet: Vec.filled<u32>((SHEET_W * SHEET_H / 2).to_u64(), half2(REACH, REACH))
+    }
+    let text: [u8] = SHAPES
+    for (from, to) in split(text, 0, text.len(), 10) {
+        let code: u32 = std.text.decode_char(SHAPES, from).c
+        let words = split(text, from, to, 32)
+        let slot = if code < 127 { (code - FIRST).to_u64() } else { f.add(Recipe { code, from, to }, 0.0) }
+        f.glyphs[slot].advance = number(text, words[1]) + SIDE * 2.0
+        if now { f.put(slot, strokes(text, words, 2)) }
+    }
+    f.learn()
+    f.kept = f.y + f.row
+    f
+}
+
+/// Reads which letters `MORE` and `JOINS` have, with their widths. It draws nothing.
+priv fn Font.learn(mut f: Font) {
+    let text: [u8] = MORE
+    for (from, to) in split(text, 0, text.len(), 10) {
+        let code: u32 = std.text.decode_char(MORE, from).c
+        let _ = f.add(Recipe { code, from, to }, number(text, split(text, from, to, 32)[1]) + SIDE * 2.0)
+    }
+    let marks: [u8] = MARKS
+    let lines = split(marks, 0, marks.len(), 10)
+    let text: [u8] = JOINS
+    for (start, end) in split(text, 0, text.len(), 10) {
+        let words = split(text, start, end, 32)
+        let mark: u32 = std.text.decode_char(JOINS, start).c
+        let (from, to): (u64, u64) = (0, 0)
+        for (a, b) in lines { if std.text.decode_char(MARKS, a).c == mark {
+            from = a
+            to = b
+        } }
+        let place = number(text, words[1])
+        let at = words[2].0
+        while at < end {
+            let letter = std.text.decode_char(JOINS, at)
+            let base = std.text.decode_char(JOINS, at + letter.len)
+            at += letter.len + base.len
+            let advance = f.glyphs[f.slot(base.c)].advance
+            let _ = f.add(Recipe { code: letter.c, from, to, base: base.c, place }, advance)
+        }
+    }
+}
+
+priv fn Font.add(mut f: Font, r: Recipe, advance: f32) -> u64 {
+    let slot = f.glyphs.len()
+    f.glyphs.push(Glyph { advance })
+    f.recipes.push(r)
+    if r.code >= TABLE && r.code < TABLE_END { f.table[(r.code - TABLE).to_u64()] = slot.to_u32() }
+    slot
+}
+
+/// The glyph of a slot. A letter that is not on the sheet goes on it now. `?` stands for it when the sheet is full.
+@inline
+fn Font.glyph(mut f: Font, slot: u64) -> Glyph {
+    let g = f.glyphs[slot]
+    if g.size != 0 { g } else { f.make(slot) }
+}
+
+@inline(never)
+priv fn Font.make(mut f: Font, slot: u64) -> Glyph {
+    f.put(slot, f.lines_of(slot))
+    if f.glyphs[slot].size == 0 { f.glyphs[UNKNOWN] } else { f.glyphs[slot] }
+}
+
+/// The strokes of any letter.
+priv fn Font.lines_of(f: Font, slot: u64) -> Vec<f32> {
+    if slot < COUNT {
+        let text: [u8] = SHAPES
+        for (from, to) in split(text, 0, text.len(), 10) {
+            if f.slot(std.text.decode_char(SHAPES, from).c) == slot { return strokes(text, split(text, from, to, 32), 2) }
+        }
+    }
+    let r = f.recipes[slot - 94]
+    if r.base == 0 {
+        let text: [u8] = MORE
+        return strokes(text, split(text, r.from, r.to, 32), 2)
+    }
+    let base = f.slot(r.base)
+    let out = f.lines_of(base)
+    let text: [u8] = MARKS
+    let mark = strokes(text, split(text, r.from, r.to, 32), 1)
+    let top: f32 = 0.0
+    for i in 0..out.len() / 2 { top = std.f32.max(top, out[i * 2 + 1]) }
+    let highest: f32 = -99.0
+    for i in 0..mark.len() / 2 { highest = std.f32.max(highest, mark[i * 2 + 1]) }
+    let (x, y) = ((f.glyphs[base].advance - SIDE * 2.0) * r.place, if highest > 0.0 { top + LIFT } else { 0.0 })
+    for i in 0..mark.len() / 2 {
+        out.push(mark[i * 2] + x)
+        out.push(mark[i * 2 + 1] + y)
+    }
+    out
+}
+
+/// The new rows are empty.
+fn Font.grow(mut f: Font, rows: u32) {
+    let far = half2(REACH, REACH)
+    let words = SHEET_W * (rows - f.rows) / 2
+    f.sheet.reserve(words.to_u64())
+    for _ in 0..words { f.sheet.push(far) }
+    f.rows = rows
+}
+
+/// Draws the strokes on the sheet. The glyph stays empty when the sheet has no place.
+priv fn Font.put(mut f: Font, slot: u64, lines: [f32]) {
+    // The box of the strokes, then the reach of the distance around it.
+    let (x0, x1, y0, y1) = (lines[0], lines[0], lines[1], lines[1])
+    for i in 0..lines.len() / 2 {
+        x0 = std.num.min(x0, lines[i * 2])
+        x1 = std.num.max(x1, lines[i * 2])
+        y0 = std.num.min(y0, lines[i * 2 + 1])
+        y1 = std.num.max(y1, lines[i * 2 + 1])
+    }
+    // An even width, because two texels share one word.
+    let w = (((x1 - x0 + REACH * 2.0) * DENSITY).ceil().to_u32() + 1) / 2 * 2
+    let h = ((y1 - y0 + REACH * 2.0) * DENSITY).ceil().to_u32()
+    if !f.room(w, h) { return }
+    let near: Vec<f32> = []
+    let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+    let (hw, hh) = (w.to_f32() * 0.5 / DENSITY, h.to_f32() * 0.5 / DENSITY)
+    for block in 0..(h + BLOCK - 1) / BLOCK {
+        let top = block * BLOCK
+        for side in 0..(w + BLOCK - 1) / BLOCK {
+            let left = side * BLOCK
+            let (mx, my) = (cx - hw + (left + BLOCK / 2).to_f32() / DENSITY, cy + hh - (top + BLOCK / 2).to_f32() / DENSITY)
+            near.clear()
+            select_near(lines, mx, my, mut near)
+            if near.len() == 0 { continue }
+            for j in top..std.num.min(top + BLOCK, h) {
+                let y = cy + hh - (j.to_f32() + 0.5) / DENSITY
+                for pair in left / 2..std.num.min(left + BLOCK, w) / 2 {
+                    let i = pair * 2
+                    let x = cx - hw + (i.to_f32() + 0.5) / DENSITY
+                    f.sheet[(((f.y + j) * SHEET_W + f.x + i) / 2).to_u64()] = half2(nearest(near, x, y), nearest(near, x + 1.0 / DENSITY, y))
+                }
+            }
+        }
+    }
+    f.glyphs[slot] = f.taken(w, h, Glyph { advance: f.glyphs[slot].advance, cx, cy, hw, hh })
+}
+
+/// Moves (x, y) to a free place of this size. The sheet grows when it is full. False: it is at `SHEET_MOST`.
+fn Font.room(mut f: Font, w: u32, h: u32) -> bool {
+    if w > SHEET_W { return false }
+    if f.x + w > SHEET_W {
+        f.x = 0
+        f.y += f.row
+        f.row = 0
+    }
+    while f.y + h > f.rows {
+        if f.rows == SHEET_MOST {
+            f.full = true
+            return false
+        }
+        f.grow(f.rows + SHEET_H)
+    }
+    true
+}
+
+/// Gives the place at (x, y) to a glyph.
+fn Font.taken(mut f: Font, w: u32, h: u32, g: Glyph) -> Glyph {
+    let at = f.x | (f.y << 16)
+    f.fresh = std.num.min(f.fresh, f.y)
+    f.x += w
+    f.row = std.num.max(f.row, h)
+    Glyph { at, size: w | (h << 16), ..g }
+}
+
+/// Takes all letters off the sheet that came after the first bake.
+fn Font.restart(mut f: Font) {
+    for i in 0..f.glyphs.len() { if f.glyphs[i].at >> 16 >= f.kept { f.glyphs[i].size = 0 } }
+    // `put` writes only near a stroke.
+    let far = half2(REACH, REACH)
+    for i in (f.kept * SHEET_W / 2).to_u64()..f.sheet.len() { f.sheet[i] = far }
+    f.x = 0
+    f.y = f.kept
+    f.row = 0
+    f.full = false
+}
+
+/// The segments that can be the nearest one for a texel in the block around (x, y). Each one has 6 numbers: its start, its
+/// way, and the way divided by the square of its length.
+priv fn select_near(lines: [f32], x: f32, y: f32, mut out: Vec<f32>) {
+    // From the middle of a block to its corner.
+    let corner = BLOCK.to_f32() * 0.7072 / DENSITY
+    let far = REACH + corner
+    for i in 0..lines.len() / 4 { far = std.num.min(far, segment_distance(lines, i, x, y).sqrt() + corner * 2.0) }
+    for i in 0..lines.len() / 4 {
+        if segment_distance(lines, i, x, y).sqrt() <= far {
+            let (ax, ay) = (lines[i * 4], lines[i * 4 + 1])
+            let (dx, dy) = (lines[i * 4 + 2] - ax, lines[i * 4 + 3] - ay)
+            let part = 1.0 / (dx * dx + dy * dy)
+            for v in [ax, ay, dx, dy, dx * part, dy * part] { out.push(v) }
+        }
+    }
+}
+
+/// The distance from a point to the nearest segment of `select_near`, `REACH` at most.
+@inline
+priv fn nearest(near: [f32], x: f32, y: f32) -> f32 {
+    let best = REACH * REACH
+    for i in 0..near.len() / 6 {
+        let s = near[i * 6..i * 6 + 6]
+        let (px, py) = (x - s[0], y - s[1])
+        let t = std.num.clamp(px * s[4] + py * s[5], 0.0, 1.0)
+        let (ex, ey) = (px - s[2] * t, py - s[3] * t)
+        best = std.num.min(best, ex * ex + ey * ey)
+    }
+    best.sqrt()
+}
+
+/// The square of the distance to segment `i`.
+@inline
+priv fn segment_distance(lines: [f32], i: u64, x: f32, y: f32) -> f32 {
+    let (ax, ay) = (lines[i * 4], lines[i * 4 + 1])
+    let (dx, dy) = (lines[i * 4 + 2] - ax, lines[i * 4 + 3] - ay)
+    let (px, py) = (x - ax, y - ay)
+    let t = std.num.clamp((px * dx + py * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+    let (ex, ey) = (px - dx * t, py - dy * t)
+    ex * ex + ey * ey
+}
+
+/// Makes segments (x0, y0, x1, y1) from a glyph line. The path starts at word `first`.
+priv fn strokes(text: [u8], words: [(u64, u64)], first: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    let i = first
+    while i < words.len() {
+        let op = text[words[i].0]
+        let a = number(text, words[i + 1])
+        let b = number(text, words[i + 2])
+        i += 3
+        if op == 'm' {
+            x = a
+            y = b
+        } else if op == 'l' {
+            for v in [x, y, a, b] { out.push(v) }
+            x = a
+            y = b
+        } else {
+            let (rx, ry) = (number(text, words[i]), number(text, words[i + 1]))
+            let from = number(text, words[i + 2]) * std.f32.PI / 180.0
+            let to = number(text, words[i + 3]) * std.f32.PI / 180.0
+            i += 4
+            let steps = ((to - from).abs() * 5.0).ceil()
+            for k in 0..=steps.to_u32() {
+                let (s, c) = (from + (to - from) * k.to_f32() / steps).sin_cos()
+                let (nx, ny) = (a + rx * c, b + ry * s)
+                let far = (nx - x).abs() + (ny - y).abs() > 0.01
+                if far && (k > 0 || op == 'c') { for v in [x, y, nx, ny] { out.push(v) } }
+                x = nx
+                y = ny
+            }
+        }
+    }
+    out
+}
+
+@inline(never)
+priv fn number(text: [u8], at: (u64, u64)) -> f32 { nullblood.decimal(text[at.0..at.1]) }
+
+/// The parts of `text[from..to]` between the bytes `gap`, without the empty parts. `str.split` adds more code to each game.
+@inline(never)
+priv fn split(text: [u8], from: u64, to: u64, gap: u8) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    for i in from..to + 1 {
+        if i < to && text[i] != gap { continue }
+        if i > start { out.push((start, i)) }
+        start = i + 1
+    }
+    out
+}

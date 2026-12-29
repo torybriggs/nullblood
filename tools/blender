@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// Blender and .glb files: tools/blender SOURCE [--to FILE]
+// SOURCE is a .blend, a Python script that makes a scene in Blender, a .glb, or a model in code (`lamp`, `slumberfell.models.lamp`).
+// It writes FILE, tells what is wrong with it, and makes a picture from four sides: .build/blender/<name>.png.
+// --to FILE: a .glb (`games/<game>/assets/x.glb`), or a new .blend that you open in Blender. It does not replace a .blend: that is the work of a person. Without it: .build/blender/<name>.glb
+// --clip NAME: the picture has four moments of this clip. --night, --quality 1, --view 0-3: as tools/model. --no-look: no picture.
+// --turn, --ref FOLDER, --part 1.5-1.7: eight sides, and beside a concept, as tools/model: .build/blender/<name>-turn/
+// --watch: again after each save of SOURCE, with no picture. A built game (dist/<game>) gets the new file too: load its page again.
+// Blender is necessary only for a .blend and a .py. BLENDER is its program; else the newest one in /Applications. It opens no window.
+import { copyFileSync, existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
+import { basename, dirname, extname, join, relative, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { convert } from './lib/blender.mjs'
+import { root } from './lib/files.mjs'
+import { hold } from './lib/hold.mjs'
+import { report, toGlb } from './lib/modelfile.mjs'
+import { allModels, buildFileSheet, readConcept, takeRulers, takeSheet, takeTurn } from './lib/sheet.mjs'
+import { underGPU } from './harness/run.mjs'
+
+const { values: o, positionals: [source] } = args(import.meta.url, {
+  allowPositionals: true,
+  options: {
+    to: { type: 'string' }, clip: { type: 'string' }, night: { type: 'boolean', default: false }, quality: { type: 'string', default: '2' }, view: { type: 'string' },
+    'no-look': { type: 'boolean', default: false }, watch: { type: 'boolean', default: false }, built: { type: 'boolean', default: false },
+    turn: { type: 'boolean', default: false }, ref: { type: 'string' }, part: { type: 'string' },
+  },
+})
+const stop = text => { console.error(`tools/blender: ${text}`); process.exit(2) }
+if (!source) stop('Give a .blend, a .py, a .glb or the name of a model. Try --help')
+
+const kind = extname(source)
+const isFile = ['.blend', '.py', '.glb'].includes(kind)
+if (isFile && !existsSync(source)) stop(`There is no file ${source}`)
+if (!isFile && kind && existsSync(source)) stop(`${source} is not a .blend, a .py or a .glb`)
+const name = isFile ? basename(source, kind) : source.split('.').pop()
+const made = join(root, '.build/blender', name + '.glb')
+const to = resolve(o.to ?? (kind === '.glb' ? source : made))
+if (!['.glb', '.blend'].includes(extname(to))) stop('--to must be a .glb or a .blend')
+if (!o.built && extname(to) === '.blend' && existsSync(to)) stop(`${to} is there already, and it can have your work. Give another name`)
+let concept
+if ((o.turn || o.ref !== undefined) && (o.night || o.clip !== undefined || o.view !== undefined)) stop('--turn and --ref have their own light and views, and show the model at rest. Leave out --night, --clip and --view')
+if (o.part !== undefined && o.ref === undefined) stop('--part is for --ref')
+if (o.ref !== undefined) try { concept = readConcept(o.ref, join(root, '.build/blender', `${name}-turn`), o.part) } catch (e) { stop(e.message) }
+if (concept && !concept.marks) { await takeRulers(join(root, '.build/blender', `${name}-turn`), concept); process.exit(2) }
+mkdirSync(join(root, '.build/blender'), { recursive: true })
+
+/** True if both are one file: two names can differ only in large and small letters. */
+const same = (a, b) => existsSync(a) && existsSync(b) && realpathSync.native(a) === realpathSync.native(b)
+/** The copy takes the place of the old file only when it is complete. */
+function put(from, file) {
+  if (same(from, file)) return
+  copyFileSync(from, file + '.part')
+  renameSync(file + '.part', file)
+}
+
+/** Makes the .glb, and gives its report. The old file stays if something fails. */
+function make() {
+  const part = join(root, '.build/blender', '.new.glb')
+  rmSync(part, { force: true })
+  const faults = []
+  if (kind === '.glb') copyFileSync(source, part)
+  else if (isFile) {
+    const r = convert('export', source, part)
+    if (r.error) { console.error(`Blender stopped: ${r.error}`); return }
+    faults.push(...r.faults)
+  } else {
+    const found = allModels().filter(m => m === source || m.endsWith('.' + source))
+    if (found.length !== 1) stop(found.length ? `More than one model has this name: ${found.join(', ')}` : `No game has the model ${source}. Try tools/model --list`)
+    toGlb(found[0], part)
+  }
+  const r = report(part)
+  if (r.error) { console.error(`BAD ${name}: ${r.error} ${to} did not change.`); return }
+  mkdirSync(dirname(to), { recursive: true })
+  if (extname(to) === '.blend') {
+    const b = convert('open', part, to)
+    if (b.error) { console.error(`Blender stopped: ${b.error}`); return }
+  } else if (kind !== '.glb' || !same(source, to)) put(part, to)
+  if (kind !== '.glb' || !same(source, made)) put(part, made)
+  tell(r, faults)
+  // A built game shows it after a new load of the page.
+  const [games, game, assets, ...rest] = relative(root, to).split('/')
+  if (games === 'games' && assets === 'assets' && existsSync(join(root, 'dist', game, 'assets'))) {
+    put(to, join(root, 'dist', game, 'assets', ...rest))
+    console.log(`dist/${game} has it too.`)
+  }
+  return r
+}
+
+function tell(r, faults) {
+  const size = r.high.map((x, i) => x - r.low[i])
+  console.log(`${relative(process.cwd(), to)}: ${(statSync(to).size / 1024).toFixed(0)} KB`)
+  console.log(`  size ${size.map(x => x.toFixed(2)).join(' x ')} m (width, height, depth), lowest point at ${r.low[1].toFixed(2)} m`)
+  console.log(`  ${r.triangles} triangles, ${r.draws} draw calls, ${r.materials} materials, ${r.pictures} pictures, ${r.bones} bones`)
+  if (r.clips.length) console.log(`  clips: ${r.clips.map(c => `${c.name} ${c.seconds.toFixed(2)} s`).join(', ')}`)
+  const all = [...faults]
+  for (const n of r.left_out) all.push(`The engine does not read this part of the file: ${n}.`)
+  const most = Math.max(...size)
+  if (!r.triangles) all.push('It has no triangles.')
+  else if (most > 100 || most < 0.03) all.push(`It is ${most.toFixed(most < 1 ? 3 : 0)} m large. One unit is one meter: in Blender set the size, then Object > Apply > Scale. Or scale it in \`Models.show\`.`)
+  if (r.triangles > 30000) all.push(`${r.triangles} triangles are many for one model. A person on a phone is good below 15000: use the Decimate modifier, and put fine detail in a normal map.`)
+  if (r.draws > 8) all.push(`${r.draws} draw calls. Join the objects (Ctrl+J), and use fewer materials.`)
+  if (r.bones > 64) all.push(`${r.bones} bones. The engine moves up to 256, but a phone pays for each of them.`)
+  if (r.triangles && Math.abs(r.low[1]) > most * 0.05) all.push(`The lowest point is at ${r.low[1].toFixed(2)} m. Put the origin at the foot, if it stands on the ground.`)
+  for (const text of all) console.log(`  ! ${text}`)
+  if (!all.length) console.log('  no faults')
+}
+
+if (o.watch) {
+  if (!isFile) stop('--watch needs a file as its source')
+  let seen = 0
+  console.log(`I look at ${source}. Stop with Ctrl+C.`)
+  for (;;) {
+    const file = statSync(source, { throwIfNoEntry: false }) // Blender renames the file while it saves.
+    const now = file ? `${file.mtimeMs} ${file.ino}` : seen
+    if (now !== seen) {
+      seen = now
+      const end = hold('models')
+      try { make() } catch (e) { console.error(e.message) }
+      end()
+    }
+    await new Promise(done => setTimeout(done, 400))
+  }
+}
+if (!o.built) {
+  hold('models')
+  const r = make()
+  if (!r) process.exit(1)
+  if (o['no-look'] || !r.triangles) process.exit(0)
+}
+const r = report(made)
+const clip = o.clip === undefined ? undefined : r.clips.find(c => c.name === o.clip) ?? stop(`There is no clip ${o.clip}. Clips: ${r.clips.map(c => c.name).join(', ') || 'none'}`)
+if (!o.built) buildFileSheet(made, r, clip)
+await underGPU(['--built'], true)
+const seed = o.night ? 1 : 0
+process.exit(await (o.turn || concept
+  ? takeTurn({ out: join(root, '.build/blender', `${name}-turn`), seed, quality: o.quality, concept })
+  : takeSheet({ out: join(root, '.build/blender', name + '.png'), seed, quality: o.quality, view: o.view })))

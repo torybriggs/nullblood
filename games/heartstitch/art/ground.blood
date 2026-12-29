@@ -1,0 +1,497 @@
+/// The stone of the rooms as triangles: large plates with light edges in the deep, broken slabs with a flat top where you can
+/// stand, old bones, and gold. The outline of a rock is exactly the outline of the rules.
+namespace heartstitch
+
+/// A part of the outline of a rock that a room shows. The normal goes out of the stone. The corners are counterclockwise,
+/// so a top goes from right to left.
+@derive(Copy)
+struct Edge { rock: u32, ax: f32, ay: f32, bx: f32, by: f32, nx: f32, ny: f32 }
+
+const TOP: f32 = 0.7
+/// Light comes from above and from the left.
+const SUN_X: f32 = -0.55
+const SUN_Y: f32 = 0.83
+
+/// The parts of each outline that no other rock hides. A side can go behind a second rock for half of its length.
+fn edges_of(g: Giant) -> Vec<Edge> {
+    let all: Vec<Edge> = []
+    for n in 0..g.rocks.len() {
+        let p = g.rocks[n].corners
+        let count = p.len() / 2
+        for i in 0..count {
+            let j = (i + 1) % count
+            let (ax, ay, dx, dy) = (p[i * 2], p[i * 2 + 1], p[j * 2] - p[i * 2], p[j * 2 + 1] - p[i * 2 + 1])
+            let long = (dx * dx + dy * dy).sqrt()
+            if long < 0.05 { continue }
+            let (nx, ny) = (dy / long, -dx / long)
+            let steps = std.f32.max((long / 0.4).round(), 1.0).to_u32()
+            let from: Option<u32> = .None
+            for k in 0..=steps {
+                let t = (k.to_f32() + 0.5) / steps.to_f32()
+                let (x, y) = (ax + dx * t + nx * 0.15, ay + dy * t + ny * 0.15)
+                let seen = k < steps && !g.stone_at(x, y) && g.room_at(x, y) is .Some(_)
+                if seen { if from is .None { from = .Some(k) } } else if from is .Some(f) {
+                    let (t0, t1) = (f.to_f32() / steps.to_f32(), k.to_f32() / steps.to_f32())
+                    all.push(Edge { rock: n.to_u32(), ax: ax + dx * t0, ay: ay + dy * t0, bx: ax + dx * t1, by: ay + dy * t1, nx, ny })
+                    from = .None
+                }
+            }
+        }
+    }
+    all
+}
+
+/// How far (x, y) is from the nearest visible side.
+fn depth(edges: Vec<Edge>, x: f32, y: f32) -> f32 {
+    let near: f32 = 64.0
+    for e in edges {
+        let (dx, dy, px, py) = (e.bx - e.ax, e.by - e.ay, x - e.ax, y - e.ay)
+        let t = std.f32.clamp((px * dx + py * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+        let (u, v) = (px - dx * t, py - dy * t)
+        near = std.f32.min(near, u * u + v * v)
+    }
+    near.sqrt()
+}
+
+/// The part of an outline where nx · x + ny · y is not more than `far`.
+priv fn cut_off(move p: Vec<f32>, nx: f32, ny: f32, far: f32) -> Vec<f32> {
+    if !goes_over(p, nx, ny, far) { return p }
+    let out: Vec<f32> = Vec.with_capacity<f32>(p.len() + 4)
+    let n = p.len() / 2
+    for i in 0..n {
+        let j = (i + 1) % n
+        let (ax, ay, bx, by) = (p[i * 2], p[i * 2 + 1], p[j * 2], p[j * 2 + 1])
+        let (da, db) = (nx * ax + ny * ay - far, nx * bx + ny * by - far)
+        if da <= 0.0 { out.push(ax); out.push(ay) }
+        if da < 0.0 && db > 0.0 || da > 0.0 && db < 0.0 {
+            let t = da / (da - db)
+            out.push(ax + (bx - ax) * t)
+            out.push(ay + (by - ay) * t)
+        }
+    }
+    out
+}
+
+/// Is a corner outside of this line?
+priv fn goes_over(p: Vec<f32>, nx: f32, ny: f32, far: f32) -> bool {
+    for i in 0..p.len() / 2 { if nx * p[i * 2] + ny * p[i * 2 + 1] > far { return true } }
+    false
+}
+
+/// One run of an outline on the kept side of a cut: its points, and the places on the cut where it starts and ends.
+struct Run { points: Vec<f32>, from: f32, to: f32, used: bool = false }
+
+/// The parts of an outline where nx · x + ny · y is not more than `far`. An outline that is not convex can give more than one part.
+fn split(p: Vec<f32>, nx: f32, ny: f32, far: f32, mut out: Vec<Vec<f32>>) {
+    let n = p.len() / 2
+    let start: Option<u64> = .None
+    for i in 0..n { if nx * p[i * 2] + ny * p[i * 2 + 1] > far { start = .Some(i) } }
+    let .Some(first) = start else {
+        out.push(p.clone())
+        return
+    }
+    let runs: Vec<Run> = []
+    for k in 0..n {
+        let (i, j) = ((first + k) % n, (first + k + 1) % n)
+        let (ax, ay, bx, by) = (p[i * 2], p[i * 2 + 1], p[j * 2], p[j * 2 + 1])
+        let (da, db) = (nx * ax + ny * ay - far, nx * bx + ny * by - far)
+        let last = runs.len()
+        if da <= 0.0 { runs[last - 1].points.push(ax); runs[last - 1].points.push(ay) }
+        if (da <= 0.0) == (db <= 0.0) { continue }
+        let t = da / (da - db)
+        let (x, y) = (ax + (bx - ax) * t, ay + (by - ay) * t)
+        let place = x * ny - y * nx
+        if db <= 0.0 { runs.push(Run { points: [x, y], from: place, to: place }) } else {
+            runs[last - 1].points.push(x)
+            runs[last - 1].points.push(y)
+            runs[last - 1].to = place
+        }
+    }
+    // Along the cut, the outline goes in and out in turn. So the end of a run joins the start that is its neighbor.
+    for i in 0..runs.len() {
+        if runs[i].used { continue }
+        let line: Vec<f32> = []
+        let k = i
+        while !runs[k].used {
+            runs[k].used = true
+            for v in runs[k].points { line.push(v) }
+            let end = runs[k].to
+            // The number of crossings before the end says on which side its neighbor is.
+            let before: u32 = 0
+            for r in runs { if r.from < end { before += 1 }; if r.to < end { before += 1 } }
+            let best: f32 = 1.0e9
+            for m in 0..runs.len() {
+                let way = runs[m].from - end
+                if (way >= 0.0) == (before % 2 == 0) && way.abs() < best {
+                    best = way.abs()
+                    k = m
+                }
+            }
+        }
+        if line.len() >= 6 { out.push(line) }
+    }
+}
+
+/// Stone, or the dark outside of all rooms.
+fn Giant.deep(g: Giant, x: f32, y: f32) -> bool { g.stone_at(x, y) || g.room_at(x, y) is .None }
+
+/// The stone at a depth: gray at the surface, and dark inside, so the hero and the thumbs are clear.
+fn stone(d: f32) -> nullblood.r2d.Color { STONE.mix(rgb(0x46525c), (-d * 0.8).exp()) }
+
+/// The sides near a rock. Only they count for its light.
+fn edges_near(edges: Vec<Edge>, b: nullblood.feel.Box2) -> Vec<Edge> {
+    let near: Vec<Edge> = []
+    for e in edges {
+        if std.f32.max(e.ax, e.bx) > b.x0 - 5.0 && std.f32.min(e.ax, e.bx) < b.x1 + 5.0 && std.f32.max(e.ay, e.by) > b.y0 - 5.0 && std.f32.min(e.ay, e.by) < b.y1 + 5.0 { near.push(e) }
+    }
+    near
+}
+
+/// The inside of a rock: the dark lines between the plates are what is below them.
+fn paint_deep(mut s: nullblood.r2d.Shape, g: Giant, rock: Rock, n: u32, edges: Vec<Edge>) {
+    let near = edges_near(edges, rock.box)
+    s.fill(rock.corners, 1.4) { x, y => stone(depth(near, x, y)).times(0.68).alpha(1.0) }
+    s.over()
+    plates(mut s, rock, near)
+    bones(mut s, g, rock, n, near)
+}
+
+/// The broken sides of rock `n`.
+fn paint_sides(mut s: nullblood.r2d.Shape, rock: Rock, n: u32, edges: Vec<Edge>) {
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.rock == n { if e.ny > TOP { slabs(mut s, rock, e, i.to_u32()) } else { chips(mut s, rock, e, i.to_u32()) } }
+    }
+}
+
+const PLATE_X: f32 = 2.3
+const PLATE_Y: f32 = 1.5
+
+/// The middle of a plate. Each second row goes half a plate to the side, as bricks do.
+priv fn plate_at(i: i32, j: i32) -> (f32, f32) {
+    let r = nullblood.feel.Rand.at(911, (i + 5000).to_u64() * 10007 + (j + 5000).to_u64(), 3)
+    ((i.to_f32() + if j % 2 == 0 { 0.25 } else { -0.25 } + r.range(-0.3, 0.3)) * PLATE_X, (j.to_f32() + r.range(-0.3, 0.3)) * PLATE_Y)
+}
+
+/// A side of a plate: nx · x + ny · y = far.
+@derive(Copy)
+struct Side { nx: f32, ny: f32, far: f32 }
+
+/// Large flat pieces. Each is broken in two faces with their own tone, and has a light line on the sides that look to the sun.
+priv fn plates(mut s: nullblood.r2d.Shape, rock: Rock, near: Vec<Edge>) {
+    let b = rock.box
+    let (i0, i1) = ((b.x0 / PLATE_X).floor().to_i32() - 1, (b.x1 / PLATE_X).ceil().to_i32() + 1)
+    let (j0, j1) = ((b.y0 / PLATE_Y).floor().to_i32() - 1, (b.y1 / PLATE_Y).ceil().to_i32() + 1)
+    let sides: Vec<Side> = Vec.with_capacity<Side>(24)
+    for i in i0..i1 + 1 {
+        for j in j0..j1 + 1 {
+            let (x, y) = plate_at(i, j)
+            sides.clear()
+            let cell: Vec<f32> = [x - 4.0, y - 4.0, x + 4.0, y - 4.0, x + 4.0, y + 4.0, x - 4.0, y + 4.0]
+            for a in -2i32..3 {
+                for b in -2i32..3 {
+                    if a == 0 && b == 0 { continue }
+                    let (u, v) = plate_at(i + a, j + b)
+                    let long = ((u - x) * (u - x) + (v - y) * (v - y)).sqrt()
+                    let (nx, ny) = ((u - x) / long, (v - y) / long)
+                    // The same number from both plates: some lines are closed, and some are wide.
+                    let line = nullblood.feel.Rand.at(913, (i * 2 + a + 9000).to_u64() * 20011 + (j * 2 + b + 9000).to_u64(), 5)
+                    let side = Side { nx, ny, far: nx * (x + u) * 0.5 + ny * (y + v) * 0.5 - std.f32.max(line.range(-0.03, 0.055), 0.0) }
+                    if !goes_over(cell, side.nx, side.ny, side.far) { continue }
+                    sides.push(side)
+                    cell = cut_off(move cell, side.nx, side.ny, side.far)
+                }
+            }
+            plate(mut s, rock, near, x, y, cell, sides, nullblood.feel.Rand.at(912, (i + 5000).to_u64() * 10007 + (j + 5000).to_u64(), 4))
+        }
+    }
+}
+
+/// The part of one plate that is in this rock.
+priv fn plate(mut s: nullblood.r2d.Shape, rock: Rock, near: Vec<Edge>, x: f32, y: f32, cell: Vec<f32>, sides: Vec<Side>, move r: nullblood.feel.Rand) {
+    let bodies: Vec<Vec<f32>> = []
+    let box = nullblood.feel.Box2 { x0: x, y0: y, x1: x, y1: y }
+    for i in 0..cell.len() / 2 {
+        let (u, v) = (cell[i * 2], cell[i * 2 + 1])
+        box = nullblood.feel.Box2 { x0: std.f32.min(box.x0, u), y0: std.f32.min(box.y0, v), x1: std.f32.max(box.x1, u), y1: std.f32.max(box.y1, v) }
+    }
+    if rock.cuts(box) {
+        bodies.push(rock.corners.clone())
+        for k in sides {
+            let next: Vec<Vec<f32>> = []
+            for body in bodies { split(body, k.nx, k.ny, k.far, mut next) }
+            bodies = next
+        }
+    } else if rock.crosses(nullblood.feel.Box2 { x0: x, y0: y, x1: x, y1: y }) { bodies.push(cell.clone()) }
+    // The plates are clear near the surface, and quiet in the deep.
+    let clear = 0.3 + 0.7 * (-depth(near, x, y) * 0.4).exp()
+    let tone = 1.0 + r.range(-0.30, 0.18) * clear
+    let turn = r.range(0.0, 3.14)
+    let (nx, ny) = (turn.cos(), turn.sin())
+    let far = nx * x + ny * y + r.range(-0.3, 0.3)
+    for body in bodies {
+        for side in [1.0f32, -1.0] {
+            // The face that looks to the sun is lighter.
+            let own = tone * (1.0 - 0.15 * clear * side * (nx * SUN_X + ny * SUN_Y))
+            let faces: Vec<Vec<f32>> = []
+            split(body, nx * side, ny * side, far * side, mut faces)
+            for face in faces { s.fill(face, 1.6) { u, v => stone(depth(near, u, v)).times(own).alpha(1.0) } }
+        }
+        s.over()
+        for k in 0..body.len() / 2 {
+            let m = (k + 1) % (body.len() / 2)
+            let (ax, ay, bx, by) = (body[k * 2], body[k * 2 + 1], body[m * 2], body[m * 2 + 1])
+            let long = ((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt()
+            if long < 0.2 { continue }
+            for side in sides {
+                let sun = side.nx * SUN_X + side.ny * SUN_Y
+                // Only a side of the plate has light, not a side of the rock.
+                if sun < 0.25 || (side.nx * ax + side.ny * ay - side.far).abs() > 0.01 || (side.nx * bx + side.ny * by - side.far).abs() > 0.01 { continue }
+                let wide = 0.03 + 0.04 * sun
+                band(mut s, [ax, ay - wide * 0.5, wide * 0.3, (ax + bx) * 0.5, (ay + by) * 0.5 - wide * 0.5, wide, bx, by - wide * 0.5, wide * 0.2]) { u, v, _ => stone(depth(near, u, v)).times(tone * (1.0 + 0.7 * clear * sun)).alpha(1.0) }
+            }
+        }
+    }
+}
+
+/// Does a side of the rock go through this box?
+priv fn Rock.cuts(rock: Rock, b: nullblood.feel.Box2) -> bool {
+    let c = rock.corners
+    let n = c.len() / 2
+    for i in 0..n {
+        let j = (i + 1) % n
+        if edge_in(c[i * 2], c[i * 2 + 1], c[j * 2], c[j * 2 + 1], b) { return true }
+    }
+    false
+}
+
+/// How far a view can go out of a room, in tiles: the lower half of a tall phone.
+const OUT: f32 = 14.0
+
+/// The stone outside of all rooms, as boxes between the sides of the rooms. A box that no view can reach is not there.
+fn outside_of(g: Giant) -> Vec<Rock> {
+    let (xs, ys): (Vec<f32>, Vec<f32>) = ([], [])
+    for r in g.rooms {
+        for x in [r.box.x0 - OUT, r.box.x0, r.box.x1, r.box.x1 + OUT] { place_in(mut xs, x) }
+        for y in [r.box.y0 - OUT, r.box.y0, r.box.y1, r.box.y1 + OUT] { place_in(mut ys, y) }
+    }
+    let all: Vec<Rock> = []
+    for j in 1..ys.len() {
+        for i in 1..xs.len() {
+            let box = nullblood.feel.Box2 { x0: xs[i - 1], y0: ys[j - 1], x1: xs[i], y1: ys[j] }
+            let (x, y) = ((box.x0 + box.x1) * 0.5, (box.y0 + box.y1) * 0.5)
+            let close = false
+            for r in g.rooms { if x > r.box.x0 - OUT && x < r.box.x1 + OUT && y > r.box.y0 - OUT && y < r.box.y1 + OUT { close = true } }
+            if !close || g.room_at(x, y) is .Some(_) { continue }
+            all.push(Rock { corners: [box.x0, box.y0, box.x1, box.y0, box.x1, box.y1, box.x0, box.y1], box })
+        }
+    }
+    all
+}
+
+/// Puts a number in its place in a sorted list, if it is not there.
+priv fn place_in(mut list: Vec<f32>, v: f32) {
+    let i: u64 = 0
+    while i < list.len() && list[i] < v - 0.01 { i += 1 }
+    if i < list.len() && list[i] < v + 0.01 { return }
+    list.push(v)
+    let k = list.len() - 1
+    while k > i {
+        list[k] = list[k - 1]
+        k -= 1
+    }
+    list[i] = v
+}
+
+/// Cuts a piece at the two other sides of the rock that meet this side, so it does not go out of the stone.
+priv fn inside(rock: Rock, e: Edge, move p: Vec<f32>) -> Vec<f32> {
+    let c = rock.corners
+    let n = c.len() / 2
+    let out = move p
+    for i in 0..n {
+        let j = (i + 1) % n
+        let (ax, ay, bx, by) = (c[i * 2], c[i * 2 + 1], c[j * 2], c[j * 2 + 1])
+        // It meets this side in a corner that goes out.
+        let meets = (ax - e.bx).abs() + (ay - e.by).abs() < 0.02 || (bx - e.ax).abs() + (by - e.ay).abs() < 0.02
+        if !meets { continue }
+        let long = std.f32.max(((bx - ax) * (bx - ax) + (by - ay) * (by - ay)).sqrt(), 0.01)
+        let (nx, ny) = ((by - ay) / long, -(bx - ax) / long)
+        let (mx, my) = ((e.ax + e.bx) * 0.5, (e.ay + e.by) * 0.5)
+        if nx * mx + ny * my <= nx * ax + ny * ay { out = cut_off(move out, nx, ny, nx * ax + ny * ay) }
+    }
+    out
+}
+
+/// A piece in the frame of a side: `t` along it from its left end, and `d` into the stone.
+priv fn piece(rock: Rock, e: Edge, points: [f32]) -> Vec<f32> {
+    let long = ((e.bx - e.ax) * (e.bx - e.ax) + (e.by - e.ay) * (e.by - e.ay)).sqrt()
+    let (ux, uy) = ((e.ax - e.bx) / long, (e.ay - e.by) / long)
+    let out: Vec<f32> = Vec.with_capacity<f32>(points.len())
+    for i in 0..points.len() / 2 {
+        out.push(e.bx + ux * points[i * 2] - e.nx * points[i * 2 + 1])
+        out.push(e.by + uy * points[i * 2] - e.ny * points[i * 2 + 1])
+    }
+    inside(rock, e, move out)
+}
+
+/// How deep (x, y) is below the line of this side.
+@inline
+priv fn below(e: Edge, x: f32, y: f32) -> f32 { (e.ax - x) * e.nx + (e.ay - y) * e.ny }
+
+/// Broken slabs that you stand on: a flat light top, a front in the shade, and dark lines between them.
+priv fn slabs(mut s: nullblood.r2d.Shape, rock: Rock, e: Edge, n: u32) {
+    let long = ((e.bx - e.ax) * (e.bx - e.ax) + (e.by - e.ay) * (e.by - e.ay)).sqrt()
+    let r = nullblood.feel.Rand.at(31, n.to_u64(), 0)
+    let from: f32 = 0.0
+    while from < long - 0.01 {
+        let to = from + r.range(0.7, 2.3)
+        if to > long - 0.6 { to = long }
+        let wide = to - from
+        let (a, b) = (from + 0.010, to - 0.010)
+        let (left, right) = (r.range(0.18, 0.30), r.range(0.18, 0.30))
+        let (low0, low1, low2) = (r.range(0.26, 0.6), r.range(0.42, 0.86), r.range(0.26, 0.6))
+        let (in0, in1, at) = (r.range(0.02, 0.14) * wide, r.range(0.02, 0.14) * wide, from + wide * r.range(0.3, 0.7))
+        let tone = r.range(0.86, 1.06)
+        // The shade below it.
+        let shade = piece(rock, e, [from, 0.02, to, 0.02, to + 0.01, low2 + 0.01, at + 0.01, low1 + 0.022, from + in0 * 0.8, low0 + 0.018])
+        s.over()
+        s.fill(shade, 3.0) { _, _ => rgb(0x1d2731) }
+        let front = piece(rock, e, [a, 0.04, b, 0.04, b - in1, low2, at, low1, a + in0, low0])
+        s.over()
+        s.fill(front, 0.5) { x, y => rgb(0x94826a).mix(rgb(0x2b3642), std.f32.clamp(below(e, x, y) * 1.7 - 0.1, 0.0, 1.0)).times(tone).alpha(1.0) }
+        // Two faces of the break: one to the light and one away from it.
+        let face = piece(rock, e, [a, left, a + wide * 0.22, left, a + in0 + wide * 0.10, low0])
+        s.over()
+        s.fill(face, 3.0) { x, y => rgb(0xb8a888).mix(rgb(0x46505a), std.f32.clamp(below(e, x, y) * 1.6, 0.0, 1.0)).times(tone).alpha(1.0) }
+        let face = piece(rock, e, [at + wide * 0.08, right, b, right, b - in1, low2, at, low1])
+        s.over()
+        s.fill(face, 3.0) { x, y => rgb(0x5c5d5a).mix(rgb(0x202c38), std.f32.clamp(below(e, x, y) * 1.7, 0.0, 1.0)).times(tone).alpha(1.0) }
+        let top = piece(rock, e, [a, 0.0, b, 0.0, b - 0.02, right, at + wide * 0.1, right * r.range(0.7, 1.2), at - wide * 0.12, left * r.range(0.8, 1.3), a + 0.02, left])
+        s.over()
+        s.fill(top, 1.0) { x, y => rgb(0xffdca0).mix(rgb(0xd8ae74), std.f32.clamp(below(e, x, y) * 3.6, 0.0, 1.0)).times(tone * 1.62).alpha(1.0) }
+        if wide > 1.1 && r.chance(0.6) {
+            // A crack from the top.
+            let x = from + wide * r.range(0.25, 0.75)
+            let bend = r.range(-0.12, 0.12)
+            let crack = piece(rock, e, [x - 0.03, 0.0, x + 0.03, 0.0, x + bend + 0.022, 0.16, x + bend * 0.2 + 0.01, low0 * 0.9, x + bend - 0.02, 0.17])
+            s.over()
+            s.fill(crack, 3.0) { _, _ => rgb(0x4a4640) }
+        }
+        if r.chance(0.12) { moss(mut s, rock, e, a, b, mut r) }
+        from = to
+    }
+}
+
+/// Moss that hangs over the front of a slab.
+priv fn moss(mut s: nullblood.r2d.Shape, rock: Rock, e: Edge, a: f32, b: f32, mut r: nullblood.feel.Rand) {
+    let (from, to) = (a + (b - a) * r.range(0.0, 0.3), b - (b - a) * r.range(0.0, 0.3))
+    let line: Vec<f32> = [from, 0.0, from + 0.06, -0.045, (from + to) * 0.5, -0.06, to - 0.06, -0.045, to, 0.0]
+    let x = to
+    while x > from + 0.12 {
+        let (wide, long) = (r.range(0.09, 0.2), r.range(0.06, 0.34))
+        for (dx, dy) in [(0.0f32, 0.05f32), (0.3, long * 0.9), (0.5, long), (0.7, long * 0.85), (1.0, 0.06)] {
+            line.push(std.f32.max(x - wide * dx, from))
+            line.push(dy)
+        }
+        x -= wide
+    }
+    let p = piece(rock, e, line)
+    s.over()
+    s.fill(p, 0.4) { x, y => rgb(0x6fae84).mix(rgb(0x23524c), std.f32.clamp(below(e, x, y) * 3.4 + 0.15, 0.0, 1.0)) }
+}
+
+/// The broken side of a wall or of a roof.
+priv fn chips(mut s: nullblood.r2d.Shape, rock: Rock, e: Edge, n: u32) {
+    let long = ((e.bx - e.ax) * (e.bx - e.ax) + (e.by - e.ay) * (e.by - e.ay)).sqrt()
+    let r = nullblood.feel.Rand.at(32, n.to_u64(), 0)
+    // A side that looks to the light is light.
+    let sun = std.f32.clamp(0.5 + 0.5 * (e.nx * SUN_X + e.ny * SUN_Y), 0.0, 1.0)
+    let color = rgb(0x26323e).mix(rgb(0x8a8270), sun)
+    let from: f32 = 0.0
+    while from < long - 0.01 {
+        let to = from + r.range(0.5, 1.9)
+        if to > long - 0.45 { to = long }
+        let wide = to - from
+        let (low0, low1, low2) = (r.range(0.10, 0.34), r.range(0.16, 0.5), r.range(0.10, 0.34))
+        let at = from + wide * r.range(0.3, 0.7)
+        let tone = r.range(0.82, 1.1)
+        let shade = piece(rock, e, [from, 0.0, to, 0.0, to, low2 + 0.02, at, low1 + 0.02, from, low0 + 0.015])
+        s.over()
+        s.fill(shade, 3.0) { _, _ => rgb(0x1d2731) }
+        let body = piece(rock, e, [from + 0.008, 0.0, to - 0.008, 0.0, to - 0.05, low2, at, low1, from + 0.05, low0])
+        s.over()
+        s.fill(body, 0.6) { x, y => color.mix(rgb(0x2a3840), std.f32.clamp(below(e, x, y) * 2.6, 0.0, 1.0)).times(tone).alpha(1.0) }
+        let face = piece(rock, e, [from + 0.015, 0.0, at, 0.0, at, low1, from + 0.05, low0])
+        s.over()
+        s.fill(face, 3.0) { x, y => color.times(1.18).mix(rgb(0x2f3e46), std.f32.clamp(below(e, x, y) * 2.4, 0.0, 1.0)).times(tone).alpha(1.0) }
+        // Drops of stone hang from a roof.
+        if e.ny < -TOP && r.chance(0.5) {
+            let x = from + wide * r.range(0.2, 0.8)
+            let (half, high) = (r.range(0.05, 0.12), r.range(0.12, 0.38))
+            let p = piece(rock, e, [x - half, 0.05, x + half, 0.05, x + half * 0.2, -high])
+            s.over()
+            s.fill(p, 0.5) { x, y => color.times(1.1).mix(rgb(0x5d6c70), std.f32.clamp(-below(e, x, y) * 2.0, 0.0, 1.0)) }
+        }
+        from = to
+    }
+}
+
+/// A band along points of x, y and width. `color` also gets the side: 1 and -1 are the borders, and 0 is the middle.
+fn band(mut s: nullblood.r2d.Shape, p: [f32], color: (f32, f32, f32) -> nullblood.r2d.Color) {
+    let n = p.len() / 3
+    let last: [u32; 3] = [0; 3]
+    for i in 0..n {
+        let (h, k) = (if i == 0 { 0 } else { i - 1 }, std.num.min(i + 1, n - 1))
+        let (dx, dy) = (p[k * 3] - p[h * 3], p[k * 3 + 1] - p[h * 3 + 1])
+        let long = std.f32.max((dx * dx + dy * dy).sqrt(), 0.001)
+        let now: [u32; 3] = [0; 3]
+        for m in 0u64..3 {
+            let side = 1.0 - m.to_f32()
+            let (x, y) = (p[i * 3] - dy / long * p[i * 3 + 2] * 0.5 * side, p[i * 3 + 1] + dx / long * p[i * 3 + 2] * 0.5 * side)
+            now[m] = s.vertex(x, y, color(x, y, side))
+        }
+        if i > 0 {
+            for m in 0u64..2 {
+                s.triangle(last[m], last[m + 1], now[m])
+                s.triangle(last[m + 1], now[m + 1], now[m])
+            }
+        }
+        last = now
+    }
+}
+
+/// Ribs of something old that the stone holds: three or four, side by side, in the deep of a large rock.
+priv fn bones(mut s: nullblood.r2d.Shape, g: Giant, rock: Rock, n: u32, near: Vec<Edge>) {
+    let area = (rock.box.x1 - rock.box.x0) * (rock.box.y1 - rock.box.y0)
+    let r = nullblood.feel.Rand.at(33, n.to_u64(), 0)
+    for _ in 0..(area / 70.0).to_u32() {
+        let (x, y) = (r.range(rock.box.x0, rock.box.x1), r.range(rock.box.y0, rock.box.y1))
+        let (size, lean, count) = (r.range(1.1, 2.0), r.range(-0.5, 0.5), 3 + r.below(3))
+        for i in 0u32..count {
+            let k = i.to_f32()
+            let points = [0.0f32; 27]
+            let free = true
+            for j in 0u64..9 {
+                let a = lean + 0.35 + j.to_f32() / 8.0 * 2.0
+                let grow = size * (1.0 - (k - count.to_f32() * 0.4).abs() * 0.1)
+                points[j * 3] = x + k * 0.8 + a.cos() * grow * 0.8
+                points[j * 3 + 1] = y + a.sin() * grow
+                points[j * 3 + 2] = 0.30 * (1.0 - j.to_f32() / 9.0) + 0.05
+                // Whole ribs only: the next rock would cut them, and small gray ends look like lost beads.
+                let (px, py) = (points[j * 3], points[j * 3 + 1])
+                if px < rock.box.x0 + 0.5 || px > rock.box.x1 - 0.5 || py < rock.box.y0 + 0.5 || py > rock.box.y1 - 0.5 { free = false }
+                if !g.deep(points[j * 3], points[j * 3 + 1]) || depth(near, points[j * 3], points[j * 3 + 1]) < 0.9 { free = false }
+            }
+            if !free { break }
+            let shade = points
+            for j in 0u64..9 { shade[j * 3] += 0.05; shade[j * 3 + 1] -= 0.07; shade[j * 3 + 2] += 0.08 }
+            s.over()
+            band(mut s, shade) { _, _, _ => rgb(0x0d161d) }
+            s.over()
+            band(mut s, points) { x, y, side =>
+                let quiet = 0.16 + 0.22 * (-depth(near, x, y) * 0.4).exp()
+                rgb(0x6f7672).mix(rgb(0xd9d2bd), 0.5 - 0.5 * side).times(quiet).alpha(1.0)
+            }
+        }
+    }
+}

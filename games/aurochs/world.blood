@@ -1,0 +1,323 @@
+/// The rules. One golden bull runs from the night to the light. Sleeping herds on the way wake when it comes
+/// near, and follow. The herd that arrives is the score.
+namespace aurochs
+
+pub const ANIMALS: u64 = 20000
+/// Meters from the start to the light.
+pub const ROAD: f32 = 2350.0
+/// The animals that run with the bull from the start.
+const FIRST: u64 = 2600
+const HERDS: u32 = 9
+/// Meters from one sleeping herd to the next.
+const SPACING: f32 = 225.0
+/// Meters from the straight way to the middle of a sleeping herd.
+const ASIDE: [f32; 2] = [270.0, 320.0]
+/// The part of it for the first herd.
+const NEAR: f32 = 0.75
+const RUN: f32 = 29.0
+/// Radians to each side of the way to the light.
+const WIDEST: f32 = 1.15
+const TURN: f32 = 1.35
+/// Nobody steers: this part of the heading goes away in each tick, so one wrong drag does not end a run.
+const HOMING: f32 = 0.022
+/// The night is never further behind than this. At the start it is `HEADSTART` further away, so it takes no animal of the first herd.
+const GAP: f32 = 120.0
+const HEADSTART: f32 = 80.0
+/// The speed of the night at the start and at the end.
+const PACE: [f32; 2] = [18.5, 22.0]
+/// This many animals in half a second are a herd that joins.
+const WAVE: u32 = 90
+/// The herd needs this time to come past the bull at the light.
+const PARADE: u32 = 310
+/// Nobody touches: the title starts again after this distance.
+const TITLE_ROAD: f32 = 700.0
+
+@derive(Copy, Eq)
+pub enum Phase { Title, Run, Home, Lost, Bench }
+
+@derive(Copy)
+pub enum Fact { Began, Joined, Home, Lost }
+
+/// The golden bull.
+@derive(Copy)
+pub struct Bull {
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vz: f32 = 0.0
+    /// 0 is to the light (-Z), more is to the right.
+    pub heading: f32 = 0.0
+    /// -1 to 1.
+    pub turn: f32 = 0.0
+    pub stride: f32 = 0.0
+}
+
+pub struct World {
+    pub seed: u32
+    pub tick: u32 = 0
+    pub phase: Phase = .Title
+    /// Ticks in this phase.
+    pub since: u32 = 0
+    /// Ticks of the run.
+    pub time: u32 = 0
+    pub ground: nullblood.land.Ground
+    pub herd: Herd
+    pub bull: Bull = Bull {}
+    /// The bull one tick ago, for a smooth picture.
+    pub before: Bull = Bull {}
+    pub lead: Leader = Leader {}
+    /// All animals that run, and those within 60 m of the bull.
+    pub band: u32 = 0
+    /// The herd that joins now: its animals until now, and the ticks since the last of them. 0 is no herd.
+    pub wave: u32 = 0
+    pub fresh: u32 = 0
+    mark: u32 = 0
+    pub close: u32 = 0
+    /// Where most of the near animals are: -1 left, 1 right.
+    pub side: f32 = 0.0
+    /// Animals that reached the light.
+    pub safe: u32 = 0
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub made: u32 = 0
+    /// The middle of each sleeping herd at the start, from the first to the last.
+    pub places: Vec<[f32; 2]> = []
+    pub events: nullblood.feel.Events<Fact>
+    bench: u32 = 0
+    hide: u32 = 0
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World {
+        let w = World { seed, ground: nullblood.land.Ground.new(seed), herd: Herd.new(ANIMALS), events: nullblood.feel.Events.new<Fact>() }
+        w.begin()
+        w
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.since += 1
+        w.before = w.bull
+        if w.bench != 0 {
+            w.flight()
+            return
+        }
+        let press = input.action("again", .Space, nullblood.Region {}).pressed || input.pressed(.Enter)
+        let drag = input.stick(nullblood.Region {}, 70.0)
+        let hand = std.f32.clamp(input.axis("steer", .ArrowLeft, .ArrowRight, input.axis("wasd", .KeyA, .KeyD, drag.x)), -1.0, 1.0)
+        match w.phase {
+            .Title => {
+                if press || hand != 0.0 || input.pointers.len() > 0 { w.enter(.Run, .Began) }
+                if w.bull.z < 0.0 - TITLE_ROAD { w.begin() }
+            }
+            .Run => w.time += 1
+            .Home => if w.since > PARADE + 60 && press { w.restart() }
+            .Lost => if w.since > 90 && press { w.restart() }
+            .Bench => {}
+        }
+        w.ride(if w.phase == .Run { hand } else { 0.0 })
+        w.herd.step(w.ground, w.lead)
+        w.look()
+        w.judge()
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: match w.phase { .Bench => .Never, .Run => .Play, .Home if w.since <= PARADE => .Never, _ => .Title } } }
+    fn again(mut w: World) { w.restart() }
+
+    fn state(w: World) -> str {
+        let phase = match w.phase { .Title => "title", .Run => "run", .Home => "home", .Lost => "lost", .Bench => "bench" }
+        let b = w.bull
+        let rules = "\"phase\":\"$phase\",\"tick\":${w.tick},\"since\":${w.since},\"time\":${w.time},\"band\":${w.band},\"wave\":${w.wave},\"gap\":${w.lead.night - b.z},\"safe\":${w.safe},\"best\":${w.best},\"won\":${w.phase == .Home}"
+        let bull = "\"x\":${b.x},\"z\":${b.z},\"heading\":${b.heading},\"turn\":${b.turn},\"stride\":${b.stride},\"night\":${w.lead.night},\"lead_z\":${w.lead.z},\"next\":[${w.next()[0]},${w.next()[1]}]"
+        let bench = if w.bench == 0 { "" } else {
+            let waves: Vec<str> = []
+            for k in w.ground.k { waves.push("$k") }
+            ",\"waves\":[${std.text.join(waves, ",")}]"
+        }
+        "{$rules,$bull,\"bench\":${w.bench != 0},\"animals\":${w.herd.count},\"made\":${w.made},\"digest\":\"${w.herd.digest()}\"$bench}"
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        let was = w.bench
+        k.count("bench", mut w.bench, 0, 2)
+        k.count("hide", mut w.hide, 0, 255)
+        if w.bench != was && w.bench != 0 {
+            // The start of `bench/scenes/s8.js`: one dense crowd at full speed, for ever.
+            w.herd = Herd.crowd(if w.bench == 2 { 100000 } else { ANIMALS }, w.seed)
+            w.lead = Leader {}
+            w.phase = .Bench
+            w.since = 0
+        }
+    }
+}
+
+/// The benchmark: the worst moment, with no input and no end.
+priv fn World.flight(mut w: World) {
+    w.lead.flight(w.since - 1)
+    let b = w.bull
+    w.made += nullblood.land.cells_entered(b.x, b.z, w.lead.x, w.lead.z)
+    w.bull = Bull { x: w.lead.x, z: w.lead.z, vx: w.lead.vx, vz: w.lead.vz, heading: w.lead.vx / 27.0, stride: (b.stride + 27.0 * 0.13 * nullblood.DT).fract() }
+    w.herd.step(w.ground, w.lead)
+}
+
+priv fn World.enter(mut w: World, phase: Phase, fact: Fact) {
+    w.phase = phase
+    w.since = 0
+    w.events.emit(w.tick.to_u64(), fact)
+}
+
+/// A new run. The land and the places of the herds stay, so the guest learns them.
+priv fn World.restart(mut w: World) {
+    w.begin()
+    w.events.emit(w.tick.to_u64(), .Began)
+    w.phase = .Run
+}
+
+priv fn World.begin(mut w: World) {
+    w.phase = .Title
+    w.since = 0
+    w.time = 0
+    w.safe = 0
+    w.wave = 0
+    w.mark = FIRST.to_u32()
+    w.bull = Bull { vz: 0.0 - RUN }
+    w.before = w.bull
+    w.lead = Leader { night: GAP + HEADSTART }
+    let r = nullblood.feel.Rand.stream(w.seed, 40)
+    let at: u64 = 0
+    w.places.clear()
+    w.place(mut at, 0.0, 34.0, FIRST, 1.0, mut r)
+    let each = (ANIMALS - FIRST) / HERDS.to_u64()
+    for i in 0..HERDS {
+        // The herds lie to the left and to the right in turn, so the good way is a curve.
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let z = -290.0 - i.to_f32() * SPACING + r.range(-15.0, 15.0)
+        let count = if i + 1 == HERDS { ANIMALS - at } else { each }
+        // The first one is nearer, so each guest sees early what a herd does.
+        let x = side * r.range(ASIDE[0], ASIDE[1]) * (if i == 0 { NEAR } else { 1.0 })
+        w.places.push([x, z])
+        w.place(mut at, x, z, count, 0.0, mut r)
+    }
+}
+
+/// One herd: a spiral with equal space for each animal, and an edge that is not round.
+priv fn World.place(mut w: World, mut at: u64, x: f32, z: f32, count: u64, wake: f32, mut r: nullblood.feel.Rand) {
+    let (long, turn) = (r.range(0.75, 1.3), r.range(-0.8, 0.8))
+    let (ts, tc) = turn.sin_cos()
+    for i in 0..count {
+        let (s, c) = (i.to_f32() * 2.3999632).sin_cos()
+        let d = 2.35 * (i.to_f32() + 2.0).sqrt() * (1.0 + 0.18 * (s * 3.0).sin())
+        let (px, pz) = (c * d * long + r.range(-0.6, 0.6), s * d / long + r.range(-0.6, 0.6))
+        w.herd.x[at] = x + px * tc - pz * ts
+        w.herd.z[at] = z + px * ts + pz * tc
+        w.herd.vx[at] = 0.0
+        w.herd.vz[at] = 0.0 - RUN * wake
+        w.herd.stride[at] = r.unit()
+        w.herd.wake[at] = wake
+        w.herd.pace[at] = r.range(0.9, 1.1)
+        at += 1
+    }
+}
+
+/// Moves the bull, the night and the place that the herd follows.
+fn World.ride(mut w: World, hand: f32) {
+    let b = w.bull
+    let stands = w.phase == .Home || w.phase == .Lost
+    b.turn += (hand - b.turn) * 0.16
+    // At the widest angle the bull does not turn further away from the light.
+    let room = std.f32.clamp((WIDEST - b.heading * (if b.turn < 0.0 { -1.0 } else { 1.0 })) * 2.5, 0.0, 1.0)
+    b.heading += b.turn * TURN * room * nullblood.DT
+    if hand == 0.0 { b.heading -= b.heading * HOMING }
+    let (s, c) = b.heading.sin_cos()
+    let g = w.ground.at(b.x, b.z)
+    let climb = g.gx * s - g.gz * c
+    let want = if stands { 0.0 } else { RUN * std.f32.clamp(1.0 - climb * 0.9, 0.62, 1.12) }
+    let speed = (b.vx * b.vx + b.vz * b.vz).sqrt()
+    speed += (want - speed) * (if stands { 0.035 } else { 0.05 })
+    b.vx = s * speed
+    b.vz = 0.0 - c * speed
+    b.x += b.vx * nullblood.DT
+    b.z += b.vz * nullblood.DT
+    b.stride = (b.stride + speed * 0.13 * nullblood.DT).fract()
+    w.made += nullblood.land.cells_entered(w.bull.x, w.bull.z, b.x, b.z)
+    w.bull = b
+
+    w.lead.vx = b.vx
+    w.lead.vz = b.vz
+    w.lead.x = b.x
+    if w.phase == .Home {
+        // The herd follows the light now and runs past the bull. When all are home, it gathers before the bull.
+        let calm = w.since > PARADE
+        w.lead.vz = if calm { 0.0 } else { -31.0 }
+        w.lead.vx = 0.0
+        w.lead.z = if calm { b.z - 130.0 } else { w.lead.z - 31.0 * nullblood.DT }
+    } else { w.lead.z = b.z }
+    match w.phase {
+        .Title => w.lead.night = b.z + GAP + HEADSTART
+        .Run => {
+            // It gets faster, and it is never far behind.
+            let pace = PACE[0] + (PACE[1] - PACE[0]) * std.f32.clamp((0.0 - b.z) / ROAD, 0.0, 1.0)
+            w.lead.night = std.f32.min(w.lead.night - pace * nullblood.DT, b.z + GAP + HEADSTART * std.f32.clamp(1.0 + b.z / 700.0, 0.0, 1.0))
+        }
+        .Home => w.lead.night = std.f32.max(w.lead.night - 26.0 * nullblood.DT, 40.0 - ROAD)
+        .Lost => w.lead.night -= 30.0 * nullblood.DT
+        .Bench => {}
+    }
+}
+
+/// The next sleeping herd on the way, or the light.
+pub fn World.next(w: World) -> [f32; 2] {
+    for p in w.places { if p[1] < w.bull.z - 30.0 { return p } }
+    [0.0, 0.0 - ROAD]
+}
+
+/// Counts the herd around the bull and the animals in the light.
+priv fn World.look(mut w: World) {
+    let (n, x, z, wake) = (w.herd.count, w.bull.x, w.bull.z, w.herd.wake[0..w.herd.count])
+    let (xs, zs) = (w.herd.x[0..n], w.herd.z[0..n])
+    let (band, close, right, safe): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    for i in 0..n {
+        let (dx, dz) = (xs[i] - x, zs[i] - z)
+        let d = dx * dx + dz * dz
+        let up = wake[i] > 0.5
+        if up { band += 1 }
+        if up && d < 3600.0 {
+            close += 1
+            if dx > 0.0 { right += 1 }
+        }
+        if up && zs[i] < 0.0 - ROAD { safe += 1 }
+    }
+    w.band = band
+    w.join()
+    w.close = close
+    w.side = if close == 0 { 0.0 } else { right.to_f32() / close.to_f32() * 2.0 - 1.0 }
+    if w.phase == .Home && w.since <= PARADE { w.safe = std.num.max(w.safe, safe) }
+}
+
+/// Finds the moments when many animals wake together.
+priv fn World.join(mut w: World) {
+    w.fresh += 1
+    if w.since % 30 != 0 { return }
+    let more = if w.band > w.mark { w.band - w.mark } else { 0 }
+    w.mark = w.band
+    if w.phase == .Run && more >= WAVE {
+        if w.wave == 0 { w.events.emit(w.tick.to_u64(), .Joined) }
+        w.wave += more
+        w.fresh = 0
+    } else if w.fresh > 45 { w.wave = 0 }
+}
+
+priv fn World.judge(mut w: World) {
+    if w.phase == .Home && w.since == PARADE { w.record = nullblood.keep_most(mut w.best, w.safe) }
+    if w.phase != .Run { return }
+    if w.bull.z < 0.0 - ROAD - 30.0 {
+        w.enter(.Home, .Home)
+    } else if w.bull.z > w.lead.night - 4.0 { w.enter(.Lost, .Lost) }
+}
+
+pub fn World.medal(w: World) -> nullblood.r2d.Medal {
+    if w.phase != .Home || w.safe < 8000 { return .None }
+    if w.safe >= 17500 { .Gold } else if w.safe >= 14000 { .Silver } else { .Bronze }
+}

@@ -1,0 +1,55 @@
+namespace kernels;
+
+@repr(C) @derive(Copy)
+pub struct Particle { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32 }
+
+@export("k_particle_aos")
+pub fn particle_aos(mut ps: [Particle], dt: f32) {
+    for p in mut ps {
+        p.vy -= 9.81 * dt
+        p.x += p.vx * dt
+        p.y += p.vy * dt
+        p.z += p.vz * dt
+    }
+}
+
+priv fn step(mut ps: [f32], n: u64, i: u64, dt: f32) {
+    let vy = ps[4*n+i] - 9.81 * dt
+    ps[4*n+i] = vy
+    ps[i] += ps[3*n+i] * dt
+    ps[n+i] += vy * dt
+    ps[2*n+i] += ps[5*n+i] * dt
+}
+
+@export("k_particle_soa")
+pub fn particle_soa(mut ps: [f32], dt: f32) {
+    let n = ps.len() / 6
+    for i in 0..n { step(mut ps, n, i, dt) }
+}
+
+/// Six contiguous columns in Particle order. Use the velocity after gravity.
+@export("k_particle_simd")
+pub fn particle_simd(mut ps: [f32], dt: f32) {
+    assert ps.len() % 6 == 0
+    let n = ps.len() / 6
+    let d = std.simd.f32x4.splat(dt)
+    let g = std.simd.f32x4.splat(9.81 * dt)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let vy = std.simd.f32x4.load_slice(ps, 4*n+i) - g
+        let vx = std.simd.f32x4.load_slice(ps, 3*n+i)
+        let vz = std.simd.f32x4.load_slice(ps, 5*n+i)
+        let x = std.simd.f32x4.load_slice(ps, i)
+        let y = std.simd.f32x4.load_slice(ps, n+i)
+        let z = std.simd.f32x4.load_slice(ps, 2*n+i)
+        vy.store_slice(mut ps, 4*n+i)
+        (x + vx*d).store_slice(mut ps, i)
+        (y + vy*d).store_slice(mut ps, n+i)
+        (z + vz*d).store_slice(mut ps, 2*n+i)
+        i += 4
+    }
+    while i < n {
+        step(mut ps, n, i, dt)
+        i += 1
+    }
+}

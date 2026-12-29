@@ -1,0 +1,157 @@
+/// What a contact throws out: sparks, broken stone, dust, and the cut of the needle. They do not touch the rules.
+namespace heartstitch
+
+@derive(Copy, Eq)
+enum Bit { Gold, Ember, Chip, Dust }
+
+/// `floor` is true when a chip came to rest.
+@derive(Copy)
+priv struct Mote { bit: Bit = .Dust, x: f32 = 0.0, y: f32 = 0.0, vx: f32 = 0.0, vy: f32 = 0.0, turn: f32 = 0.0, spin: f32 = 0.0, age: f32 = 1.0, life: f32 = 1.0, size: f32 = 0.0, look: f32 = 0.0, rests: bool = false }
+
+/// A cut of the needle, or a ring of air, at the place of a hit.
+@derive(Copy)
+priv struct Mark { x: f32 = 0.0, y: f32 = 0.0, dx: f32 = 0.0, dy: f32 = 0.0, size: f32 = 0.0, age: f32 = 1.0, life: f32 = 1.0, cut: bool = false, color: nullblood.r2d.Color = WHITE_GOLD }
+
+const MOTES: u64 = 320
+const MARKS: u64 = 12
+
+struct Sparks { motes: Vec<Mote>, next: u64 = 0, marks: [Mark; 12] = [Mark {}; 12], mark: u64 = 0 }
+
+fn Sparks.new() -> Sparks { Sparks { motes: Vec.filled<Mote>(MOTES, Mote {}) } }
+
+priv fn Sparks.add(mut s: Sparks, m: Mote) {
+    s.motes[s.next] = m
+    s.next = (s.next + 1) % MOTES
+}
+
+priv fn Sparks.put(mut s: Sparks, m: Mark) {
+    s.marks[s.mark] = m
+    s.mark = (s.mark + 1) % MARKS
+}
+
+/// Dust along the ground. `side` is the direction, or 0 for both sides.
+fn Sparks.dust(mut s: Sparks, mut r: nullblood.feel.Rand, count: u32, x: f32, y: f32, side: f32, speed: f32) {
+    for i in 0..count {
+        let out = if side == 0.0 { if i % 2 == 0 { r.range(0.25, 1.0) } else { r.range(-1.0, -0.25) } } else { side * r.range(0.2, 1.0) }
+        s.add(Mote {
+            bit: .Dust, x: x + out * 0.25, y: y + r.range(0.05, 0.2), vx: out * speed, vy: speed * r.range(0.02, 0.22)
+            turn: r.range(-0.5, 0.5), spin: -out * r.range(0.2, 1.2), age: 0.0, life: r.range(0.35, 0.8), size: r.range(0.35, 0.75) + speed * 0.03, look: r.unit()
+        })
+    }
+}
+
+/// Broken stone. It falls, jumps on the ground and stays there for a moment.
+fn Sparks.chips(mut s: Sparks, mut r: nullblood.feel.Rand, count: u32, x: f32, y: f32, dx: f32, dy: f32, speed: f32) {
+    for _ in 0..count {
+        let v = speed * r.range(0.3, 1.0)
+        s.add(Mote {
+            bit: .Chip, x: x + r.range(-0.2, 0.2), y: y + r.range(-0.2, 0.2), vx: (dx + r.range(-0.8, 0.8)) * v, vy: (dy + r.range(-0.3, 1.0)) * v
+            turn: r.range(0.0, 6.28), spin: r.range(-14.0, 14.0), age: 0.0, life: r.range(0.9, 2.2), size: r.range(0.05, 0.05 + 0.028 * speed), look: r.unit()
+        })
+    }
+}
+
+/// Light that flies off: gold or ember.
+fn Sparks.burst(mut s: Sparks, mut r: nullblood.feel.Rand, count: u32, x: f32, y: f32, dx: f32, dy: f32, speed: f32, bit: Bit) {
+    for _ in 0..count {
+        let v = speed * r.range(0.25, 1.0)
+        s.add(Mote { bit, x, y, vx: (dx + r.range(-0.7, 0.7)) * v, vy: (dy + r.range(-0.7, 0.7)) * v, age: 0.0, life: r.range(0.18, 0.6), size: r.range(0.05, 0.11) })
+    }
+}
+
+/// The needle goes through: a long thin light along its way.
+fn Sparks.cut(mut s: Sparks, x: f32, y: f32, dx: f32, dy: f32, size: f32) { s.put(Mark { x, y, dx, dy, size, age: 0.0, life: 0.16, cut: true }) }
+
+/// A ring that grows fast.
+fn Sparks.ring(mut s: Sparks, x: f32, y: f32, size: f32, color: nullblood.r2d.Color) { s.put(Mark { x, y, size, age: 0.0, life: 0.22, color }) }
+
+/// `solid`: is there stone at this place?
+fn Sparks.step(mut s: Sparks, dt: f32, solid: (f32, f32) -> bool) {
+    let (light, dust) = (std.f32.exp(-4.0 * dt), std.f32.exp(-4.5 * dt))
+    for m in mut s.marks { m.age += dt }
+    for m in mut s.motes {
+        if m.age >= m.life { continue }
+        m.age += dt
+        if m.rests { continue }
+        m.turn += m.spin * dt
+        if m.bit == .Dust {
+            m.vx *= dust
+            m.vy = m.vy * dust + 0.5 * dt
+            m.x += m.vx * dt
+            m.y += m.vy * dt
+            continue
+        }
+        if m.bit != .Chip { m.vx *= light; m.vy *= light }
+        m.vy -= (if m.bit == .Chip { 26.0 } else { 14.0 }) * dt
+        let (x, y) = (m.x + m.vx * dt, m.y + m.vy * dt)
+        if solid(m.x, m.y) {
+            // It started in a slope: out of it, up.
+            m.x = x
+            m.y += 4.0 * dt
+        } else if solid(x, y) {
+            // The side that is free tells if it met a floor or a wall.
+            if solid(m.x, y) {
+                m.vy *= -0.42
+                m.vx *= 0.6
+                m.spin *= 0.5
+                if m.bit == .Chip && m.vy.abs() < 1.2 { m.rests = true }
+            } else { m.vx *= -0.4 }
+        } else {
+            m.x = x
+            m.y = y
+        }
+    }
+}
+
+/// The light of the hits on the stone around them. Call it before the stone.
+fn Sparks.shine(s: Sparks, mut c: nullblood.r2d.Canvas) {
+    for m in s.marks {
+        if m.age >= m.life || !m.cut { continue }
+        let left = 1.0 - m.age / m.life
+        c.light(nullblood.r2d.Light { x: m.x, y: m.y, radius: 3.0 + m.size * 2.0, color: GOLD.times(2.6 * left), size: 0.2, height: 1.2 })
+    }
+}
+
+fn Sparks.draw(s: Sparks, mut c: nullblood.r2d.Canvas, cloud: [nullblood.draw.Art]) {
+    for m in s.motes {
+        if m.age >= m.life { continue }
+        let t = m.age / m.life
+        let left = 1.0 - t
+        match m.bit {
+            .Dust => {
+                // Fast at the start, then it hangs and gets thin.
+                let size = m.size * (0.55 + 0.75 * (1.0 - left * left))
+                cloud[(m.look * 1.99).to_u64()].show(mut c, m.x, m.y + size * 0.12, 0.0, if m.look * 4.0 % 1.0 < 0.5 { 1.0 } else { -1.0 }, size * 0.1, m.turn, nullblood.r2d.Style { fill: DUST_TONE.alpha(0.62 * left * std.f32.min(t * 12.0, 1.0)), lit: true })
+            }
+            .Chip => {
+                let show = std.f32.min(left * 4.0, 1.0)
+                let tone = rgb(0x26343c).mix(rgb(0x9a9a8c), m.look * m.look)
+                c.push(m.x, m.y, m.turn, m.size, m.size * (0.4 + 0.5 * (m.look * 7.0 % 1.0)))
+                c.ngon(0.0, 0.0, 1.0, 3 + (m.look * 1.99).to_u32(), nullblood.r2d.Style { fill: tone.alpha(show), lit: true })
+                c.pop()
+            }
+            _ => {
+                // A spark is a short line along its way.
+                let k = 0.04 * left
+                c.taper(m.x - m.vx * k, m.y - m.vy * k, m.x, m.y, 0.0, m.size * (0.3 + left * 0.7), nullblood.r2d.Style.of(if m.bit == .Gold { GOLD.times(2.2) } else { EMBER.times(2.0) }))
+            }
+        }
+    }
+    for m in s.marks {
+        if m.age >= m.life { continue }
+        let t = m.age / m.life
+        let left = 1.0 - t
+        if m.cut {
+            // Two thin points from the middle. The cut runs on in the direction of the needle, and gets thin.
+            let (long, wide) = (m.size * (0.9 + 0.9 * t), 0.22 * m.size * left * left)
+            let (x, y) = (m.x + m.dx * t * 0.7, m.y + m.dy * t * 0.7)
+            let look = nullblood.r2d.Style { fill: WHITE_GOLD.times(2.6), blend: .Add, edge: GOLD, glow: 0.3 * left, glow_power: 0.5 * left }
+            c.taper(x, y, x + m.dx * long, y + m.dy * long, wide, 0.0, look)
+            c.taper(x, y, x - m.dx * long * 0.7, y - m.dy * long * 0.7, wide, 0.0, look)
+            c.taper(x - m.dy * long * 0.32, y + m.dx * long * 0.32, x + m.dy * long * 0.32, y - m.dx * long * 0.32, wide * 0.5, 0.0, look)
+        } else {
+            let r = m.size * (0.25 + 0.75 * (1.0 - left * left * left))
+            c.ring(m.x, m.y, r, 0.3 * m.size * left * left, nullblood.r2d.Style { fill: m.color.alpha(0.5 * left * left), blend: .Add, soft: 0.12 * m.size })
+        }
+    }
+}

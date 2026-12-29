@@ -1,0 +1,280 @@
+/// A level as text. One line is one thing: its kind, a name if something must find it, its place and its values.
+///
+///     // The gate and its lamp
+///     wall          at 0 0 -6   scale 8 3 0.5
+///     crate  heavy  at 2 0 1    turn 45   mass 90
+///     sun           high 24   around 210   color #ffd9a0
+///
+/// The text is a constant in a Blood file, `games/<game>/levels/<name>.blood`, so the rules have it with no file to load.
+/// A person writes it by hand or with the editor (`?edit`). The game says which kinds it has (`Stage`) and makes the things.
+namespace nullblood.level
+
+/// The rules of a game with levels. `World` has this trait together with `nullblood.Sim`.
+pub trait Stage {
+    /// The levels, the kinds of things, and the values of each kind.
+    fn kinds(mut k: Kinds);
+    /// A new run in this level. The same seed and the same level give the same run.
+    fn enter(seed: u32, level: Level) -> Self;
+    /// The settings (`Kinds.one`) changed: take the new ones, let the run continue and answer `true`. `false`: the editor starts the level again.
+    fn adjust(mut _w: Self, _level: Level) -> bool { false }
+    /// Where the zero of this level stands in the world, for a game with many levels in one world. The answer is `Level.origin`.
+    fn origin(_level: Level) -> math.Vec3 { math.Vec3.ZERO }
+    /// How high the land is here, in the world. A thing with a place of two numbers, `at x z`, stands on it.
+    fn ground(_x: f32, _z: f32) -> f32 { 0.0 }
+    /// The same for a land that is in the world. `load` does not have it, so `enter` sets the height of each thing with `on_land`.
+    fn height(_w: Self, x: f32, z: f32) -> f32 { Stage.ground<Self>(x, z) }
+    /// For a world that is slow to make: start again in this level, keep the land, and answer `true`. `false`: the editor calls `enter`.
+    fn restart(mut _w: Self, _seed: u32, _level: Level) -> bool { false }
+}
+
+/// The picture of a game with levels. Only the editor calls these.
+pub trait Shown<S> {
+    /// The level is a different one now: put its things in place. It runs at each step of a drag, so make no mesh here.
+    fn place(mut view: Self, sim: S, mut gpu: nullblood.gfx.Gpu);
+    /// `Some`: a person edits. Look from this camera and draw no title and no HUD. `None`: play, with the camera of the game.
+    fn eye(mut view: Self, eye: Option<nullblood.r3d.Camera>);
+}
+
+pub struct Level {
+    /// The name in `Kinds.level`. A game with many levels takes the others from its own constants.
+    pub name: str = ""
+    /// Add it to the place of each thing (`Stage.origin`).
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    /// All things with a place, in the order of the text.
+    pub things: Vec<Thing>
+    /// One for each `Kinds.one`, also if the text does not have it.
+    settings: Vec<Thing>
+    /// What is wrong in the text. A wrong line or value is left out, so a level with a fault still opens.
+    pub faults: Vec<Fault>
+}
+
+@derive(std.Json)
+pub struct Fault { pub line: u32, pub text: str }
+
+pub struct Thing {
+    pub kind: str
+    /// Empty if the line has no name.
+    pub name: str = ""
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3.ONE
+    /// The place has two numbers in a 3D level, so `at.y` is the height of the land.
+    pub on_land: bool = false
+    /// The line in the text, from 1. It is 0 for settings that the text does not have.
+    pub line: u32 = 0
+    values: Vec<Value>
+}
+
+/// `text` is the word of a choice, or the name of a link. `number` is the place of that word or thing, from 0.
+struct Value { name: str, number: f32, text: str, points: Vec<math.Vec2> }
+
+/// Reads the text of a level of the game `S`. The name is only necessary for a text that is not in `Stage.kinds`.
+pub fn load<S: Stage>(text: str, name: str = "") -> Level {
+    let k = Kinds.new()
+    Stage.kinds<S>(mut k)
+    let level = read(text, k)
+    level.name = name.clone()
+    if name.is_empty() { for l in k.levels { if l.text == text { level.name = l.name.clone(); break } } }
+    level.origin = Stage.origin<S>(level)
+    let o = level.origin
+    for t in mut level.things { if t.on_land { t.at.y = Stage.ground<S>(o.x + t.at.x, o.z + t.at.z) - o.y } }
+    level
+}
+
+pub fn read(text: str, kinds: Kinds) -> Level {
+    let level = Level { things: [], settings: [], faults: [] }
+    for k in kinds.list { if k.one { level.settings.push(kinds.fresh(k)) } }
+    let line: u32 = 0
+    for row in text.lines() {
+        line += 1
+        let words = words_of(row)
+        if !words.is_empty() { level.take(kinds, words, line) }
+    }
+    level.join(kinds)
+    level
+}
+
+/// The settings with this name, for example `level.one("sun")`.
+pub fn Level.one(level: Level, kind: str) -> view Thing from { level } {
+    let at = level.settings.len()
+    for i in 0..level.settings.len() { if level.settings[i].kind == kind { at = i } }
+    level.settings[at]
+}
+
+/// The place of a thing in `things`.
+pub fn Level.find(level: Level, name: str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    for i in 0..level.things.len() { if level.things[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The faults as text, one for each line. A test of a game says `assert level.report() == ""`.
+pub fn Level.report(level: Level) -> str {
+    let out = ""
+    for f in level.faults { out.push("line ${f.line}: ${f.text}\n") }
+    out
+}
+
+/// A value of a thing. A name that its kind does not have stops the game.
+pub fn Thing.number(t: Thing, name: str) -> f32 { t.values[t.spot(name)].number }
+pub fn Thing.count(t: Thing, name: str) -> u32 { t.number(name).to_u32() }
+pub fn Thing.is_on(t: Thing, name: str) -> bool { t.number(name) != 0.0 }
+/// Linear, for `Material.color` and `Light.color`.
+pub fn Thing.color(t: Thing, name: str) -> math.Vec3 { nullblood.r3d.rgb(t.count(name)) }
+/// The number of the word in the list of a choice, from 0.
+pub fn Thing.choice(t: Thing, name: str) -> u32 { t.count(name) }
+/// The text of a `word`. It is empty if the line does not have it.
+pub fn Thing.word(t: Thing, name: str) -> str { t.values[t.spot(name)].text.clone() }
+/// The corners of a `path`, from the place of the thing: x and y in a 2D level, x and z in a 3D one. The turn and the scale are not in them.
+pub fn Thing.points(t: Thing, name: str) -> view Vec<math.Vec2> from { t } { t.values[t.spot(name)].points }
+/// The turn of a thing in a 2D level: radians, counterclockwise, as in `nullblood.r2d`.
+pub fn Thing.angle(t: Thing) -> f32 { 2.0 * std.f32.atan2(t.turn.z, t.turn.w) }
+/// The thing that a link names: its place in `Level.things`.
+pub fn Thing.link(t: Thing, name: str) -> Option<u64> {
+    let v = t.number(name)
+    if v < 0.0 { .None } else { .Some(v.to_u64()) }
+}
+
+priv fn Thing.spot(t: Thing, name: str) -> u64 {
+    let at = t.values.len()
+    for i in 0..t.values.len() { if t.values[i].name == name { at = i } }
+    at
+}
+
+// The reader.
+
+/// Splits at spaces. `//` starts a comment.
+priv fn words_of(row: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in row.replace("\t", " ").split(" ") {
+        let w = word.trim()
+        if w.starts_with("//") { break }
+        if !w.is_empty() { out.push(w) }
+    }
+    out
+}
+
+priv fn Level.fault(mut level: Level, line: u32, text: str) { level.faults.push(Fault { line, text: text.clone() }) }
+
+priv fn Level.take(mut level: Level, kinds: Kinds, words: [str], line: u32) {
+    let .Some(k) = kinds.find(words[0]) else {
+        level.fault(line, "there is no kind `${words[0]}`")
+        return
+    }
+    let kind = kinds.list[k].clone()
+    let t = kinds.fresh(kind)
+    t.line = line
+    let i: u64 = 1
+    if !kind.one && words.len() > 1 && !kinds.knows(kind, words[1]) {
+        t.name = words[1].clone()
+        if level.find(t.name) is .Some(_) { level.fault(line, "a second thing has the name `${t.name}`") }
+        i = 2
+    }
+    let placed = kind.one
+    while i < words.len() {
+        let key = words[i].clone()
+        i += 1
+        let from = i
+        if !kind.one && (key == "at" || key == "turn" || key == "scale") {
+            let v: Vec<f32> = []
+            while i < words.len() && v.len() < 3 {
+                let .Some(x) = nullblood.number_of(words[i]) else { break }
+                v.push(x)
+                i += 1
+            }
+            let n = v.len()
+            let good = if key == "at" { n == 2 || n == 3 && !kinds.flat } else if key == "turn" { n == 1 || n == 3 && !kinds.flat } else { n == 1 || n == if kinds.flat { 2 } else { 3 } }
+            if !good {
+                level.fault(line, "`$key` needs ${if key == "at" { if kinds.flat { "2 numbers" } else { "2 or 3 numbers" } } else if !kinds.flat { "1 or 3 numbers" } else if key == "turn" { "1 number" } else { "1 or 2 numbers" }}")
+                continue
+            }
+            if key == "at" {
+                placed = true
+                t.on_land = n == 2 && !kinds.flat
+                t.at = if n == 3 { math.Vec3.new(v[0], v[1], v[2]) } else if kinds.flat { math.Vec3.new(v[0], v[1], 0.0) } else { math.Vec3.new(v[0], 0.0, v[1]) }
+            } else if key == "turn" {
+                t.turn = turn_of(if n == 3 { math.Vec3.new(v[0], v[1], v[2]) } else if kinds.flat { math.Vec3.new(0.0, 0.0, v[0]) } else { math.Vec3.new(0.0, v[0], 0.0) })
+            } else {
+                t.scale = if n == 3 { math.Vec3.new(v[0], v[1], v[2]) } else if n == 2 { math.Vec3.new(v[0], v[1], 1.0) } else { math.Vec3.splat(v[0]) }
+            }
+            continue
+        }
+        let .Some(f) = kinds.field(kind, key) else {
+            level.fault(line, "`${kind.name}` has no value `$key`")
+            // The words that follow belong to it, up to the next key.
+            while i < words.len() && !kinds.knows(kind, words[i]) { i += 1 }
+            continue
+        }
+        if i >= words.len() {
+            level.fault(line, "`$key` has no value")
+            continue
+        }
+        let field = kinds.fields[f].clone()
+        if field.sort == .Path {
+            let points: Vec<math.Vec2> = []
+            while i < words.len() && point_of(words[i]) is .Some(at) { points.push(at); i += 1 }
+            if points.is_empty() { level.fault(line, "`$key` needs corners such as 0,0 4,0 4,-2, not `${words[from]}`"); i += 1 }
+            t.values[f - kind.first].points = move points
+            continue
+        }
+        i += 1
+        match field.read(words[from]) {
+            .Ok(x) => t.values[f - kind.first] = Value { name: key.clone(), number: x, text: words[from].clone(), points: [] }
+            .Err(e) => level.fault(line, e)
+        }
+    }
+    if !placed { level.fault(line, "`${kind.name}` needs a place: `at x ${if kinds.flat { "y" } else { "y z" }}`") }
+    if !kind.one { level.things.push(move t); return }
+    for s in mut level.settings {
+        if s.kind != kind.name { continue }
+        if s.line > 0 { level.faults.push(Fault { line, text: "line ${s.line} has `${kind.name}` too, and a level has one" }) }
+        s = t.clone()
+    }
+}
+
+/// Gives each link the place of the thing that it names.
+priv fn Level.join(mut level: Level, kinds: Kinds) {
+    for i in 0..level.things.len() {
+        let .Some(k) = kinds.find(level.things[i].kind) else { continue }
+        let (first, count) = (kinds.list[k].first, kinds.list[k].count)
+        for f in 0..count {
+            if kinds.fields[first + f].sort != .Link { continue }
+            let want = level.things[i].values[f].text.clone()
+            if want.is_empty() { continue }
+            if level.find(want) is .Some(at) { level.things[i].values[f].number = at.to_f32() }
+            else {
+                let line = level.things[i].line
+                level.fault(line, "there is no thing with the name `$want`")
+            }
+        }
+    }
+}
+
+/// Degrees around x, y and z. The turn around y comes last, so it always turns the thing on the ground.
+fn turn_of(degrees: math.Vec3) -> math.Quat {
+    let r = degrees.scale(RADIANS)
+    math.Quat.from_rotation_y(r.y).mul(math.Quat.from_rotation_x(r.x)).mul(math.Quat.from_rotation_z(r.z))
+}
+
+const RADIANS: f32 = 0.017453292
+
+/// `4,-2.5`
+fn point_of(word: str) -> Option<math.Vec2> {
+    let parts: Vec<str> = []
+    for p in word.split(",") { parts.push(p.clone()) }
+    if parts.len() != 2 { return .None }
+    let (.Some(x), .Some(y)) = (nullblood.number_of(parts[0]), nullblood.number_of(parts[1])) else { return .None }
+    .Some(math.Vec2.new(x, y))
+}
+
+/// `#ffd9a0`
+fn color_of(word: str) -> Option<u32> {
+    let bytes: [u8] = word
+    if bytes.len() != 7 || bytes[0] != 35 { return .None }
+    let out: u32 = 0
+    for c in bytes[1..7] {
+        let digit = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { return .None }
+        out = out * 16 + digit.to_u32()
+    }
+    .Some(out)
+}

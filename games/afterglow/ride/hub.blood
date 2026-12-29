@@ -1,0 +1,106 @@
+/// One wheel of the bike: its body, its suspension and what it touches.
+namespace afterglow.ride
+
+struct Hub {
+    body: nullblood.box2d.BodyId
+    joint: nullblood.box2d.JointId
+    grounded: bool = false
+    stuff: Stuff = .Dirt
+    contact: nullblood.box2d.V2 = nullblood.box2d.V2 {}
+    normal: nullblood.box2d.V2 = nullblood.box2d.V2 { y: 1.0 }
+    /// Velocity of the thing that the wheel stands on.
+    ground_v: nullblood.box2d.V2 = nullblood.box2d.V2 {}
+    /// It stands on a machine, not on the ground.
+    on_gadget: bool = false
+    slip: f64 = 0.0
+    compression: f64 = 0.0
+    /// The spring gets longer.
+    rebound: bool = false
+    mag_time: f64 = 0.0
+    mag_normal: nullblood.box2d.V2 = nullblood.box2d.V2 { y: 1.0 }
+}
+
+fn Hub.open(mut w: nullblood.box2d.World, chassis: nullblood.box2d.BodyId, axle: Vec2, axis: Vec2) -> Hub {
+    let at = w.world_point(chassis, axle.p2())
+    let body = w.create_body(nullblood.box2d.BodyDef { kind: .Dynamic, position: at, bullet: true })
+    let _ = w.create_fixture(body, nullblood.box2d.FixtureDef { shape: nullblood.box2d.Shape.circle(WHEEL_RADIUS), density: 1.0, friction: TYRE, category: BIKE, mask: WORLD | PROP })
+    w.set_mass_data(body, nullblood.box2d.MassData { mass: MASS_WHEEL, inertia: MASS_WHEEL * (WHEEL_RADIUS * WHEEL_RADIUS) * 0.75 })
+    let joint = w.create_wheel(nullblood.box2d.WheelDef {
+        a: chassis, b: body, anchor_a: axle.p2(), axis: axis.p2(), frequency_hz: SPRING_HZ, damping_ratio: SPRING_DAMPING
+    })
+    Hub { body, joint }
+}
+
+/// Reads the contacts after a step.
+fn Hub.sense(mut h: Hub, w: nullblood.box2d.World) {
+    h.grounded = false
+    let best = std.f64.NEG_INFINITY
+    let e = w.contact_list(h.body)
+    while e.exists() {
+        let c = w.touch(e)
+        e = w.next_contact(e)
+        if !c.touching || !c.enabled || w.is_sensor(c.theirs) { continue }
+        let m = w.world_manifold(c.contact)
+        if m.count == 0 { continue }
+        let n = if c.first { p2(-m.normal.x, -m.normal.y) } else { m.normal }
+        let tag = w.tag(c.theirs)
+        let stuff = stuff_of(tag)
+        let rank = if stuff == .Mag { 2.0 } else { n.y }
+        if rank <= best { continue }
+        best = rank
+        h.grounded = true
+        h.normal = n
+        h.stuff = stuff
+        h.contact = m.points[0]
+        let vel = w.linear_velocity(h.body)
+        h.ground_v = w.linear_velocity_from_world_point(c.other, m.points[0])
+        h.on_gadget = gadget_of(tag) >= 0
+        let along = (vel.x - h.ground_v.x) * n.y - (vel.y - h.ground_v.y) * n.x
+        h.slip = (-w.angular_velocity(h.body)) * WHEEL_RADIUS - along
+    }
+    if !h.grounded { h.slip = 0.0 }
+    if h.grounded && h.stuff == .Mag {
+        h.mag_time = MAG_HOLD
+        h.mag_normal = h.normal
+    } else {
+        h.mag_time = if h.grounded { 0.0 } else { most(0.0, h.mag_time - STEP) }
+    }
+    let was = h.compression
+    h.compression = clamp(w.joint_translation(h.joint) / TRAVEL, 0.0, 1.2)
+    h.rebound = h.compression < was
+}
+
+/// Progressive spring: soft at first, hard near the end of the travel.
+fn Hub.suspend(h: Hub, mut w: nullblood.box2d.World) {
+    let c = h.compression
+    w.set_spring_frequency_hz(h.joint, SPRING_HZ + (SPRING_HZ_FULL - SPRING_HZ) * c * c * c)
+    w.set_spring_damping_ratio(h.joint, SPRING_DAMPING * (if h.rebound { 1.25 } else { 1.0 }))
+}
+
+fn Hub.on_mag(h: Hub) -> bool { h.mag_time > 0.0 }
+
+/// The magnet of a rail.
+fn Hub.pull(h: Hub, mut w: nullblood.box2d.World, chassis: nullblood.box2d.BodyId) {
+    if !h.on_mag() { return }
+    let f = ((-MAG_PULL) * MASS_ALL) / 2.0
+    let n = h.mag_normal
+    let p = w.position(h.body)
+    w.apply_force(h.body, p2(n.x * f * 0.4, n.y * f * 0.4), p)
+    w.apply_force(chassis, p2(n.x * f * 0.6, n.y * f * 0.6), p)
+}
+
+/// Torque that works against the spin, never past a stop.
+fn Hub.brake(h: Hub, mut w: nullblood.box2d.World, chassis: nullblood.box2d.BodyId, torque: f64) {
+    let rel = w.angular_velocity(h.body) - w.angular_velocity(chassis)
+    let stop = (rel.abs() * w.inertia(h.body)) / STEP
+    let t = (-sign(rel)) * least(torque, stop)
+    w.apply_torque(h.body, t)
+    w.apply_torque(chassis, -t)
+}
+
+fn Hub.show(h: Hub, w: nullblood.box2d.World) -> Wheel {
+    Wheel {
+        at: pose_of(w, h.body), w: w.angular_velocity(h.body), grounded: h.grounded, slip: h.slip
+        compression: clamp(h.compression, 0.0, 1.0), contact: vec(h.contact), normal: vec(h.normal), stuff: h.stuff
+    }
+}

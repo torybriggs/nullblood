@@ -1,0 +1,176 @@
+#!/usr/bin/env node
+// Test the gallery page on each device size: tools/gallery-check [picture directory].
+// It serves dist/, so run tools/publish first. Each built game must be in site/games.json; `made` is a game with a link in the text and no card,
+// `off` waits for its return to the page, and `hidden` is for test pages.
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { setTimeout as pause } from 'node:timers/promises'
+import { openChrome } from './lib/browser.mjs'
+import { DEVICES, root } from './lib/files.mjs'
+import { withSafari } from './lib/safari.mjs'
+
+const args = process.argv.slice(2)
+const out = args.find((a) => !a.startsWith('--')) ?? join(root, '.build/gallery')
+const port = 20000 + process.pid % 20000 // Two threads can run this at the same time.
+const base = `http://127.0.0.1:${port}/`
+mkdirSync(out, { recursive: true })
+const server = spawn(process.execPath, [join(root, 'tools/serve'), port], { stdio: ['ignore', 'pipe', 'inherit'] })
+await new Promise((resolve) => server.stdout.once('data', resolve))
+const browser = await openChrome(['--enable-unsafe-webgpu'])
+let bad = 0
+const check = (ok, text) => { if (!ok) { bad++; console.error(`FAILED ${text}`) } }
+
+const list = JSON.parse(readFileSync(join(root, 'site/games.json')))
+const shown = list.show.filter((g) => g.ready)
+const listed = Object.values(list).flat().map((g) => g.id ?? g)
+for (const { id } of [...shown, ...list.games, ...list.lab]) check(existsSync(join(root, 'site/media', `${id}.webp`)), `${id} has no poster: tools/clip`)
+for (const { id } of [...shown, ...list.games]) check(existsSync(join(root, 'site/media', `${id}.mp4`)), `${id} has no clip: tools/clip`)
+for (const id of readdirSync(join(root, 'dist'))) {
+  check(listed.includes(id) || !existsSync(join(root, 'dist', id, 'game.wasm')), `${id} is built, but site/games.json does not have it`)
+}
+
+/** The sound button is in the menu of the game: a tap and the M key turn it, the next page keeps the choice, and it goes away with the menu. */
+async function sound(page) {
+  const button = page.locator('.sound')
+  const on = () => button.getAttribute('aria-pressed')
+  const menu = async (state) => {
+    await page.keyboard.press('Escape', { delay: 60 })
+    await button.waitFor({ state, timeout: 5000 }).catch(() => check(false, `the sound button is not ${state} after Escape`))
+  }
+  await page.waitForLoadState('networkidle')
+  await menu('visible')
+  const { width, height } = await button.boundingBox() ?? { width: 0, height: 0 }
+  check(width >= 44 && height >= 44, `the sound button is ${width} by ${height} px`)
+  await button.tap()
+  check(await on() === 'false', 'a tap does not turn the sound off')
+  await page.reload()
+  await page.waitForFunction(() => window.ready)
+  check(await on() === 'false', 'the sound is on again after a reload')
+  await page.keyboard.press('m')
+  check(await on() === 'true', 'the M key does not turn the sound on')
+  await menu('visible')
+  await page.waitForTimeout(300)
+  await menu('hidden')
+  await page.waitForLoadState('networkidle')
+}
+
+/** A browser without WebGPU gets one text that says what to use. */
+async function refused() {
+  const page = await browser.newPage({ viewport: { width: 382, height: 580 } })
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'gpu', { value: undefined }))
+  await page.goto(base)
+  await page.waitForTimeout(300)
+  check(await page.locator('#why').isVisible() && await page.locator('a.card[href]').count() === 0, 'no WebGPU: the page has no text, or a card still opens')
+  await page.screenshot({ path: join(out, 'no-webgpu.png') })
+  await page.goto(`${base}knell/`)
+  await page.waitForTimeout(300)
+  check(/Chrome/.test(await page.locator('#why').textContent()), 'no WebGPU: the game page does not say which browser to use')
+  await page.close()
+}
+
+/** The phone of a visitor has WebKit. A mouse takes the place of the finger: no WebKit on a Mac has touch and WebGPU. */
+const safari = () => withSafari(async ({ open, run, size, mouse }) => {
+  const until = async (script) => { for (let i = 0; i < 60; i++, await pause(100)) if (await run(`return ${script}`).catch(() => false)) return true }
+  for (const [width, height] of [[402, 840], DEVICES.phone]) {
+    await size(width, height)
+    for (const part of ['corner', 'play', 'drop']) {
+      await open(base)
+      check(await until(`document.querySelector('#drop > div')`), `Safari ${width}: the drop is not live`)
+      const at = await run(`const box = (s) => document.querySelector(s).getBoundingClientRect(), card = box('#show .card'), play = box('#first'), drop = box('#drop')
+        return { corner: [card.right - 14, card.top + 12], play: [play.left + 40, play.top + 20], drop: [drop.left + drop.width * .45, drop.top + drop.height * .6] }`)
+      const [x, y] = at[part]
+      await mouse('down', x, y)
+      if (part === 'drop') {
+        await mouse('drag', x - 60, y)
+        check(await until(`document.querySelector('#drop > div').style.cursor === 'grabbing'`), `Safari ${width}: a drag does not turn the drop`)
+      }
+      await mouse('up', x, y)
+      if (part === 'drop') {
+        await mouse('wheel', x, y, 200)
+        check(await until('scrollY > 100'), `Safari ${width}: the page does not scroll over the drop`)
+      } else check(await until(`location.pathname.includes('${shown[0].id}')`), `Safari ${width}: ${part} does not open the first game`)
+    }
+  }
+})
+
+try {
+  const range = await fetch(`${base}site/media/myriad.mp4`, { headers: { range: 'bytes=0-1' } })
+  check(range.status === 206 && (await range.arrayBuffer()).byteLength === 2, 'a range request gives 2 bytes')
+
+  for (const page of ['score/', 'bench/']) check((await fetch(base + page)).ok, `the link ${page} gives no page`)
+
+  await Promise.all([refused(), safari(), ...['phone', 'phone-land', 'phone-large', 'phone-large-land', 'desktop', 'small'].map(async (device) => {
+    const [width, height, scale] = DEVICES[device] ?? [320, 568, 2] // The smallest iPhone.
+    const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: scale > 1, isMobile: scale > 1 })
+    const page = await context.newPage()
+    await page.route('**/telemetry', (route) => route.abort()) // This is not a play session.
+    // A page fades only if both pages ask for it and the new page is fast. Chrome reports the other cases as errors.
+    page.on('pageerror', (e) => check(/ViewTransition opt-in|Transition was aborted/.test(e.message), `${device}: ${e.message}`))
+    page.on('console', (m) => check(m.type() !== 'error', `${device}: ${m.text()}`))
+    const opened = Date.now()
+    await page.goto(base)
+    await page.waitForSelector('#show .card')
+    const plays = () => [...document.querySelectorAll('video')].filter((v) => !v.paused && v.currentTime > 0).length
+    await page.waitForFunction(plays, null, { timeout: 10000 }).catch(() => {}) // A busy computer needs more time.
+    const first = Date.now() - opened
+    await page.waitForTimeout(1500)
+    const video = await page.evaluate(plays)
+    const states = await page.evaluate(() => [...document.querySelectorAll('video')].map((v) => `${v.paused ? 'paused' : 'plays'} at ${v.currentTime.toFixed(1)} s, ready ${v.readyState}, network ${v.networkState}${v.error ? `, ${v.error.message}` : ''}`).join('; '))
+    await page.screenshot({ path: join(out, `${device}.png`) })
+    await page.screenshot({ path: join(out, `${device}-full.png`), fullPage: true })
+    const found = await page.evaluate(() => {
+      const size = (n) => n.getBoundingClientRect()
+      return {
+        wide: document.documentElement.scrollWidth > innerWidth,
+        cut: [...document.querySelectorAll('.card')].filter((n) => size(n).right > size(n.parentElement).right + 1 || n.scrollWidth > n.clientWidth).length,
+        small: [...document.querySelectorAll('h2, p, b, dt, dd, footer, .play')].filter((n) => parseFloat(getComputedStyle(n).fontSize) < 12).length,
+        targets: [...document.querySelectorAll('.card')].filter((n) => size(n).height < 44 || size(n).width < 44).length,
+        play: size(document.querySelector('#first')).bottom, picture: size(document.querySelector('#show .media')).top, playHeight: size(document.querySelector('#show .play')).height,
+      }
+    })
+    check(!found.wide, `${device}: the page is wider than the screen`)
+    check(!found.cut, `${device}: ${found.cut} cards are wider than their place`)
+    check(!found.small, `${device}: ${found.small} texts are smaller than 12 px`)
+    check(!found.targets, `${device}: ${found.targets} targets are smaller than 44 px`)
+    check(found.playHeight >= 56, `${device}: Play is ${found.playHeight} px high`)
+    check(found.play <= height, `${device}: the first Play ends at ${found.play} of ${height} px`)
+    check(found.picture <= height - 40, `${device}: the first game starts at ${found.picture} of ${height} px`) // A visitor sees a game without a scroll.
+    check(video > 0, `${device}: no clip plays: ${states}`)
+
+    // The live drop lies over the first card, but it does not take a finger from it.
+    await page.waitForSelector('#drop > div', { state: 'attached', timeout: 10000 }).catch(() => check(false, `${device}: the drop is not live`))
+    const taken = await page.evaluate(() => {
+      const { left, top, right } = document.querySelector('#show .card').getBoundingClientRect()
+      let n = 0
+      for (let x = left + 4; x < right - 3; x += 6) for (let y = top + 4; y < innerHeight; y += 6) if (document.elementFromPoint(x, y)?.closest('#drop')) n++
+      return n
+    })
+    check(!taken, `${device}: the drop takes the finger at ${taken} places of the first card`)
+
+    // Into a game by a tap, and back by the history, as the back gesture does it.
+    const target = page.locator('#games .card').last()
+    await target.scrollIntoViewIfNeeded()
+    const before = await page.evaluate(() => scrollY)
+    await (scale > 1 ? target.tap() : target.click())
+    await page.waitForURL(/\/\w+\/$/)
+    check(await page.evaluate(() => window.ready.then(() => nullblood.errors.length === 0)), `${device}: the game started with an error`)
+    await page.waitForLoadState('networkidle') // The sound loads after the game. Back in that time is an error in the console only.
+    if (device === 'phone') await sound(page)
+    // Half of the devices use the link in the game, the others the back gesture.
+    await (/land|small/.test(device) ? page.evaluate(() => document.querySelector('.back').click()) : page.goBack())
+    await page.waitForSelector('#show .card')
+    await page.waitForTimeout(500)
+    const after = await page.evaluate(() => ({ y: scrollY, video: [...document.querySelectorAll('video')].filter((v) => !v.paused).length }))
+    check(page.url() === base && Math.abs(after.y - before) < 2, `${device}: back goes to ${page.url()} at ${after.y}, not ${before}`)
+    check(after.video > 0, `${device}: no clip plays after back`)
+    if (device === 'small') { // A game that opens from another place has no gallery before it.
+      await page.goto(`${base}knell/`)
+      await page.evaluate(() => document.querySelector('.back').click())
+      await page.waitForURL(base).catch(() => check(false, 'the link back does not open the gallery'))
+    }
+    console.log(`${device}: first Play ends at ${Math.round(found.play)} and the first game starts at ${Math.round(found.picture)} of ${height} px, ${video} clips play (the first after ${first} ms), back keeps ${after.y} px`)
+    await context.close()
+  })])
+} finally { await browser.close(); server.kill() }
+if (bad) process.exitCode = 1

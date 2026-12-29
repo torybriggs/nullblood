@@ -1,0 +1,79 @@
+/// The body of one small cairn from picture to picture: the feet that stand, and the shape that goes over into the next one.
+/// No rule reads it.
+namespace slumberfell
+
+/// Ticks in which the last shape goes over into the new one.
+const OVER: f32 = 9.0
+/// After a blow it is much faster, and most of it is in the tick of the contact: the stop of the hit shows that picture.
+const OVER_BLOW: f32 = 3.0
+/// One round of the legs is 1.43 m.
+const ROUND: f32 = 1.428
+
+@derive(Copy)
+struct ShardPose {
+    mood: Mood = .Heap
+    t: f32 = 0.0
+    at: math.Vec3 = math.Vec3.ZERO
+    tread: Tread = Tread {}
+    /// The velocity some ticks ago. The body leans into a start and back in a stop.
+    slow: math.Vec3 = math.Vec3.ZERO
+    /// The last picture, and how far it was from the new shape when the mood changed.
+    shown: [Piece; 8] = [Piece {}; 8]
+    rest: [Piece; 8] = [Piece {}; 8]
+    new: bool = true
+}
+
+/// The stones of the cairn, in its own space, `part` of a tick after its last tick.
+fn ShardPose.step(mut f: ShardPose, s: Shard, pivots: [math.Vec3; 8], part: f32) -> [Piece; 8] {
+    let t = s.since.to_f32() + part
+    let at = s.at.sub(s.velocity.scale(nullblood.DT * (1.0 - part)))
+    let speed = s.velocity.length()
+    let walked = s.walked - speed * nullblood.DT * (1.0 - part)
+    // A new mood starts at tick 0. In the stop of a hit no time goes by.
+    let turned = s.mood != f.mood || t < f.t
+    let ticks = std.f32.clamp(if turned { t } else { t - f.t }, 0.0, 4.0)
+    let jumped = f.new || at.distance(f.at) > 1.5
+    f.slow = if jumped { s.velocity } else { f.slow.lerp(s.velocity, 1.0 - (ticks * -0.09).exp()) }
+    let shape = stance(s.mood, t)
+    let out = shape.pieces(pivots, walked, if s.mood == .Hunt { speed } else { 0.0 })
+    let going = Going { at, yaw: s.facing, velocity: s.velocity, walked: walked / ROUND }
+    let flies = match s.mood { .Heap | .Rise | .Fallen => true, .Reel => t < 18.0, _ => false }
+    if jumped || flies {
+        f.tread.carry(going, [out[3].at, out[4].at])
+    } else {
+        // In the blow one foot leaps to the front, and the other one stays and pushes.
+        let pace = if s.mood == .Slam { Pace { long: 1.1, high: 0.16, slow: 100.0, far: 0.10, ticks: 5.0 } } else { Pace { long: ROUND * 0.5, high: 0.20, slow: 0.9, far: 0.13, ticks: 8.0 } }
+        let feet = f.tread.step(going, [out[3].at, out[4].at], pace, ticks)
+        for i in 0u64..2 {
+            let to = feet[i]
+            let lean = std.f32.clamp(to.z * 2.0, -1.0, 0.7)
+            out[3 + i] = Piece { at: math.Vec3.new(to.x, pivots[3 + i].y * (0.80 + 0.20 * lean.cos()) + to.y, to.z), turn: math.Quat.from_rotation_x(-lean * 0.12) }
+        }
+    }
+    // The weight: the body goes ahead of a start, and it stays behind in a stop. It goes over the foot that stands.
+    let push = math.Quat.from_rotation_y(-s.facing).mul_vec3(s.velocity.sub(f.slow))
+    let sway = if flies { 0.0 } else { f.tread.weight() }
+    let lean = math.Quat.from_rotation_x(std.f32.clamp(push.z * 0.075, -0.25, 0.25)).mul(math.Quat.from_rotation_z(0.07 * sway - std.f32.clamp(push.x * 0.075, -0.25, 0.25)))
+    let hips = math.Vec3.new(0.0, 0.42, 0.0)
+    if s.mood != .Reel && s.mood != .Fallen && s.mood != .Slam { for i in 0..8 { if i != 3 && i != 4 { out[i] = Piece { at: hips.add(lean.mul_vec3(out[i].at.sub(hips))), turn: lean.mul(out[i].turn) } } } }
+    // The last shape goes over: nothing jumps when the mood changes.
+    if jumped { f.rest = [Piece {}; 8] }
+    else if turned { for i in 0..8 { f.rest[i] = Piece { at: f.shown[i].at.sub(out[i].at), turn: f.shown[i].turn.mul(out[i].turn.conjugate()) } } }
+    let struck = s.mood == .Reel || s.mood == .Fallen
+    let over = if struck { 1.0 - std.f32.smoothstep(-2.0, OVER_BLOW, t) } else { 1.0 - std.f32.smoothstep(0.0, OVER, t) }
+    if over > 0.0 || struck && t < 6.0 {
+        for i in 0..8 {
+            // The feet of `Tread` do not need it.
+            if (i == 3 || i == 4) && !flies { continue }
+            // After a blow the feet stand until the body leaves the ground.
+            let over = if struck && (i == 3 || i == 4) { 1.0 - std.f32.smoothstep(1.0, 6.0, t) } else { over }
+            out[i] = Piece { at: out[i].at.add(f.rest[i].at.scale(over)), turn: math.Quat.IDENTITY.slerp(f.rest[i].turn, over).mul(out[i].turn) }
+        }
+    }
+    f.shown = out
+    f.mood = s.mood
+    f.t = t
+    f.at = at
+    f.new = false
+    out
+}

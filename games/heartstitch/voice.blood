@@ -1,0 +1,188 @@
+/// The sound of each fact. Gold rings in D minor pentatonic, and stone is dull. The parts are in `sound_parts.blood`, the music in `sound_score.blood`.
+namespace heartstitch
+
+/// What the sound remembers from tick to tick.
+struct Voice {
+    loops: Option<Loops> = .None
+    air: Option<Air> = .None
+    danger: f32 = 0.0
+    /// The contact of a foot that the ear heard last: see `World.stride`.
+    stride: f32 = 0.0
+    /// How many sounds came, so that each one takes the next recording.
+    count: u32 = 0
+    /// The highest place since the ground. Each jump lands at the largest speed, so only the height tells a small fall from a great one.
+    top: f32 = -1000.0
+    won: u32 = 0
+    /// The act of the last tick, for the foot that slides at a stop.
+    was: Act = .Idle
+    dashed: bool = false
+    /// The first bar of the play. The wind has the first bars, and then the band is here for the first note of the song.
+    opening: u32 = 0
+}
+
+/// The ticks from the warning of a sweep that comes back to its run: see `.Sweep` in `cairn.blood`.
+const SWEEP_BACK: u32 = 37
+
+@derive(Copy)
+/// `gale` and `hollow` are a field recording, in the open and through the bones. The synth loops are below them.
+struct Loops { wind: nullblood.audio.Loop, tone: nullblood.audio.Loop, deep: nullblood.audio.Loop, gale: nullblood.audio.Loop, hollow: nullblood.audio.Loop }
+
+/// The recording of the wind, in stereo. It comes in slowly. `far` is the wind that goes through the bones.
+priv fn field(mut audio: nullblood.audio.Audio, far: bool) -> nullblood.audio.Sound {
+    let s = audio.file("wind.m4a", 1.0, 31.0).wide()
+    for i in 0..2u64 {
+        s.layers.all[i].attack = 2.0
+        if far { s.layers.all[i].filter = .Low; s.layers.all[i].cutoff = 520.0 }
+    }
+    if far { s.send = 0.35 }
+    s
+}
+
+/// The space, the air and the feet.
+priv fn Voice.surround(mut v: Voice, w: World, mut audio: nullblood.audio.Audio) {
+    let air = w.giant.rooms[w.room].mood
+    if v.air != .Some(air) {
+        v.air = .Some(air)
+        audio.room(match air {
+            .Ribs => nullblood.audio.Room { level: 2.2, ..nullblood.audio.Room.cave() }
+            .Wells => nullblood.audio.Room { level: 2.0, ..nullblood.audio.Room.grotto() }
+            .Heart => nullblood.audio.Room { level: 1.6, ..nullblood.audio.Room.hollow() }
+        })
+    }
+    let l = if v.loops is .Some(l) { l } else {
+        audio.levels(1.0, 1.05)
+        // The files come in this order: the blows, the air, and the band of the music last.
+        let _ = audio.file("cuts.m4a")
+        let l = Loops { wind: audio.start(nullblood.audio.wind(), 0.0), tone: audio.start(nullblood.audio.room_tone(), 0.0), deep: audio.start(nullblood.audio.drone(38.0), 0.0), gale: audio.start(field(mut audio, false), 0.0), hollow: audio.start(field(mut audio, true), 0.0) }
+        let _ = audio.band()
+        // From here, the players come in only at the start of a phrase.
+        audio.phrase()
+        v.loops = .Some(l)
+        l
+    }
+    if w.tick % 4 == 0 {
+        // The wind of the valley comes in at the eye. A fast fall and a dash bring the air up.
+        let speed = if w.map { 0.0 } else { std.f32.min((w.hero.run.vx.abs() * 0.3 + w.hero.run.vy.abs()) / 24.0, 1.0) }
+        let open: f32 = if w.room == 0 { 0.34 } else { match air { .Ribs => 0.12, .Wells => 0.05, .Heart => 0.03 } }
+        let gale = open + speed * speed * 0.42
+        audio.tune(l.wind, 0.5 * gale, 0.9 + 0.4 * speed)
+        audio.tune(l.gale, 0.6 * gale, 0.95 + 0.35 * speed)
+        // Deep in the giant the same wind is far away, low and slow.
+        audio.tune(l.hollow, if w.room == 0 { 0.0 } else { match air { .Ribs => 0.2, .Wells => 0.28, .Heart => 0.12 } }, match air { .Ribs => 0.7, .Wells => 0.55, .Heart => 0.45 })
+        audio.tune(l.tone, match air { .Ribs => 0.12, .Wells => 0.3, .Heart => 0.2 })
+        audio.tune(l.deep, if w.scene() == .Hush { 0.4 } else if air == .Heart { 0.3 } else if air == .Wells { 0.16 } else { 0.0 })
+    }
+    v.top = std.f32.max(v.top, w.hero.run.y)
+    let near: f32 = 0.0
+    for f in w.foes { if !f.gone && f.room == w.room && f.state != .Walk && (f.x - w.hero.run.x).abs() < 9.0 { near += 0.5 } }
+    let wanted = std.f32.min(near, 1.0)
+    v.danger += (wanted - v.danger) * if wanted > v.danger { 0.05 } else { 0.006 }
+    let stride = w.stride()
+    if stride != v.stride && w.hero.act().0 == .Run && !w.map {
+        v.count += 1
+        audio.play(foot(audio.file("cuts.m4a"), air, v.count), if air == .Ribs { 0.5 } else { 0.4 })
+    }
+    v.stride = stride
+    let act = w.hero.act().0
+    let dash = w.hero.run.dash.live()
+    if w.hero.run.grounded && !w.map {
+        // After a dash, in a turn, and at the end of a run. A strike hides the dash in `act`, but the foot stops all the same.
+        let (loud, long): (f32, f32) = if v.dashed && !dash && act != .Hurt { (0.6, 0.15) } else if act == .Skid && v.was != .Skid { (0.45, 0.09) } else if act == .Idle && v.was == .Run { (0.25, 0.09) } else { (0.0, 0.0) }
+        if loud > 0.0 { v.count += 1; audio.play(skid(audio.file("cuts.m4a"), air, long, v.count), loud) }
+    }
+    v.dashed = dash
+    v.was = act
+    // The giant breathes, and its bones move.
+    if w.tick % 720 == 200 && air != .Heart { audio.play(breath(), if w.giant.rooms[w.room].name == "lung" { 1.8 } else { 0.8 }) }
+    let r = nullblood.feel.Rand.at(w.seed, w.tick / 420, 77)
+    if w.tick % 420 == 30 + r.below(380).to_u64() { audio.play(creak(), r.range(0.14, 0.4), 1.0, r.range(-0.7, 0.7)) }
+}
+
+/// Counts the contacts of the feet in a run. The picture shows 12 frames in 3.1 m (`Picture.hero`), and a foot comes to the ground with frames 2 and 8.
+fn World.stride(w: World) -> f32 { ((w.hero.run.x * w.hero.run.facing / 3.1 - 1.5 / 12.0) * 2.0).floor() }
+
+/// How loud a sound at a place is, and on which side.
+priv fn World.heard(w: World, x: f32, y: f32) -> (f32, f32) {
+    let (dx, dy) = (x - w.hero.run.x, y - w.hero.run.y)
+    let far = std.f32.hypot(dx, dy) / 11.0
+    (1.0 / (1.0 + far * far), std.f32.clamp(dx / 12.0, -0.8, 0.8))
+}
+
+/// The attack that comes: each kind has its own tone and its own length.
+priv fn World.warn(w: World, x: f32, y: f32, n: u32, mut audio: nullblood.audio.Audio) {
+    let f = audio.file("cuts.m4a")
+    let (loud, pan) = w.heard(x, y)
+    if w.duel() {
+        match w.cairn.mood {
+            .Sweep => {
+                // The hand that comes back waits a shorter time.
+                let wait = if w.cairn.down > 0 { SWEEP_BACK } else { SWEEP_READY }.to_f32() / 60.0
+                audio.play(ember(wait, 45.0), 1.25, 1.0, pan)
+                audio.play(rubble(f, 0.4, n), 0.6, 0.8, pan)
+                audio.play(cloak(f, 1.0, n).later(wait), 1.0, 0.5, pan * 0.5)
+            }
+            .Rain => { audio.play(ember(RAIN_READY.to_f32() / 60.0, 57.0), 0.9, 1.0, pan); audio.play(rubble(f, 0.8, n).later(RAIN_READY.to_f32() / 60.0), 0.8, 1.5) }
+            _ => audio.play(ember(SLAM_HOLD.to_f32() / 60.0, 38.0), 1.1, 1.0, pan)
+        }
+        return
+    }
+    let kind: Option<FoeKind> = .None
+    for f in w.foes { if f.room == w.room && f.state == .Ready && f.t < 3 { kind = .Some(f.kind) } }
+    let (ticks, midi): (u32, f32) = match kind { .Some(.Splint) => (SPLINT_READY, 62.0), .Some(.Spall) => (SPALL_READY, 57.0), _ => (CLEFT_READY, 50.0) }
+    audio.play(ember(ticks.to_f32() / 60.0, midi), 1.5 * loud, 1.0, pan)
+}
+
+fn Picture.speak(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+    p.voice.surround(w, mut audio)
+    // In a hit stop `won` stands, and its note must not come again.
+    if !w.started { p.voice.opening = w.tick.to_u32() / nullblood.audio.SLEEPER_BAR + 1 }
+    if w.won == 0 || w.won != p.voice.won { w.music(p.voice.danger, p.voice.opening, mut audio) }
+    p.voice.won = w.won
+    let air = w.giant.rooms[w.room].mood
+    let f = audio.file("cuts.m4a")
+    while w.events.next(mut p.heard) is .Some(e) {
+        let r = nullblood.feel.Rand.at(w.seed, e.tick, e.index.to_u32() + 900)
+        let vary = r.range(0.94, 1.06)
+        p.voice.count += 1
+        let n = p.voice.count
+        match e.what {
+            .Jumped => { audio.play(cloak(f, 0.0, n), 0.5, vary); audio.play(foot(f, air, n), 0.4, 1.15) }
+            .Kicked => { audio.play(cloak(f, 0.0, n), 0.32, vary * 1.15); audio.play(foot(f, air, n), 0.9, 1.1) }
+            .Dashed => audio.play(cloak(f, 1.0, n), 0.5, vary)
+            .Landed { y, .. } => {
+                let hard = std.f32.clamp((p.voice.top - y - 3.5) / 14.0, 0.0, 1.0)
+                audio.play(landing(f, air, hard, n), 0.7 - 0.26 * hard)
+            }
+            .Swung => audio.play(needle_air(f, n), 1.2, 1.0, w.hero.run.facing * 0.12)
+            .Struck { x, last, .. } => {
+                let pan = std.f32.clamp((x - w.hero.run.x) / 12.0, -0.5, 0.5)
+                audio.play(needle_bite(f, if last { .Break } else { .Chip }, if last { STOP_LAST } else { STOP_HIT }.to_f32() / 60.0, nullblood.audio.pentatonic((n * 3 % 5).to_i32()), n), if last { 1.15 } else { 1.4 }, 1.0, pan)
+                if last { audio.rumble(0.5, 0.5, 0.12) }
+            }
+            .Sprung { n, .. } => audio.play(lily(nullblood.audio.pentatonic((std.num.min(n, 9) - 1).to_i32())), 0.8)
+            .Clinked => audio.play(needle_bite(f, .Clink, 0.03, 62.0, n), 1.3, vary)
+            .Gold { n, .. } => audio.play(nullblood.audio.pickup(std.num.min(n / 2, 6)), 0.34)
+            .Hurt => { audio.play(hurt(f, n), 0.7, vary); audio.rumble(0.9, 0.6, 0.22) }
+            .Healed => audio.play(nullblood.audio.mend(), 0.8)
+            .Died => { audio.play(nullblood.audio.bell_break(), 0.6, 0.8); audio.play(nullblood.audio.bell(50.0, 0.6).later(0.3), 0.45) }
+            .Rested => { audio.play(stitch(), 0.8); audio.play(question().later(0.3), 0.8) }
+            .Ready { x, y } => w.warn(x, y, n, mut audio)
+            .Rushed { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(cloak(f, 1.0, n), 0.6 * loud, 0.6, pan); audio.play(rubble(f, 0.1, n), 0.5 * loud, 1.2, pan) }
+            .Crashed { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(rubble(f, 0.6, n), loud, vary, pan) }
+            .Spat { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(cloak(f, 0.0, n), 0.8 * loud, 1.4, pan); audio.play(nullblood.audio.knock(0.6), 0.6 * loud, 1.4, pan) }
+            .Broke { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(rubble(f, 0.0, n), 0.45 * loud, vary * 1.4, pan) }
+            // The voice of the shrine of the dash: a shut scar asks with it, and the shadow shows the act with it.
+            .Shut { x, y } => { let (_, pan) = w.heard(x, y); audio.play(closed(), 1.0, 1.0, pan) }
+            .Shown { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(shows(), 0.7 * loud, 1.0, pan) }
+            .Learned | .Sharper => audio.play(gift(), 1.0)
+            .Grown => { audio.play(gift(), 0.7); audio.play(nullblood.audio.bell(74.0, 0.4), 0.5) }
+            .Opened { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(rubble(f, 0.9, n), 0.4 + 0.6 * loud, 0.7, pan); audio.play(nullblood.audio.bell(50.0, 0.5), 0.5) }
+            .Roared => { audio.play(roar(if w.cairn.angry() { 1.0 } else { 0.0 }), 0.7); audio.play(rubble(f, 1.0, n), 0.8, 0.7); audio.rumble(0.9, 0.5, 0.9) }
+            .Slammed { x, y } => { let (loud, pan) = w.heard(x, y); audio.play(slam(f, n), 0.55 + 0.45 * loud, vary, pan * 0.6); audio.rumble(0.8 * loud, 0.4, 0.2) }
+            .Gaped => audio.play(gape(), 1.5)
+            .Woke => { audio.play(stitch(), 1.0); audio.play(nullblood.audio.win().later(0.5), 1.0); audio.rumble(0.6, 0.6, 1.2) }
+            .Bumped | .Returned | .Fell => {}
+        }
+    }
+    if w.hero.run.grounded { p.voice.top = w.hero.run.y }
+}

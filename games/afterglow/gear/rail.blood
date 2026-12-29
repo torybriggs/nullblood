@@ -1,0 +1,179 @@
+/// A mag-rail: a dark beam with a bright conductor on each side, coils and ties. In a loop the strand that is far from the
+/// bike goes back, so the bike is never hidden.
+namespace afterglow.gear
+
+const GAUGE: f32 = 0.42
+/// Length of one piece, with one tie.
+const PIECE: f32 = 0.75
+
+@derive(Copy)
+priv struct Bit { at: math.Vec3, a: f32, long: f32, run: f32 }
+
+/// `fine` has two pieces for each one of `bits`: the eye sees each corner of a bright line.
+pub struct Track { bits: Vec<Bit> = [], fine: Vec<Bit> = [], strip: nullblood.r3d.Group, long: f32 = 0.0, loops: bool, body: nullblood.r3d.Group, stand: nullblood.r3d.Group, middle: math.Vec3, left: f32, right: f32, high: f32, low: f32, at: f32 = 0.0 }
+
+/// The place `u` meters along a line. `run` has the length to each point.
+priv fn spot(points: [afterglow.ride.Vec2], run: [f32], u: f32) -> math.Vec3 {
+    let i: u64 = 1
+    while i < points.len() - 1 && run[i] < u { i += 1 }
+    let (a, b) = (points[i - 1].at(), points[i].at())
+    let t = (u - run[i - 1]) / std.f32.max(run[i] - run[i - 1], 0.001)
+    // Not on the straight line between two points, but on the bend that they and their neighbors make.
+    let before = if i > 1 { points[i - 2].at() } else { a.scale(2.0).sub(b) }
+    let after = if i + 1 < points.len() { points[i + 1].at() } else { b.scale(2.0).sub(a) }
+    let bend = b.sub(before).scale(t * (1.0 - t) * (1.0 - t) * 0.5).sub(after.sub(a).scale(t * t * (1.0 - t) * 0.5))
+    let k = t * t * (3.0 - 2.0 * t)
+    a.lerp(b, k).add(bend)
+}
+
+/// The line in `count` straight pieces of the same length.
+priv fn cut_line(points: [afterglow.ride.Vec2], run: [f32], count: u32) -> Vec<Bit> {
+    let long = run[run.len() - 1]
+    let out: Vec<Bit> = []
+    for i in 0..count {
+        let (u0, u1) = (long * i.to_f32() / count.to_f32(), long * (i + 1).to_f32() / count.to_f32())
+        let (a, b) = (spot(points, run, u0), spot(points, run, u1))
+        let d = b.sub(a)
+        out.push(Bit { at: a.lerp(b, 0.5), a: d.y.atan2(d.x), long: d.length(), run: (u0 + u1) * 0.5 })
+    }
+    out
+}
+
+fn make_track(t: Stage, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, g: afterglow.ride.Ground) -> Track {
+    let n = g.points.len()
+    let run: Vec<f32> = [0.0]
+    for i in 1..n { run.push(run[i - 1] + g.points[i].at().distance(g.points[i - 1].at())) }
+    let long = run[n - 1]
+    let count = std.num.max((long / PIECE).round().to_u32(), 1)
+    let (bits, fine) = (cut_line(g.points, run, count), cut_line(g.points, run, count * 2))
+    let (left, right, high, low) = (1.0e9f32, -1.0e9f32, -1.0e9f32, 1.0e9f32)
+    for p in g.points {
+        left = std.f32.min(left, p.x.to_f32())
+        right = std.f32.max(right, p.x.to_f32())
+        high = std.f32.max(high, p.y.to_f32())
+        low = std.f32.min(low, p.y.to_f32())
+    }
+    // One piece. Its top is the line that collides. It is a little too long, so a bend has no gap.
+    let b = Build.new()
+    let light = Build.new()
+    let h = PIECE * 0.5 + 0.02
+    b.box(v3(0.0, -0.075, 0.0), h * 2.0, 0.15, 0.36, BEAM, 0.0, 0.0, 0.03)
+    for z in [-GAUGE, GAUGE] {
+        light.bar(v3(PIECE * -0.25 - 0.006, -0.025, z), v3(PIECE * 0.25 + 0.006, -0.025, z), 0.05, RAIL.by(TRACK), -1.0, 6)
+        b.box(v3(0.0, -0.11, z), h * 2.0, 0.07, 0.14, DARK, 0.0, 0.0, 0.0)
+        b.bar(v3(-h, -0.19, z), v3(h, -0.19, z), 0.06, STEEL, -1.0, 6)
+        b.bar(v3(0.0, -0.2, z), v3(0.0, -0.42, 0.0), 0.034, STEEL, -1.0, 4)
+        let e = z.signum()
+        b.box(v3(0.0, -0.19, z + e * 0.1), 0.42, 0.15, 0.08, DARK, 0.0, 0.0, 0.0)
+        for k in 0u32..5 { b.box(v3(k.to_f32() * 0.075 - 0.15, -0.19, z + e * 0.12), 0.045, 0.17, 0.09, COPPER, 0.0, 0.0, 0.0) }
+        b.box(v3(0.29, -0.19, z + e * 0.12), 0.05, 0.08, 0.05, ACCENT.by(TRACK), 0.0, 0.0, 0.0)
+    }
+    b.box(v3(0.0, -0.2, 0.0), 0.12, 0.09, GAUGE * 2.0 + 0.2, STEEL, 0.0, 0.0, 0.0)
+    b.bar(v3(-h, -0.42, 0.0), v3(h, -0.42, 0.0), 0.11, STEEL, -1.0, 8)
+    b.bar(v3(-0.05, -0.42, 0.0), v3(0.05, -0.42, 0.0), 0.14, DARK, -1.0, 8)
+    let middle = v3((left + right) * 0.5, (high + low) * 0.5, -1.5)
+    let f = Build.new(middle)
+    if g.loops {
+        let (cx, r) = ((g.points[0].x.to_f32() + g.points[n - 1].x.to_f32()) * 0.5, (high - low) * 0.5)
+        for e in [-1.0f32, 1.0] {
+            let (foot, top) = (v3(cx + e * r * 1.15, below(level, cx + e * r, low + 0.1), -2.5), v3(cx + e * r * 0.25, high + 0.5, -2.3))
+            f.bar(foot, top, 0.16, STEEL, 0.11, 14)
+            f.bar(foot.add(v3(0.0, 0.0, -0.8)), top, 0.1, STEEL, 0.08, 10)
+            for k in 1u32..6 { let u = k.to_f32() / 6.0; f.bar(foot.lerp(top, u), foot.add(v3(0.0, 0.0, -0.8)).lerp(top, u + 0.08), 0.03, STEEL, -1.0, 5) }
+            f.box(foot.add(v3(0.0, 0.1, -0.4)), 0.7, 0.3, 1.4, DARK)
+        }
+        f.bar(v3(cx - r * 0.3, high + 0.5, -2.3), v3(cx + r * 0.3, high + 0.5, -2.3), 0.12, STEEL)
+        f.bar(v3(cx, high + 0.5, -2.3), v3(cx, high + 0.44, -0.4), 0.1, STEEL)
+    } else {
+        let last: f32 = -1.0e9
+        for i in 2..bits.len() {
+            let c = bits[i]
+            if i + 2 > bits.len() || c.a.cos() < 0.5 || (c.at.x - last).abs() < 5.0 { continue }
+            last = c.at.x
+            let y = c.at.y - 0.42
+            let foot = below(level, c.at.x, c.at.y - 0.8)
+            f.bar(v3(c.at.x, foot, -1.5), v3(c.at.x, y + 0.1, -1.5), 0.14, STEEL, 0.1, 12)
+            f.box(v3(c.at.x, foot + 0.1, -1.5), 0.6, 0.3, 0.6, DARK)
+            f.bar(v3(c.at.x, y, -1.6), v3(c.at.x, y, 0.0), 0.09, STEEL)
+            f.bar(v3(c.at.x, y - 0.7, -1.5), v3(c.at.x, y - 0.05, -0.5), 0.05, STEEL)
+            f.bar(v3(c.at.x, y, -1.4), v3(c.at.x, y, -1.3), 0.15, YELLOW, -1.0, 14)
+        }
+    }
+    f.ball(middle, 0.02, DARK, 6)
+    let mesh = s.mesh(b.shape)
+    let body = s.group(mesh, [], t.machine)
+    let strip = s.group(s.mesh(light.shape), [], t.machine)
+    let stand = t.body(mut s, f)
+    Track { bits: move bits, fine: move fine, strip, long, loops: g.loops, body, stand, middle, left, right, high, low }
+}
+
+fn show_track(mut k: Track, mut t: Stage, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, ride: afterglow.ride.State) {
+    let bike = ride.chassis.at()
+    // The place of the bike on the rail. The search starts near the last one, so a crossing is not a jump.
+    let inside = bike.x > k.left - 1.5 && bike.x < k.right + 1.5
+    let goal: f32 = if bike.x > (k.left + k.right) * 0.5 { k.long } else { 0.0 }
+    if inside {
+        let best: f32 = 1.0e9
+        for b in k.bits {
+            let d = b.at.distance(bike) + (if t.cut { 0.0 } else { (b.run - k.at).abs() * 0.12 })
+            if d < best { best = d; goal = b.run }
+        }
+    }
+    k.at = if t.cut { goal } else { k.at + std.f32.clamp(goal - k.at, k.long * -3.0 * t.dt, k.long * 3.0 * t.dt) }
+    if t.x < k.left - 45.0 || t.x > k.right + 45.0 {
+        t.scratch.clear()
+        s.set(k.body, t.scratch)
+        s.set(k.strip, t.scratch)
+        return
+    }
+    t.put(mut s, k.stand, k.middle, math.Quat.IDENTITY, Drive {})
+    if k.loops {
+        // Lamps run up both legs to the top of the loop.
+        let r = (k.high - k.low) * 0.5
+        let on = f.relight.lit(k.middle.x)
+        for e in [-1.0f32, 1.0] {
+            for i in 0u32..7 {
+                let u = 0.12 + i.to_f32() * 0.14
+                let wave = std.f32.fract(u - t.time * 0.5)
+                t.halo(.Lamp, 0.25 + on * (0.3 + 1.2 * wave * wave * wave), v3(k.middle.x + e * r * (1.15 - 0.9 * u), k.low + (k.high + 0.5 - k.low) * u, -2.1), 0.26)
+            }
+        }
+        t.halo(.Lamp, 0.4 + 0.9 * on, v3(k.middle.x, k.high + 0.5, -2.0), 1.1)
+    }
+    let grip = ride.rear.grounded && ride.rear.stuff == .Mag || ride.front.grounded && ride.front.stuff == .Mag
+    let touch = if grip { k.at } else { -1000.0 }
+    k.lay(mut t, mut s, f, touch, false)
+    k.lay(mut t, mut s, f, touch, true)
+    // The rail lights the bike and what is near: four lamps go with the bike. They are weak, so its paint keeps its color.
+    let i: u64 = 0
+    while i < k.bits.len() {
+        let b = k.bits[i]
+        let d = (b.run - k.at).abs()
+        if inside && d < 7.0 || !inside && i % 6 == 0 {
+            let (sn, c) = b.a.sin_cos()
+            t.lamp(.Accent, if d < 2.0 { 2.0 } else { 1.2 }, b.at.add(v3(-sn * 0.45, c * 0.45, 0.75)), 5.0)
+        }
+        i += 3
+    }
+}
+
+/// Puts the pieces of the beam in the picture, or those of the bright conductors with the light around them.
+priv fn Track.lay(k: Track, mut t: Stage, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, touch: f32, bright: bool) {
+    t.scratch.clear()
+    let whole = if bright { PIECE * 0.5 } else { PIECE }
+    // By index: a list from an `if` is a copy, and a frame must not allocate.
+    for i in 0..(if bright { k.fine.len() } else { k.bits.len() }) {
+        let b = if bright { k.fine[i] } else { k.bits[i] }
+        if !t.near(b.at.x) { continue }
+        let away = std.f32.smoothstep(0.12, 0.6, (b.run - k.at).abs() / k.long)
+        let at = v3(b.at.x, b.at.y, if k.loops { away * -1.25 } else { 0.0 })
+        let lit = 0.55 + 0.45 * f.relight.lit(b.at.x)
+        let turn = math.Quat.from_rotation_z(b.a)
+        let one = t.one(at, turn, Drive { power: lit, hot: b.run, more: touch })
+        one.scale = v3(b.long / whole, 1.0, 1.0)
+        t.scratch.push(one)
+        // Light around the front conductor.
+        if bright { t.shine(.Aura, .Accent, 1.1 * lit, at.add(v3(0.0, 0.0, GAUGE + 0.06)), b.long, 1.1, turn, b.run - whole * 0.5, touch) }
+    }
+    s.set(if bright { k.strip } else { k.body }, t.scratch)
+}

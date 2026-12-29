@@ -1,0 +1,147 @@
+namespace labpost
+
+pub struct Lake {
+    targets: Targets
+    data: nullblood.gfx.Buffer
+    group: nullblood.gfx.BindGroup
+    pipe: nullblood.gfx.RenderPipeline
+    light_layout: nullblood.gfx.BindLayout
+    light_pipe: nullblood.gfx.RenderPipeline
+    light_group: nullblood.gfx.BindGroup
+    linear: nullblood.gfx.Sampler
+    ao: nullblood.post.Ao
+    taa: nullblood.post.Taa
+    was_cut: bool = false
+    previous: f32 = 0.0
+    post: nullblood.post.Post
+}
+
+fn Lake.open(_world: World, mut g: nullblood.gfx.Gpu) -> Lake {
+    let data = g.buffer(nullblood.gfx.BufferDesc {
+        label: "lake", size: 32, usage: nullblood.gfx.BUFFER_COPY_DST | nullblood.gfx.BUFFER_UNIFORM
+    })
+    let layout = g.bind_layout("lake", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_FRAGMENT, "uniform")])
+    let group = g.bind_group("lake", layout, [nullblood.gfx.Bind.buffer(0, data, 0, 32)])
+    let module = g.shader("lake", LAKE.clone())
+    let pipe = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "lake", layout: g.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [
+            nullblood.gfx.Target { format: nullblood.post.HDR }
+            nullblood.gfx.Target { format: "rg16float" }
+            nullblood.gfx.Target { format: "rg16float" }
+        ] })
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: "always" })
+    })
+    let t = targets(mut g)
+    let ao = nullblood.post.Ao.create(mut g, t.depth.view, t.normal.view, g.width, g.height)
+    let linear = g.sampler(nullblood.gfx.SamplerDesc { address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+    let light_layout = g.bind_layout("lake indirect", [
+        nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.texture(1, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.sampler(2, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+    ])
+    let light_group = lighting(mut g, light_layout, t, ao, linear)
+    let shader = g.shader("indirect", LIGHT.clone())
+    let light_pipe = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "indirect", layout: g.pipeline_layout([light_layout])
+        vertex: nullblood.gfx.VertexState { module: shader }
+        fragment: .Some(nullblood.gfx.FragmentState { module: shader, targets: [nullblood.gfx.Target { format: nullblood.post.HDR }] })
+    })
+    let taa = nullblood.post.Taa.create(mut g, t.hdr.view, t.depth.view, t.motion.view, g.width, g.height)
+    let post = nullblood.post.Post.create(mut g, taa.view)
+    Lake { targets: move t, data, group, pipe, ao: move ao, light_layout, light_pipe, light_group, linear, taa: move taa, post: move post }
+}
+
+fn Lake.resize(mut p: Lake, mut g: nullblood.gfx.Gpu) {
+    p.targets.destroy(mut g)
+    p.targets = targets(mut g)
+    p.ao.resize(mut g, p.targets.depth.view, p.targets.normal.view, g.width, g.height)
+    p.light_group = lighting(mut g, p.light_layout, p.targets, p.ao, p.linear)
+    p.taa.resize(mut g, p.targets.hdr.view, p.targets.depth.view, p.targets.motion.view, g.width, g.height)
+    p.post.resize(mut g, p.taa.view)
+}
+
+fn Lake.draw(mut p: Lake, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+    let shift: f32 = if w.cut { 0.42 } else { 0.0 }
+    let time = (w.frame.to_f32()+alpha)*nullblood.DT
+    p.taa.enabled = w.taa && g.graphics.level >= 2
+    let camera = nullblood.post.Camera { cut: p.was_cut != w.cut }
+    p.was_cut = w.cut
+    if p.taa.enabled {
+        let (x, y) = nullblood.post.jitter(w.frame, g.width, g.height)
+        camera.jitter_x = x
+        camera.jitter_y = y
+    }
+    g.write_f32(p.data, 0, [g.width.to_f32(), g.height.to_f32(), time, shift, camera.jitter_x, camera.jitter_y, p.previous, 0.0])
+    p.previous = time
+    let s = nullblood.post.Settings { phone_bloom: w.quarter, frame: w.frame, agx: w.tone, bloom: if w.bloom { 0.25 } else { 0.0 } }
+    if w.grade {
+        s.vignette = 0.46
+        s.saturation = 1.12
+        s.contrast = 1.025
+        if w.grain { s.grain = 0.015 }
+        s.chromatic = 0.55
+    }
+    p.ao.enabled = w.ao && g.graphics.level >= 2
+    p.ao.prepare(mut g, camera)
+    p.taa.prepare(mut g, camera)
+    p.post.prepare(mut g, s)
+    g.begin(p.targets.pass)
+    g.use_render(p.pipe)
+    g.bind(0, p.group)
+    g.draw(3)
+    g.end()
+    p.ao.draw(mut g)
+    g.begin(p.targets.light)
+    g.use_render(p.light_pipe)
+    g.bind(0, p.light_group)
+    g.draw(3)
+    g.end()
+    p.taa.draw(mut g)
+    p.post.draw(mut g, s)
+}
+
+pub struct Picture {
+    coast: Vec<Coast> = []
+    hud: Vec<nullblood.r2d.Canvas> = []
+    lake: Vec<Lake> = []
+    temple: Vec<Temple> = []
+    grid: Vec<Grid> = []
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        if w.seed == 1 {
+            let scene = Temple.open(mut gpu,true)
+            let hud = nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64))
+            return Picture { temple: [move scene], hud: [move hud] }
+        }
+        if w.seed == 5 { return Picture { coast: [Coast.open(mut gpu)] } }
+        if w.seed == 3 { return Picture { grid: [Grid.open(mut gpu)] } }
+        if w.seed == 2 && gpu.graphics.level >= 2 { return Picture { temple: [Temple.open(mut gpu)] } }
+        Picture { lake: [Lake.open(w, mut gpu)] }
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        for c in mut p.coast { c.resize(mut gpu) }
+        for c in mut p.hud { c.resize(mut gpu) }
+        for l in mut p.lake { l.resize(mut gpu) }
+        for t in mut p.temple { t.resize(mut gpu) }
+        for grid in mut p.grid { grid.resize(mut gpu) }
+    }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        for c in mut p.hud {
+            panel(mut c, w, gpu)
+            c.upload(mut gpu)
+        }
+        for l in mut p.lake { l.draw(w, mut gpu, alpha) }
+        if w.seed==5 || (w.seed==1 && w.index>=10) {
+            if p.coast.is_empty() { p.coast.push(Coast.open(mut gpu)) }
+            for c in mut p.coast { c.draw(w, mut gpu, alpha) }
+        } else {
+            for t in mut p.temple { t.draw(w, mut gpu, alpha) }
+        }
+        for grid in mut p.grid { grid.draw(w, mut gpu, alpha) }
+        for c in p.hud { c.draw_hud(mut gpu) }
+    }
+}

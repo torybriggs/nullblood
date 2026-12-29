@@ -1,0 +1,326 @@
+/// The size of the 3D picture while a person plays. A device that cannot draw each frame in time gets fewer pixels. The HUD
+/// keeps the size of the canvas. The rule:
+///
+/// 1. Late for a second and a half: one change to the size that fits. A late picture never gets larger, except in the test of point 4.
+/// 2. In time for 30 seconds: one change up. It stays if the picture is still in time.
+/// 3. Late again in the next 2 minutes: smaller again, and the next try comes after 1 minute, then after 5.
+/// 4. The smallest picture is late for a minute, and it did not help: one test shows if fewer pixels help. If not, the larger picture stays.
+/// 5. A jump of the camera hides a change, so a try can come 5 times earlier there.
+/// 6. The first picture was fast: no change for 8 seconds. A phone that comes from another page or app can be busy with that.
+/// 7. The full size was in time for 10 seconds, then late, and the smaller one is in time at once: one early try of the full size after
+///    10 seconds. So a short burst does not leave a soft picture. If the load stays, the try fails, and point 3 follows.
+/// 8. A frame above 125 ms is a stop, not a load of pixels: no size repairs it. They count only when there are 3 seconds more of them than of other frames.
+///
+/// It reads the time between two displayed frames, because a public page does not read the GPU clock, and the time that
+/// the processor needs for a frame. `App.frame` feeds it. A capture and a benchmark call `step` and `draw`, so they keep
+/// the full size. A change makes no new image: the scene draws in a part of the full one.
+namespace nullblood.gfx
+
+/// Width and height, 1 is the normal size of the quality level. From there each step has about 15% fewer pixels. The sizes
+/// above 1 need a `room`.
+const SIZES: [f32; 8] = [1.6, 1.26, 1.0, 0.92, 0.85, 0.78, 0.72, 0.66]
+const NORMAL: u32 = 2
+/// Too soft for a normal answer: only when the size before it is late.
+const LAST: u32 = 7
+/// Frames that say nothing count again after this time in a row, in ms. So a compile that never ends cannot hold a late picture.
+const PATIENT: f32 = 3000.0
+/// A frame above this time in ms says nothing about the pixels.
+const STOP: f32 = 125.0
+/// One look at the frame times, in ms.
+const WINDOW: f32 = 1000.0
+/// A late window can have the load of two places. This many ms more must be late too, and only they give the new size.
+const CONFIRM: f32 = 500.0
+/// A window needs this many frames, and its longest one does not count: a new pipeline can stop one frame.
+const FEWEST: u32 = 8
+/// The time between two pictures of the display, in ms: 60 in a second, or 30 in the low power mode of a phone.
+const BEAT: f32 = 16.67
+const SLOW_BEAT: f32 = 33.33
+/// A mean above this part of a beat is late. A new size aims at `ROOM` of a beat: 14 ms.
+const LATE: f32 = 1.03
+const ROOM: f32 = 0.84
+/// The part of a frame, in ms, that the size does not change: shadows, skin and maps need 2 to 4 ms on the phone.
+const FIXED: f32 = 3.0
+/// The processor needs more than this part of a late frame: fewer pixels do not help.
+const BUSY: f32 = 0.6
+/// Frames that the start and a new size get before the next window starts.
+const SETTLE: u32 = 8
+/// Seconds in time before it tries a larger size: at first, after one try that failed, and after more.
+const PATIENCE: u32 = 30
+const NEXT_PATIENCE: u32 = 60
+const MOST_PATIENCE: u32 = 300
+/// The seconds in time before a burst, and after it, that permit the early try of the full size.
+const BRIEF: u32 = 10
+/// A larger size that is in time for this many seconds is no failed try.
+const PROOF: u32 = 120
+/// A camera jump permits a try after this part of the wait.
+const EARLY: u32 = 5
+/// Seconds with no change after a first picture that was in time.
+const CALM: f32 = 8.0
+/// Windows for each comparison of two sizes.
+const LOOKS: u32 = 2
+/// Fewer pixels help when they save at least this part of what the pixels alone would save.
+const HELPS: f32 = 0.33
+/// Seconds without a new test, and two times longer each time that the pixels were the cause. A frame time that is this part away from the old one is
+/// another scene, so the test comes at once.
+const REST: f32 = 60.0
+const MOST_REST: f32 = 480.0
+const OTHER: f32 = 0.15
+
+@derive(Copy, Eq)
+enum Check { None, Smaller, Back }
+
+@derive(Copy)
+pub struct Pace {
+    /// False: the size does not change.
+    pub on: bool = true
+    /// A person plays now. It is false in a capture.
+    pub live: bool = false
+    /// The game has a 3D picture that can change its size. A `Scene` sets it.
+    pub used: bool = false
+    /// The time of the processor for the last frame in ms. 0: not known. Below 0: the host worked beside the game, so the frame says nothing.
+    pub work: f32 = 0.0
+    /// The largest size that the images of the game can hold. A `Scene` sets it.
+    pub room: f32 = 1.0
+    /// The pixels of the 3D picture that the last frame drew. A `Scene` sets them.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    /// A person selected the size: a part of the normal one. 0: the rule selects it. Only the debug menu sets it.
+    pub fixed: f32 = 0.0
+    step: u32 = NORMAL
+    frames: u32 = 0
+    sum: f32 = 0.0
+    works: f32 = 0.0
+    /// The time in a row in which the host worked beside the game.
+    beside: f32 = 0.0
+    /// The time of the stops, less the time of the other frames.
+    stops: f32 = 0.0
+    longest: f32 = 0.0
+    /// Frames as long as `SLOW_BEAT`.
+    slow: u32 = 0
+    settle: u32 = SETTLE
+    /// Seconds that remain of `CALM`.
+    calm: f32 = 0.0
+    beat: f32 = BEAT
+    /// Seconds in time since the last change.
+    good: u32 = 0
+    patience: u32 = PATIENCE
+    /// The full size was in time until this change, and the smaller one is not late: perhaps it was only a burst.
+    brief: bool = false
+    /// Seconds that remain of the proof of a larger size.
+    trial: u32 = 0
+    /// The last window was late: a second look decides.
+    again: bool = false
+    check: Check = .None
+    /// The size where the change started, and its time.
+    from: u32 = NORMAL
+    before: f32 = 0.0
+    /// The small size of the test, and its time.
+    small: u32 = LAST
+    less: f32 = 0.0
+    /// The late windows since the last change.
+    looks: u32 = 0
+    after: f32 = 0.0
+    rest: f32 = 0.0
+    /// The next rest after the pixels were the cause.
+    pause: f32 = REST
+}
+
+/// The part of the normal width and height.
+pub fn Pace.scale(p: Pace) -> f32 { if !p.used { 1.0 } else if p.fixed > 0.0 { std.f32.max(p.fixed, 0.1) } else { SIZES[p.step.to_u64()] } }
+
+/// The largest size that needs `ROOM` of a beat, when the size of now needs `ms`. It is not above the normal size.
+priv fn Pace.fit(p: Pace, ms: f32) -> u32 {
+    let now = SIZES[p.step.to_u64()]
+    let pixels = now * now / std.f32.max(ms - FIXED, 1.0)
+    for i in NORMAL..LAST {
+        let part = if i + 1 == LAST { 1.0 } else { ROOM }
+        if SIZES[i.to_u64()] * SIZES[i.to_u64()] <= pixels * (p.beat * part - FIXED) { return i }
+    }
+    LAST
+}
+
+/// The first size, from the time of one picture on a busy GPU at the normal size. 0: not known. Below 0 turns the changes off.
+pub fn Pace.start(mut p: Pace, ms: f32) {
+    p = Pace { on: ms >= 0.0, live: p.live, used: p.used, room: p.room, width: p.width, height: p.height, fixed: p.fixed }
+    let step = p.fit(ms)
+    if p.on && step > NORMAL { p.try_smaller(step, ms) } else if ms > 0.0 { p.calm = CALM }
+}
+
+/// The canvas has a new size, so what the display and the old size could do says nothing now.
+pub fn Pace.turn(mut p: Pace) {
+    p.beat = BEAT
+    p.rest = 0.0
+    p.clear()
+}
+
+/// The camera jumps, so nobody sees a change now, and a comparison of two places says nothing.
+pub fn Pace.cut(mut p: Pace) {
+    if p.fixed > 0.0 { return }
+    p.rest = std.f32.min(p.rest, REST)
+    if p.check != .None {
+        p.check = .None
+        p.go(p.step)
+        p.clear()
+    } else if !p.again && p.good * EARLY >= p.patience { p.larger() }
+}
+
+/// The time between two displayed frames. A pause and a hidden page give 0 or a very long time, which do not count.
+pub fn Pace.frame(mut p: Pace, ms: f32) {
+    if ms <= 0.0 || ms > 250.0 { p.clear(); return }
+    p.live = true
+    if !p.on || !p.used || p.fixed > 0.0 { return }
+    if p.calm > 0.0 {
+        p.calm -= ms / 1000.0
+        return
+    }
+    p.rest = std.f32.max(p.rest - ms / 1000.0, 0.0)
+    p.beside = if p.work < 0.0 { p.beside + ms } else { 0.0 }
+    if p.beside > 0.0 && p.beside < PATIENT { return }
+    let stop = ms > STOP
+    p.stops = if stop { std.f32.min(p.stops + ms, PATIENT * 2.0) } else { std.f32.max(p.stops - ms, 0.0) }
+    if stop && p.stops < PATIENT { return }
+    if p.settle > 0 {
+        p.settle -= 1
+        return
+    }
+    p.sum += ms
+    p.works += std.f32.max(p.work, 0.0)
+    p.frames += 1
+    if (ms - SLOW_BEAT).abs() < 2.0 { p.slow += 1 }
+    p.longest = std.f32.max(p.longest, ms)
+    if p.sum < (if p.again { CONFIRM } else { WINDOW }) || p.frames < FEWEST { return }
+    let mean = (p.sum - p.longest) / (p.frames - 1).to_f32()
+    let work = p.works / p.frames.to_f32()
+    let even = p.slow + 1 >= p.frames
+    let again = p.again
+    // The second look counts its longest frame too: a display that misses one picture in 17 is late.
+    // A display with 30 pictures in a second is never faster.
+    if mean < SLOW_BEAT * 0.97 { p.beat = BEAT }
+    let late = (if again { p.sum / p.frames.to_f32() } else { mean }) > p.beat * LATE
+    p.clear()
+    if late && p.check == .None && !again {
+        p.again = true
+        return
+    }
+    // The processor is the cause: a small picture may grow. If the GPU is the cause too, that try fails.
+    let busy = work > mean * BUSY
+    if !late || busy && p.step > NORMAL { p.in_time() } else if !busy { p.late(mean, even) } else { p.good = 0 }
+}
+
+priv fn Pace.clear(mut p: Pace) {
+    p.again = false
+    p.frames = 0
+    p.sum = 0.0
+    p.works = 0.0
+    p.longest = 0.0
+    p.slow = 0
+}
+
+priv fn Pace.go(mut p: Pace, step: u32) {
+    p.step = step
+    p.good = 0
+    p.settle = SETTLE
+    p.looks = 0
+    p.after = 0.0
+}
+
+/// Goes to a smaller size. `ms` is the time at the size of now.
+priv fn Pace.try_smaller(mut p: Pace, step: u32, ms: f32) {
+    p.check = .Smaller
+    p.from = p.step
+    p.before = ms
+    p.go(step)
+}
+
+/// Shows the larger size `from` for the second comparison. `ms` is the time at `p.small`.
+priv fn Pace.compare(mut p: Pace, from: u32, ms: f32) {
+    if p.check == .None {
+        p.small = p.step
+        p.rest = REST // Also when a jump of the camera ends the test.
+    }
+    p.check = .Back
+    p.from = from
+    p.less = ms
+    p.go(from)
+}
+
+/// The pixels are the cause.
+priv fn Pace.sure(mut p: Pace) {
+    p.check = .None
+    p.rest = p.pause
+    p.pause = std.f32.min(p.pause * 2.0, MOST_REST)
+}
+
+/// `large` and `small` are the times at the sizes `from` and `p.small`.
+priv fn Pace.helps(p: Pace, large: f32, small: f32) -> bool {
+    let part = SIZES[p.small.to_u64()] / SIZES[p.from.to_u64()]
+    large - small >= (large - FIXED) * (1.0 - part * part) * HELPS
+}
+
+priv fn Pace.late(mut p: Pace, mean: f32, even: bool) {
+    let held = p.good
+    p.good = 0
+    if p.trial > 0 {
+        p.trial = 0
+        p.patience = if p.patience < NEXT_PATIENCE { NEXT_PATIENCE } else { MOST_PATIENCE }
+        p.try_smaller(std.num.max(p.fit(mean), p.step + 1), mean)
+        return
+    }
+    if p.check == .None {
+        p.brief = false
+        if p.step == LAST {
+            if p.rest == 0.0 { p.compare(LAST - 1, mean) }
+            return
+        }
+        if p.rest > 0.0 && (mean - p.before).abs() < p.before * OTHER { return }
+        p.brief = p.step == NORMAL && held >= BRIEF
+        p.try_smaller(std.num.max(p.fit(mean), p.step + 1), mean)
+        return
+    }
+    p.after += mean
+    p.looks += 1
+    if p.looks < LOOKS { return }
+    let now = p.after / LOOKS.to_f32()
+    if p.check == .Smaller {
+        p.small = p.step
+        if even && !p.helps(p.before, now) {
+            // A picture that waits for the display can have the same time at two sizes, so the smallest one decides.
+            if p.step < LAST { p.go(LAST) } else { p.compare(p.from, now) }
+        } else if p.step < LAST { p.go(std.num.max(p.fit(now), p.step + 1)) } else {
+            // The change itself was the test, if it helped.
+            p.check = .None
+            p.rest = if p.helps(p.before, now) { MOST_REST } else { REST }
+        }
+        return
+    }
+    if p.helps(now, p.less) {
+        p.go(p.small)
+        p.sure()
+        return
+    }
+    if p.from > NORMAL { p.compare(NORMAL, p.less); return }
+    p.check = .None
+    p.before = now
+    p.rest = MOST_REST
+    p.pause = REST
+    // The same even time at two sizes: the display shows 30 pictures in a second, and that is in time.
+    if even { p.beat = SLOW_BEAT }
+}
+
+priv fn Pace.in_time(mut p: Pace) {
+    p.check = .None
+    p.good += 1
+    if p.trial > 0 {
+        p.trial -= 1
+        if p.trial == 0 { p.patience = PATIENCE }
+    }
+    if p.good >= (if p.brief { BRIEF } else { p.patience }) { p.larger() }
+}
+
+priv fn Pace.larger(mut p: Pace) {
+    if p.step == 0 || SIZES[(p.step - 1).to_u64()] > p.room { return }
+    // The first try goes half of the way to the normal size, so that a soft picture does not need five changes.
+    p.go(if p.brief { NORMAL } else if p.patience == PATIENCE && p.step > NORMAL + 1 { NORMAL + (p.step - NORMAL) / 2 } else { p.step - 1 })
+    p.brief = false
+    p.trial = PROOF
+}

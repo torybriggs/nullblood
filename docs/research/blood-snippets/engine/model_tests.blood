@@ -1,0 +1,76 @@
+namespace engine
+
+/// A level: a key, a door and a pit in a corridor of 5 cells.
+@derive(Copy, Eq, Hash, Show)
+priv struct Room { at: u8, key: bool }
+@derive(Copy, Eq, Show)
+priv enum Move { Left, Right, Grab }
+@derive(Copy)
+priv struct Level { door: u8, key_at: u8 }
+
+impl verify.Named<Move> for Level {
+    fn action_name(_m: Self, a: Move) -> str { "$a" }
+}
+
+impl verify.Model<Room, Move> for Level {
+    fn init(m: Self, mut out: Vec<Room>) { out.push(Room { at: 1, key: false }) }
+    fn actions(m: Self, s: Room, mut out: Vec<Move>) {
+        out.push(.Left)
+        out.push(.Right)
+        out.push(.Grab)
+    }
+    fn step(m: Self, s: Room, a: Move) -> Option<Room> {
+        match a {
+            .Left => if s.at == 0 { .None } else { .Some(Room { at: s.at - 1, ..s }) }
+            .Right => if s.at == 4 || (s.at + 1 == m.door && !s.key) { .None } else { .Some(Room { at: s.at + 1, ..s }) }
+            .Grab => if s.at == m.key_at && !s.key { .Some(Room { key: true, ..s }) } else { .None }
+        }
+    }
+    /// Invariant "the exit is never reached". A violation is a solution of the level.
+    fn check(m: Self, s: Room, mut broken: Vec<verify.FailureId>) {
+        if s.at == 4 { broken.push(verify.FailureId.invariant("exit", .Custom("exit"))) }
+    }
+}
+
+test "the model checker finds a solution" {
+    let p = verify.spec<Level, Room, Move>(Level { door: 3, key_at: 0 }).try_explore(.{ name: "level" }).verdict
+    let .Violated { witness, .. } = p else {
+        assert false
+        return
+    }
+    let .Trace { steps, .. } = witness else {
+        assert false
+        return
+    }
+    assert steps == [Move.Left, .Grab, .Right, .Right, .Right, .Right]
+}
+
+test "replay input through a layer" {
+    provide { Input.Replay([1, 0, 1, 1]) } { assert walk(10) == 3 }
+}
+
+test "linear resource" {
+    let b = GpuBuf.create(7)
+    assert GpuBuf.destroy(move b) == 7
+}
+
+test "const, generics, wrap" {
+    assert SQUARES[5] == 25
+    assert total_area([Shape.Rect { w: 1.0, h: 2.0 }, Shape.Empty]) == 2.0
+    assert mix(0xffff_ffff, 1) != 0
+}
+
+/// A tape parameter makes the test run in the VM. There, one hour passes at once.
+test "virtual time" (seed: u64, mut t: std.Tape) {
+    let _ = t.pick(2)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let start = std.sys.Clock.now()
+        std.tasks.sleep(std.time.seconds(3600))?
+        assert std.sys.Clock.now() - start == 3_600_000_000_000
+    }
+}
+
+test "the model checker proves that a level has no solution" {
+    let p = verify.spec<Level, Room, Move>(Level { door: 3, key_at: 4 }).try_explore(.{ name: "level" }).verdict
+    assert p is .Proved { .. }
+}

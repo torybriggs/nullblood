@@ -1,0 +1,197 @@
+// `tools/cpu`: a limit for the processor jobs of all checkouts, and each checkout gets its turn.
+import test, { describe } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF']) process.env[name] = '/dev/null' // These tests run in a proof, and beside a quiet window.
+const cpu = fileURLToPath(new URL('../../tools/cpu', import.meta.url))
+
+function machine(t, more = { CPU_COUNT: '1' }) {
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-cpu-')), log = join(dir, 'log'), jobs = []
+  t.after(() => { for (const { child } of jobs) try { process.kill(-child.pid, 'SIGKILL') } catch {} rmSync(dir, { recursive: true, force: true }) })
+  const { ICHOR_CPU, CPU_COUNT, ...clean } = process.env // A proof sets both.
+  const env = { ...clean, CPU_SLOTS: join(dir, 'slots'), TOOL_SELF: '1', ...more }
+  for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF']) if (name in more) env[name] = join(dir, more[name].toLowerCase())
+  const until = async (ok) => { for (let i = 0; !ok(); i++) { assert.ok(i < 1000, 'nothing came in 20 s'); await new Promise((go) => setTimeout(go, 20)) } }
+  const lines = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []
+  // A job with the name `new-…` has no place yet: on a full Mac that takes seconds, and the jobs behind it could start before it.
+  const waits = (pid) => existsSync(join(dir, 'slots.queue')) && readdirSync(join(dir, 'slots.queue')).some((f) => /^\d/.test(f) && f.endsWith(`-${pid}`))
+  const go = join(dir, 'go')
+  /** Starts a job of a checkout, and waits until it is in the queue or runs. Without a time it runs until `free()`, so a slow Mac does not change the order. */
+  const job = async (from, name, seconds) => {
+    const work = seconds === undefined ? `until [ -e ${go} ]; do sleep 0.05; done` : `sleep ${seconds}`
+    mkdirSync(join(dir, from), { recursive: true })
+    const child = spawn(cpu, ['sh', '-c', `echo +${name} >> ${log}; ${work}; echo -${name} >> ${log}`], { cwd: join(dir, from), env, stdio: 'ignore', detached: true })
+    jobs.push({ child, done: new Promise((done) => child.on('exit', done)) })
+    await until(() => lines().includes('+' + name) || (jobs.length > 1 && waits(child.pid))) // The first job runs before the second one asks.
+    return child
+  }
+  return { dir, job, lines, until, free: () => writeFileSync(go, ''), end: () => Promise.all(jobs.map((j) => j.done)) }
+}
+/** The names in the order of their start. No job started before the end of the one before it. */
+function order(lines) {
+  for (let i = 0; i < lines.length; i += 2) assert.equal(lines[i + 1], '-' + lines[i].slice(1))
+  return lines.filter((l) => l[0] === '+').map((l) => l.slice(1))
+}
+
+describe('tools/cpu', { concurrency: 7 }, () => {
+test('two jobs while a proof runs, and none starts in a quiet window that has no proof', async (t) => {
+  const { dir, job, lines, until, free, end } = machine(t, { MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9', ICHOR_QUIET: 'QUIET', ICHOR_PROOF: 'PROOF' })
+  const soon = Math.round(Date.now() / 1000) + 60, mark = (name, text) => writeFileSync(join(dir, name), text + '\n')
+  mark('proof', `${soon} ${process.pid}`); mark('quiet', `${soon} ${process.pid}`) // The window waits for the end of the proof.
+  await job('one', 'a'); await job('one', 'b'); await job('one', 'c')
+  await new Promise((go) => setTimeout(go, 1500))
+  assert.deepEqual(lines().sort(), ['+a', '+b'])
+  mark('proof', `${soon} 999999`) // The proof is gone, so the third place is free, but the window holds it.
+  await new Promise((go) => setTimeout(go, 3000))
+  assert.equal(lines().length, 2)
+  mark('quiet', `${soon} 999999`) // A dead owner holds no window.
+  await until(() => lines().includes('+c'))
+  free(); await end()
+})
+test('--list shows who runs and who waits, with the folder and the command', async (t) => {
+  const { dir, job, free, end } = machine(t)
+  const a = await job('one', 'a'), b = await job('two', 'b')
+  const list = () => spawnSync(cpu, ['--list'], { env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), TOOL_SELF: '1' }, encoding: 'utf8' }).stdout.trim().split('\n')
+  const lines = list()
+  assert.equal(lines.length, 4)
+  assert.match(lines[0], new RegExp(`^runs .* ${a.pid}  \\S*/one$`)); assert.match(lines[1], /^ +sh -c echo \+a/)
+  assert.match(lines[2], new RegExp(`^waits .* ${b.pid}  \\S*/two$`)); assert.match(lines[3], /^ +sh -c echo \+b/)
+  free(); await end()
+  assert.deepEqual(list(), ['No job runs or waits.'])
+})
+test('one job at a time, and a checkout with many jobs does not stop another one', async (t) => {
+  const { dir, job, lines, free, end } = machine(t)
+  await job('many', 'a')
+  await job('many', 'b', 0.1); await job('many', 'c', 0.1)
+  const dead = await job('many', 'dead', 0.1)
+  process.kill(dead.pid, 'SIGKILL')
+  await job('one', 'x', 0.1)
+  free()
+  await end()
+  const all = order(lines())
+  assert.deepEqual(all.toSorted(), ['a', 'b', 'c', 'x'])
+  assert.notEqual(all.at(-1), 'x', all.join(' ')) // `b` and `c` can ask in the same second, so one of them can be first.
+  assert.deepEqual(readdirSync(join(dir, 'slots')), [])
+})
+
+test('the second job of a checkout moves up when the first one ends, also when others come', async (t) => {
+  const { job, lines, free, end } = machine(t)
+  await job('two', 'a')
+  await job('two', 'b', 0)
+  for (let i = 1; i <= 6; i++) await job('other' + i, 'x' + i, 0.8)
+  free()
+  await end()
+  const all = order(lines())
+  assert.ok(all.indexOf('b') < all.indexOf('x5'), all.join(' '))
+})
+
+test('a checkout in the file `last` goes behind all others', async (t) => {
+  const { dir, job, lines, free, end } = machine(t)
+  mkdirSync(join(dir, 'trial'))
+  writeFileSync(join(dir, 'slots.last'), realpathSync(join(dir, 'trial')) + '\n')
+  await job('one', 'a')
+  await job('trial', 'late', 0)
+  await job('two', 'b', 0); await job('two', 'c', 0)
+  free()
+  await end()
+  assert.equal(order(lines()).at(-1), 'late', lines().join(' '))
+})
+
+for (const [name, more, most] of [
+  ['three jobs run together', {}, 3],
+  ['two jobs while the processor is in use', { MAC_BUSY: '86' }, 2],
+  ['two jobs while less than 40 % of the memory is free', { MAC_FREE: '39' }, 2],
+  ['two jobs while the swap is large', { MAC_SWAP: '4.1' }, 2],
+]) test(name, async (t) => {
+  const calm = { MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9' }
+  const { job, lines, until, free, end } = machine(t, { ...calm, ...more })
+  for (const name of 'abcde') await job(name, name)
+  await until(() => lines().length >= most)
+  await new Promise((go) => setTimeout(go, 1500)) // One more job would start in this time.
+  free()
+  await end()
+  let now = 0, seen = 0
+  for (const line of lines()) { now += line[0] === '+' ? 1 : -1; seen = Math.max(seen, now) }
+  assert.equal(seen, most)
+})
+})
+
+test('the number of jobs and of browsers', (t) => {
+  const lib = fileURLToPath(new URL('../../tools/lib', import.meta.url)), dir = mkdtempSync(join(tmpdir(), 'nullblood-room-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const room = (free, swap, busy) => spawnSync('sh', ['-eu', '-c', `. "${lib}/os.sh"; . "${lib}/memory.sh"; echo $(jobs_now "${dir}/busy") $(browsers)`], { encoding: 'utf8', env: { ...process.env, MAC_FREE: free, MAC_SWAP: swap, MAC_BUSY: busy } }).stdout.trim()
+  assert.deepEqual([room('80', '1', '9'), room('39', '1', '9'), room('80', '4.1', '9')], ['3 3', '2 1', '2 1'])
+  // Full above 85 %, and free again only below 75 %.
+  assert.deepEqual(['85', '86', '80', '75', '74', '80'].map((busy) => room('80', '1', busy)), ['3 3', '2 3', '2 3', '2 3', '3 3', '3 3'])
+})
+
+test('our jobs give way to other programs: 10, and 5 in a proof', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-nice-')), gpu = fileURLToPath(new URL('../../tools/gpu', import.meta.url))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { ICHOR_CPU, ICHOR_GPU_PID, ...env } = process.env
+  // A gate inside a proof is polite already, so each case starts from the number of this process.
+  const now = Number(spawnSync('ps', ['-o', 'nice=', '-p', String(process.pid)], { encoding: 'utf8' }).stdout)
+  const nice = (more, ...tool) => Number(spawnSync('nice', ['-n', String(more), ...tool, 'sh', '-c', 'ps -o nice= -p $$'], { encoding: 'utf8',
+    env: { ...env, TOOL_SELF: '1', CPU_SLOTS: join(dir, 'slots'), GPU_LOCK: join(dir, 'gpu') } }).stdout)
+  const first = now || 10
+  assert.deepEqual([nice(0, cpu), nice(0, gpu, '--share'), nice(0, gpu), nice(5, cpu)], [first, first, first, now + 5])
+})
+
+test('many jobs that ask for the use of the processor at the same moment all get an answer', (t) => {
+  const lib = fileURLToPath(new URL('../../tools/lib', import.meta.url)), dir = mkdtempSync(join(tmpdir(), 'nullblood-many-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { MAC_BUSY, ...env } = process.env
+  // The time of the last question goes away again and again, so that all of them write it.
+  const ask = `. "${lib}/os.sh"; . "${lib}/memory.sh"; look() { :; }; for i in $(seq 60); do rm -f "${dir}/busy.asked"; jobs_now "${dir}/busy" > /dev/null || exit 1; done`
+  const r = spawnSync('sh', ['-c', `for j in 1 2 3 4 5 6; do sh -euc '${ask}' & all="$all $!"; done; for p in $all; do wait $p || echo failed; done`], { encoding: 'utf8', env: { ...env, all: '', MAC_FREE: '80', MAC_SWAP: '0' } })
+  assert.equal(r.stdout + r.stderr, '')
+})
+
+test('a build with a store that is not empty is fast: three at the same time, and the first build of a game waits for a slot', async (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'nullblood-build-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const repo = join(home, 'repo'), log = join(home, 'log'), db = join(home, 'db')
+  const store = join(home, '.cache/ichor/build', createHash('sha1').update(repo + '\n1.2.3\n').digest('hex').slice(0, 12))
+  for (const dir of [join(repo, 'tools'), join(home, 'bin'), join(store, 'old/x'), join(store, 'empty'), join(db, 'x')]) mkdirSync(dir, { recursive: true })
+  const body = `#!/bin/sh\necho "+$2" >> ${log}\nwhile [ ! -e ${home}/free ]; do sleep 0.1; done\necho "-$2" >> ${log}\n`
+  writeFileSync(join(repo, 'workspace.blood'), 'Workspace {\n    toolchain: "1.2.3"\n}\n')
+  writeFileSync(join(repo, 'tools/build'), body, { mode: 0o755 })
+  writeFileSync(join(home, 'bin/blood'), body, { mode: 0o755 })
+  const { ICHOR_CPU, CPU_COUNT, BLOOD_DB, ...rest } = process.env
+  const env = { ...rest, HOME: home, PATH: `${home}/bin:${process.env.PATH}`, TOOL_SELF: '1', CPU_SLOTS: join(home, 'slots'), CPU_FAST: join(home, 'fast'), MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9' }
+  const started = []
+  t.after(() => { for (const p of started) try { process.kill(-p.pid, 'SIGKILL') } catch {} })
+  const run = (more, ...args) => { const p = spawn(cpu, args, { cwd: repo, env: { ...env, ...more }, stdio: 'ignore', detached: true }); started.push(p); return new Promise((done) => p.on('exit', done)) }
+  const held = (dir) => existsSync(join(home, dir)) ? readdirSync(join(home, dir)).filter((n) => existsSync(join(home, dir, n, 'pid'))).length : 0
+  const until = async (ok) => { for (let i = 0; !ok(); i++) { assert.ok(i < 1000, 'nothing came in 20 s'); await new Promise((go) => setTimeout(go, 20)) } }
+  const all = [run({}, 'tools/build', 'old', 'a'), run({}, join(repo, 'tools/build'), 'old', 'b'), run({ BLOOD_DB: db }, 'blood', 'build', 'c')]
+  await until(() => held('fast') === 3)
+  all.push(run({}, 'tools/build', 'old', 'd'))
+  all.push(run({}, 'tools/build', 'new', 'e'), run({}, 'tools/build', 'empty', 'f'), run({}, 'blood', 'build', 'g'))
+  await until(() => held('slots') === 3 && existsSync(log) && readFileSync(log, 'utf8').trim().split('\n').length === 6)
+  await new Promise((go) => setTimeout(go, 1200)) // The fourth fast build would start in this time.
+  assert.equal(readFileSync(log, 'utf8').includes('+d'), false)
+  assert.equal(held('fast'), 3)
+  writeFileSync(join(home, 'free'), '')
+  assert.deepEqual(await Promise.all(all), all.map(() => 0))
+  assert.ok(readFileSync(log, 'utf8').includes('-d'))
+})
+
+test('ffmpeg takes a slot of the fast builds, with two threads, and its words stay as they are', (t) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'nullblood-film-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  mkdirSync(join(home, 'bin'))
+  writeFileSync(join(home, 'bin/ffmpeg'), `#!/bin/sh\nls -d "$HOME"/*/1\nprintf '%s|' "$@"\n`, { mode: 0o755 })
+  const { ICHOR_CPU, CPU_COUNT, BLOOD_DB, ...rest } = process.env
+  const run = (more) => spawnSync(cpu, ['ffmpeg', '-i', 'a b.mp4', '-vf', 'crop=iw*0.7:ih,tile=6x4', '$x.jpg'], { encoding: 'utf8',
+    env: { ...rest, HOME: home, PATH: `${home}/bin:${process.env.PATH}`, TOOL_SELF: '1', CPU_SLOTS: join(home, 'slots'), CPU_FAST: join(home, 'fast'), MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9', ...more } }).stdout
+  const words = '-threads|2|-filter_threads|2|-filter_complex_threads|2|-i|a b.mp4|-vf|crop=iw*0.7:ih,tile=6x4|-threads|2|$x.jpg|'
+  assert.equal(run({}).replaceAll(home, ''), '/fast/1\n' + words)
+  assert.equal(run({ MAC_FREE: '39' }).replaceAll(home, ''), '/slots/1\n' + words) // With little memory it waits with the heavy jobs.
+})

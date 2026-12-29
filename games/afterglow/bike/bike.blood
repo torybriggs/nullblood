@@ -1,0 +1,141 @@
+/// Bike: the motorcycle, its rider, its lights, and the ghost of the best run.
+namespace afterglow.bike
+
+pub struct Bike {
+    /// Each part two times: near, and small on the screen.
+    shapes: Vec<nullblood.r3d.Shape>, small: Vec<nullblood.r3d.Shape>
+    solid: nullblood.r3d.Look
+    glass: nullblood.r3d.Look
+    beam_look: nullblood.r3d.Look
+    blur_look: nullblood.r3d.Look
+    rider: Rig = Rig {}
+    other: Rig = Rig {}
+    lamps: Lamps = Lamps {}
+    wardrobe: Wardrobe = Wardrobe {}
+    /// The color set: `art/paint.blood`.
+    pub paint: u32 = 0
+    trail: Trail = Trail {}
+    beam: Vec<nullblood.r3d.Group> = []
+    /// Cards of light: the halos of the lamps, and the trail.
+    halos: Vec<nullblood.r3d.Group> = []
+    blurs: Vec<nullblood.r3d.Group> = []
+}
+
+/// Light of the electric parts, with the time that lamps need. `heat` is in the brake discs.
+@derive(Copy)
+struct Lamps { surge: f32 = 0.0, regen: f32 = 0.0, brake: f32 = 0.0, beam: f32 = 1.0, heat: f32 = 0.0 }
+
+/// One time: the looks of all chapters, because a new look makes the shader again.
+pub fn Bike.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Bike {
+    Bike {
+        shapes: shapes(if gpu.graphics.level < 2 { 1 } else { 2 }), small: shapes(0)
+        solid: s.look(mut gpu, SOLID), glass: s.look(mut gpu, GHOST, true)
+        beam_look: s.look(mut gpu, BEAM, true), blur_look: s.look(mut gpu, BLUR, true)
+    }
+}
+
+/// A new level. The scene is empty before this call, so all groups, meshes and materials are new.
+pub fn Bike.load(mut b: Bike, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, level: afterglow.ride.Level, palette: afterglow.art.Palette) {
+    let near: Vec<nullblood.r3d.Mesh> = []
+    let far: Vec<nullblood.r3d.Mesh> = []
+    for i in 0..b.shapes.len() {
+        // A phone changes all parts at once by the distance, a computer each part by its size on the screen.
+        if gpu.graphics.level < 2 { near.push(s.mesh(b.shapes[i])); far.push(s.mesh(b.small[i])) }
+        else { near.push(if i == CLOTH { s.mesh(b.shapes[i]) } else { s.mesh_levels([b.shapes[i].clone(), b.small[i].clone()]) }) }
+    }
+    b.wardrobe.load(mut s, palette, b.paint)
+    b.rider.load(mut s, near, far, b.solid, b.wardrobe.rows[0], true)
+    b.other.load(mut s, near, far, b.glass, b.wardrobe.rows[0], false)
+    b.blurs.clear()
+    for w in [FRONT, REAR] { b.blurs.push(s.group(s.mesh(blur(w)), [], b.blur_look, false)) }
+    b.beam.clear()
+    b.beam.push(s.group(s.mesh(beam()), [], b.beam_look, false))
+    b.halos.clear()
+    b.halos.push(s.group(s.mesh(card()), [], b.beam_look, false))
+    b.trail.pieces.reserve(DOTS + 3)
+}
+
+/// Each frame, before the scene draws. `s.lights` starts empty: each part adds its own.
+pub fn Bike.step(mut b: Bike, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, level: afterglow.ride.Level, ride: afterglow.ride.State) {
+    if DEMO > 0 {
+        let state = afterglow.ride.State {}
+        show_demo(ride, ride.time.to_f32(), mut state)
+        b.paint = demo_paint(ride.time.to_f32())
+        demo_camera(mut s, state)
+        b.ride(mut s, f, state)
+        if DEMO > 1 { aside(mut state, 1.7); b.haunt(mut s, state, f.dt, ride.time % 4.0 < 3.0) }
+        return
+    }
+    b.ride(mut s, f, ride)
+}
+
+priv fn Bike.ride(mut b: Bike, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, ride: afterglow.ride.State) {
+    for fact in f.facts { if fact is .Land { at: _, impact, clean: _, air } { if air > 0.35 { b.rider.slam(clamp(impact.to_f32() * 0.07, 0.1, 0.8)) } } }
+    b.rider.step(ride, f.dt, f.cut)
+    b.lamps.step(ride, f.dt)
+    if b.wardrobe.paint != b.paint { b.wardrobe.dress(mut s, b.paint) }
+    let l = b.lamps
+    b.rider.draw(mut s, math.Vec4.new(ride.charge.to_f32(), l.surge - l.regen, l.brake, -ride.rear.at.a.to_f32() * 0.55 % 1000.0), l.heat, 0.0)
+    let k = b.rider.melt(ride)
+    // The soft spokes turn at 1/9 of the speed. There are 18 of them, so a full turn of the wheel makes no jump.
+    let back = [b.rider.locals.front_turn, b.rider.locals.rear_turn]
+    for i in 0u64..2 {
+        let w = b.rider.wheels[i]
+        if k[i] > 0.02 { s.set(b.blurs[i], [nullblood.r3d.Instance { at: w.at, turn: w.turn.mul(spin(back[i] * -8.0 / 9.0)), data: math.Vec4.new(k[i], 0.0, 0.0, 0.0) }]) } else { s.set(b.blurs[i], []) }
+    }
+    let wake = b.rider.frame.put(WAKE)
+    let speed = ride.speed.to_f32()
+    if b.rider.cut { b.trail.rest(wake) }
+    b.trail.step(wake, if ride.phase == .Crashed { 0.0 } else { 0.5 * smooth(speed, 5.0, 15.0) + 0.5 * clamp(l.surge, 0.0, 1.0) }, f.dt)
+    b.shine(mut s, f)
+}
+
+/// The best run: a second bike of blue glass. Call it in each frame.
+pub fn Bike.ghost(mut b: Bike, mut s: nullblood.r3d.Scene, state: afterglow.ride.State, dt: f32, visible: bool) {
+    // The demo has its own ghost.
+    if DEMO < 2 { b.haunt(mut s, state, dt, visible) }
+}
+
+priv fn Bike.haunt(mut b: Bike, mut s: nullblood.r3d.Scene, state: afterglow.ride.State, dt: f32, visible: bool) {
+    if !visible { b.other.hide(mut s); return }
+    b.other.step(state, dt, !b.other.shown)
+    b.other.draw(mut s, math.Vec4.new(1.0, 0.0, 0.0, 0.0), 0.0, -0.7)
+}
+
+priv fn Lamps.step(mut l: Lamps, s: afterglow.ride.State, dt: f32) {
+    let ease: (f32, f32, f32) = (1.0 - std.f32.exp(-14.0 * dt), 1.0 - std.f32.exp(-10.0 * dt), 1.0 - std.f32.exp(-22.0 * dt))
+    l.surge += ((if s.surging { 1.0 } else { 0.0 }) - l.surge) * ease.0
+    l.regen += (std.f32.min(1.0, s.regen.to_f32() * 1.5) - l.regen) * ease.1
+    l.brake += (s.hands.brake.to_f32() - l.brake) * ease.2
+    // A disc gets hot in a second of hard braking at speed, and cools down in some seconds.
+    l.heat = clamp(l.heat + (l.brake * std.f32.min(s.speed.to_f32() / 12.0, 1.2) * 1.3 - l.heat * 0.45) * dt, 0.0, 1.0)
+    l.beam += ((if s.phase == .Crashed { 0.25 } else { 1.0 }) - l.beam) * (1.0 - std.f32.exp(-3.0 * dt))
+}
+
+/// The lamps light the world: a spot in front, the brake light, the battery and the lantern.
+priv fn Bike.shine(mut b: Bike, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame) {
+    let l = b.lamps
+    let bars = b.rider.bars
+    let ahead = bars.turn.mul_vec3(v3(0.996, -0.09, 0.0))
+    let power = 1.0 + 0.5 * l.surge
+    // It starts in front of the fender, or it only lights our own plastic.
+    s.lights.push(nullblood.r3d.Light { at: bars.put(LAMP.add(v3(0.66, -0.06, 0.0))), color: v3(1.0, 0.5, 0.19), power: 19.0 * power * l.beam, range: 18.0, radius: 0.7, aim: ahead, cone: 1.5 })
+    s.lights.push(nullblood.r3d.Light { at: b.rider.frame.put(v3(-1.06, 0.5, 0.0)), color: v3(1.0, 0.06, 0.03), power: 0.35 + 5.0 * l.brake, range: 4.0 })
+    let own = nullblood.r3d.rgb(afterglow.art.paint(b.paint).glow)
+    let warm = own.lerp(v3(0.1, 0.95, 0.7), clamp(l.regen, 0.0, 1.0))
+    s.lights.push(nullblood.r3d.Light { at: b.rider.frame.put(v3(0.12, -0.12, 0.34)), color: warm, power: 0.5 + 3.4 * l.surge + 0.5 * l.regen, range: 4.0 })
+    // Each lamp costs time on all of the road in its range. On a phone the halo of the lantern is enough.
+    if f.quality >= 2 { s.lights.push(nullblood.r3d.Light { at: b.rider.lantern.put(v3(0.0, -0.09, 0.0)), color: v3(1.0, 0.5, 0.16), power: 0.24, range: 2.6 }) }
+    let cone = bars.mul(Place { at: LAMP, turn: spin(-0.19) })
+    b.trail.draw(-0.02, afterglow.art.paint(b.paint).glow)
+    b.trail.pieces.push(halo(bars.put(LAMP.add(v3(0.03, 0.0, 0.0))), 1.25, 0xffd090, 0.5 * power * l.beam))
+    b.trail.pieces.push(halo(b.rider.frame.put(TAIL), 0.7 + 0.5 * l.brake, 0xff3020, 0.35 + 0.65 * l.brake))
+    b.trail.pieces.push(halo(b.rider.lantern.put(v3(0.0, -0.09, 0.0)), 0.6, 0xffa040, 0.3))
+    s.set(b.halos[0], b.trail.pieces)
+    s.set(b.beam[0], [nullblood.r3d.Instance { at: cone.at, turn: cone.turn, data: math.Vec4.new(power * l.beam, 0.0, 0.0, 0.0) }])
+}
+
+/// The light that the air holds around a lamp.
+priv fn halo(at: math.Vec3, size: f32, color: u32, power: f32) -> nullblood.r3d.Instance {
+    nullblood.r3d.Instance { at: v3(at.x, at.y, at.z + 0.12), scale: v3(size, size, 1.0), data: math.Vec4.new(power, 0.0, color.to_f32(), 0.0) }
+}

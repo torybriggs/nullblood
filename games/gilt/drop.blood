@@ -1,0 +1,128 @@
+/// The body of the drop: an exact sphere on the strips of the level.
+namespace gilt
+
+pub const DROP_RADIUS: f32 = 0.5
+
+@derive(Copy)
+pub struct Drop {
+    pub at: math.Vec3
+    pub v: math.Vec3 = math.Vec3.ZERO
+    pub normal: math.Vec3 = math.Vec3.Y
+    pub grounded: bool = false
+    /// The orientation, only for the picture and the sound.
+    pub spin: math.Quat = math.Quat.IDENTITY
+}
+
+/// What a move did.
+@derive(Copy)
+pub struct Touch {
+    /// The speed into the floor on the tick of a landing, or 0.
+    pub landed: f32 = 0.0
+    /// The speed into a wall, or 0.
+    pub bumped: f32 = 0.0
+}
+
+/// A floor can lift the drop by this much, and no more. Lower than this is a side wall.
+const STEP_UP: f32 = 0.3
+/// The drop stays on a floor that goes away from it by less than this, so it does not hop.
+const SNAP: f32 = 0.12
+const CURB_ROOM: f32 = 0.4
+const FLOOR_DEPTH: f32 = 3.0
+
+pub fn Drop.move_on(mut d: Drop, l: Level, dt: f32) -> Touch {
+    let touch = Touch {}
+    let was = d.grounded
+    d.at = d.at.add(d.v.scale(dt))
+
+    // The highest floor below the centre carries the drop.
+    let gap: f32 = 1000.0
+    let normal = math.Vec3.Y
+    for p in l.strips {
+        let (near, above) = p.clamp(p.spot(d.at.x, d.at.z))
+        if !above { continue }
+        let n = p.normal(near.s)
+        let clear = d.at.sub(p.at(near.s, near.t)).dot(n)
+        if clear < gap && clear > -STEP_UP {
+            gap = clear
+            normal = n
+        }
+    }
+    let into = -d.v.dot(normal)
+    d.grounded = gap <= DROP_RADIUS || (was && gap < DROP_RADIUS + SNAP && into > -2.0)
+    if d.grounded {
+        d.at = d.at.add(normal.scale(DROP_RADIUS - gap))
+        d.normal = normal
+        // A real landing makes a small bounce. A roll over a change of slope does not.
+        let bounce: f32 = if !was && into > 5.0 { 0.18 } else { 0.0 }
+        d.v = d.v.add(normal.scale(into * (1.0 + bounce)))
+        if !was { touch.landed = std.f32.max(into, 0.01) }
+        if bounce > 0.0 { d.grounded = false }
+    } else { d.normal = math.Vec3.Y }
+
+    for p in l.strips { d.edge(p, dt, mut touch) }
+    for i in l.idols {
+        d.pillar(i.at, IDOL_RADIUS, 3.5, mut touch)
+        let side = right_of(i.exit).scale(ARCH_HALF)
+        // The pillars stand in the sea, so they also stop a drop that falls.
+        d.pillar(i.arch().add(side), PILLAR_RADIUS, 8.0, mut touch)
+        d.pillar(i.arch().sub(side), PILLAR_RADIUS, 8.0, mut touch)
+    }
+    d.roll(dt)
+    touch
+}
+
+/// The edges and the curbs of one strip.
+priv fn Drop.edge(mut d: Drop, p: Strip, dt: f32, mut touch: Touch) {
+    let spot = p.spot(d.at.x, d.at.z)
+    let (near, above) = p.clamp(spot)
+    if above {
+        let room = p.width * 0.5 - CURB_ROOM
+        if !p.curb || spot.t.abs() < room || spot.s < 0.0 || spot.s > p.length { return }
+        if (d.at.y - p.height(spot.s)).abs() > 1.0 { return }
+        let inward = right_of(p.heading_at(spot.s)).scale(-std.f32.signum(spot.t))
+        d.at = d.at.add(inward.scale(std.f32.min(spot.t.abs() - room, 6.0 * dt)))
+        d.stop(inward, 0.25, mut touch)
+        return
+    }
+    let edge = p.at(near.s, near.t)
+    let away = d.at.sub(edge)
+    if away.y >= 0.0 {
+        let far = away.length()
+        if far >= DROP_RADIUS || far < 0.001 || d.grounded { return }
+        let n = away.scale(1.0 / far)
+        d.at = d.at.add(n.scale(DROP_RADIUS - far))
+        d.stop(n, 0.0, mut touch)
+    } else if away.y > -FLOOR_DEPTH {
+        let flat = math.Vec3.new(away.x, 0.0, away.z)
+        let far = flat.length()
+        if far >= DROP_RADIUS || far < 0.001 { return }
+        let n = flat.scale(1.0 / far)
+        d.at = d.at.add(n.scale(DROP_RADIUS - far))
+        d.stop(n, 0.1, mut touch)
+    }
+}
+
+/// An upright round thing. It stops the drop up to `reach` above and below `at`.
+priv fn Drop.pillar(mut d: Drop, at: math.Vec3, radius: f32, reach: f32, mut touch: Touch) {
+    let away = math.Vec3.new(d.at.x - at.x, 0.0, d.at.z - at.z)
+    let far = away.length()
+    let room = radius + DROP_RADIUS
+    if far >= room || far < 0.001 || (d.at.y - at.y).abs() > reach { return }
+    let n = away.scale(1.0 / far)
+    d.at = d.at.add(n.scale(room - far))
+    d.stop(n, 0.35, mut touch)
+}
+
+/// Takes the speed along `-n` away and gives the part `bounce` back.
+priv fn Drop.stop(mut d: Drop, n: math.Vec3, bounce: f32, mut touch: Touch) {
+    let into = -d.v.dot(n)
+    if into <= 0.0 { return }
+    d.v = d.v.add(n.scale(into * (1.0 + bounce)))
+    touch.bumped = std.f32.max(touch.bumped, into)
+}
+
+/// The turn that belongs to the motion: no slip on the floor, and a free turn in the air.
+priv fn Drop.roll(mut d: Drop, dt: f32) {
+    let omega = d.normal.cross(d.v).scale(1.0 / DROP_RADIUS)
+    d.spin = d.spin.integrate(omega, dt)
+}

@@ -1,0 +1,134 @@
+/// The picture: it reads the world and changes nothing in it.
+namespace aurochs
+
+/// The wind in meters each second.
+const WIND: [f32; 2] = [7.0, 3.0]
+const EXPOSURE: f32 = 0.9
+const BLOOM: f32 = 0.16
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    land: nullblood.land.Land
+    grass: Grass
+    flock: Flock
+    night: Night
+    canvas: nullblood.r2d.Canvas
+    press: Press
+    rig: Rig = Rig {}
+    voice: Voice = Voice.new()
+    clock: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    words: Words = Words {}
+    /// The run started from the title, so the title goes away.
+    fades: bool = true
+    phase: Phase = .Title
+    time: u32 = 0
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open_plain(mut gpu, false)
+        dusk(mut s)
+        let room = w.herd.x.len()
+        let land = nullblood.land.Land.open(mut s, mut gpu, w.ground, room * 7)
+        let flock = Flock.open(mut s, mut gpu, land.layout, room)
+        let grass = Grass.open(mut s, mut gpu, land.layout, blades(gpu.graphics.level))
+        let night = Night.open(mut s, mut gpu, land.layout)
+        Picture { night: move night, scene: move s, land: move land, grass: move grass, flock: move flock, canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64), true), press: Press.new() }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.canvas.resize(mut gpu)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        let b = w.bull
+        let behind = std.f32.clamp(1.0 - (w.lead.night - b.z) / GAP, 0.0, 1.0)
+        p.voice.hear(Heard {
+            speed: std.f32.clamp((b.vx * b.vx + b.vz * b.vz).sqrt() / 33.0, 0.0, 1.0), herd: std.f32.clamp(w.close.to_f32() / 500.0, 0.0, 1.0), side: w.side, turn: b.turn
+            light: std.f32.clamp((0.0 - b.z) / ROAD, 0.0, 1.0), night: behind, joined: w.wave > 0 && w.fresh == 0, won: w.phase == .Home, lost: w.phase == .Lost
+        }, mut audio)
+        p.press.step(w)
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let now = w.tick.to_f64() * nullblood.DT.to_f64() + (alpha * nullblood.DT).to_f64()
+        let dt = p.clock.advance(now)
+        if w.herd.x.len() != p.flock.room { p.fit(w, mut gpu) }
+        if w.phase != p.phase {
+            // A new run starts with a new camera.
+            if w.phase == .Title || w.since < 2 && p.phase == .Home || p.phase == .Lost { p.rig = Rig {} }
+            p.fades = p.phase == .Title
+            p.phase = w.phase
+        }
+        if w.phase == .Run && w.time < p.time {
+            p.rig = Rig {}
+            p.fades = false
+        }
+        p.time = w.time
+        let (a, b) = (w.before, w.bull)
+        let (x, z) = (a.x + (b.x - a.x) * alpha, a.z + (b.z - a.z) * alpha)
+        let y = w.ground.at(x, z).y
+        let heading = a.heading + (b.heading - a.heading) * alpha
+        let shot: Shot = match w.phase { .Title => .Title, .Home => if w.since < PARADE { .End } else { .Rest }, _ => .Run }
+        p.scene.camera = p.rig.step(Ride {
+            at: math.Vec3.new(x, y, z), velocity: math.Vec3.new(b.vx, 0.0, b.vz), heading, turn: b.turn
+            rush: std.f32.clamp(w.close.to_f32() / 500.0, 0.0, 1.0), shot, since: w.since.to_f32() * nullblood.DT, dt, aspect: gpu.width.to_f32() / gpu.height.to_f32(), motion: gpu.motion
+        }, w.ground)
+        p.scene.time = now.to_f32()
+        // The light comes over the picture when the bull arrives.
+        let home = if w.phase == .Home { w.since.to_f32() * nullblood.DT } else { 9.0 }
+        p.scene.bloom = BLOOM + 0.4 * gpu.motion * std.f32.smoothstep(0.0, 0.12, home) * (1.0 - std.f32.smoothstep(0.15, 1.1, home))
+        p.scene.exposure = EXPOSURE * (1.0 + 0.7 * gpu.motion * std.f32.smoothstep(0.0, 0.12, home) * (1.0 - std.f32.smoothstep(0.15, 1.3, home)))
+
+        let stride = a.stride + (b.stride + (if b.stride < a.stride { 1.0 } else { 0.0 }) - a.stride) * alpha
+        p.land.place(mut gpu, math.Vec4.new(x, y, z, heading), math.Vec4.new(b.vx, b.vz, alpha * nullblood.DT, now.to_f32()), math.Vec4.new(w.lead.night, WIND[0], WIND[1], stride))
+        p.press.send(mut gpu, p.land.press)
+        p.flock.prepare(mut gpu, p.scene, w, p.land.herd)
+        p.grass.prepare(mut gpu, p.scene)
+        paint(mut p.scene, mut gpu, p.land, p.grass, p.flock, p.night, w.hide)
+        p.canvas.begin(gpu, nullblood.r2d.Camera {})
+        draw_words(mut p.canvas, mut p.words, w, p.fades, now.to_f32())
+        gpu.pause.draw(mut p.canvas, MENU, how())
+        p.canvas.end_over(mut gpu)
+    }
+}
+
+/// Grass first: it hides most of the land.
+priv fn paint(mut scene: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, land: nullblood.land.Land, grass: Grass, flock: Flock, night: Night, hide: u32) {
+    let group = land.group
+    scene.draw_own(mut gpu, { mut _g => {} }, { mut g, cascade => if hide & 32 == 0 { flock.shadow(mut g, group, cascade) } }, { mut g =>
+        g.bind(2, group)
+        if hide & 1 == 0 { grass.solid(mut g) }
+        if hide & 2 == 0 { flock.solid(mut g) }
+        if hide & 4 == 0 { land.solid(mut g) }
+    }, { mut g =>
+        g.bind(2, group)
+        if hide & 16 == 0 { night.layers(mut g) }
+        if hide & 8 == 0 { flock.layers(mut g, group) }
+    }, nullblood.r3d.no_part)
+}
+
+/// The benchmark can have more animals than the game.
+priv fn Picture.fit(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu) {
+    let room = w.herd.x.len()
+    p.land = nullblood.land.Land.open(mut p.scene, mut gpu, w.ground, room * 7)
+    p.grass = Grass.open(mut p.scene, mut gpu, p.land.layout, blades(gpu.graphics.level))
+    p.night = Night.open(mut p.scene, mut gpu, p.land.layout)
+    p.flock = Flock.open(mut p.scene, mut gpu, p.land.layout, room)
+}
+
+/// Blades of grass in the picture.
+pub fn blades(quality: u32) -> u32 { match quality { 0 => 40000, 1 => 52000, 2 => 500000, _ => 1000000 } }
+
+/// The last light of the day, low in front.
+priv fn dusk(mut s: nullblood.r3d.Scene) {
+    s.sun = nullblood.r3d.Sun { to: math.Vec3.new(0.10, 0.105, -1.0), power: 10.0, reach: 120.0, width: 0.012 }
+    s.sky = nullblood.r3d.Sky { haze: 0.35, clouds: 0.40, bright: 0.6, ambient: 1.35, ground: math.Vec3.new(0.12, 0.08, 0.035) }
+    s.fog = nullblood.r3d.Fog { density: 0.0010, falloff: 0.010, base: 0.0, glow: 1.0 }
+    s.exposure = EXPOSURE
+    s.bloom = BLOOM
+    s.grade.contrast = 1.08
+    s.grade.saturation = 1.1
+    s.grade.vignette = 0.22
+}

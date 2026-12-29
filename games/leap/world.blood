@@ -1,0 +1,82 @@
+/// One tap starts the same jump two times: a plain box, and a drop of gold with the patterns of game feel. Both use `feel.Runner`:
+/// the level, the height and the distance are the same, and only the numbers of the movement differ.
+namespace leap
+
+/// The still shows this tick: the drop just landed, and the box is about to.
+pub const REST: u32 = 60
+/// Half of the way over the gap.
+pub const REACH: f32 = 2.0
+/// The first jump, and the wait before a jump that nobody asked for. A visitor who plays gets a longer wait.
+const FIRST: u32 = 20
+const REPEAT: u32 = 70
+const PATIENCE: u32 = 240
+
+@derive(Copy)
+pub enum Fact { Jumped { x: f32 }, Landed { x: f32, speed: f32 } }
+
+pub struct Jumper {
+    pub hero: nullblood.feel.Runner
+    /// The place before the last tick, for the picture between two ticks.
+    pub from: math.Vec2
+    config: nullblood.feel.RunnerConfig
+    side: f32
+}
+
+pub struct World {
+    pub tick: u32 = 0
+    pub plain: Jumper
+    pub good: Jumper
+    /// What happens to the good one. The plain one has no effects.
+    pub events: nullblood.feel.Events<Fact>
+    wait: nullblood.feel.Timer = nullblood.feel.Timer { left: FIRST }
+}
+
+/// The way over the gap takes the whole jump, so the sideways speed comes from its ticks.
+priv fn jumper(ticks: f32, c: nullblood.feel.RunnerConfig) -> Jumper {
+    let config = nullblood.feel.RunnerConfig { run_speed: REACH * 2.0 / (ticks * nullblood.DT), start_ticks: 1, stop_ticks: 1, air_control: 1.0, jump_height: 2.5, ..c }
+    Jumper { hero: nullblood.feel.Runner { x: -REACH, y: 0.0, grounded: true }, from: math.Vec2.new(-REACH, 0.0), config, side: -1.0 }
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World {
+        World {
+            // A first version of a game: up and down with one gravity, and a press in the air does nothing.
+            plain: jumper(44.0, nullblood.feel.RunnerConfig { fall_gravity: 1.0, hang_gravity: 1.0, buffer_ticks: 0, coyote_ticks: 0 })
+            good: jumper(38.0, nullblood.feel.RunnerConfig { buffer_ticks: 9 })
+            events: nullblood.feel.Events.new<Fact>()
+        }
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        let tap = false
+        for p in input.pointers { if p.pressed { tap = true } }
+        let still = w.plain.hero.grounded && w.good.hero.grounded
+        if tap { w.wait.start(PATIENCE) } else if still { w.wait.tick() }
+        let go = tap
+        if !w.wait.live() {
+            w.wait.start(REPEAT)
+            go = true
+        }
+        let _ = w.plain.step(go)
+        let x = w.good.hero.x
+        let out = w.good.step(go)
+        if out.jumped { w.events.emit(w.tick.to_u64(), .Jumped { x }) }
+        if out.landed > 0.0 { w.events.emit(w.tick.to_u64(), .Landed { x: w.good.hero.x, speed: out.landed }) }
+    }
+
+    fn state(w: World) -> str {
+        "{\"tick\":${w.tick},\"plain\":[${w.plain.hero.x},${w.plain.hero.y}],\"good\":[${w.good.hero.x},${w.good.hero.y}],\"events\":${w.events.total}}"
+    }
+}
+
+/// Goes over the gap to the other side with each jump.
+priv fn Jumper.step(mut j: Jumper, go: bool) -> nullblood.feel.RunnerStep {
+    j.from = math.Vec2.new(j.hero.x, j.hero.y)
+    let goal = j.side * REACH
+    let rest = goal - j.hero.x
+    let part = std.f32.clamp(rest / (j.config.run_speed * nullblood.DT), -1.0, 1.0)
+    let out = j.hero.tick(j.config, nullblood.feel.RunnerInput { move_x: part, jump_pressed: go, jump_held: true }) { p => p.to.y0 < 0.0 }
+    if out.jumped { j.side = -j.side }
+    out
+}

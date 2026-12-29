@@ -1,0 +1,182 @@
+/// The sky: one plane behind all things that follows the camera. Gradient, disc, stars, aurora and layered clouds.
+namespace afterglow.land
+
+pub struct Sky { look: nullblood.r3d.Look, group: Option<nullblood.r3d.Group> = .None, shift: f32 = 0.0 }
+
+const FAR: f32 = 560.0
+
+fn Sky.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Sky {
+    Sky { look: s.look(mut gpu, "${themes()}${UNFOG}${SKY_WGSL}") }
+}
+
+fn Sky.load(mut k: Sky, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level) {
+    let r = Rng.of(level, 1)
+    k.shift = r.range(0.0, 40.0)
+    k.group = .Some(s.place(s.mesh(sheet()), nullblood.r3d.Instance {}, k.look, false))
+}
+
+fn Sky.step(k: Sky, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, dawn: f32, flash: f32) {
+    let .Some(g) = k.group else { return }
+    let p = f.palette
+    let warm = f.relight.share(s.camera.target.x) * p.warmth
+    let lamp = nullblood.r3d.rgb(p.lamp)
+    let eye = s.camera.eye
+    s.set(g, [nullblood.r3d.Instance { at: math.Vec3.new(eye.x, eye.y, eye.z - FAR), scale: math.Vec3.new(2400.0, 1500.0, 1.0), data: math.Vec4.new(warm, k.shift, dawn, flash) }])
+    // The beams start at the disc. The shader has the same place in `sp`.
+    let (x, y) = s.spot(math.Vec3.new(p.sun_at[0] * 0.56, p.sun_at[1] * 0.315 + dawn * 0.185, -1.0))
+    let low = if p.aurora > 0.0 { dawn } else { 1.0 }
+    s.grade.rays = nullblood.r3d.rgb(p.sun).lerp(math.Vec3.new(1.0, 0.6, 0.3), dawn).scale(p.rays * low * (1.0 + dawn))
+    s.grade.rays_time = s.time * 0.22
+    s.grade.rays_x = x
+    s.grade.rays_y = y
+    // Where the lamps are on, their light goes up into the dust and comes back on all things.
+    s.sun.color = s.sun.color.lerp(lamp, 0.55 * warm)
+    s.sun.power *= 1.0 + 0.35 * warm
+    let bolt = math.Vec3.new(0.7, 0.8, 1.0).scale(5.0 * flash)
+    if p.aurora > 0.0 { curtain(mut s, p, dawn, flash, bolt) } else if p.rain > 0.5 {
+        // The moon draws the edges of the roofs.
+        far_sun(mut s, nullblood.r3d.rgb(p.sun).scale(2.4).lerp(lamp.scale(2.6), 0.6 * warm).add(bolt))
+    } else {
+        far_sun(mut s, nullblood.r3d.rgb(p.sun).lerp(lamp.scale(3.0), warm))
+    }
+}
+
+/// The aurora is the lamp of the night: it moves over the snow and the mountains, until the sun is stronger.
+priv fn curtain(mut s: nullblood.r3d.Scene, p: afterglow.art.Palette, dawn: f32, flash: f32, bolt: math.Vec3) {
+    let (t, night) = (s.time, 1.0 - dawn)
+    let surge = 0.8 + 0.2 * (t * 0.7).sin() + 0.14 * (t * 1.63 + 1.0).sin()
+    let green = nullblood.r3d.rgb(p.accent).scale(surge)
+    s.sun.color = s.sun.color.lerp(green, 0.62 * night * (1.0 - flash))
+    far_sun(mut s, green.scale(2.6 * night).add(math.Vec3.new(1.0, 0.4, 0.13).scale(9.0 * dawn * dawn)).add(bolt))
+    s.sun.power *= 1.0 + 0.7 * dawn * dawn
+}
+
+priv fn far_sun(mut s: nullblood.r3d.Scene, c: math.Vec3) { s.params[FAR_SUN] = math.Vec4.new(c.x, c.y, c.z, 0.0) }
+
+const SKY_WGSL: str = r"
+fn painted(p: vec2f) -> f32 { return cloud_fbm(p, 4); }
+fn glow(in: SurfaceIn) -> vec4f {
+  let t = theme();
+  let dawn = in.data.z;
+  let flash = in.data.w;
+  let time = frame.time.x;
+  let v = -in.view;
+  let p = v.xy / max(-v.z, 0.1);
+  let h = p.y;
+  let sp = vec2f(t.sun_x, t.sun_y + dawn * 0.185);
+  let d = length((p - sp) * vec2f(1.0, 1.15));
+  var low = mix(t.low, vec3f(1.15, 0.62, 0.22), dawn * 0.92);
+  let mid = mix(t.mid, vec3f(0.88, 0.3, 0.3), dawn * 0.85);
+  let top = mix(t.top, vec3f(0.24, 0.3, 0.56), dawn * 0.85);
+  let hh = h + (soft_noise(p * vec2f(2.6, 8.0)) - 0.5) * 0.05 - 0.05 * exp(-abs(p.x - sp.x) * 3.0);
+  low = mix(low, t.fog, smoothstep(0.0, -0.12, h));
+  var c = mix(low, mid, smoothstep(-0.02, 0.14, hh));
+  c = mix(c, top, smoothstep(0.08, 0.34, hh));
+  let day = mix(mix(1.0, 0.35, t.moon), 1.0, dawn);
+  c += t.sun * (exp(-d * 5.0) * 0.34 * day + exp(-d * 13.0) * mix(1.1, 0.4, t.moon)) * mix(1.0, 0.3 + 0.7 * dawn, step(0.5, t.aurora));
+  c += vec3f(1.0, 0.55, 0.2) * (exp(-d * 3.4) * 0.3 + exp(-d * 10.0) * 0.7) * dawn;
+  // The town shines up into its air: neon in the rain, work lamps in the dust.
+  let wet = step(0.5, t.rain);
+  let town = t.moon * mix(0.25, 0.35, wet) + t.moon * 0.9 * soft_noise(vec2f(p.x * 2.6 + in.data.y, 3.0));
+  c = mix(c, mix(t.lamp * vec3f(0.55, 0.62, 1.0), t.accent * vec3f(0.62, 0.5, 0.72), wet), saturate(town * exp(-max(h - 0.05 + 0.05 * wet, 0.0) * mix(15.0, 4.2, wet)) * mix(0.2 + 0.6 * in.data.x, 0.62, wet)));
+  // Soft air around the disc, and a thin ring of ice around the moon.
+  c += t.sun * exp(-d * 2.1) * mix(0.16, 0.1, t.moon) * day;
+  c += t.sun * t.moon * smoothstep(0.022, 0.0, abs(d - 0.17)) * 0.035;
+  if (t.stars > 0.0 && dawn < 1.0 && h > 0.0) {
+    let clear = t.stars * smoothstep(0.0, 0.18, h) * (1.0 - dawn);
+    // The milky way: a wide band with dark lanes. More stars stand in it.
+    let along = vec2f(p.x * 0.86 + p.y * 0.5, p.y * 0.86 - p.x * 0.5);
+    let dust = soft_fbm(along * vec2f(3.2, 6.5) + 24.0, 4);
+    let band = exp(-pow((along.y - 0.2) * 5.2, 2.0)) * step(0.5, t.stars);
+    c += mix(vec3f(0.2, 0.26, 0.6), vec3f(0.62, 0.45, 0.62), dust) * band * smoothstep(0.25, 0.7, dust) * clear * 0.95;
+    for (var i = 0; i < 2; i++) {
+      let g = p * (95.0 + 70.0 * f32(i)) + 40.0 * f32(i);
+      let id = floor(g);
+      let r = hash21(id);
+      if (r > 0.92 - 0.16 * band) {
+        let q = fract(g) - 0.5 - (vec2f(hash21(id + 3.0), hash21(id + 9.0)) - 0.5) * 0.7;
+        let blink = 0.65 + 0.35 * sin(time * (1.0 + r * 3.0) + r * 50.0);
+        let big = select(0.7, 2.6, r > 0.985);
+        c += smoothstep(0.1, 0.0, length(q)) * blink * clear * mix(vec3f(0.7, 0.82, 1.0), vec3f(1.0, 0.86, 0.7), fract(r * 91.0)) * big;
+      }
+    }
+  }
+  if (t.aurora > 0.0 && h > 0.0 && dawn < 1.0) {
+    var veil = vec3f(0.0);
+    for (var i = 0; i < 3; i++) {
+      let fi = f32(i);
+      let wx = p.x * 2.1 + fi * 1.7 + time * 0.03;
+      // The curtain hangs on a line that turns back on itself.
+      let bend = sin(wx * 1.7 + sin(wx * 0.9 + time * 0.07) * 1.6);
+      let base = 0.1 + fi * 0.075 + 0.055 * bend + 0.05 * (soft_noise(vec2f(wx * 2.4 + 30.0, time * 0.12)) - 0.5);
+      let y = h - base;
+      if (y < -0.02) { continue; }
+      let slide = p.x * 26.0 + 60.0 + 7.0 * sin(wx * 2.0) + time * 0.25;
+      let ray = soft_noise(vec2f(slide, time * 0.3 + fi * 5.0)) * 0.65 + soft_noise(vec2f(slide * 2.7, time * 0.5 + fi)) * 0.35;
+      // Wide parts of it go bright and dark again.
+      let surge = smoothstep(0.3, 0.72, soft_noise(vec2f(wx * 1.15 - time * 0.09 + 20.0, fi * 3.0 + time * 0.05)));
+      let tall = 4.2 + 5.0 * (1.0 - ray);
+      let a = smoothstep(-0.02, 0.022, y) * exp(-max(y, 0.0) * tall) * (0.25 + 1.1 * ray * ray) * (0.16 + surge);
+      let foot = exp(-abs(y - 0.008) * 60.0) * surge;
+      let hue = mix(t.accent, vec3f(0.62, 0.22, 0.95), smoothstep(0.05, 0.25, y + 0.06 * fi));
+      veil += (hue * a + vec3f(0.5, 1.0, 0.75) * foot * ray * 0.45) * (1.0 - 0.18 * fi);
+    }
+    c = c * (1.0 - 0.35 * clamp(veil.g, 0.0, 1.0) * (1.0 - dawn)) + veil * 1.7 * (1.0 - dawn);
+  }
+  // Clouds in three sheets. The high one is thin, the low one is heavy, and each moves at its own speed.
+  var cover = 0.0;
+  let near = exp(-d * 2.2);
+  let amount = max(t.clouds * mix(1.0, 0.75, t.moon), dawn * 1.35);
+  let dark = mix(mix(mid, top, mix(0.55, 0.3, t.moon)) * mix(0.82, 0.75, t.moon), vec3f(0.36, 0.16, 0.4), dawn * 0.9);
+  let lit = mix(mix(low, t.sun, mix(0.45, 0.12, t.moon)), mix(vec3f(1.1, 0.3, 0.26), vec3f(1.4, 0.74, 0.3), near), dawn);
+  let toward = normalize(sp - p + 1e-4) * vec2f(0.06, 0.2);
+  let draft = frame.params[3].x > 0.0;
+  for (var i = select(0, 1, draft); i < 2 && h > -0.05; i++) {
+    let fi = f32(i);
+    let size = 1.45 - fi * 0.45;
+    let cp = vec2f(p.x * 1.6 + in.data.y + 9.0 * fi + time * (0.003 + 0.003 * fi) + frame.eye.x * 0.0012 * (1.0 + fi), h * (7.5 - fi * 2.0) + fi * 3.0) * size;
+    var w = vec2f(0.0);
+    if (!draft) { w = vec2f(cloud_fbm(cp * 1.3, 3), cloud_fbm(cp * 1.3 + 5.0, 3)) - 0.45; }
+    let q = cp + w * 1.1;
+    let n = painted(q);
+    let limit = 0.56 - 0.1 * amount + 0.05 * fi;
+    let shape = smoothstep(limit, limit + 0.17, n + 0.1 * smoothstep(0.3, 0.05, h)) * amount * smoothstep(-0.05, 0.04, h);
+    if (shape <= 0.002) { continue; }
+    let edge = clamp((n - cloud_fbm(q + toward, 3)) * 5.0 + 0.35, 0.0, 1.0);
+    // A thin border lets the sun through.
+    let rim = smoothstep(0.0, 0.3, shape) * smoothstep(0.95, 0.3, shape) * near;
+    let body = mix(dark * (0.85 + 0.3 * fi), lit, clamp(edge * mix(0.16 + 0.84 * near, 0.22 + 0.78 * near, dawn) + rim * 0.35, 0.0, 1.2));
+    c = mix(c, body * (1.0 - 0.4 * wet * saturate(town)) + t.accent * vec3f(1.0, 0.8, 1.1) * town * wet * (0.04 + 0.34 * smoothstep(limit, limit + 0.3, n)) * exp(-max(h, 0.0) * 3.2) + (t.sun + vec3f(0.12, 0.06, 0.0) * dawn) * rim * rim * near * (0.9 + dawn) * day, shape * mix(0.6, 0.88, fi));
+    cover = max(cover, shape * mix(0.6, 1.0, fi));
+  }
+  if (flash > 0.0) {
+    // The light of the bolt is in the cloud: the mass near it glows from inside.
+    let near = exp(-pow(length((p - vec2f(frame.params[3].y, 0.3)) * vec2f(1.0, 1.5)) * 2.6, 2.0));
+    c += flash * vec3f(0.5, 0.56, 0.95) * (0.16 + cover * (0.5 + 2.6 * near) + near * 0.5) * smoothstep(-0.1, 0.25, h);
+  }
+  if (d < 0.09) {
+    let r = mix(0.05 + 0.022 * dawn, 0.034, t.moon);
+    let soft = fwidth(d) * 1.2;
+    let disc = smoothstep(r, r - soft, d);
+    let up = smoothstep(-r, r, p.y - sp.y);
+    let seas = 0.72 + 0.5 * soft_fbm((p - sp) * 60.0 + 44.0, 3);
+    var body = mix(mix(t.sun * 3.0, vec3f(5.2, 4.0, 2.2), 0.35 + 0.65 * up), t.sun * 1.9 * seas, t.moon);
+    body = mix(body, vec3f(6.4, 4.4, 2.0) * (0.85 + 0.15 * up), dawn);
+    c = mix(c, body, disc * (1.0 - cover * 0.45));
+  }
+  // The alpha says how much light goes into the beams: much near the disc, and little through a cloud.
+  let a = 1.0 - 0.9 * exp(-max(d - 0.03 - 0.04 * dawn, 0.0) * 12.0) * (1.0 - mix(0.85, 0.3, dawn) * cover);
+  return vec4f(unfogged(c / a, in), a);
+}
+"
+
+/// A square of one meter in x and y that looks at the camera. UV goes from -1 to 1.
+fn sheet() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let a = s.vertex(math.Vec3.new(-0.5, -0.5, 0.0), math.Vec3.Z, -1.0, -1.0)
+    let b = s.vertex(math.Vec3.new(0.5, -0.5, 0.0), math.Vec3.Z, 1.0, -1.0)
+    let c = s.vertex(math.Vec3.new(-0.5, 0.5, 0.0), math.Vec3.Z, -1.0, 1.0)
+    let d = s.vertex(math.Vec3.new(0.5, 0.5, 0.0), math.Vec3.Z, 1.0, 1.0)
+    s.quad(a, b, c, d)
+    s
+}

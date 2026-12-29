@@ -1,0 +1,14 @@
+// The version of Blood and the build stores of this checkout. `blood.sh` gives the same to a shell program and has the reason.
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { root } from './files.mjs'
+
+process.umask(process.umask() | 0o022)
+export const version = /^ *toolchain: "([\d.]+)"/m.exec(readFileSync(join(root, 'workspace.blood'), 'utf8'))[1]
+/** The folder with one store for each build, or with `kind` 'tests' for each group of tests. */
+export const stores = (kind = 'build') =>
+  join(homedir(), '.cache/ichor', kind, createHash('sha1').update(`${root.replace(/\/$/, '')}\n${version}\n`).digest('hex').slice(0, 12))
+/** The text of `workspace.blood` for a copy of some packages. */
+export const workspace = (...members) => `Workspace { members: ${JSON.stringify(members)}, toolchain: "${version}" }\n`

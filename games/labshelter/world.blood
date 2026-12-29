@@ -1,0 +1,125 @@
+namespace labshelter
+
+/// What a tap made, and where.
+@derive(Copy, Eq)
+pub enum Hit { Splash, Sparks, Leaves, Blast }
+
+@derive(Copy)
+pub struct Tap { number: u32, hit: Hit, at: math.Vec3, tick: u64 }
+
+/// A shelter in the hills at the end of the day. The rain changes into snow, and the snow into leaves. Drag to look around.
+/// A tap on the pond makes a splash. On stone it makes sparks, on the ground it throws leaves, and at the spell it is a blast.
+pub struct World {
+    tick: u64 = 0
+    turn: f32 = 0.0
+    height: f32 = 0.16
+    moved: f32 = 0.0
+    taps: Vec<Tap> = []
+    count: u32 = 0
+    tune: Tune = Tune {}
+}
+
+/// `weather`: 0 changes by itself, 1 is rain, 2 is snow, 3 is leaves, and 4 is dry. `fx` 0 draws no effect.
+@derive(Copy)
+pub struct Tune { weather: f32 = 0.0, amount: f32 = 1.0, near: f32 = 1.0, fx: f32 = 1.0 }
+
+/// The middle of the pond and its radius, of the spell, and the half size of the roof around the fire.
+const POND: math.Vec3 = math.Vec3 { x: 4.3, y: -0.12, z: 1.6 }
+const POND_WIDE: f32 = 2.1
+const SPELL: math.Vec3 = math.Vec3 { x: -4.6, y: 0.0, z: 0.6 }
+const ROOF: f32 = 2.3
+
+fn land(x: f32, z: f32) -> f32 {
+    let far = (x * x + z * z).sqrt()
+    let hill = std.f32.smoothstep(11.0, 46.0, far)
+    let water = ((x - POND.x) * (x - POND.x) + (z - POND.z) * (z - POND.z)).sqrt() / POND_WIDE
+    hill * hill * (10.0 + 4.0 * (x * 0.08 + 1.0).sin() * (z * 0.07).cos()) + 0.05 * std.f32.smoothstep(2.6, 5.0, far) * (x * 0.9).sin() * (z * 0.8 + 0.6).cos() - 0.5 * std.f32.smoothstep(1.12, 0.6, water)
+}
+
+/// The ground, the water or the roof: where the rain ends.
+fn top(x: f32, z: f32) -> f32 {
+    if std.f32.max(x.abs(), z.abs()) < ROOF + 0.1 { return 3.35 - 0.62 * x.abs() }
+    let water = ((x - POND.x) * (x - POND.x) + (z - POND.z) * (z - POND.z)).sqrt()
+    if water < POND_WIDE { std.f32.max(land(x, z), POND.y) } else { land(x, z) }
+}
+
+fn World.eye(w: World, tall: bool) -> (math.Vec3, math.Vec3) {
+    let target = math.Vec3.new(0.1, if tall { 1.5 } else { 1.25 }, 0.2)
+    let away: f32 = (if tall { 13.5 } else { 8.6 }) * w.tune.near
+    let turn = w.turn + 0.18
+    let eye = target.add(math.Vec3.new(turn.sin() * w.height.cos(), w.height.sin(), turn.cos() * w.height.cos()).scale(away))
+    eye.y = std.f32.max(eye.y, land(eye.x, eye.z) + 0.6)
+    (eye, target)
+}
+
+const VIEW: f32 = 0.8
+
+/// Meters between two places on the ground.
+priv fn beside(a: math.Vec3, b: math.Vec3) -> f32 { math.Vec3.new(a.x - b.x, 0.0, a.z - b.z).length() }
+
+/// The place on the ground under a point of the picture: `x` and `y` go from -1 to 1, and y goes up.
+priv fn World.under(w: World, x: f32, y: f32, shape: f32) -> Option<math.Vec3> {
+    let (eye, target) = w.eye(shape < 1.0)
+    let ahead = target.sub(eye).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let k = (VIEW * 0.5).tan()
+    let way = ahead.add(right.scale(x * k * shape)).add(right.cross(ahead).scale(y * k)).normalize_or_zero()
+    let at = eye
+    for _ in 0..300 {
+        at = at.add(way.scale(0.1))
+        if at.y < land(at.x, at.z) || (at.y < POND.y && math.Vec3.new(at.x - POND.x, 0.0, at.z - POND.z).length() < POND_WIDE) { return .Some(at) }
+    }
+    .None
+}
+
+fn World.strike(mut w: World, at: math.Vec3) {
+    let hit: Hit = if beside(at, POND) < POND_WIDE { .Splash } else if beside(at, SPELL) < 1.1 { .Blast } else if std.f32.max(at.x.abs(), at.z.abs()) < ROOF { .Sparks } else { .Leaves }
+    w.count += 1
+    w.taps.push(Tap { number: w.count, hit, at: math.Vec3.new(at.x, if hit == .Splash { POND.y } else { land(at.x, at.z) }, at.z), tick: w.tick })
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        let all = nullblood.Region {}
+        let drag = input.drag(all)
+        w.turn = w.turn - drag.x * 0.004 + input.axis("turn", .ArrowLeft, .ArrowRight, 0.0) * nullblood.DT
+        w.height = std.f32.clamp(w.height + drag.y * 0.003, 0.03, 1.2)
+        w.taps.retain({ t => t.tick + 4 > w.tick })
+        for p in input.pointers {
+            if p.pressed { w.moved = 0.0 }
+            w.moved += drag.length()
+            if p.held || w.moved > 10.0 || input.height <= 0.0 { continue }
+            let (x, y) = (p.at.px / input.width * 2.0 - 1.0, 1.0 - p.at.py / input.height * 2.0)
+            if w.under(x, y, input.width / input.height) is .Some(at) { w.strike(at) }
+        }
+        // With nobody there, things still fall into the pond.
+        if w.tick % 260 == 90 { w.strike(POND.add(math.Vec3.new(((w.tick / 260).to_f32() * 2.4).cos() * 0.9, 0.0, ((w.tick / 260).to_f32() * 2.4).sin() * 0.9))) }
+    }
+
+    fn state(w: World) -> str { "{\"tick\":${w.tick},\"turn\":${w.turn},\"height\":${w.height},\"hits\":${w.count}}" }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.number("weather", mut w.tune.weather, 0.0, 4.0)
+        k.number("amount", mut w.tune.amount, 0.0, 4.0)
+        k.number("near", mut w.tune.near, 0.1, 4.0)
+        k.number("fx", mut w.tune.fx, 0.0, 1.0)
+    }
+}
+
+test "a tap in the middle of the picture hits the ground under the roof" {
+    let w = World.open(1)
+    let hit = w.under(0.0, -0.35, 1.6)
+    assert hit is .Some(_)
+    w.strike(math.Vec3.new(0.4, 0.0, 0.2))
+    w.strike(POND)
+    w.strike(SPELL)
+    w.strike(math.Vec3.new(0.0, 0.0, 6.0))
+    assert w.taps[0].hit == .Sparks && w.taps[1].hit == .Splash && w.taps[2].hit == .Blast && w.taps[3].hit == .Leaves
+}
+
+test "the roof is higher than the ground" {
+    assert top(0.0, 0.0) > 3.0 && top(ROOF + 0.5, 0.0) < 0.1
+}

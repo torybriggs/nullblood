@@ -1,0 +1,455 @@
+/// The road: land with its cut face, slabs with side and bottom, and the legs below them. `ROAD_WGSL` paints all that a
+/// wheel can touch, and `cut.blood` all below it. UV of each vertex: x is meters below the edge. `in.data`: chapter, stuff,
+/// height of a floor of the house.
+namespace afterglow.land
+
+pub struct Road { top: nullblood.r3d.Look, cuts: [nullblood.r3d.Look; 4] }
+
+/// Depth rows of the top face, from the lip to the back, and height rows of the cut face.
+const BACK: [f32; 14] = [1.2, 1.05, 0.8, 0.4, 0.0, -0.5, -1.1, -2.0, -3.2, -5.0, -7.5, -10.5, -14.0, -18.0]
+const DOWN: [f32; 16] = [0.0, 0.05, 0.14, 0.3, 0.55, 0.9, 1.3, 1.8, 2.4, 3.2, 4.2, 5.5, 7.0, 9.5, 13.0, 1000.0]
+/// Points of the line in one piece: about 24 m, so the camera sees few of them.
+const PIECE: u64 = 80
+const GRAIN: f32 = 0.3
+
+priv fn stuff_number(s: afterglow.ride.Stuff) -> f32 { match s { .Dirt => 0.0, .Rock => 1.0, .Ice => 2.0, .Metal => 3.0, .Mag => 3.0, .Wood => 4.0 } }
+
+fn Road.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Road {
+    Road { top: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${painted(ROAD_WGSL)}"), cuts: cut_looks(mut s, mut gpu) }
+}
+
+/// A piece of the road in progress. Its vertices are around `mid`, because the scene culls a mesh around its origin.
+struct Piece { top: nullblood.r3d.Shape, cut: nullblood.r3d.Shape, mid: math.Vec3 }
+
+priv fn Piece.around(at: P) -> Piece {
+    // Whole steps of 2 m, so the fine pattern has no seam between two pieces.
+    Piece { top: nullblood.r3d.Shape.new(), cut: nullblood.r3d.Shape.new(), mid: math.Vec3.new((at.x * 0.5).round() * 2.0, (at.y * 0.5).round() * 2.0, 0.0) }
+}
+
+/// Points `from` to `to` of a surface with `columns` x `rows` points. `at` gives the place, and the meters below the edge in w.
+/// The normal is (along) x (down the rows). `flip` turns it.
+priv fn grid(mut shape: nullblood.r3d.Shape, mid: math.Vec3, from: u64, to: u64, columns: u64, rows: u64, flip: bool, at: (u64, u64) -> math.Vec4) {
+    let base = shape.count()
+    for j in 0..rows {
+        for i in from..=to {
+            let here = at(i, j)
+            let (l, r) = (at(if i > 0 { i - 1 } else { 0 }, j), at(std.num.min(i + 1, columns - 1), j))
+            let (u, d) = (at(i, if j > 0 { j - 1 } else { 0 }), at(i, std.num.min(j + 1, rows - 1)))
+            let n = r.truncate().sub(l.truncate()).cross(d.truncate().sub(u.truncate())).normalize_or_zero()
+            if n.length_sq() < 0.5 { n = math.Vec3.Y } else { if flip { n = n.scale(-1.0) } }
+            let _ = shape.vertex(here.truncate().sub(mid), n, here.w)
+        }
+    }
+    let w = (to - from + 1).to_u32()
+    for j in 0..(rows.to_u32() - 1) {
+        for i in 0..(w - 1) {
+            let a = base + j * w + i
+            if flip { shape.quad(a + w, a + w + 1, a, a + 1) } else { shape.quad(a, a + 1, a + w, a + w + 1) }
+        }
+    }
+}
+
+struct Maker { top: nullblood.r3d.Look, cut: nullblood.r3d.Look, theme: f32, materials: [nullblood.r3d.MaterialId; 5], kill: f32 }
+
+priv fn Maker.put(k: Maker, mut s: nullblood.r3d.Scene, move p: Piece, stuff: f32, floor: f32 = 0.0) {
+    let one = nullblood.r3d.Instance { at: p.mid, material: k.materials[stuff.to_u64()], data: math.Vec4.new(k.theme, stuff, floor, 0.0) }
+    if p.top.triangles() > 0 { let _ = s.place(s.mesh(p.top), one, k.top) }
+    if p.cut.triangles() > 0 { let _ = s.place(s.mesh(p.cut), one, k.cut) }
+}
+
+fn Road.load(r: Road, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, line: Line, quality: u32) {
+    let finish = [nullblood.r3d.Finish.Soil, nullblood.r3d.Finish.Stone, nullblood.r3d.Finish.Smooth, nullblood.r3d.Finish.Metal, nullblood.r3d.Finish.Wood]
+    let relief: [f32; 5] = [1.5, 1.3, 0.8, 0.5, 0.8]
+    let first = s.material(nullblood.r3d.Material {})
+    let materials = [first; 5]
+    // Only the relief: the look has its own colors and its own roughness. With no relief the shader reads no pattern.
+    let fine: f32 = if quality == 0 { 0.0 } else { 1.0 }
+    for i in 0..5 { materials[i] = s.material(nullblood.r3d.Material { finish: finish[i], size: 1.0, relief: relief[i] * fine, grain: 0.0, rough: 0.9 }) }
+    let k = Maker { top: r.top, cut: r.cuts[number(level.theme).to_u64()], theme: number(level.theme), materials, kill: level.kill_y.to_f32() - 2.0 }
+    let legs = Piece.around(P { x: 0.0, y: 0.0 })
+    let from: f32 = -1.0e9
+    for i in 0..level.grounds.len() {
+        let g = level.grounds[i]
+        match g.kind {
+            .Open => k.land(mut s, line, g, stuff_number(if is_lip(g) && i + 1 < level.grounds.len() { level.grounds[i + 1].stuff } else { g.stuff }))
+            .Slab => {
+                k.slab(mut s, level, g)
+                if !is_roof(level, g) && g.points.len() > 1 {
+                    let at = g.points[0].x.to_f32()
+                    if at - from > 24.0 {
+                        k.put(mut s, move legs, 3.0)
+                        legs = Piece.around(P { x: at + 8.0, y: g.points[0].y.to_f32() - 4.0 })
+                        from = at
+                    }
+                    k.legs(mut legs, level, g)
+                }
+            }
+            .Rail => {}
+        }
+    }
+    k.put(mut s, move legs, 3.0)
+}
+
+priv fn Maker.down(k: Maker, y: f32, j: u64) -> f32 { std.f32.max(k.kill, y - DOWN[j]) }
+
+/// The front goes in and out as cut earth. The first centimeters stay straight, so the edge is exact.
+priv fn front(flat: bool, x: f32, y: f32, d: f32) -> f32 {
+    if flat { return LIP }
+    LIP + d * 0.06 + (fbm(x * 0.35, y * 0.4) * 0.65 + fbm(x * 1.3, y * 1.5) * 0.34 - 0.2 * noise(x * 0.6, d * 2.1)) * std.f32.min(1.0, d / 1.2)
+}
+
+/// Meters below the edge for each point of a vertical step in the line. 0 on all other ground.
+priv fn steps(p: [P]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..p.len() {
+        let high = p[i].y
+        let k = i
+        while k > 0 && (p[k - 1].x - p[i].x).abs() < 0.12 { k -= 1; high = std.f32.max(high, p[k].y) }
+        k = i
+        while k + 1 < p.len() && (p[k + 1].x - p[i].x).abs() < 0.12 { k += 1; high = std.f32.max(high, p[k].y) }
+        out.push(if high - p[i].y > 0.02 { high - p[i].y + 0.03 } else { 0.0 })
+    }
+    out
+}
+
+/// Height of a floor of the house below a roof. The first windows are then directly below the longest flat part of the roof.
+fn storey(points: [P]) -> f32 {
+    let (long, top): (f32, f32) = (0.0, points[0].y)
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        if b.x - a.x > long && (b.y - a.y).abs() < 0.03 * (b.x - a.x) {
+            long = b.x - a.x
+            top = std.f32.min(a.y, b.y)
+        }
+    }
+    top - 3.25
+}
+
+/// The slippery front of a high wall. It is ice for the wheels only: it looks like the ground after it.
+priv fn is_lip(g: afterglow.ride.Ground) -> bool {
+    let n = g.points.len()
+    g.stuff == .Ice && n > 1 && g.points[n - 1].x - g.points[0].x < 1.5
+}
+
+/// A point of the ground that goes back from the edge.
+priv fn bed(line: Line, p: P, deep: f32, j: u64) -> math.Vec4 { math.Vec4.new(p.x, line.back(p.x, p.y, BACK[j]), BACK[j], deep) }
+
+priv fn Maker.land(k: Maker, mut s: nullblood.r3d.Scene, line: Line, g: afterglow.ride.Ground, stuff: f32) {
+    let points = land_line(line, g)
+    if points.len() < 2 { return }
+    let p = resample(points, GRAIN)
+    let n = p.len()
+    let flat = line.city
+    let deep = steps(p)
+    let from: u64 = 0
+    while from + 1 < n {
+        let to = std.num.min(from + PIECE, n - 1)
+        let q = Piece.around(p[(from + to) / 2])
+        // The wall of a step belongs to the cut.
+        let a = from
+        while a < to {
+            let wall = std.f32.max(deep[a], deep[a + 1]) > 0.0
+            let b = a + 1
+            while b < to && (std.f32.max(deep[b], deep[b + 1]) > 0.0) == wall { b += 1 }
+            let mid = q.mid
+            if wall { grid(mut q.cut, mid, a, b, n, BACK.len(), false) { i, j => bed(line, p[i], deep[i], j) } }
+            else { grid(mut q.top, mid, a, b, n, BACK.len(), false) { i, j => bed(line, p[i], deep[i], j) } }
+            a = b
+        }
+        grid(mut q.cut, q.mid, from, to, n, DOWN.len(), true) { i, j =>
+            let y = k.down(p[i].y, j)
+            let d = p[i].y - y
+            math.Vec4.new(p[i].x, y, front(flat, p[i].x, y, d), d)
+        }
+        for side in [false, true] {
+            if (side && to + 1 < n) || (!side && from > 0) { continue }
+            let e = if side { p[n - 1] } else { p[0] }
+            let out: f32 = if side { 1.0 } else { -1.0 }
+            grid(mut q.cut, q.mid, 0, BACK.len() - 1, BACK.len(), DOWN.len(), side) { i, j =>
+                let z = BACK[i]
+                let top = line.back(e.x, e.y, z)
+                let y = k.down(top, j)
+                let d = top - y
+                // The front column stays on the cut face, so the corner is closed.
+                let push = if i == 0 || flat { 0.0 } else { out * (fbm(z * 0.6 + e.x, y * 0.5) * 0.5 + 0.1) * std.f32.min(1.0, d / 1.5) }
+                math.Vec4.new(e.x + push, y, if i == 0 { front(flat, e.x, y, d) } else { z }, d + 0.03)
+            }
+        }
+        k.put(mut s, move q, stuff, if flat { storey(points) } else { 0.0 })
+        from = to
+    }
+}
+
+priv fn Maker.slab(k: Maker, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, g: afterglow.ride.Ground) {
+    let points = tidy(g)
+    if points.len() < 2 { return }
+    let p = resample(points, GRAIN)
+    let n = p.len()
+    // A roof looks thinner than it is, so more of its house is in the picture.
+    let t = if is_roof(level, g) { std.f32.min(g.thickness.to_f32(), 0.7) } else { g.thickness.to_f32() }
+    let back = if is_roof(level, g) { ROOF_BACK } else { -2.1 }
+    let zs: [f32; 7] = [LIP, 1.0, 0.7, 0.0, -0.8, -1.6, back]
+    let parts: [f32; 5] = [0.0, 0.08, 0.3, 0.65, 1.0]
+    let from: u64 = 0
+    while from + 1 < n {
+        let to = std.num.min(from + PIECE, n - 1)
+        let q = Piece.around(p[(from + to) / 2])
+        grid(mut q.top, q.mid, from, to, n, 7, false) { i, j => math.Vec4.new(p[i].x, p[i].y, zs[j], 0.0) }
+        grid(mut q.cut, q.mid, from, to, n, 5, true) { i, j => math.Vec4.new(p[i].x, p[i].y - t * parts[j], LIP, t * parts[j]) }
+        grid(mut q.cut, q.mid, from, to, n, 2, true) { i, j => math.Vec4.new(p[i].x, p[i].y - t, if j == 0 { LIP } else { back }, t + 0.05) }
+        for side in [false, true] {
+            if (side && to + 1 < n) || (!side && from > 0) { continue }
+            let e = if side { p[n - 1] } else { p[0] }
+            grid(mut q.cut, q.mid, 0, 6, 7, 5, side) { i, j => math.Vec4.new(e.x, e.y - t * parts[j], zs[i], t * parts[j] + 0.03) }
+        }
+        if is_roof(level, g) { k.house(mut q, p, from, to, t) }
+        k.put(mut s, move q, stuff_number(g.stuff), if is_roof(level, g) { storey(points) } else { 0.0 })
+        from = to
+    }
+}
+
+/// The walls of the house below a roof. The look paints windows on each wall that is deep enough.
+priv fn Maker.house(k: Maker, mut q: Piece, p: [P], from: u64, to: u64, t: f32) {
+    let n = p.len()
+    let wall = LIP - 0.22
+    let row: fn(f32, f32, f32, u64) -> f32 = { y, t, kill, j => std.f32.max(kill, y - t - if j == 0 { 0.0 } else { if j == 1 { 6.0 } else { 1000.0 } }) }
+    grid(mut q.cut, q.mid, from, to, n, 3, true) { i, j =>
+        let y = row(p[i].y, t, k.kill, j)
+        math.Vec4.new(std.f32.clamp(p[i].x, p[0].x + 0.25, p[n - 1].x - 0.25), y, wall, p[i].y - y)
+    }
+    for side in [false, true] {
+        if (side && to + 1 < n) || (!side && from > 0) { continue }
+        let e = if side { p[n - 1] } else { p[0] }
+        grid(mut q.cut, q.mid, 0, 1, 2, 3, side) { i, j =>
+            let y = row(e.y, t, k.kill, j)
+            math.Vec4.new(e.x + if side { -0.25 } else { 0.25 }, y, if i == 0 { wall } else { ROOF_BACK + 0.3 }, e.y - y)
+        }
+    }
+}
+
+/// A round bar between two points.
+fn bar(mut q: nullblood.r3d.Shape, a: math.Vec3, b: math.Vec3, width: f32, sides: u32 = 6, end: f32 = -1.0) {
+    let dir = b.sub(a).normalize_or_zero()
+    let right = dir.cross(if dir.x.abs() < 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+    let up = right.cross(dir)
+    let base = q.count()
+    for i in 0..=sides {
+        let (sin, cos) = (i.to_f32() / sides.to_f32() * 6.2831853).sin_cos()
+        let n = right.scale(cos).add(up.scale(sin))
+        let _ = q.vertex(a.add(n.scale(width * 0.5)), n, 0.5)
+        let _ = q.vertex(b.add(n.scale((if end < 0.0 { width } else { end }) * 0.5)), n, 0.5)
+    }
+    for i in 0..sides {
+        let k = base + i * 2
+        q.quad(k, k + 1, k + 2, k + 3)
+    }
+}
+
+/// Legs from a deck down to the next ground below it, with braces.
+priv fn Maker.legs(k: Maker, mut q: Piece, level: afterglow.ride.Level, g: afterglow.ride.Ground) {
+    let p = tidy(g)
+    let n = p.len()
+    if n < 2 { return }
+    let length = p[n - 1].x - p[0].x
+    let count = std.num.max((length / 5.5).round().to_u32() + 1, 2)
+    let t = g.thickness.to_f32()
+    for z in [0.85f32, -1.85] {
+        let last = math.Vec4.ZERO
+        for i in 0..count {
+            let x = p[0].x + 0.35 + (length - 0.7) * i.to_f32() / (count - 1).to_f32()
+            let y = height_on(p, x)
+            let floor = floor_under(level, y, x, k.kill) - 0.4
+            let top = y - t
+            bar(mut q.cut, math.Vec3.new(x, floor, z).sub(q.mid), math.Vec3.new(x, top, z).sub(q.mid), 0.3)
+            if i > 0 && x - last.x < 7.0 {
+                let low = std.f32.max(std.f32.max(floor, last.z), std.f32.min(top, last.y) - 4.5)
+                if std.f32.min(top, last.y) - low > 1.2 {
+                    bar(mut q.cut, math.Vec3.new(last.x, last.y - 0.1, z).sub(q.mid), math.Vec3.new(x, low, z).sub(q.mid), 0.12)
+                    bar(mut q.cut, math.Vec3.new(last.x, low, z).sub(q.mid), math.Vec3.new(x, top - 0.1, z).sub(q.mid), 0.12)
+                }
+            }
+            last = math.Vec4.new(x, top, floor, 0.0)
+        }
+    }
+}
+
+priv fn height_on(p: [P], x: f32) -> f32 {
+    for i in 1..p.len() {
+        if x <= p[i].x && p[i].x > p[i - 1].x { return p[i - 1].y + (p[i].y - p[i - 1].y) * std.f32.clamp((x - p[i - 1].x) / (p[i].x - p[i - 1].x), 0.0, 1.0) }
+    }
+    p[p.len() - 1].y
+}
+
+priv fn floor_under(level: afterglow.ride.Level, y: f32, x: f32, kill: f32) -> f32 {
+    let best = kill
+    for g in level.grounds {
+        if g.kind == .Rail { continue }
+        for i in 1..g.points.len() {
+            let (a, b) = (g.points[i - 1], g.points[i])
+            if a.x.to_f32() > x || b.x.to_f32() <= x { continue }
+            let h = (a.y + (b.y - a.y) * (x.to_f64() - a.x) / (b.x - a.x)).to_f32()
+            if h < y - 0.5 { best = std.f32.max(best, h) }
+        }
+    }
+    best
+}
+
+const ROAD_WGSL: str = r"
+fn drops(p: vec2f, time: f32) -> f32 {
+  // Rings of rain drops: one in each cell, each with its own clock.
+  var sum = 0.0;
+  for (var i = 0; i < 2; i++) {
+    let q = p * (2.3 + 1.4 * f32(i)) + 17.0 * f32(i);
+    let id = floor(q);
+    let r = hash21(id);
+    let age = fract(time * (0.9 + 0.5 * r) + r * 9.0);
+    let c = fract(q) - 0.5 - (vec2f(hash21(id + 4.0), hash21(id + 8.0)) - 0.5) * 0.4;
+    let d = length(c) - age * 0.34;
+    sum += sin(d * 60.0) * smoothstep(0.07, 0.0, abs(d)) * (1.0 - age) * (1.0 - age);
+  }
+  return sum;
+}
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+  let kind = i32(in.data.y);
+  let wp = in.world;
+  let time = frame.time.x;
+  let lit = relit(wp.xz);
+  let body = t.ground;
+  // Less color than the rim: the lamps must be able to warm it.
+  let tint = mix(t.crest, vec3f(dot(t.crest, vec3f(0.33))), 0.5);
+  var c = body;
+  var rough = 0.9;
+  var metal = 0.0;
+  var bump = 0.0;
+  if (kind == 0) {
+    // A worn track in the middle, dry soil beside it, and the ruts of all who rode here.
+    let n = soft_fbm(wp.xy * vec2f(0.55, 1.1) + wp.z * 0.4 + 90.0, 4);
+    let fine = soft_fbm(wp.xz * 3.1 + wp.y * 2.3 + 60.0, 4);
+    let path = smoothstep(1.15, 0.35, abs(wp.z + (n - 0.5) * 0.5));
+    c = mix(mix(body, tint, 0.32) * (0.5 + 0.9 * fine), tint * (0.6 + 0.65 * fine), path);
+    let rut = soft_noise(vec2f(wp.x * 0.9 + 9.0, wp.z * 7.0 + 30.0)) * path;
+    let grit = soft_noise(wp.xz * 24.0 + 300.0);
+    c *= (1.0 - 0.3 * path * smoothstep(0.55, 0.8, soft_noise(vec2f(wp.x * 5.5 + 99.0, wp.z * 1.2 + 9.0)))) * (0.88 + 0.24 * grit);
+    bump = fine * 0.12 + rut * 0.07 + grit * 0.012;
+    rough = 0.95;
+  } else if (kind == 1) {
+    let n = soft_fbm(wp.xy * vec2f(0.5, 0.7) + wp.z * 0.3 + 90.0, 4);
+    let fine = soft_fbm(vec2f(wp.x + wp.y * 0.8, wp.z) * vec2f(3.0, 3.6) + 70.0, 4);
+    let seam = abs(fract(wp.x * 0.37 + n) - 0.5);
+    c = mix(body, tint, 0.62) * (0.55 + 0.95 * fine) * (1.0 - 0.4 * smoothstep(0.025, 0.0, seam));
+    bump = fine * 0.14 + smoothstep(0.0, 0.03, seam) * 0.04;
+    rough = 0.82;
+  } else if (kind == 2) {
+    let fine = soft_fbm(wp.xy * vec2f(2.5, 5.0) + wp.z * 2.0 + 70.0, 4);
+    c = mix(vec3f(0.4, 0.5, 0.68), tint, 0.35) * (0.62 + 0.4 * fine);
+    rough = 0.16 + 0.3 * fine;
+    bump = fine * 0.03;
+  } else if (kind == 3) {
+    let n = soft_fbm(wp.xy * 1.3 + wp.z + 90.0, 4);
+    if (t.rain > 0.5) {
+      // Glazed tiles in rows, wet, with water in the joints.
+      let size = vec2f(0.5, 0.34);
+      let q = wp.xz / size;
+      let f = fract(q);
+      let id = floor(q);
+      let joint = min(min(f.x, 1.0 - f.x) * size.x, min(f.y, 1.0 - f.y) * size.y);
+      let tone = hash21(id + 50.0);
+      // A joint fades to its mean when the tiles are small on the screen.
+      let fine_joint = saturate(2.0 - 2.2 * max(fwidth(q.x), fwidth(q.y)));
+      let pool = smoothstep(0.42, 0.62, soft_fbm(wp.xz * vec2f(0.5, 0.9) + 40.0, 3));
+      c = mix(body * 1.5, mix(t.crest, tint * vec3f(1.25, 1.05, 0.8), 0.6), 0.6) * (0.85 + 0.4 * tone) * (0.9 + 0.3 * n) * mix(0.88, mix(0.35, 1.0, smoothstep(0.004, 0.022, joint)), fine_joint);
+      let joint_dark = fine_joint * smoothstep(0.022, 0.004, joint);
+      c *= mix(1.0, 0.42, pool);
+      rough = mix(0.34 + 0.2 * tone, 0.13, pool);
+      // The joints are thinner than a pixel at a low angle: only the rain moves the surface.
+      bump = drops(wp.xz, time) * 0.0024 * smoothstep(26.0, 12.0, in.distance) * pool;
+      metal = 0.0;
+      // The wet tiles are a mirror for the sky at a low angle, most of all in the pools.
+      let flat_view = 1.0 - saturate(dot(in.view, in.normal));
+      (*s).glow += mix(t.mid, t.low, 0.6) * pow(flat_view, 4.0) * mix(0.25, 1.0, pool) * 0.55;
+      // A wet road stretches each light to the eye: the moon, the signs behind the road, and the headlight.
+      let ray = -in.view.x / max(in.view.z, 0.2);
+      let break_up = (0.45 + 0.9 * soft_noise(vec2f(wp.x * 2.2 + 40.0, wp.z * 5.0 + 60.0))) * mix(0.4, 1.0, pool) * mix(1.0, 0.45, joint_dark);
+      let moon = ray - t.sun_x + 0.05 * (soft_noise(vec2f(wp.x * 1.7 + 80.0, wp.z * 7.0 + 30.0)) - 0.5);
+      (*s).glow += t.sun * exp(-moon * moon * 90.0) * 0.55 * break_up;
+      let sign = (wp.x + 0.35 * in.view.x * wp.z) / 2.6 + 40.0;
+      let r = hash21(vec2f(floor(sign), 8.0));
+      let band = abs(fract(sign) - 0.5) * 2.0;
+      let hue = select(select(t.accent, vec3f(0.2, 1.0, 0.75), r > 0.72), t.lamp, r > 0.86);
+      (*s).glow += hue * smoothstep(0.5, 0.05, band) * step(0.42, r) * smoothstep(1.0, -1.8, wp.z) * break_up * (0.1 + 0.5 * lit);
+      let ahead = wp.x - frame.params[2].w - 1.0;
+      (*s).glow += vec3f(1.0, 0.72, 0.42) * smoothstep(0.0, 1.2, ahead) * exp(-ahead * 0.3 - wp.z * wp.z * 1.5) * break_up * 0.5;
+    } else {
+      let tread = smoothstep(0.66, 0.78, fract(wp.x * 2.5));
+      let rust = smoothstep(0.5, 0.72, n);
+      c = mix(mix(body * 1.6, tint, 0.5) * (0.7 + 0.3 * n + tread * 0.25), vec3f(0.3, 0.15, 0.08), rust * 0.4);
+      bump = tread * 0.02;
+      rough = 0.5;
+      metal = 0.25;
+    }
+  } else {
+    // Boards with a gap between them, and two nails at each beam.
+    let id = floor(wp.x / 0.42);
+    let f = fract(wp.x / 0.42);
+    let r = hash21(vec2f(id, 1.0));
+    let base = mix(body * 1.5, vec3f(0.36, 0.2, 0.11), 0.6);
+    let grain = soft_fbm(vec2f(wp.x * 9.0 + r * 20.0 + 90.0, wp.z * 1.3 + 9.0), 4);
+    let nail = smoothstep(0.034, 0.02, length(vec2f((abs(f - 0.5) - 0.26) * 0.42, abs(abs(wp.z + 0.45) - 1.2))));
+    c = mix(base, tint, 0.4) * (0.62 + 0.6 * r) * (0.75 + 0.5 * grain) * mix(0.14, 1.0, smoothstep(0.02, 0.09, min(f, 1.0 - f)));
+    c = mix(c, tint * 0.9, nail);
+    bump = smoothstep(0.0, 0.1, min(f, 1.0 - f)) * 0.03 + r * 0.02 + grain * 0.012;
+    rough = 0.8;
+  }
+  if (t.snow > 0.5 && kind != 2) {
+    let drift = soft_fbm(wp.xz * vec2f(1.1, 2.3) + 20.0, 4);
+    // The wind puts deep snow at both edges.
+    let bank = max(smoothstep(0.5, 1.15, wp.z + 0.5 * (drift - 0.45)), smoothstep(-1.1, -2.4, wp.z + 1.2 * (drift - 0.45)));
+    let lie = smoothstep(0.24, 0.42, soft_fbm(wp.xz * vec2f(0.5, 0.8) + 50.0, 4) + 0.3 * bank);
+    // The tracks of all who rode here: two lines that cross, with the marks of the tread.
+    let way = vec2f(wp.z - 0.16 + 0.34 * sin(wp.x * 0.16), wp.z + 0.24 + 0.3 * sin(wp.x * 0.11 + 2.0));
+    let track = max(smoothstep(0.15, 0.09, abs(way.x)), smoothstep(0.14, 0.08, abs(way.y))) * (1.0 - bank);
+    let tread = 0.6 + 0.4 * step(0.4, fract(wp.x * 6.0 + abs(way.x) * 2.0));
+    // Ripples of the wind across the road.
+    let ripple = 0.5 + 0.5 * sin(wp.x * 5.0 + 9.0 * drift + wp.z * 1.4);
+    c = mix(c, mix(vec3f(0.5, 0.57, 0.8), vec3f(0.82, 0.85, 0.95), bank) * (0.72 + 0.4 * drift + 0.12 * ripple * (1.0 - bank)) * (1.0 - 0.6 * track * tread), lie * 0.95);
+    bump = mix(bump, drift * 0.16 + bank * 0.14 + ripple * 0.012 * (1.0 - bank) + soft_noise(wp.xz * 13.0 + 70.0) * 0.008 - track * 0.045, lie);
+    // Snow holds the light of the sky, also in the night.
+    (*s).glow += vec3f(0.07, 0.08, 0.2) * lie * (0.35 + 0.5 * drift + 0.25 * ripple + 0.55 * bank) * (1.0 - 0.75 * track * tread);
+    // Grains of ice that flash.
+    let spark = hash21(floor(wp.xz * 70.0) + floor(in.view.xy * 40.0));
+    (*s).glow += vec3f(0.7, 0.8, 1.0) * step(0.995, spark) * lie * (0.5 + 1.0 * lit);
+    rough = mix(rough, 0.72, lie);
+  }
+  // The edge that the player reads: a bright worn rim.
+  let rim = smoothstep(0.75, 1.15, wp.z);
+  c = mix(c, t.crest * 1.15, rim * 0.62);
+  // A steep wall takes less of the key light, which comes along the road.
+  c *= mix(0.5, 1.0, smoothstep(0.2, 0.6, in.normal.y));
+  c *= mix(vec3f(0.5, 0.6, 0.88), vec3f(1.08, 1.0, 0.9), lit);
+
+  let across = cross(in.world_dy, in.normal);
+  let along = cross(in.normal, in.world_dx);
+  let area = dot(in.world_dx, across);
+  var slope = sign(area) * (dpdx(bump) * across + dpdy(bump) * along);
+  // A hard step in the relief is not steeper than 45 degrees, so it makes no dots.
+  slope *= min(1.0, abs(area) / max(length(slope), 1e-9));
+  let far = smoothstep(60.0, 20.0, in.distance);
+  let normal = normalize((*s).normal * abs(area) - slope * far + in.normal * 1e-9);
+  (*s).normal = normal;
+  (*s).color = c;
+  (*s).rough = rough;
+  (*s).metal = metal;
+  (*s).coat = select(0.0, 0.5, t.rain > 0.5);
+  var glow = c * t.lamp * lit * mix(0.22, 0.6, t.rain);
+  glow += t.lamp * relight_front(wp.xz) * 0.8 * (c + 0.08);
+  glow += t.crest * rim * mix(0.12, 0.2, lit);
+  // The mist takes all that is deep.
+  let low = frame.params[2].z;
+  var mist = 0.0;
+  if (wp.y - low < 12.0) {
+    mist = smoothstep(9.0, 0.5, wp.y - low + (soft_fbm(vec2f(wp.x * 0.09 + time * 0.05 + 40.0, wp.y * 0.16 - time * 0.02 + 40.0), 4) - 0.45) * 5.0);
+  }
+  (*s).color *= 1.0 - mist;
+  (*s).glow = mix((*s).glow + glow, t.mist, mist);
+}
+"

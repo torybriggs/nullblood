@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+// The reports that a player sent with the flag button of a game on our test address: a note, a picture, the state and all inputs.
+//   tools/reports                    the list, newest first
+//   tools/reports show [ID]          the note, the state, the device and the files. Without an ID: the newest one
+//   tools/reports play [ID]          runs the same game again to the same tick, with the code that the player had, and says if the state is the same
+//        --at TICK                   stops at an earlier tick
+//        --before 120                stops 2 seconds before the report
+//        --now                       with the code of now: tools/build <game> first. It tells if a repair helps
+//        --picture                   also draws that tick in Chrome, with the screen of the player
+//   tools/reports drop ID            deletes one
+// The files are in captures/reports of the main checkout, and only on this Mac.
+import { existsSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { advance, nodeGame, save, underGPU } from './harness/run.mjs'
+import { changes } from './harness/replay.mjs'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+import { list, read, wasmOf } from './lib/reports.mjs'
+
+const { values: o, positionals: [verb = 'list', id] } = args(import.meta.url, {
+  allowPositionals: true, options: { at: { type: 'string' }, before: { type: 'string' }, now: { type: 'boolean' }, picture: { type: 'boolean' } },
+})
+const all = list()
+const pick = () => (id ? all.find((r) => r.id === id) ?? all.find((r) => r.id.includes(id)) : all[0]) ?? stop(id ? `no report ${id}` : 'there are no reports')
+function stop(message) { console.error(`reports: ${message}`); process.exit(2) }
+const seconds = (ticks) => `${(ticks / 60).toFixed(1)} s`
+
+if (verb === 'list') {
+  for (const r of all) console.log(`${r.id}  ${r.log.game}  tick ${r.log.ticks} (${seconds(r.log.ticks)})  ${r.note.split('\n')[0] || '(no note)'}`)
+  if (!all.length) console.log('No reports.')
+} else if (verb === 'show') {
+  const r = pick()
+  console.log(JSON.stringify({
+    id: r.id, time: r.time, note: r.note, game: r.log.game, tick: r.log.ticks, commit: r.commit, exact: !r.log.cut, errors: r.errors,
+    stopped: r.log.stopped, screen: r.log.start.screen, quality: r.log.quality, saved: r.log.start.saved, browser: r.env.browser, frameMs: r.perf.frameMs, missedFrames: r.perf.missedFrames,
+    state: r.log.final?.state, picture: r.log.stopped ? undefined : join(r.folder, 'picture.png'), report: join(r.folder, 'report.json'),
+  }, null, 2))
+} else if (verb === 'play') {
+  const r = pick(), { log } = r
+  if (log.cut) stop('the run was too long, so this report has no replay')
+  const file = o.now ? join(root, 'dist', log.game, 'game.wasm') : wasmOf(r)
+  if (!existsSync(file)) stop(o.now ? `run tools/build ${log.game} first` : `the code of this report is gone (commit ${r.commit}). Use --now`)
+  const wish = o.at !== undefined ? Number(o.at) : log.ticks - Number(o.before ?? 0)
+  if (!Number.isInteger(wish) || wish < 0 || wish > log.ticks) stop(`the tick must be from 0 to ${log.ticks}`)
+  if (o.picture) await underGPU([], true)
+  const end = wish === log.ticks
+  const part = { start: 0, stop: wish, events: end ? log.events : log.events.filter((e) => e[0] < wish) }
+  const info = { game: log.game, seed: log.seed, quality: log.quality, ...log.start }
+  const sim = await nodeGame(info, { file })
+  let got
+  try { got = advance(part, sim) } catch (e) { // A game that stopped for the player stops here too, with the same words.
+    console.log(JSON.stringify({ id: r.id, note: r.note, game: log.game, stopped: e.message, reported: log.stopped, same: e.message === log.stopped }, null, 2))
+    process.exit(e.message === log.stopped ? 0 : 1)
+  }
+  if (log.stopped && end) stop(o.now ? 'the game does not stop any more' : `the game did not stop as it did for the player: ${log.stopped}`)
+  const out = { id: r.id, note: r.note, game: log.game, tick: wish, hash: got.hash }
+  if (end) {
+    out.same = got.hash === log.hash
+    if (!out.same) out.changes = changes(log.final, got.snapshot).slice(0, 12)
+  }
+  if (o.picture) {
+    out.picture = await picture(r, info, part, file)
+    if (end) out.reported = join(r.folder, 'picture.png')
+  }
+  out.state = got.snapshot.state
+  console.log(JSON.stringify(out, null, 2))
+  if (out.same === false && !o.now) process.exitCode = 1
+} else if (verb === 'drop') {
+  if (!id) stop('say which one')
+  rmSync(pick().folder, { recursive: true })
+} else stop(`unknown command ${verb}. Try tools/reports --help`)
+
+/** The same run in Chrome. It draws only the last 2 seconds, enough for what the picture builds up. */
+async function picture(r, info, { stop, events }, file) {
+  const { openGame } = await import('./lib/browser.mjs')
+  const screen = events.findLast((e) => e[1] === 'screen')?.[2] ?? info.screen
+  const [width, height, scale] = screen
+  const { page, browser } = await openGame(r.log.game, {
+    size: [Math.round(width / scale), Math.round(height / scale)], scale, file, query: `paused&seed=${info.seed}&quality=${info.quality}&scale=${scale}`,
+  })
+  try {
+    const from = Math.max(0, stop - 120)
+    await page.evaluate(({ seed, start }) => nullblood.reset(seed, start), { seed: info.seed, start: { screen, saved: info.saved } })
+    await page.evaluate(({ from, events }) => {
+      let at = 0
+      for (const [tick, ...event] of events) { nullblood.step(tick - at, []); at = tick; nullblood.step(0, [event]) }
+      nullblood.step(from - at, [])
+    }, { from, events: events.filter((e) => e[0] < from && e[1] !== 'screen') })
+    await page.evaluate(advance, { start: from, stop, events: events.filter((e) => e[0] >= from && e[1] !== 'screen') })
+    const path = join(root, '.build/reports', `${r.id}-${stop}${o.now ? '-now' : ''}.png`)
+    save(path, Buffer.from((await page.evaluate(() => nullblood.capture())).split(',')[1], 'base64'))
+    return path
+  } finally { await browser.close() }
+}

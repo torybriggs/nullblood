@@ -1,0 +1,251 @@
+namespace slumberfell
+
+/// A new player pushes ahead for a second and lets go. `turn`: how far from the first view they push, radians.
+priv fn first_push(turn: f32) {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.put(math.Vec3.new(BROW.x, w.valley.floor(BROW.x, BROW.z).y, BROW.z), VIEW + turn)
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    w.run(mut i, 70)
+    i.signal("walkY", 0.0)
+    let flown = 0u32
+    for _ in 0u32..1400 { if flown > 300 && w.hero.walk.grounded { break }; flown = w.pull.air; w.run(mut i, 1) }
+    w.run(mut i, 2)
+    let at = w.hero.at()
+    // They stand in the open lane, before the river, and look at the well. The light leaves the lamp at once.
+    assert w.hero.walk.grounded && w.hero.health == 100.0 && at.z > 125.0 && at.z < 206.0 && !w.hero.wet
+    assert nullblood.feel.wrap_angle(std.f32.atan2(LONE.x - at.x, LONE.z - at.z) - w.aim.yaw).abs() < 0.3
+    assert w.pull.since < 30 || w.pull.since == LONG_AGO
+    // The wind comes one time. A second fall from the cliff opens the cloak only.
+    w.put(math.Vec3.new(BROW.x, w.valley.floor(BROW.x, BROW.z).y, BROW.z), VIEW)
+    i.signal("walkY", -1.0)
+    let fell = false
+    for _ in 0u32..240 { w.run(mut i, 1); fell = fell || w.hero.caught; assert !w.flies_first() }
+    assert fell
+}
+test "the first push off the cliff ends in front of the first well: straight" { first_push(0.0) }
+test "the first push off the cliff ends in front of the first well: to the right" { first_push(-0.3) }
+test "the first push off the cliff ends in front of the first well: to the left" { first_push(0.2) }
+test "the first push off the cliff ends in front of the first well: along the wall" { first_push(0.65) }
+
+test "no first push ends on a ledge of the wall" {
+    for turn in [0.35f32, 0.42, 0.48, 0.54, 0.6, 0.65] {
+        let w = World.open(1)
+        w.enter(.Play)
+        w.put(math.Vec3.new(BROW.x, w.valley.floor(BROW.x, BROW.z).y, BROW.z), VIEW + turn)
+        let i = nullblood.Input.new()
+        i.signal("walkY", -1.0)
+        w.run(mut i, 70)
+        i.signal("walkY", 0.0)
+        w.run(mut i, 130)
+        assert w.flies_first() && w.hero.at().z < 308.0
+    }
+}
+
+test "no tree stands in the way of the first flight" {
+    for t in trees(Valley.new()) { assert !in_flight(t.x, t.z) || t.kind == 0 && t.z > 320.0 }
+}
+
+/// A hero who pushes ahead comes out of the glide down on `at` along `yaw`.
+priv fn World.comes_down(mut w: World, v: Valley, at: math.Vec3, yaw: f32) -> bool {
+    w.put(at.add(math.Vec3.Y.scale(0.3)), yaw)
+    w.hero.green = false
+    w.hero.caught = true
+    w.hero.walk.grounded = false
+    w.hero.walk.gliding = true
+    w.hero.walk.velocity = nullblood.phys.way_of(yaw).scale(10.5).add(math.Vec3.new(0.0, -2.5, 0.0))
+    for _ in 0u32..120 { if w.hero.walk.grounded { break }; let _ = w.moves(v, PUSH_ON) }
+    w.hero.walk.grounded
+}
+priv const PUSH_ON: Wish = Wish { stick: math.Vec2 { x: 0.0, y: -1.0 } }
+priv fn World.moves(mut w: World, v: Valley, wish: Wish) -> Deed {
+    let aim = w.aim
+    w.hero.tick(mut w.room, w.feel, wish, aim, .None) { x, z => v.floor(x, z) }
+}
+/// The speed in each tick, and the meters to the stop, if the player holds the stick for `held` ticks on the ground.
+priv fn World.runs_out(mut w: World, v: Valley, held: u32) -> ([f32; 60], f32) {
+    let y = v.floor(LANE_END.x, LANE_END.z).y
+    assert w.comes_down(v, LANE_END.add(math.Vec3.Y.scale(y)), VIEW)
+    let (from, speed) = (w.hero.at(), [0.0f32; 60])
+    for t in 0u32..60 {
+        let _ = w.moves(v, if t < held { PUSH_ON } else { Wish {} })
+        speed[t] = w.hero.speed()
+    }
+    (speed, std.f32.hypot(w.hero.at().x - from.x, w.hero.at().z - from.z))
+}
+/// The grass where the first flight ends.
+priv const LANE_END: math.Vec3 = math.Vec3 { x: -262.0, y: 0.0, z: 170.0 }
+
+test "out of a glide a hero who goes on keeps the speed for a moment, and one who lets go stops as before" {
+    let (w, v) = (World.open(1), Valley.new())
+    let (on, _) = w.runs_out(v, 60)
+    let (_, far) = w.runs_out(v, 0)
+    let (late, _) = w.runs_out(v, 8)
+    assert on[7] > 8.0 && on[15] > 6.5 && on[24] < 6.3
+    assert far < 1.5
+    assert late[7] > 8.0 && late[20] < 0.1
+}
+
+test "on a small place a hero out of a glide brakes at once, also with the stick held" {
+    let (w, v) = (World.open(1), Valley.new())
+    let blocks = w.blocks.clone()
+    let seen = 0u32
+    for b in blocks {
+        let top = b.at.add(math.Vec3.Y.scale(b.half.y))
+        // The columns of the shrine, the arch below the first cliff and the well over the warm wind.
+        if b.form != .Column && !(b.form == .Pier && top.distance(GATE.at()) < 12.0) && !(b.form == .Slab && b.half.x > 3.0) || v.height(top.x, top.z) > top.y - 4.0 { continue }
+        for k in 0u32..4 {
+            // The hero goes 1.2 m ahead before the feet touch, and a column is 1.7 m wide.
+            let from = top.sub(nullblood.phys.way_of(k.to_f32() * 1.57).scale(if b.form == .Column { 0.8 } else { 0.0 }))
+            if !w.comes_down(v, from, k.to_f32() * 1.57) || w.hero.at().y < top.y - 0.3 { continue }
+            let before = w.hero.speed()
+            // The edge of the next block stops the hero.
+            if before < 10.0 { continue }
+            let _ = w.moves(v, PUSH_ON)
+            seen += 1
+            assert w.hero.speed() < before - 0.5
+        }
+    }
+    assert seen >= 60
+    // Over the edge of the well: the player lets go a quarter of a second after the ground, and the hero stays on the stone.
+    for k in 0u32..4 {
+        let yaw = k.to_f32() * 1.57
+        let side = nullblood.phys.way_of(yaw + 1.57).scale(2.4)
+        assert w.comes_down(v, math.Vec3.new(LONE.x, LONE.y, LONE.z).add(side).sub(nullblood.phys.way_of(yaw).scale(2.8)), yaw)
+        for t in 0u32..60 { let _ = w.moves(v, if t < 15 { PUSH_ON } else { Wish {} }) }
+        assert w.hero.walk.grounded && w.hero.at().y > LONE.y - 0.1
+    }
+}
+
+test "a roll, a jump and a strike work from the first tick after a glide" {
+    let (w, v) = (World.open(1), Valley.new())
+    for k in 0u64..3 {
+        w.hero.act = .Free
+        assert w.comes_down(v, LANE_END.add(math.Vec3.Y.scale(v.floor(LANE_END.x, LANE_END.z).y)), VIEW)
+        let deed = w.moves(v, Wish { step: k == 0, jump: k == 1, jump_held: k == 1, strike: k == 2, ..PUSH_ON })
+        assert [deed.stepped, deed.step.jumped, deed.swung][k] && !w.hero.coasts
+    }
+}
+
+/// Four of eight ways from the bowl of the first well.
+priv fn on_the_pier(first: u32) {
+    let i = nullblood.Input.new()
+    for k in first..first + 4 {
+        let w = World.open(1)
+        w.enter(.Play)
+        let (yaw, well) = (k.to_f32() * std.f32.TAU / 8.0, w.wild.wells[0])
+        // From the bowl to the edge, with a strike each half second and no stick.
+        w.put(well.add(nullblood.phys.way_of(yaw).scale(BOWL)), yaw)
+        for t in 0u32..360 {
+            i.signal("strike", if t % 30 < 3 { 1.0 } else { 0.0 })
+            w.run(mut i, 1)
+        }
+        i.signal("strike", 0.0)
+        assert w.hero.at().y > well.y - 0.5
+        // A run into the bowl, and a fall into it.
+        for high in [0.0f32, 3.0] {
+            w.put(well.add(nullblood.phys.way_of(yaw).scale(if high > 0.0 { 0.2 } else { -1.6 })).add(math.Vec3.Y.scale(high)), yaw)
+            i.signal("walkY", if high > 0.0 { 0.0 } else { -1.0 })
+            w.run(mut i, 30)
+            i.signal("walkY", 0.0)
+            w.run(mut i, 60)
+            let at = w.hero.at()
+            assert at.y > well.y - 0.5 && std.f32.hypot(at.x - well.x, at.z - well.z) > BOWL - 0.02
+        }
+    }
+}
+test "on the pier of the first well a strike does not carry the hero over the edge, and the bowl is solid, first half" { on_the_pier(0) }
+test "on the pier of the first well a strike does not carry the hero over the edge, and the bowl is solid, second half" { on_the_pier(4) }
+
+test "the warm wind lifts a hero who only stands in it" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.put(WARM.at(), 0.0)
+    let high: f32 = 0.0
+    for _ in 0u32..400 { w.run(mut i, 1); high = std.f32.max(high, w.hero.at().y) }
+    assert high > LONE.y
+}
+
+test "from the first well one glide goes over the river, and then the light leads along the lake road, through the bell and to the shrine" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.put(w.wild.wells[0].add(math.Vec3.new(0.0, 0.0, BOWL)), std.f32.PI)
+    w.run(mut i, 5)
+    i.signal("act", 1.0)
+    w.run(mut i, 1)
+    i.signal("act", 0.0)
+    assert w.wells[0] && w.film is .Some(_)
+    while w.film is .Some(_) { w.run(mut i, 1) }
+    // The well is awake, so the first picture after the film shows no sign for it.
+    assert w.chance == .Lamp && w.pull.near == 0
+    w.run(mut i, 60)
+    assert w.film is .None && w.guided() == .Some(TO_SHRINE)
+    // The bell and the start of the way are in the picture of a phone.
+    let from = w.hero.at()
+    let (goal, ahead, _) = goal_of(w)
+    assert goal == BELL.at()
+    for to in [goal, ahead] {
+        let off = nullblood.feel.wrap_angle(std.f32.atan2(to.x - from.x, to.z - from.z) - w.aim.yaw)
+        dbg("after the film: $off")
+        assert off.abs() < 0.42
+    }
+    i.signal("walkY", -1.0)
+    let (ticks, wet, swims, bell, landed) = (0u32, 0u32, 0u32, 0u32, 0u32)
+    while ticks < 7200 && std.f32.hypot(w.hero.at().x - 110.0, w.hero.at().z - 106.0) > 12.0 {
+        let (goal, ahead, _) = goal_of(w)
+        let at = w.hero.at()
+        assert w.guided() == .Some(TO_SHRINE)
+        w.aim.yaw = std.f32.atan2(ahead.x - at.x, ahead.z - at.z)
+        // A run, a jump at the edge, and the button down until the ground.
+        if ticks == 22 { i.signal("jump", 1.0) }
+        if ticks == 24 { i.signal("jump", 0.0) }
+        if ticks == 40 { i.signal("jump", 1.0) }
+        w.run(mut i, 1)
+        ticks += 1
+        let now = w.hero.at()
+        if landed == 0 && ticks > 60 && (w.hero.walk.grounded || now.y < 0.4) { landed = ticks; i.signal("jump", 0.0); dbg("lands after $ticks ticks at ${now.x} ${now.y} ${now.z}, ${w.valley.dry(now.x, now.z)} m from the water, stamina ${w.hero.stamina}, hour ${w.hour}") }
+        // The shrine stands in the lake, so the last 30 m are a swim or a glide.
+        if landed > 0 && now.z > 134.0 && w.valley.dry(now.x, now.z) < 0.0 { swims += 1 }
+        if bell == 0 && now.x >= BELL.x { bell = ticks; dbg("bell after $ticks ticks, hour ${w.hour}"); assert w.hour > 19.8 && w.hour < 20.6 }
+        // West of the bell the goal is the bell, then the shrine. The light stays over dry land.
+        assert (goal == BELL.at()) == (at.x < BELL.x)
+        if landed > 0 && w.pull.out { wet += if w.valley.dry(w.pull.ahead.x, w.pull.ahead.z) < 0.0 && now.z > 125.0 { 1 } else { 0 } }
+    }
+    dbg("at the shrine after $ticks ticks, hour ${w.hour}, $swims ticks in the water, $wet ticks the light points at water")
+    assert ticks < 7200 && bell > 0 && swims < 150 && wet == 0 && w.hour > 21.5
+}
+
+test "from the camp and from the bell the light shows the road, also to a person who looks at the shrine" {
+    for (x, z) in [(-168.0f32, 214.0f32), (-20.0, 231.0), (22.0, 178.0), (60.0, 170.0)] {
+        let w = World.open(1)
+        w.enter(.Play)
+        w.wells[0] = true
+        w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), 0.0)
+        for turn in 0u32..8 {
+            w.aim.yaw = std.f32.atan2(SHRINE.x - x, SHRINE.z - z) + turn.to_f32() * std.f32.TAU / 8.0
+            w.pull.since = LONG_AGO
+            w.pulls()
+            // The next 24 m of the light.
+            let to = w.pull.ahead.sub(w.hero.at())
+            for k in 1u32..9 {
+                let p = w.hero.at().add(to.normalize_or_zero().scale(std.f32.min(3.0 * k.to_f32(), to.length())))
+                assert w.valley.dry(p.x, p.z) > 0.0
+            }
+        }
+    }
+}
+
+test "a hero who leaves the lake road for the lake gets the shrine as the goal" {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.wells[0] = true
+    for (x, z) in [(-100.0f32, 60.0f32), (-58.0, -14.0), (20.0, 60.0)] {
+        w.put(math.Vec3.new(x, std.f32.max(w.valley.floor(x, z).y, 0.0), z), 0.0)
+        let (goal, _, _) = goal_of(w)
+        dbg("$x $z: ${goal.x} ${goal.z}")
+        assert goal == w.wild.wells[1]
+    }
+}

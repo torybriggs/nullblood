@@ -1,0 +1,71 @@
+/// Slow motion. It changes the speed of game time and never the ride: the clock of the run counts steps.
+namespace afterglow.fx
+
+@derive(Copy)
+pub struct Pace {
+    /// 1 is real time.
+    pub now: f64 = 1.0
+    /// Game seconds that the air stands still for a trick.
+    hang: f64 = 0.0
+    /// The air stands still one time in a jump, also with many tricks.
+    hung: bool = false
+    /// Real seconds that a landing stops the picture.
+    stop: f64 = 0.0
+    /// Real seconds that are left of the slow moment to save a landing.
+    save: f64 = 0.0
+}
+
+pub fn Pace.on(mut p: Pace, fact: afterglow.ride.Fact) {
+    match fact {
+        .Land { .. } => { p.hung = false }
+        // Only high up: the clock must run at full speed again when the rider picks the moment to let go.
+        .Stretch { trick, room, .. } => {
+            p.hang = if room && !p.hung { afterglow.art.stage(trick).hang } else { 0.0 }
+            p.hung = p.hung || p.hang > 0.0
+        }
+        // The tricks of one jump come together: the longest stop wins.
+        .Trick { trick, index, .. } => {
+            let stop = afterglow.art.stage(trick).stop
+            p.stop = if index == 0 { stop } else { std.f64.max(p.stop, stop) }
+            p.hung = false
+            p.hang = 0.0
+        }
+        // No full stop here: the rider must see how much time is left.
+        .Slip(_) => {
+            p.save = 0.6
+            p.hang = 0.0
+        }
+        .Close(_) => {
+            p.stop = 0.06
+            p.save = 0.0
+        }
+        .Crash { .. } => p.calm()
+        .Respawn(_) => {
+            p.calm()
+            p.hung = false
+        }
+        _ => {}
+    }
+}
+
+priv fn Pace.calm(mut p: Pace) {
+    p.hang = 0.0
+    p.stop = 0.0
+    p.save = 0.0
+}
+
+/// `dt` is real time. The answer is the speed of game time, 0 to 1.
+pub fn Pace.step(mut p: Pace, state: afterglow.ride.State, dt: f64) -> f64 {
+    if p.stop > 0.0 {
+        p.stop -= dt
+        p.now = 0.06
+        return p.now
+    }
+    let end = (state.phase == .Crashed && state.phase_time < 0.22) || (state.phase == .Finished && state.phase_time < 0.5)
+    let slow = p.hang > 0.0 || p.save > 0.0
+    let want = if end { 0.35 } else if slow { 0.38 } else { 1.0 }
+    p.now += (want - p.now) * std.f64.min(1.0, dt * (if slow { 30.0 } else { 14.0 }))
+    p.hang -= dt * p.now
+    p.save -= dt
+    p.now
+}

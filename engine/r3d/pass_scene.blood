@@ -1,0 +1,718 @@
+/// The main pass: all lights on all surfaces, then the sky, into the HDR image.
+/// A `Look` is surface code from the game.
+namespace nullblood.r3d
+
+/// Surface code of a game. All looks of a kind are in one shader, which selects the code for each
+/// pixel: Safari needs load time for each different shader, not for each line. `Scene.split` gives each look its own.
+/// `reach`: the most that its `bend` moves a vertex, in meters of the mesh.
+struct LookCode { code: str, glass: bool, kind: u32, reach: f32 = 0.0 }
+
+/// A look with this function in place of `surface` has no material: clouds, flames, sparks. It gives its light
+/// and its alpha. These looks have their own small shader, because the sun, the lamps and the sky do not light
+/// them. A branch in the shader of the materials was slower than no change (measured).
+const GLOW: str = "fn glow("
+
+/// A look with this function in place of `surface` gets the light of its vertices: sun with one shadow read, lamps
+/// and sky, no gloss. For grass, leaves and other small dull things: a pixel runs its shader one time for each triangle.
+const MATTE: str = "fn matte("
+
+/// Looks that share a shader and bind group 2. A game with one layout or none has one kind, if it does not `split`.
+@derive(Copy)
+struct Kind {
+    layout: Option<nullblood.gfx.BindLayout> = .None
+    group: Option<nullblood.gfx.BindGroup> = .None
+    /// Its looks have `glow`, not `surface`.
+    air: bool = false
+    /// The joint shader that draws until this one is compiled.
+    joint: Option<u64> = .None
+    /// Its looks have `matte`.
+    matte: bool = false
+    form: Form = Form {}
+    /// Only for a `form` that needs them. Id 0: the pipelines of the solid meshes.
+    shadow: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    depth: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    /// Things with holes, when there is no prepass: only their depth, in the scene pass. A hole stops the early depth test, so without this
+    /// Safari gives its full light to each hidden leaf (measured: 1 ms for one full layer, and almost nothing with it).
+    holes: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    solid: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    glass: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+}
+
+fn Kind.pipeline(k: Kind, stage: Stage) -> nullblood.gfx.RenderPipeline { match stage { .Glass => k.glass, .Holes => k.holes, _ => k.solid } }
+
+/// Everything that a surface pipeline needs to know about the frame.
+@derive(Copy)
+struct SceneFormat { samples: u32, equal_depth: bool, softness: u32, mirror: bool, plain: bool, fog_sky: bool }
+
+/// `holes`: the first of the two draws of a thing with holes.
+priv fn look_pipeline(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, move layouts: Vec<nullblood.gfx.BindLayout>, module: nullblood.gfx.Shader, glass: bool, vertex: str, form: Form, holes: bool = false) -> nullblood.gfx.RenderPipeline {
+    let entry = if holes { "fs_holes" } else if format.mirror && !glass { "fs_mirror" } else { "fs" }
+    let known = format.equal_depth || (form.cut && !holes)
+    let blend: Option<nullblood.gfx.Blend> = if glass { .Some(nullblood.gfx.Blend.over()) } else { .None }
+    let targets = if holes { [nullblood.gfx.Target { format: HDR_FORMAT, write_mask: 0 }].to_vec() } else { targets_of(format, move blend, !glass) }
+    gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "scene"
+        layout: gpu.pipeline_layout(move layouts)
+        vertex: nullblood.gfx.VertexState { module, entry_point: vertex.clone(), buffers: [vertex_layout(), number_layout()] }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: entry.clone(), targets: move targets })
+        primitive: nullblood.gfx.Primitive { cull_mode: if form.two_sided { "none" } else { "back" } }
+        depth_stencil: .Some(nullblood.gfx.DepthState {
+            depth_compare: if known && !glass { "equal" } else { "greater" }
+            depth_write_enabled: !known && !glass
+        })
+        multisample: nullblood.gfx.Multisample { count: format.samples, alpha_to_coverage_enabled: holes && format.samples > 1 }
+    })
+}
+
+/// Makes the shader and the pipelines of the looks `members`.
+fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, base: [nullblood.gfx.BindLayout; 2], mut kind: Kind, dense: str, lamps: LampText) -> nullblood.gfx.Shader {
+    let module = kind_module(mut gpu, format, around, looks, members, kind, dense, lamps)
+    kind.holes = nullblood.gfx.RenderPipeline { id: 0 }
+    for glass in [false, true] {
+        let used = false
+        for i in members { if looks[i].glass == glass { used = true } }
+        if !used { continue }
+        let layouts: Vec<nullblood.gfx.BindLayout> = [base[0], base[1]]
+        if kind.layout is .Some(own) { layouts.push(own) }
+        let vertex = if (format.plain || kind.matte) && !kind.air { "vs_plain" } else { "vs" }
+        if kind.form.cut && !glass && !format.equal_depth { kind.holes = look_pipeline(mut gpu, format, layouts.clone(), module, false, vertex, kind.form, true) }
+        let made = look_pipeline(mut gpu, format, move layouts, module, glass, vertex, kind.form)
+        if glass { kind.glass = made } else { kind.solid = made }
+    }
+    module
+}
+
+/// The shader of the looks `members`. `around` has the WGSL function `light_around`: the light from the probes or the sky.
+priv fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, kind: Kind, dense: str, lamps: LampText) -> nullblood.gfx.Shader {
+    let (air, form) = (kind.air, kind.form)
+    let declared: Vec<Part> = []
+    let cases: str = ""
+    for i in members {
+        if looks[i].code.is_empty() { continue }
+        add_code(mut declared, own_names(looks[i].code.clone(), i), i)
+        let call = if air { "out = glow_${i}(in);" } else { "surface_${i}(in, s);" }
+        // A chain of `if`: Metal made much slower code from a `switch` here (measured).
+        cases.push("if (look == ${i}u) { ${call} } else ")
+    }
+    let plain = format.plain || kind.matte
+    let input = if plain && !air { "PlainVarying" } else { "Varying" }
+    let shape = shape_code(looks, members, form, format, input)
+    let noise = if format.plain { FLAT_NOISE } else { SOFT_NOISE }
+    if air {
+        return gpu.shader("scene air", shader_text([
+            "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
+            WGSL_SURFACE, all_code(declared)
+            "fn glow_of(look: u32, in: SurfaceIn) -> vec4f { var out = vec4f(0);\n${cases}{}\nreturn out; }", shaped(VERTEX_SHADER, form), AIR_SHADER, shape
+        ]))
+    }
+    if plain {
+        return gpu.shader("scene plain", shader_text([
+            "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
+            if format.plain { "fn sun_here(world: vec3f, n: vec3f) -> f32 { return 1; }" } else { "$WGSL_SUN$SUN_HARD$SUN_HERE" }
+            if format.plain { "" } else { lamps.hard.clone() }
+            WGSL_SURFACE, all_code(declared)
+            "fn surface_of(look: u32, in: SurfaceIn, s: ptr<function, Surface>) {\n${cases}{} }", shaped(VERTEX_SHADER, form), PATTERN, shaped(PLAIN_SHADER.replace(VERTEX_LAMP, if format.plain { "" } else { lamps.at_vertex }), form), shape
+        ]))
+    }
+    gpu.shader("scene", shader_text([
+        // The look is equal in all pixels of a triangle, so derivatives in its code are correct.
+        "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
+        WGSL_SUN, sun_filter(format.softness), lamps.soft.clone()
+        if format.mirror { OCCLUSION } else { NO_OCCLUSION }
+        WGSL_AROUND, around.clone()
+        WGSL_SURFACE, all_code(declared)
+        "fn surface_of(look: u32, in: SurfaceIn, s: ptr<function, Surface>) {\n${cases}{} }", shaped(VERTEX_SHADER, form), PATTERN, shaped(SCENE_SHADER.replace(PIXEL_LAMP, lamps.at_pixel), form), shape
+        dense.clone()
+    ]))
+}
+
+/// `lamp_shadows` puts its code at these places.
+const VERTEX_LAMP: str = "// The shadow at a vertex."
+const PIXEL_LAMP: str = "// The shadow at a pixel."
+
+priv fn sun_filter(softness: u32) -> str { match softness { 0 => SUN_HARD, 1 => SUN_SMOOTH, _ => SUN_SOFT } }
+
+/// The color targets of the scene pass. Sky, glass and layers do not write the second one.
+priv fn targets_of(format: SceneFormat, move blend: Option<nullblood.gfx.Blend>, mirror: bool) -> Vec<nullblood.gfx.Target> {
+    let out: Vec<nullblood.gfx.Target> = [nullblood.gfx.Target { format: HDR_FORMAT, blend: move blend }]
+    if format.mirror { out.push(nullblood.gfx.Target { format: "rgba8unorm", write_mask: if mirror { 0xf } else { 0 } }) }
+    out
+}
+
+priv fn vertex_layout() -> nullblood.gfx.VertexBuffer {
+    nullblood.gfx.VertexBuffer {
+        array_stride: 28
+        attributes: [
+            nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x3" }
+            nullblood.gfx.Attribute { shader_location: 1, offset: 12, format: "snorm16x4" }
+            nullblood.gfx.Attribute { shader_location: 2, offset: 20, format: "float32x2" }
+        ]
+    }
+}
+
+priv fn sky_pipeline(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, move layouts: Vec<nullblood.gfx.BindLayout>) -> nullblood.gfx.RenderPipeline {
+    let module = gpu.shader("background", shader_text([
+        WGSL_FRAME, WGSL_NOISE, WGSL_SKY, WGSL_SKY_LIGHT, WGSL_SCREEN, BACKGROUND_SHADER
+    ]))
+    gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "background"
+        layout: gpu.pipeline_layout(move layouts)
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: targets_of(format, .None, false) })
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: "equal", depth_write_enabled: false })
+        multisample: nullblood.gfx.Multisample { count: format.samples }
+    })
+}
+
+/// The only read of a cube in the looks with `glow`. In Safari a texture type in a shader costs about 75 ms of load time,
+/// also if the read does not run (measured). So a scene whose fog has one color gets shaders without it.
+const FOG_SKY: str = "if (frame.fog_color.w > 0) { around = textureSampleLevel(sky_cube, sky_sampler, normalize(vec3f(d.x, max(d.y, 0.0) * 0.5 + 0.04, d.z)), 3).rgb; }"
+priv fn sky_light(fog_sky: bool) -> str { if fog_sky { WGSL_SKY_LIGHT.clone() } else { WGSL_SKY_LIGHT.replace(FOG_SKY, "") } }
+
+/// The sky as light. The background has only this part: each texture type costs load time in Safari.
+const WGSL_SKY_LIGHT: str = r"
+@group(1) @binding(2) var air_cube: texture_cube<f32>;
+@group(1) @binding(3) var sky_cube: texture_cube<f32>;
+@group(1) @binding(4) var sky_sampler: sampler;
+
+/// The part of the light that gets through the height fog. `distance` can be very large for the sky.
+fn fog_clear(d: vec3f, distance: f32) -> f32 {
+    let fall = max(frame.fog.y, 1e-4);
+    let start = exp(-fall * clamp(frame.eye.y - frame.fog.z, -20.0, 1e4));
+    let rise = fall * d.y * distance;
+    let amount = select(distance, distance * (1 - exp(-clamp(rise, -30.0, 60.0))) / rise, abs(rise) > 1e-3);
+    return exp(-min(frame.fog.x * start * amount, 40.0));
+}
+fn fogged(color: vec3f, d: vec3f, distance: f32) -> vec3f {
+    if (frame.fog.x <= 0) { return color; }
+    let clear = fog_clear(d, distance);
+    var around = vec3f(1);
+    // A read of a cube costs time in each pixel, and many games have a fog of one color.
+    if (frame.fog_color.w > 0) { around = textureSampleLevel(sky_cube, sky_sampler, normalize(vec3f(d.x, max(d.y, 0.0) * 0.5 + 0.04, d.z)), 3).rgb; }
+    let mu = max(dot(d, frame.sun.xyz), 0);
+    let glow = frame.sunlight.rgb * (0.05 * pow(mu, 4) + 0.22 * pow(mu, 24)) * frame.fog.w;
+    return mix(mix(vec3f(1), around, frame.fog_color.w) * frame.fog_color.rgb + glow, color, clear);
+}
+"
+
+const WGSL_LIGHT: str = r"
+@group(1) @binding(0) var sun_map: texture_depth_2d_array;
+@group(1) @binding(1) var sun_sampler: sampler_comparison;
+@group(1) @binding(5) var<storage, read> sky_terms: array<vec4f, 9>;
+@group(1) @binding(6) var detail: texture_2d_array<f32>;
+@group(1) @binding(7) var detail_sampler: sampler;
+
+/// Average radiance of the sky around `n`, for diffuse light.
+fn sky_diffuse(n: vec3f) -> vec3f {
+    let c = sky_terms[0].rgb + sky_terms[1].rgb * n.y + sky_terms[2].rgb * n.z + sky_terms[3].rgb * n.x
+        + sky_terms[4].rgb * n.x * n.y + sky_terms[5].rgb * n.y * n.z + sky_terms[6].rgb * (3 * n.z * n.z - 1)
+        + sky_terms[7].rgb * n.x * n.z + sky_terms[8].rgb * (n.x * n.x - n.y * n.y);
+    return max(c, vec3f(0)) * frame.tune.y;
+}
+fn sky_mirror(r: vec3f, rough: f32) -> vec3f { return textureSampleLevel(sky_cube, sky_sampler, r, rough * 5).rgb * frame.tune.y; }
+
+/// One noise value for each pixel. With TAA it changes each frame, so the average is smooth.
+fn dither(pixel: vec2f) -> f32 {
+    let p = pixel + 5.588238 * (frame.time.y % 64) * frame.tune.w;
+    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
+"
+
+const SOFT_NOISE: str = r"
+// `value_noise` and `fbm` from one read of a texture: much faster, but the pattern repeats.
+fn soft_noise(p: vec2f) -> f32 { return textureSampleLevel(detail, detail_sampler, p / 64, 10, 0).a; }
+/// It repeats after 32 units.
+fn soft_fbm(p: vec2f, octaves: i32) -> f32 { return textureSampleLevel(detail, detail_sampler, p / 32, 10, 0).b * select(1.0, 0.933, octaves < 4); }
+/// It repeats after 8 units, and it stays smooth at a large size.
+fn cloud_fbm(p: vec2f, octaves: i32) -> f32 {
+    let t = textureSampleLevel(detail, detail_sampler, p / 8, 10, 0);
+    return select(t.r, t.g, octaves < 4);
+}
+"
+
+/// For `plain`: the mean of the fine patterns, with no read of a texture. Clouds keep theirs, because they are large.
+const FLAT_NOISE: str = r"
+fn soft_noise(p: vec2f) -> f32 { return 0.5; }
+fn soft_fbm(p: vec2f, octaves: i32) -> f32 { return 0.47; }
+fn cloud_fbm(p: vec2f, octaves: i32) -> f32 {
+    let t = textureSampleLevel(detail, detail_sampler, p / 8, 10, 0);
+    return select(t.r, t.g, octaves < 4);
+}
+"
+
+/// Ambient occlusion and contact shadows, from the images of the prepass.
+const OCCLUSION: str = r"
+@group(1) @binding(8) var occlusion_map: texture_2d<f32>;
+fn screen_occlusion(pixel: vec2f) -> f32 { return textureSampleLevel(occlusion_map, sky_sampler, pixel * frame.size.zw, 0).r; }
+
+@group(1) @binding(9) var depth_map: texture_depth_2d;
+/// A short ray to the sun through the depth image: 1 is light. It finds the shadow of small things and
+/// closes the gap at the foot of an object. `distance` is along the view axis.
+fn contact_shadow(world: vec3f, normal: vec3f, distance: f32, pixel: vec2f) -> f32 {
+    // Far away the ray gets longer, so it has some pixels to cross.
+    let reach = max(frame.jitter.z, distance * 0.012);
+    if (frame.jitter.z <= 0 || frame.sunlight.w == 0) { return 1; }
+    let start = world + normal * (0.002 + distance * 0.0012);
+    let a = frame.clip * vec4f(start, 1);
+    let b = frame.clip * vec4f(start + frame.sun.xyz * reach, 1);
+    if (b.w < frame.eye.w) { return 1; }
+    let shift = dither(pixel);
+    for (var i = 0; i < 12; i++) {
+        let t = (f32(i) + shift) / 12;
+        let p = mix(a, b, t);
+        let at = p.xy / p.w * vec2f(0.5, -0.5) + 0.5;
+        if (any(at < vec2f(0)) || any(at >= vec2f(1))) { return 1; }
+        // The depth is near / distance. The thickness of an object is not known, so it is a part of the reach.
+        let behind = p.w - frame.eye.w / max(textureLoad(depth_map, vec2i(at * frame.size.xy), 0), 1e-7);
+        if (behind > distance * 0.0008 && behind < reach * 0.6) { return smoothstep(0.5, 1.0, t); }
+    }
+    return 1;
+}
+"
+/// Light from all sides at a surface: from the sky, or from the probes (`pass_probes.blood`).
+/// `shade` multiplies other reflections of the sky. `open` is `mirror` as a part of the sky.
+const WGSL_AROUND: str = "struct LightAround { diffuse: vec3f, mirror: vec3f, shade: vec3f, open: f32 }"
+
+const NO_OCCLUSION: str = "
+fn screen_occlusion(pixel: vec2f) -> f32 { return 1; }
+fn contact_shadow(world: vec3f, normal: vec3f, distance: f32, pixel: vec2f) -> f32 { return 1; }
+"
+
+/// `sun_shadow`: 1 is light. `distance` is along the view axis.
+const WGSL_SUN: str = r"
+/// Meters from the near to the far side of a cascade.
+fn sun_span(layer: i32) -> f32 {
+    let m = frame.sun_clip[layer];
+    return 1 / length(vec3f(m[0].z, m[1].z, m[2].z));
+}
+fn sun_lookup(layer: i32, at: vec3f) -> f32 { return textureSampleCompareLevel(sun_map, sun_sampler, at.xy, layer, at.z); }
+
+/// The sun at a point with one read, for the light of a vertex. `distance` is along the view axis.
+fn sun_point(world: vec3f, distance: f32) -> f32 {
+    for (var i = 0; i < i32(frame.sunlight.w); i++) {
+        if (distance > frame.splits[i] && frame.splits.x >= 0) { continue; }
+        let c = frame.sun_clip[i] * vec4f(world, 1);
+        let at = vec3f(c.xy * vec2f(0.5, -0.5) + 0.5, c.z - frame.texel[i] * 1.5 / sun_span(i));
+        if (all(at.xy >= vec2f(0.004)) && all(at.xy <= vec2f(0.996)) && at.z <= 1) { return sun_lookup(i, at); }
+    }
+    return 1;
+}
+
+fn sun_shadow(world: vec3f, normal: vec3f, distance: f32, pixel: vec2f) -> f32 {
+    let last = i32(frame.sunlight.w);
+    if (last == 0) { return 1; }
+    // Another camera (`Eye`) is not in the middle of the maps. It takes the first one that has the point.
+    if (frame.splits.x < 0) {
+        for (var i = 0; i < last; i++) {
+            let c = frame.sun_clip[i] * vec4f(world + normal * frame.texel[i] * 1.8, 1);
+            let at = vec3f(c.xy * vec2f(0.5, -0.5) + 0.5, c.z - frame.texel[i] * 0.6 / sun_span(i));
+            if (all(at.xy >= vec2f(0.01)) && all(at.xy <= vec2f(0.99)) && at.z >= 0 && at.z <= 1) { return sun_filter(i, at, pixel); }
+        }
+        return 1;
+    }
+    var layer = 0;
+    while (layer < last - 1 && distance > frame.splits[layer]) { layer++; }
+    // The end of a cascade changes slowly into the next one, and the last one into light, so there is no
+    // line. With TAA, each pixel selects one of the two. With no TAA that shows as dots, so it reads both.
+    var part = saturate((distance / frame.splits[layer] - 0.88) / 0.12);
+    if (frame.tune.w > 0 && layer < last - 1) {
+        if (part > dither(pixel)) { layer++; }
+        part = 0;
+    }
+    // After the end of a cascade only the next one counts. After the last one it is light.
+    if (part >= 1) { layer++; part = 0; }
+    let lean = 1 - saturate(dot(normal, frame.sun.xyz));
+    var light = 0.0;
+    var weight = 1 - part;
+    for (var i = layer; i < layer + 2 && weight > 0; i++) {
+        var here = 1.0;
+        if (i < last) {
+            let p = world + normal * frame.texel[i] * (0.9 + 2.2 * lean);
+            let c = frame.sun_clip[i] * vec4f(p, 1);
+            let at = vec3f(c.xy * vec2f(0.5, -0.5) + 0.5, c.z - frame.texel[i] * 0.6 / sun_span(i));
+            if (all(at.xy >= vec2f(0.004)) && all(at.xy <= vec2f(0.996)) && at.z <= 1) { here = sun_filter(i, at, pixel); }
+        }
+        light += here * weight;
+        weight = select(0.0, part, i == layer);
+    }
+    return light;
+}
+"
+
+/// The shadow filters. A pipeline holds only one, so it compiles faster.
+const SUN_HARD: str = r"
+fn sun_filter(layer: i32, at: vec3f, pixel: vec2f) -> f32 { return sun_lookup(layer, at); }
+"
+const SUN_SMOOTH: str = r"
+/// Three by three texels with four reads and smooth weights (I. Castano). It has no noise.
+fn sun_filter(layer: i32, at: vec3f, pixel: vec2f) -> f32 {
+    let size = frame.splits.w;
+    let p = at.xy * size;
+    let base = floor(p + 0.5);
+    let f = p + 0.5 - base;
+    let c = (base - 0.5) / size;
+    let w0 = 3 - 2 * f; let w1 = 1 + 2 * f;
+    let o0 = ((2 - f) / w0 - 1) / size; let o1 = (f / w1 + 1) / size;
+    return (w0.x * w0.y * sun_lookup(layer, vec3f(c + o0, at.z))
+        + w1.x * w0.y * sun_lookup(layer, vec3f(c + vec2f(o1.x, o0.y), at.z))
+        + w0.x * w1.y * sun_lookup(layer, vec3f(c + vec2f(o0.x, o1.y), at.z))
+        + w1.x * w1.y * sun_lookup(layer, vec3f(c + o1, at.z))) / 16;
+}
+"
+const SUN_SOFT: str = r"
+const TAPS = array<vec2f, 16>(
+    vec2f(-0.94201624, -0.39906216), vec2f(0.94558609, -0.76890725), vec2f(-0.094184101, -0.92938870), vec2f(0.34495938, 0.29387760),
+    vec2f(-0.91588581, 0.45771432), vec2f(-0.81544232, -0.87912464), vec2f(-0.38277543, 0.27676845), vec2f(0.97484398, 0.75648379),
+    vec2f(0.44323325, -0.97511554), vec2f(0.53742981, -0.47373420), vec2f(-0.26496911, -0.41893023), vec2f(0.79197514, 0.19090188),
+    vec2f(-0.24188840, 0.99706507), vec2f(-0.81409955, 0.91437590), vec2f(0.19984126, 0.78641367), vec2f(0.14383161, -0.14100790));
+
+/// The shadow edge gets softer with the distance to the caster.
+fn sun_filter(layer: i32, at: vec3f, pixel: vec2f) -> f32 {
+    let slope = max(frame.sun.w, 0.004) * 2 * sun_span(layer) / frame.texel[layer] / frame.splits.w;
+    let search = clamp(at.z * slope, 2 / frame.splits.w, 0.035);
+    let turn = dither(pixel) * 6.2831853;
+    let spin = mat2x2f(cos(turn), sin(turn), -sin(turn), cos(turn));
+    var near = 0.0;
+    var count = 0.0;
+    // The search does not turn: a turn makes some pixels miss a thin caster, and they shine on polished metal.
+    for (var i = 0; i < 16; i++) {
+        let uv = at.xy + TAPS[i] * search;
+        let z = textureLoad(sun_map, vec2i(clamp(uv, vec2f(0), vec2f(0.9999)) * frame.splits.w), layer, 0);
+        if (z < at.z) { near += z; count += 1; }
+    }
+    if (count == 0) { return 1; }
+    let radius = clamp((at.z - near / count) * slope, 1.2 / frame.splits.w, 0.03);
+    var sum = 0.0;
+    for (var i = 0; i < 16; i++) { sum += sun_lookup(layer, vec3f(at.xy + spin * TAPS[i] * radius, at.z)); }
+    return sum / 16;
+}
+"
+
+const VERTEX_SHADER: str = r"
+struct Varying {
+    @builtin(position) @invariant clip: vec4f,
+    @location(0) world: vec3f, @location(1) object: vec3f, @location(2) normal: vec3f,
+    @location(3) uv_edge: vec3f, @location(4) @interpolate(flat) id: u32,
+}
+@vertex fn vs(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @builtin(vertex_index) index: u32) -> Varying {
+    return varying_of(position, normal, uv, id, index);
+}
+fn varying_of(position: vec3f, normal: vec4f, uv: vec2f, id: u32, index: u32) -> Varying {
+    let i = instances[id];
+    // The material of a skin stays on the rest shape, so it does not slide.
+    let skin = skin_of(i);
+    var object = position;
+    if (skin > 0) { object = place_of(index - skin); }
+    let world = to_world(i, position);
+    return Varying(frame.clip * vec4f(world, 1), world, object * object_scale(i), normal.xyz, vec3f(uv, normal.w), id);
+}
+
+fn surface_in(v: Varying, i: Instance) -> SurfaceIn {
+    var in: SurfaceIn;
+    in.world = v.world;
+    let to_eye = frame.eye.xyz - v.world;
+    let distance = length(to_eye);
+    in.view = to_eye / distance;
+    in.distance = distance;
+    in.object = v.object;
+    in.object_dx = dpdx(v.object);
+    in.object_dy = dpdy(v.object);
+    in.object_normal = normalize(v.normal);
+    in.normal = turn_normal(i, in.object_normal);
+    in.uv = v.uv_edge.xy;
+    in.uv_dx = dpdx(v.uv_edge.xy);
+    in.uv_dy = dpdy(v.uv_edge.xy);
+    in.world_dx = dpdx(v.world);
+    in.world_dy = dpdy(v.world);
+    in.edge = saturate(v.uv_edge.z);
+    in.data = i.data;
+    in.pixel = v.clip.xy;
+    in.material = i.material;
+    return in;
+}
+struct ShadedOut { @location(0) light: vec4f, @location(1) mirror: vec4f }
+"
+
+/// The looks with `glow`.
+const AIR_SHADER: str = r"
+fn air_light(v: Varying) -> vec4f {
+    let i = instances[v.id];
+    let in = surface_in(v, i);
+    let air = glow_of(look_of(i), in);
+    return vec4f(min(fogged(air.rgb, -in.view, in.distance) * air.a, vec3f(frame.jitter.w)), air.a);
+}
+fn lit(v: Varying) -> vec4f { return air_light(v); }
+fn lit_mirror(v: Varying) -> ShadedOut { return ShadedOut(air_light(v), vec4f(0, 0, 0, 1)); }
+"
+
+/// One sample is the choice for the weakest devices, also those that draw with the processor. So the vertices have all the
+/// light and the fog, and a pixel has only the color of its look. No shadow, no pattern of a material, no reflection.
+const SUN_HERE: str = r"
+fn sun_here(world: vec3f, n: vec3f) -> f32 {
+    return sun_point(world + n * 0.03, dot(world - frame.eye.xyz, frame.ahead.xyz)) * smoothstep(-0.05, 0.12, dot(n, frame.sun.xyz));
+}
+"
+
+const PLAIN_SHADER: str = r"
+struct PlainVarying {
+    @builtin(position) @invariant clip: vec4f,
+    @location(0) world: vec3f, @location(1) object: vec3f, @location(2) normal: vec3f,
+    @location(3) uv_edge: vec3f, @location(4) @interpolate(flat) id: u32,
+    @location(5) direct: vec3f, @location(6) around: vec3f, @location(7) fog: vec4f,
+}
+@vertex fn vs_plain(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @builtin(vertex_index) index: u32) -> PlainVarying {
+    let v = varying_of(position, normal, uv, id, index);
+    let n = turn_normal(instances[id], normal.xyz);
+    var direct = frame.sunlight.rgb * saturate(dot(n, frame.sun.xyz)) / PI * sun_here(v.world, n);
+    for (var k = 0; k < i32(frame.time.z); k++) {
+        let lamp = lights[k];
+        let d = lamp.at - v.world;
+        let d2 = dot(d, d);
+        if (d2 >= lamp.range * lamp.range) { continue; }
+        let l = d / sqrt(d2);
+        let q = d2 / (lamp.range * lamp.range);
+        var power = saturate(dot(n, l)) * (1 - q * q) * (1 - q * q) / (d2 + lamp.radius * lamp.radius + 0.01) / PI;
+        if (lamp.cone > -1.5) { power *= smoothstep(lamp.cone, lamp.soft, dot(-l, lamp.aim)); }
+        // The shadow at a vertex.
+        direct += lamp.color * power;
+    }
+    let to_eye = frame.eye.xyz - v.world;
+    let distance = length(to_eye);
+    let mist = fogged(vec3f(0), -to_eye / distance, distance);
+    let clear = select(1.0, fog_clear(-to_eye / distance, distance), frame.fog.x > 0);
+    return PlainVarying(v.clip, v.world, v.object, v.normal, v.uv_edge, id, direct, sky_diffuse(n), vec4f(mist, clear));
+}
+fn plain_light(p: PlainVarying) -> vec4f {
+    let v = Varying(p.clip, p.world, p.object, p.normal, p.uv_edge, p.id);
+    let i = instances[v.id];
+    let in = surface_in(v, i);
+    let m = materials[i.material];
+    var s = Surface(m.color * unpack4x8unorm(i.tint).rgb, m.metal, in.normal, m.rough, m.glow * i.data.x, 1, m.coat, 1, 1, vec4f(0));
+    surface_of(look_of(i), in, &s);
+    let light = s.color * (p.direct + p.around * s.occlusion) * (1 - 0.4 * s.metal) + s.glow;
+    return vec4f(min((light * p.fog.w + p.fog.rgb * f32(frame.fog.x > 0)) * s.alpha, vec3f(frame.jitter.w)), s.alpha);
+}
+fn lit(p: PlainVarying) -> vec4f { return plain_light(p); }
+fn lit_mirror(p: PlainVarying) -> ShadedOut { return ShadedOut(vec4f(plain_light(p).rgb, 0), vec4f(0, 0, 0, 1)); }
+"
+
+/// The pattern of a material. A look can call `built_in` to make more than one.
+const PATTERN: str = r"
+/// Three projections of one detail layer in object space. xyz: slope. w: height, roughness in `extra`.
+struct Relief { slope: vec3f, height: f32, rough: f32 }
+fn relief(p: vec3f, dx: vec3f, dy: vec3f, n: vec3f, layer: i32) -> Relief {
+    var w = pow(abs(n), vec3f(6));
+    w /= w.x + w.y + w.z;
+    var r = Relief(vec3f(0), 0, 0);
+    if (w.x > 0.02) {
+        let t = textureSampleGrad(detail, detail_sampler, p.zy, layer, dx.zy, dy.zy);
+        r.slope += w.x * vec3f(0, t.g - 0.5, t.r - 0.5); r.height += w.x * t.b; r.rough += w.x * (t.a - 0.5);
+    }
+    if (w.y > 0.02) {
+        let t = textureSampleGrad(detail, detail_sampler, p.xz, layer, dx.xz, dy.xz);
+        r.slope += w.y * vec3f(t.r - 0.5, 0, t.g - 0.5); r.height += w.y * t.b; r.rough += w.y * (t.a - 0.5);
+    }
+    if (w.z > 0.02) {
+        let t = textureSampleGrad(detail, detail_sampler, p.xy, layer, dx.xy, dy.xy);
+        r.slope += w.z * vec3f(t.r - 0.5, t.g - 0.5, 0); r.height += w.z * t.b; r.rough += w.z * (t.a - 0.5);
+    }
+    return r;
+}
+
+fn built_in(in: SurfaceIn, i: Instance) -> Surface {
+    let m = materials[i.material];
+    let tint = unpack4x8unorm(i.tint);
+    let shift = vec3f(f32(i.seed & 255u), f32((i.seed >> 8) & 255u), f32((i.seed >> 16) & 255u)) / 17.0;
+    let p = in.object * m.scale + shift;
+    let dx = in.object_dx * m.scale;
+    let dy = in.object_dy * m.scale;
+    var fine = Relief(vec3f(0), 0.5, 0);
+    var wide = fine;
+    if (m.relief + m.grain + m.mottle + m.wear > 0) {
+        fine = relief(p, dx, dy, in.object_normal, i32(m.layer));
+        // A second, larger read hides the repeats and makes stains.
+        if (m.grain + m.mottle + m.wear > 0) { wide = relief(p.zxy * 0.173 + 0.31, dx.zxy * 0.173, dy.zxy * 0.173, in.object_normal.zxy, 0); }
+    }
+    let stain = saturate(0.5 + wide.rough * 2.2);
+    var s: Surface;
+    let mix_in = saturate((stain * 0.65 + (1 - fine.height) * 0.7 - 0.35) * 1.3) * m.mottle;
+    s.color = mix(m.color, m.second, mix_in) * tint.rgb;
+    s.metal = m.metal;
+    s.rough = m.rough + (fine.rough + wide.rough * 0.6) * m.grain * 0.8;
+    s.occlusion = mix(1.0, smoothstep(0.05, 0.6, fine.height), saturate(m.relief * 0.6));
+    s.glow = m.glow * i.data.x;
+    s.coat = m.coat;
+    if (m.wear > 0) {
+        let limit = 1.25 - m.wear * 0.9;
+        let gone = smoothstep(limit, limit + 0.10, in.edge * 0.75 + stain * 0.35 + (fine.height - 0.5) * 0.5);
+        s.color = mix(s.color, m.worn, gone);
+        s.metal = mix(s.metal, m.worn_metal, gone);
+        s.rough = mix(s.rough, 0.42 + fine.rough * 0.5, gone);
+        s.coat *= 1 - gone;
+    }
+    s.normal = turn_normal(i, normalize(in.object_normal + fine.slope * m.relief * 1.6));
+    return s;
+}
+"
+
+const SCENE_SHADER: str = r"
+// Reflection of one light: GGX, Smith and Schlick.
+
+fn ggx(n: vec3f, v: vec3f, l: vec3f, f0: vec3f, rough: f32) -> vec3f {
+    let h = normalize(v + l);
+    let a2 = rough * rough * rough * rough;
+    let nl = saturate(dot(n, l));
+    let nv = abs(dot(n, v)) + 1e-4;
+    let nh = saturate(dot(n, h));
+    let d = nh * nh * (a2 - 1) + 1;
+    let visible = 0.5 / (nl * sqrt(nv * nv * (1 - a2) + a2) + nv * sqrt(nl * nl * (1 - a2) + a2) + 1e-6);
+    let f = f0 + (1 - f0) * pow(1 - saturate(dot(v, h)), 5);
+    return f * (a2 / (PI * d * d) * visible * nl);
+}
+fn lit_by(s: Surface, v: vec3f, l: vec3f, f0: vec3f, wider: f32) -> vec3f {
+    let nl = saturate(dot(s.normal, l));
+    if (nl <= 0) { return vec3f(0); }
+    var out = s.color * ((1 - s.metal) / PI * nl) + ggx(s.normal, v, l, f0, saturate(s.rough + wider));
+    if (s.coat > 0) {
+        let f = 0.04 + 0.96 * pow(1 - saturate(dot(v, normalize(v + l))), 5);
+        out = out * (1 - f * s.coat) + ggx(s.normal, v, l, vec3f(0.04), 0.09 + wider) * s.coat;
+    }
+    return out;
+}
+/// The part of the sky light that a rough surface reflects (B. Karis, no table).
+fn sky_reflect(f0: vec3f, rough: f32, nv: f32) -> vec3f {
+    let r = rough * vec4f(-1, -0.0275, -0.572, 0.022) + vec4f(1, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    let ab = vec2f(-1.04, 1.04) * a + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+struct Shaded { light: vec4f, mirror: vec4f, open: f32 }
+fn lit(v: Varying) -> vec4f { return shade(v).light; }
+fn lit_mirror(v: Varying) -> ShadedOut { let s = shade(v); return ShadedOut(vec4f(s.light.rgb, s.open), s.mirror); }
+// The alpha of a solid surface is the part of the sky that `mirror` has here. Screen reflections take it away.
+
+fn shade(v: Varying) -> Shaded {
+    let i = instances[v.id];
+    let in = surface_in(v, i);
+    let to_eye = frame.eye.xyz - v.world;
+    let distance = in.distance;
+
+    var s = built_in(in, i);
+    s.alpha = 1;
+    s.mirror = 1;
+    surface_of(look_of(i), in, &s);
+    s.normal = normalize(s.normal);
+    // A small highlight on a bumpy surface flickers: make it wider where the normal changes fast.
+    let nx = dpdx(s.normal);
+    let ny = dpdy(s.normal);
+    let rough = clamp(s.rough, 0.05, 1.0);
+    s.rough = sqrt(sqrt(saturate(rough * rough * rough * rough + min((dot(nx, nx) + dot(ny, ny)) * 0.35, 0.18))));
+
+    let pixel = v.clip.xy;
+    let f0 = mix(vec3f(0.04), s.color, s.metal);
+    let nv = saturate(dot(s.normal, in.view));
+    let occlusion = s.occlusion * screen_occlusion(pixel);
+
+    var sun = vec3f(0);
+    var facing = dot(in.normal, frame.sun.xyz);
+    let sun_normal = in.normal;
+    if (facing > -0.1 && dot(s.normal, frame.sun.xyz) > 0) {
+        let depth = dot(-to_eye, frame.ahead.xyz);
+        var shadow = sun_shadow(v.world, sun_normal, depth, pixel) * smoothstep(-0.05, 0.12, facing);
+        if (shadow > 0) { shadow *= contact_shadow(v.world, sun_normal, depth, pixel); }
+        sun = frame.sunlight.rgb * shadow * mix(1.0, s.occlusion, 0.5);
+    }
+
+    var mask = masks[cluster_at(pixel, dot(-to_eye, frame.ahead.xyz))];
+    // The sun is the first light. One call of `lit_by` makes the shader shorter: Safari compiles it at each load.
+    var light = vec3f(0);
+    var first = any(sun > vec3f(0));
+    while (first || any(mask != vec2u(0))) {
+        var l = frame.sun.xyz;
+        var power = sun;
+        var wider = 0.0;
+        if (!first) {
+            let w = select(1u, 0u, mask.x != 0);
+            let k = w * 32 + firstTrailingBit(mask[w]);
+            let lamp = lights[k];
+            mask[w] &= mask[w] - 1;
+            let d = lamp.at - v.world;
+            let d2 = dot(d, d);
+            if (d2 > lamp.range * lamp.range) { continue; }
+            l = d / sqrt(d2);
+            let q = d2 / (lamp.range * lamp.range);
+            power = lamp.color * ((1 - q * q) * (1 - q * q) / (d2 + lamp.radius * lamp.radius + 0.01));
+            if (lamp.cone > -1.5) { power *= smoothstep(lamp.cone, lamp.soft, dot(-l, lamp.aim)); }
+            // The shadow at a pixel.
+            wider = min(lamp.radius / sqrt(d2) * 0.35, 0.4);
+        }
+        first = false;
+        light += lit_by(s, in.view, l, f0, wider) * power;
+    }
+
+    let r = reflect(-in.view, s.normal);
+    let bent = normalize(mix(r, s.normal, s.rough * s.rough * 0.6));
+    let reflected = sky_reflect(f0, s.rough, nv);
+    // Colored surfaces send some of the closed light back (Jimenez, multi-bounce).
+    let a = 2.0404 * s.color - 0.3324; let b = -4.7951 * s.color + 0.6417; let c = 2.7552 * s.color + 0.6903;
+    let bounce = max(vec3f(occlusion), ((occlusion * a + b) * occlusion + c) * occlusion);
+    let about = light_around(v.world, in.normal, s.normal, in.view, bent, s.rough);
+    light += about.diffuse * s.color * (1 - s.metal) * (1 - reflected) * bounce;
+    let open = saturate(pow(nv + occlusion, exp2(-16 * s.rough - 1)) - 1 + occlusion);
+    let above = saturate(1 + 1.6 * dot(r, in.normal));
+    var mirror = about.mirror * reflected * open * above * above;
+    if (s.coat > 0) {
+        let f = (0.04 + 0.96 * pow(1 - nv, 5)) * s.coat;
+        mirror = mirror * (1 - f) + sky_mirror(r, 0.08) * about.shade * f * open * above * above;
+        light *= 1 - f;
+    }
+    light += mirror + s.glow;
+    if (s.air.a > 0) { light = light * (1 - s.air.a) + s.air.rgb; } else { light = fogged(light, -in.view, distance); }
+    return Shaded(vec4f(min(light * s.alpha, vec3f(frame.jitter.w)), s.alpha),
+        vec4f(reflected * open * above * above, mix(1.0, s.rough, s.mirror)),
+        about.open);
+}
+"
+
+/// What `surface` code can read and change. It is also the documentation for games.
+const WGSL_SURFACE: str = r"
+struct SurfaceIn {
+    world: vec3f,               // Position in meters.
+    normal: vec3f,              // Geometric normal, world space.
+    view: vec3f,                // Unit vector to the camera.
+    distance: f32,
+    object: vec3f, object_dx: vec3f, object_dy: vec3f, object_normal: vec3f,
+    uv: vec2f, edge: f32,
+    // The change to the next pixel, for `textureSampleGrad` and tangents.
+    uv_dx: vec2f, uv_dy: vec2f, world_dx: vec3f, world_dy: vec3f,
+    data: vec4f,                // `Instance.data`.
+    pixel: vec2f,
+    material: u32,              // For `materials[in.material]`.
+}
+struct Surface {
+    color: vec3f, metal: f32,
+    normal: vec3f, rough: f32,
+    glow: vec3f, occlusion: f32,
+    coat: f32, alpha: f32,
+    mirror: f32,                // 0: no screen reflections here.
+    air: vec4f,                 // The air in front of it, in place of the fog of the scene: its light, and the part that it hides.
+}
+"
+const BACKGROUND_SHADER: str = r"
+@fragment fn fs(v: Screen) -> @location(0) vec4f {
+    let p = (v.uv * vec2f(2, -2) + vec2f(-1, 1));
+    let d = normalize(frame.ahead.xyz + frame.right.xyz * p.x * frame.right.w + frame.up.xyz * p.y * frame.up.w);
+    var c = vec3f(0);
+    if (d.y > -0.01) {
+        c = textureSampleLevel(air_cube, sky_sampler, d, 0).rgb;
+        let mu = dot(d, frame.sun.xyz);
+        let rim = cos(max(frame.sun.w, 0.0047) * 1.15);
+        let disk = smoothstep(rim, mix(rim, 1.0, 0.25), mu);
+        c += stars(d) + frame.sunlight.rgb * disk * 60;
+        c = clouds(d, c);
+    }
+    if (d.y < 0.02) { c = mix(textureSampleLevel(sky_cube, sky_sampler, d, 0).rgb, c, smoothstep(-0.01, 0.02, d.y)); }
+    return vec4f(min(fogged(c, d, 20000), vec3f(frame.jitter.w)), 1);
+}
+"

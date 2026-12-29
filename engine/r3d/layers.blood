@@ -1,0 +1,225 @@
+/// Land with four materials that mix: grass, earth, rock and sand, or others. The first one is everywhere. Each other one comes by itself
+/// where its height and its slope are right, and where a painted map puts it.
+///
+///     let land = nullblood.r3d.Layers.open(mut g, mut s, nullblood.r3d.LandMap { file: "map.webp", from: v2(-120.0, -120.0), to: v2(120.0, 120.0) }, [
+///         nullblood.r3d.LandLayer { picture: "grass.webp" }
+///         nullblood.r3d.LandLayer { picture: "earth.webp" }                                   // red in the map
+///         nullblood.r3d.LandLayer { picture: "rock.webp", steep: v2(0.18, 0.30) }             // green in the map, and each steep place
+///         nullblood.r3d.LandLayer { picture: "sand.webp", high: v2(-100.0, 0.8) }             // blue in the map, and each low place
+///     ])
+///     let _ = s.place(s.mesh(nullblood.r3d.heightfield(240.0, 240.0, 300, 300, height)), nullblood.r3d.Instance { material: land.material }, land.look)
+///
+/// A picture has its color in RGB and its height in alpha, and it repeats with no seam. The heights decide who wins at a border: the
+/// stones of the earth stand out of the grass, and the sand lies between the stones. So no border is a line or a fog.
+namespace nullblood.r3d
+
+/// One material of a land.
+pub struct LandLayer {
+    /// A file in `games/<name>/assets/`.
+    pub picture: str
+    /// Meters for one repeat.
+    pub size: f32 = 2.5
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// The color of its large stains, as a factor. They hide the repeat from far.
+    pub stain: math.Vec3 = math.Vec3 { x: 0.72, y: 0.78, z: 0.74 }
+    pub rough: f32 = 0.95
+    /// The depth of the picture in meters, from black to white.
+    pub deep: f32 = 0.05
+    /// Where it comes by itself: the lowest and the highest place in meters, and over how many meters it ends.
+    pub high: math.Vec2 = math.Vec2 { x: -100000.0, y: 100000.0 }
+    pub soft: f32 = 1.2
+    /// The slope at which it starts and at which it is all: 0 is flat, 0.3 is 45 degrees, 1 is a wall.
+    pub steep: math.Vec2 = math.Vec2 { x: -2.0, y: -1.0 }
+    /// False: only the map puts it.
+    pub wild: bool = false
+}
+
+/// The painted map: red is the second layer, green the third, blue the fourth, and white is the first. Black lets the height and the slope decide.
+pub struct LandMap {
+    /// A file in `games/<name>/assets/`, or "" for a land with no map.
+    pub file: str = ""
+    /// The x and z of its upper left and its lower right corner.
+    pub from: math.Vec2 = math.Vec2 { x: -100.0, y: -100.0 }
+    pub to: math.Vec2 = math.Vec2 { x: 100.0, y: 100.0 }
+    pub side: u32 = 256
+}
+
+pub struct Layers { pub look: Look, pub material: MaterialId }
+
+/// `side` is the size of each picture in the memory of the GPU: 0 selects `Graphics.photo_size`.
+pub fn Layers.open(mut gpu: nullblood.gfx.Gpu, mut s: Scene, map: LandMap, layers: [LandLayer; 4], side: u32 = 0) -> Layers {
+    let size = if side > 0 { side } else { gpu.graphics.photo_size }
+    let (colors, bumps) = (shelf(mut gpu, "rgba8unorm-srgb", size, 4), shelf(mut gpu, "rgba8unorm", size, 4))
+    let (color_mips, bump_mips) = (nullblood.gfx.Mips.open(mut gpu, "rgba8unorm-srgb"), nullblood.gfx.Mips.open(mut gpu, "rgba8unorm"))
+    let levels = nullblood.gfx.mip_count(size, size)
+    let pixel = nullblood.gfx.STAGE_FRAGMENT
+
+    // The slope of each picture, from its height.
+    let slope_layout = gpu.bind_layout("land slope", [nullblood.gfx.Slot.texture(0, pixel, "float")])
+    let module = gpu.shader("land slope", LAND_SLOPE.clone())
+    let slope = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "land slope", layout: gpu.pipeline_layout([slope_layout]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
+    })
+    let rows: Vec<str> = []
+    for k in 0u32..4 {
+        let l = layers[k.to_u64()]
+        gpu.load_image(colors, l.picture, k)
+        color_mips.fill(mut gpu, colors, levels, k)
+        let from = gpu.view(nullblood.gfx.ViewDesc { texture: colors, dimension: "2d", mip_level_count: .Some(1), base_array_layer: k, array_layer_count: .Some(1) })
+        let to = gpu.view(nullblood.gfx.ViewDesc { texture: bumps, dimension: "2d", mip_level_count: .Some(1), base_array_layer: k, array_layer_count: .Some(1) })
+        let group = gpu.bind_group("land slope", slope_layout, [nullblood.gfx.Bind.view(0, from)])
+        gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "land slope", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }))
+        gpu.use_render(slope)
+        gpu.bind(0, group)
+        gpu.draw(3)
+        gpu.end()
+        bump_mips.fill(mut gpu, bumps, levels, k)
+        // `wild` is about a layer that has no height and no slope of its own.
+        let own = l.wild || l.high.x > -100000.0 || l.high.y < 100000.0 || l.steep.x > -2.0
+        rows.push("LandLayer(vec3f(${l.tint.x}, ${l.tint.y}, ${l.tint.z}), ${1.0 / l.size}, vec3f(${l.stain.x}, ${l.stain.y}, ${l.stain.z}), ${l.rough}, vec4f(${l.high.x}, ${l.high.y}, ${l.steep.x}, ${l.steep.y}), ${l.soft}, ${if own { 1.0f32 } else { 0.0 }}, ${l.deep * size.to_f32() * 0.125 / l.size})")
+    }
+    // The map has its smaller levels too, so its borders do not flicker from far.
+    let paint_side = if map.file.is_empty() { 1 } else { map.side }
+    let paint = shelf(mut gpu, "rgba8unorm", paint_side, 1)
+    if map.file.is_empty() { gpu.write_texture(paint, 0, 0, nullblood.gfx.Extent { width: 1, height: 1 }, 4, [0xff00_0000u32]) } else { gpu.load_image(paint, map.file, 0) }
+    bump_mips.fill(mut gpu, paint, nullblood.gfx.mip_count(paint_side, paint_side), 0)
+    let layout = gpu.bind_layout("land layers", [
+        nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.texture(1, pixel, "float", "2d-array")
+        nullblood.gfx.Slot.texture(2, pixel, "float"), nullblood.gfx.Slot.sampler(3, pixel, "filtering"), nullblood.gfx.Slot.sampler(4, pixel, "filtering")
+    ])
+    let group = gpu.bind_group("land layers", layout, [
+        nullblood.gfx.Bind.view(0, gpu.view(nullblood.gfx.ViewDesc { texture: colors, dimension: "2d-array" }))
+        nullblood.gfx.Bind.view(1, gpu.view(nullblood.gfx.ViewDesc { texture: bumps, dimension: "2d-array" }))
+        nullblood.gfx.Bind.view(2, gpu.view(nullblood.gfx.ViewDesc { texture: paint }))
+        nullblood.gfx.Bind.sampler(3, gpu.sampler(nullblood.gfx.SamplerDesc { label: "land", max_anisotropy: 4 }))
+        nullblood.gfx.Bind.sampler(4, gpu.sampler(nullblood.gfx.SamplerDesc { label: "land map", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" }))
+    ])
+    let wide = map.to.sub(map.from)
+    let head = "struct LandLayer { tint: vec3f, scale: f32, stain: vec3f, rough: f32, place: vec4f, soft: f32, wild: f32, bump: f32 }\nconst LAND = array<LandLayer, 4>(${std.text.join(rows, ", ")});\nconst LAND_FROM = vec2f(${map.from.x}, ${map.from.y});\nconst LAND_WIDE = vec2f(${wide.x}, ${wide.y});\n"
+    let look = s.look(mut gpu, "$head$WGSL_BUMP$LAND_LOOK", false, .Some(layout), .Some(group))
+    Layers { look, material: s.material(Material { color: math.Vec3.ONE, rough: 1.0 }) }
+}
+
+/// Red and green: the slope of the height, a quarter of its real value for each texel. Blue: how far down a place is, for its shade.
+const LAND_SLOPE: str = r"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32((i << 1) & 2) * 2 - 1, f32(i & 2) * 2 - 1, 0, 1); }
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let p = vec2i(at.xy);
+    let n = vec2i(textureDimensions(picture));
+    var tall: array<f32, 9>;
+    for (var k = 0; k < 9; k++) { tall[k] = textureLoad(picture, (p + vec2i(k % 3, k / 3) - 1 + n) % n, 0).a; }
+    let x = tall[2] + 2 * tall[5] + tall[8] - tall[0] - 2 * tall[3] - tall[6];
+    let y = tall[6] + 2 * tall[7] + tall[8] - tall[0] - 2 * tall[1] - tall[2];
+    return vec4f(vec2f(-x, y) * 0.5 + 0.5, tall[4], 1);
+}
+"
+
+/// It reads only the layers that a pixel has, mostly one or two. A layer reads each side of a steep place that it can see, and near a border
+/// between two turns of the picture it reads both.
+const LAND_LOOK: str = r"
+@group(2) @binding(0) var land_colors: texture_2d_array<f32>;
+@group(2) @binding(1) var land_bumps: texture_2d_array<f32>;
+@group(2) @binding(2) var land_map: texture_2d<f32>;
+@group(2) @binding(3) var land_sampler: sampler;
+@group(2) @binding(4) var land_clamp: sampler;
+struct LandTile { color: vec4f, normal: vec3f }
+
+/// One picture from one side. `patch_` 0 to 1 goes from the picture to the same one with another turn and place.
+fn land_side(in: SurfaceIn, k: u32, p: vec2f, dx: vec2f, dy: vec2f, patch_: f32, near: bool) -> LandTile {
+    var out = LandTile(vec4f(0), vec3f(0));
+    let turn = mat2x2f(0.8, 0.6, -0.6, 0.8);
+    let far = 0.6 * smoothstep(12.0, 50.0, in.distance);
+    for (var j = 0; j < 2; j++) {
+        let part = select(patch_, 1 - patch_, j == 0);
+        if (part < 0.02) { continue; }
+        let q = select(turn * p + vec2f(0.37, 0.71), p, j == 0);
+        let qx = select(turn * dx, dx, j == 0);
+        let qy = select(turn * dy, dy, j == 0);
+        var texel = textureSampleGrad(land_colors, land_sampler, q, k, qx, qy);
+        // From far the picture is only its mean color. The same one, 4.3 times as large, then gives the form.
+        if (far > 0) { texel = mix(texel, textureSampleGrad(land_colors, land_sampler, q * 0.233 + 0.19, k, qx * 0.233, qy * 0.233), far); }
+        out.color += part * texel;
+        if (near) {
+            let tilt = (textureSampleGrad(land_bumps, land_sampler, q, k, qx, qy).xy * 2 - 1) * LAND[k].bump;
+            out.normal += part * bump_of(in, in.normal, qx, qy, normalize(vec3f(tilt, 1)));
+        }
+    }
+    return out;
+}
+
+fn land_tile(in: SurfaceIn, k: u32, patch_: f32, near: bool) -> LandTile {
+    let size = LAND[k].scale;
+    // A slope gets the picture from its side, so the beds of a rock stay level. Only a flat place gets it from above.
+    var across = pow(abs(in.normal.xz), vec2f(6));
+    across /= max(across.x + across.y, 1e-6);
+    // Only a layer of steep places needs its sides.
+    let flat_ = select(smoothstep(0.84, 0.94, in.normal.y), 1.0, LAND[k].place.w < 0);
+    let side = vec3f(across.x * (1 - flat_), flat_, across.y * (1 - flat_));
+    var out = LandTile(vec4f(0), vec3f(0));
+    for (var a = 0; a < 3; a++) {
+        if (side[a] < 0.03) { continue; }
+        var t: LandTile;
+        if (a == 1) { t = land_side(in, k, in.world.xz * size, in.world_dx.xz * size, in.world_dy.xz * size, patch_, near); }
+        else if (a == 0) { t = land_side(in, k, vec2f(in.world.z, -in.world.y) * size, vec2f(in.world_dx.z, -in.world_dx.y) * size, vec2f(in.world_dy.z, -in.world_dy.y) * size, 0, near); }
+        else { t = land_side(in, k, vec2f(in.world.x, -in.world.y) * size, vec2f(in.world_dx.x, -in.world_dx.y) * size, vec2f(in.world_dy.x, -in.world_dy.y) * size, 0, near); }
+        out.color += t.color * side[a];
+        out.normal += t.normal * side[a];
+    }
+    return out;
+}
+
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.world.xz;
+    // Three sizes of noise: they move each border, and they make the stains.
+    let fine = soft_noise(p / 0.9) - 0.5;
+    let some = soft_noise(p / 5.3 + 7.7) - 0.5;
+    let wide = soft_noise(vec2f(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8) / 27) - 0.5;
+    var paint = textureSampleGrad(land_map, land_clamp, (p + vec2f(some, fine) * 1.6 - LAND_FROM) / LAND_WIDE, in.world_dx.xz / LAND_WIDE, in.world_dy.xz / LAND_WIDE).rgb;
+    let free = 1 - max(paint.r, max(paint.g, paint.b));
+    paint -= min(paint.r, min(paint.g, paint.b));
+    let steep = 1 - in.normal.y + some * 0.14 + fine * 0.12;
+    let tall = in.world.y;
+    var part = array<f32, 4>(1, 0, 0, 0);
+    for (var k = 1; k < 4; k++) {
+        let l = LAND[k];
+        let y = tall + (some + wide) * 1.6 * l.soft;
+        let own = l.wild * free * smoothstep(l.place.x - l.soft, l.place.x + l.soft, y) * smoothstep(l.place.y + l.soft, l.place.y - l.soft, y) * smoothstep(l.place.z, l.place.w, steep);
+        let mine = max(own, paint[k - 1]);
+        for (var j = 0; j < k; j++) { part[j] *= 1 - mine; }
+        part[k] = mine;
+    }
+    let patch_ = smoothstep(0.44, 0.56, soft_noise(p / 7.1 + 3.1) + fine * 0.10);
+    let near = in.distance < 70;
+    var tiles: array<LandTile, 4>;
+    var score = array<f32, 4>(-9, -9, -9, -9);
+    var top = -9.0;
+    for (var k = 0u; k < 4; k++) {
+        if (part[k] < 0.02) { continue; }
+        tiles[k] = land_tile(in, k, patch_, near);
+        score[k] = part[k] + tiles[k].color.a * 0.7 * smoothstep(0.0, 0.25, part[k]);
+        top = max(top, score[k]);
+    }
+    // From far a border is some pixels wide, so it can be softer.
+    let soft = 0.12 + 0.25 * smoothstep(15.0, 90.0, in.distance);
+    var color = vec3f(0);
+    var normal = vec3f(0);
+    var rough = 0.0;
+    var sum = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let w = max(score[k] - top + soft, 0.0);
+        if (w <= 0) { continue; }
+        let l = LAND[k];
+        let stain = smoothstep(-0.28, 0.32, wide + some * 0.35);
+        // Deep places get less light. The picture has no light of its own.
+        color += w * tiles[k].color.rgb * l.tint * mix(vec3f(1), l.stain, stain) * mix(0.62, 1.0, smoothstep(0.0, 0.55, tiles[k].color.a));
+        normal += w * tiles[k].normal;
+        rough += w * l.rough;
+        sum += w;
+    }
+    (*s).color *= color / sum;
+    (*s).rough = rough / sum;
+    if (near) { (*s).normal = normalize(mix(normalize(normal), in.normal, smoothstep(35.0, 70.0, in.distance))); }
+}
+"

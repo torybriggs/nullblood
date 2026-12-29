@@ -1,0 +1,167 @@
+/// A herd of does in the open grass. They eat, look up, and walk a little, each one at its own time. A hero who comes near frightens the
+/// nearest one, and the fright goes through the herd. They run to another meadow, look back, and then they eat again.
+/// The rules move them, so a play script gives the same run. They hurt nobody, and nothing in the game needs them.
+namespace slumberfell
+
+const DOES: u64 = 5
+
+@derive(Copy)
+pub struct Doe {
+    pub body: Deer = Deer {}
+    /// The place in the meadow that it goes to.
+    spot: math.Vec3 = math.Vec3.ZERO
+    /// What it does, and the ticks until it does another thing.
+    mood: DoeMood = .Look
+    left: u32 = 60
+    /// A count of its choices, so they do not repeat.
+    turn: u32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum DoeMood { Eat, Look, Walk, Flee }
+
+@derive(Copy)
+pub struct Herd { pub does: [Doe; 5] = [Doe {}; 5], pub here: bool = false, pub meadow: math.Vec3 = math.Vec3.ZERO, flees: bool = false, wait: u32 = 0 }
+
+/// A number from 0 to 1 that depends only on two counts.
+fn toss(a: u32, b: u32) -> f32 {
+    let h = (a * 7919 + b * 104729 + 12289) % 65521
+    let h = (h * 31 + 17) * (h % 251 + 3) % 65521
+    h.to_f32() / 65521.0
+}
+
+/// The place of a doe in a meadow: around the middle, and not in a circle.
+priv fn place(meadow: math.Vec3, i: u32, turn: u32) -> math.Vec3 {
+    let (a, far) = ((i.to_f32() * 2.4 + toss(i, turn) * 1.6), 3.5 + 2.4 * i.to_f32() + 2.5 * toss(turn, i + 40))
+    meadow.add(nullblood.phys.way_of(a).scale(far))
+}
+
+/// How good a place is for a herd: 0 is a bad one.
+priv fn World.meadow(w: World, at: math.Vec3) -> f32 {
+    if at.x.abs() > EDGE - 30.0 || at.z.abs() > EDGE - 30.0 || at.distance(w.wild.fire.at) < 45.0 { return 0.0 }
+    let (sum, trees) = (1.0f32, 0.0f32)
+    for i in 0u64..5 {
+        let p = if i == 0 { at } else { at.add(nullblood.phys.way_of(i.to_f32() * 1.5708).scale(11.0)) }
+        let s = w.valley.at(p.x, p.z)
+        if w.valley.dry(p.x, p.z) < 7.0 || s.y < 1.0 { return 0.0 }
+        sum -= 0.5 * std.f32.hypot(s.gx, s.gz)
+        trees += w.woods.near(p).to_f32()
+    }
+    for n in w.wild.nests { if n.at.distance(at) < 30.0 { return 0.0 } }
+    // A wood is a poor place, and still a place.
+    2.0 * std.f32.max(sum, 0.0) / (1.0 + 0.05 * trees)
+}
+
+/// The best meadow between two distances from a place. `away`: the direction away from the danger, if there is one.
+/// They run to the side of it, so a person sees them from the side.
+priv fn World.pasture(w: World, from: math.Vec3, near: f32, far: f32, away: Option<f32>) -> Option<math.Vec3> {
+    let best: Option<math.Vec3> = .None
+    let most: f32 = 0.0
+    for i in 0u32..32 {
+        let a = if away is .Some(a) { a + (toss(i, 3) - 0.5) * 2.6 } else { i.to_f32() * 0.19635 }
+        let p = from.add(nullblood.phys.way_of(a).scale(near + (far - near) * toss(i, 11)))
+        let good = w.meadow(p)
+        if good == 0.0 { continue }
+        // Near a way of the stag a person sees the herd.
+        for line in 0u64..4 { let (_, d, _) = along_guide(line, p); good += 0.6 * std.f32.clamp(1.0 - (d - 26.0).abs() / 40.0, 0.0, 1.0) }
+        if away is .Some(b) { good += 0.5 * (nullblood.feel.wrap_angle(a - b).abs() - 0.8).cos() }
+        if good > most { most = good; best = .Some(p) }
+    }
+    if best is .Some(p) { .Some(math.Vec3.new(p.x, w.valley.height(p.x, p.z), p.z)) } else { .None }
+}
+
+fn World.herd(mut w: World) {
+    let h = w.herd
+    let hero = w.hero.at()
+    h.wait += 1
+    // It is far behind: it waits in another meadow, where the hero does not see how it comes.
+    let first = !h.here
+    if (first || h.meadow.distance(hero) > 230.0) && h.wait % 60 == 1 {
+        if w.pasture(hero, if first { 60.0 } else { 172.0 }, if first { 130.0 } else { 225.0 }, .None) is .Some(p) {
+            h.here = true
+            h.flees = false
+            h.meadow = p
+            for i in 0u32..5 {
+                let at = place(p, i, 0)
+                at.y = w.valley.height(at.x, at.z)
+                h.does[i.to_u64()] = Doe { body: Deer { at, facing: 6.28 * toss(i, 77), graze: if i % 3 == 0 { 0.0 } else { 1.0 } }, spot: at, mood: if i % 3 == 0 { .Look } else { .Eat }, left: 60 + (200.0 * toss(i, 5)).to_u32() }
+            }
+        }
+    }
+    if !h.here { w.herd = h; return }
+    // One of them sees the danger, and then all of them run. A slow person comes nearer.
+    let nerve = if w.hero.walk.velocity.length() > 5.5 { 18.0 } else { 11.0 }
+    let (near, who) = (1.0e9f32, 0u64)
+    for i in 0..DOES { let d = h.does[i].body.at.distance(hero); if d < near { near = d; who = i } }
+    if near < nerve && !h.flees {
+        let from = h.does[who].body.at
+        let out = h.meadow.sub(hero)
+        let away = std.f32.atan2(out.x, out.z)
+        // A fright does not wait for a meadow: then they only run away.
+        let p = if w.pasture(h.meadow, 60.0, 110.0, .Some(away)) is .Some(p) { p } else { h.meadow.add(nullblood.phys.way_of(away).scale(70.0)) }
+        h.flees = true
+        h.meadow = p
+        h.wait = 0
+        w.emit(.Bolted { at: from })
+        for i in 0u32..5 {
+            let k = i.to_u64()
+            let d = h.does[k]
+            d.turn += 1
+            d.spot = place(p, i, d.turn)
+            d.mood = .Flee
+            d.left = 0
+            // The fright goes from one to the next.
+            d.body.bolt(if k == who { 0 } else { (d.body.at.distance(from) * 0.9 + 13.0 * toss(i, d.turn)).to_u32() })
+            h.does[k] = d
+        }
+    }
+    let runs = false
+    for i in 0u32..5 {
+        let d = h.does[i.to_u64()]
+        let to = d.spot.sub(d.body.at)
+        to.y = 0.0
+        let gap = to.length()
+        let want = math.Vec3.ZERO
+        let far = d.body.at.distance(hero)
+        d.left = if d.left > 0 { d.left - 1 } else { 0 }
+        match d.mood {
+            .Flee => {
+                runs = true
+                want = if gap > 1.5 { to.scale(std.f32.min(gap * 0.75, 10.2 + 0.35 * i.to_f32()) / gap) } else { math.Vec3.ZERO }
+                // It stops, and it looks back for some time.
+                if gap < 2.5 && d.body.start == 0 { d.mood = .Look; d.left = 150 + (260.0 * toss(i, d.turn + 9)).to_u32() }
+            }
+            .Walk => {
+                want = if gap > 0.6 { to.scale(1.05 / gap) } else { math.Vec3.ZERO }
+                if gap < 0.7 { d.mood = .Eat; d.left = 200 + (380.0 * toss(i, d.turn)).to_u32() }
+            }
+            _ => {}
+        }
+        if d.left == 0 && (d.mood == .Eat || d.mood == .Look) {
+            d.turn += 1
+            let x = toss(i + 20, d.turn)
+            if d.mood == .Eat && x < 0.55 { d.mood = .Look; d.left = 80 + (170.0 * toss(d.turn, i)).to_u32() } else {
+                if x > 0.62 { d.mood = .Walk; d.spot = place(h.meadow, i, d.turn) } else { d.mood = .Eat; d.left = 240 + (420.0 * toss(d.turn, i)).to_u32() }
+            }
+        }
+        // Each one has its own distance at which it looks up at a person.
+        if far < 20.0 + 4.0 * i.to_f32() && d.mood == .Eat { d.mood = .Look; d.left = 60 + 20 * i }
+        // They do not touch, and they go around the trunks.
+        if want != math.Vec3.ZERO {
+            let fast = want.length()
+            for k in 0..DOES {
+                if k == i.to_u64() { continue }
+                let off = d.body.at.sub(h.does[k].body.at)
+                off.y = 0.0
+                let l = off.length()
+                if l < 4.0 && l > 0.01 { want = want.add(off.scale(fast * 0.5 * (4.0 - l) / (4.0 * l))) }
+            }
+            want = w.woods.around(d.body.at, want)
+        }
+        d.body.go(w.valley, want, i + 2)
+        d.body.graze += ((if d.mood == .Eat { 1.0f32 } else { 0.0 }) - d.body.graze) * (0.035 + 0.006 * i.to_f32())
+        h.does[i.to_u64()] = d
+    }
+    if !runs { h.flees = false }
+    w.herd = h
+}

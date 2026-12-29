@@ -1,0 +1,182 @@
+/// A player made of rules. It sees what a person sees, and it decides each 6 ticks. `tools/bot slumberfell 'Pilot { .. }'` writes its keys to a file.
+namespace slumberfell
+
+/// Walk there. Glide: jump when the goal is `from` meters away, and open the cloak. Hop: jump to a lily.
+/// Press: the act button when it has a use. Lamp: put the lamp down.
+@derive(Copy, Eq)
+priv enum Leg { Walk, Glide { from: f32 }, Hop, Press, Lamp }
+
+/// x, z and how to go there.
+@derive(Copy)
+priv struct Stop { x: f32, z: f32, leg: Leg = .Walk }
+
+/// 0: to the first well. 1: from the pier to the camp. 2: to the shrine. 3: to the hand. 4: up to the eye.
+priv fn route(leg: u64) -> Vec<Stop> {
+    match leg {
+        0 => [
+            Stop { x: -352.0, z: 270.0 }, Stop { x: -346.0, z: 214.0 }, Stop { x: -280.0, z: 206.0 }, Stop { x: -302.0, z: 136.0 }, Stop { x: -322.0, z: 110.0 }, Stop { x: -326.0, z: 62.0 }, Stop { x: -326.0, z: 55.0 }
+            Stop { x: -318.0, z: 55.0 }, Stop { x: -282.0, z: 55.0 }, Stop { x: -243.0, z: 55.0, leg: .Glide { from: 31.0 } }, Stop { x: -243.0, z: 55.0, leg: .Press }
+        ]
+        1 => [Stop { x: -190.0, z: 118.0, leg: .Glide { from: 200.0 } }, Stop { x: -196.0, z: 190.0 }, Stop { x: -174.4, z: 214.6, leg: .Press }, Stop { x: -167.0, z: 207.0, leg: .Press }]
+        2 => [
+            Stop { x: -90.0, z: 226.0 }, Stop { x: -14.0, z: 231.0 }, Stop { x: 24.0, z: 174.0 }, Stop { x: 96.0, z: 166.0 }, Stop { x: 104.0, z: 171.0, leg: .Press }, Stop { x: 109.5, z: 146.0 }, Stop { x: 110.0, z: 98.0 }, Stop { x: 110.0, z: 91.6 }
+            Stop { x: 114.2, z: 93.2, leg: .Lamp }, Stop { x: 110.2, z: 93.0 }, Stop { x: 111.6, z: 88.6 }, Stop { x: 112.73, z: 85.73, leg: .Hop }, Stop { x: 112.15, z: 82.79, leg: .Hop }, Stop { x: 111.56, z: 79.85, leg: .Hop }
+            Stop { x: 110.98, z: 76.9, leg: .Hop }, Stop { x: 110.3, z: 73.6, leg: .Hop }, Stop { x: 110.0, z: 72.6, leg: .Press }
+        ]
+        3 => [
+            Stop { x: 110.98, z: 76.9, leg: .Hop }, Stop { x: 111.56, z: 79.85, leg: .Hop }, Stop { x: 112.15, z: 82.79, leg: .Hop }, Stop { x: 112.73, z: 85.73, leg: .Hop }, Stop { x: 111.4, z: 89.3, leg: .Hop }, Stop { x: 110.0, z: 94.0 }
+            Stop { x: 110.0, z: 98.0 }, Stop { x: 109.5, z: 146.0 }, Stop { x: 104.0, z: 171.0, leg: .Press }, Stop { x: 196.0, z: 190.0 }, Stop { x: 250.0, z: 100.0 }, Stop { x: 226.0, z: 10.0 }, Stop { x: 170.0, z: -50.0 }
+            Stop { x: 113.0, z: -77.0, leg: .Press }, Stop { x: 138.0, z: -86.0 }, Stop { x: 146.0, z: -101.0, leg: .Press }
+        ]
+        _ => [Stop { x: 128.0, z: -132.0 }, Stop { x: 150.0, z: -168.0 }, Stop { x: 194.0, z: -152.0, leg: .Press }]
+    }
+}
+
+struct Pilot {
+    /// The first and the last part of the way.
+    from: u64 = 0
+    to: u64 = 4
+    leg: u64 = 0
+    next: u64 = 0
+    way: Vec<Stop> = []
+    stick: math.Vec2 = math.Vec2.ZERO
+    sprint: bool = false
+    /// Decisions with no speed, and then decisions along the thing in its way.
+    stuck: u32 = 0
+    /// How far beside the line it puts the lamp down.
+    aside: f32 = 0.0
+    /// Ticks before it presses again.
+    wait: u32 = 0
+}
+
+/// The stick that moves the hero along a direction of the world.
+priv fn toward(w: World, x: f32, z: f32) -> math.Vec2 {
+    let d = math.Vec3.new(x, 0.0, z).normalize_or_zero()
+    let ahead = nullblood.phys.way_of(w.aim.yaw)
+    math.Vec2.new(d.x * -ahead.z + d.z * ahead.x, -(d.x * ahead.x + d.z * ahead.z))
+}
+
+/// The nearest cairn that is awake.
+priv fn World.foe(w: World) -> Option<Shard> {
+    let best: Option<Shard> = .None
+    let least: f32 = 9.0
+    for s in w.shards {
+        let far = s.at.distance(w.hero.at())
+        if s.awake() && s.mood != .Rise && far < least { least = far; best = .Some(s) }
+    }
+    best
+}
+
+/// The nearest wick that is awake.
+priv fn World.near_wick(w: World) -> Option<Wick> {
+    let best: Option<Wick> = .None
+    let least: f32 = 13.0
+    for k in w.wicks {
+        let far = k.at.distance(w.hero.at())
+        if k.awake() && k.glow != .Rise && far < least { least = far; best = .Some(k) }
+    }
+    best
+}
+
+/// Ticks until the blow of the Warden comes, if one is on its way.
+priv fn Warden.left(w: Warden) -> u32 {
+    let b = BLOWS[w.blow]
+    match w.stand { .Wind => b.wind + b.hit - w.since, .Blow => b.hit - w.since, _ => 999 }
+}
+
+impl nullblood.Bot<World> for Pilot {
+    fn input(mut bot: Self, w: World, tick: u32, mut controls: nullblood.Input) {
+        if bot.way.is_empty() { bot.leg = bot.from; bot.way = route(bot.leg) }
+        let h = w.hero
+        let at = h.at()
+        let think = tick % 6 == 0
+        if bot.wait > 0 { bot.wait -= 1 }
+        let (strike, step, jump, act, sip) = (false, false, false, false, false)
+        if w.phase != .Play { controls.signal("jump", if tick % 30 == 1 { 1.0 } else { 0.0 }); return }
+        if w.warden.awake() && at.distance(w.warden.at) < 26.0 {
+            let to = w.warden.at.sub(at)
+            let far = std.f32.hypot(to.x, to.z)
+            let left = w.warden.left()
+            bot.sprint = false
+            if think {
+                bot.stick = if far > 3.0 && (left > 60 || far > 9.6) { toward(w, to.x, to.z) } else { math.Vec2.ZERO }
+                if left < 14 && far < 9.6 { bot.stick = toward(w, -to.z - to.x * 0.4, to.x - to.z * 0.4); step = true }
+                strike = far < 3.3 && left > 34 && h.stamina > 30.0
+                sip = h.health < 55.0 && (w.warden.stand == .Open || w.warden.stand == .Kneel) && w.warden.since < 24
+                if sip { strike = false }
+            }
+        } else if w.foe() is .Some(s) {
+            let to = s.at.sub(at)
+            let far = std.f32.hypot(to.x, to.z)
+            bot.sprint = false
+            if think {
+                // Away from an arm that is up, near to one that is open.
+                bot.stick = if far > 2.0 { toward(w, to.x, to.z) } else { math.Vec2.ZERO }
+                if s.mood == .Lift && s.since > 25 && far < 4.2 {
+                    bot.stick = toward(w, -to.z - to.x * 0.5, to.x - to.z * 0.5)
+                    step = h.act == .Free || h.act == .Strike
+                }
+                strike = far < 2.6 && s.mood != .Lift && h.stamina > 20.0
+            }
+        } else if w.near_wick() is .Some(k) {
+            // It runs to it, not straight, and strikes.
+            let to = k.at.sub(at)
+            let far = std.f32.hypot(to.x, to.z)
+            bot.sprint = far > 5.0
+            if think {
+                let across = if far > 5.0 && tick / 40 % 2 == 0 { 0.5f32 } else { -0.5f32 }
+                bot.stick = if far > 1.7 { toward(w, to.x - to.z * (if far > 5.0 { across } else { 0.0 }), to.z + to.x * (if far > 5.0 { across } else { 0.0 })) } else { math.Vec2.ZERO }
+                strike = far < 2.6 && h.stamina > 20.0
+            }
+        } else if bot.leg <= bot.to {
+            let goal = bot.way[bot.next]
+            let (x, z) = (goal.x - at.x + (if goal.leg == .Lamp { bot.aside } else { 0.0 }), goal.z - at.z)
+            let far = std.f32.hypot(x, z)
+            if think {
+                bot.stuck = if bot.stuck > 0 { bot.stuck - 1 } else if h.walk.grounded && h.speed() < 1.0 && w.since > 60 && far > 2.2 && bot.wait == 0 && !w.camp && goal.leg != .Hop { 7 } else { 0 }
+                bot.stick = if bot.stuck > 0 { toward(w, x * 0.3 - z, z * 0.3 + x) } else { toward(w, x, z) }
+                bot.sprint = true
+            }
+            let there = h.walk.grounded && far < 0.7
+            match goal.leg {
+                .Walk => there = far < 2.2
+                .Glide { from } => {
+                    // It jumps at the edge, and it opens the cloak until it is above the goal.
+                    bot.sprint = true
+                    jump = if h.walk.grounded { far < from && far > 6.0 && w.hero.walk.floor is .Some(_) } else { far > 2.0 }
+                    there = h.walk.grounded && (far < 2.6 || w.hero.walk.floor is .None && at.y < 22.0)
+                }
+                .Hop => {
+                    bot.sprint = false
+                    jump = h.walk.grounded && far > 1.5 && far < 3.6 && think
+                    if far < 1.2 && think { bot.stick = bot.stick.scale(0.4) }
+                    for l in w.pool.lilies { if std.f32.hypot(l.at.x - goal.x, l.at.z - goal.z) < 0.5 && l.open < 0.9 && h.walk.grounded { jump = false; bot.stick = math.Vec2.ZERO } }
+                }
+                .Press => {
+                    if far < 3.0 { bot.sprint = false }
+                    there = false
+                    if far < 1.2 || w.chance == .Enter {
+                        bot.stick = math.Vec2.ZERO
+                        if !w.camp && w.chance != .Lamp && w.chance != .None && bot.wait == 0 && h.act == .Free && h.walk.grounded { act = true; there = true; bot.wait = 40 }
+                    }
+                }
+                .Lamp => {
+                    bot.sprint = false
+                    if there { bot.stick = math.Vec2.ZERO; act = true; bot.wait = 20 }
+                }
+            }
+            if bot.stuck > 0 && h.wet { jump = tick % 12 < 6 }
+            if bot.wait > 0 { bot.stick = math.Vec2.ZERO }
+            if w.camp && w.hero.gold >= w.price() { strike = tick % 12 == 0; bot.stick = math.Vec2.ZERO }
+            if there {
+                bot.next += 1
+                if bot.next >= bot.way.len() { bot.next = 0; bot.leg += 1; bot.way = route(bot.leg) }
+            }
+        } else { bot.stick = math.Vec2.ZERO; bot.sprint = false }
+        controls.signal("walkX", (bot.stick.x * 64.0).round() / 64.0)
+        controls.signal("walkY", (bot.stick.y * 64.0).round() / 64.0)
+        controls.signal("sprint", if bot.sprint { 1.0 } else { 0.0 })
+        for (name, on) in [("jump", jump), ("strike", strike), ("step", step), ("act", act), ("sip", sip)] { controls.signal(name, if on { 1.0 } else { 0.0 }) }
+    }
+    fn done(bot: Self, w: World) -> bool { bot.leg > bot.to && bot.wait == 0 && (w.hero.walk.grounded || w.phase == .Ended) }
+}

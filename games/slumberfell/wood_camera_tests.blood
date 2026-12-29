@@ -1,0 +1,139 @@
+/// The camera of a run between the trunks and past the rocks, on a phone screen. The arm must not jump, and the hero stays in the picture.
+namespace slumberfell
+
+/// The first place on a grid with many trees around it, from `skip` places on.
+priv fn World.in_wood(w: World, skip: u32) -> math.Vec3 {
+    let left = skip
+    for z in 0..40 {
+        for x in 0..40 {
+            let at = math.Vec3.new(x.to_f32() * 20.0 - 390.0, 0.0, z.to_f32() * 20.0 - 390.0)
+            let s = w.valley.at(at.x, at.z)
+            // The trees on the hair of the giant are no wood: the stone is below them.
+            if on_giant(w.valley, at.x, at.z) || w.woods.near(at) < 9 || s.y < 3.0 || (s.gx * s.gx + s.gz * s.gz) > 0.09 { continue }
+            if left == 0 { return math.Vec3.new(at.x, s.y, at.z) }
+            left -= 1
+        }
+    }
+    w.wild.start
+}
+
+/// The nearest camera, the largest step of the arm in one tick, and the ticks in which the hero is not in the picture.
+@derive(Copy)
+struct Seen { least: f32 = 99.0, most: f32 = 0.0, lost: u32 = 0 }
+
+/// The hero starts at `from` and looks to `turn`. `stick` gives the way for each tick.
+priv fn Seen.run(mut seen: Seen, mut w: World, from: math.Vec3, turn: f32, ticks: u32, stick: (u32) -> (f32, f32)) {
+    let wide: f32 = 382.0 / 580.0
+    w.hero.walk.place(mut w.room, w.feel.walk, from.add(math.Vec3.Y.scale(0.2)), turn)
+    w.aim = nullblood.phys.Aim.new(turn)
+    let (i, view, last) = (nullblood.Input.new(), Follow { title: 0.0 }, 0.0f32)
+    for t in 0..ticks {
+        let (x, y) = stick(t)
+        i.signal("walkX", x)
+        i.signal("walkY", y)
+        i.signal("jump", if t % 97 < 14 { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        w.hero.stamina = w.hero.most_stamina
+        w.hero.health = w.hero.most_health
+        let c = view.step(w, wide, 1.0, 1.0, nullblood.DT)
+        let far = c.eye.distance(w.hero.at().add(math.Vec3.Y.scale(1.6)))
+        // The first arm comes with no way.
+        if t >= 20 {
+            let feet = w.hero.at()
+            if !in_view(c, wide, feet.add(math.Vec3.Y.scale(0.5))) || !in_view(c, wide, feet.add(math.Vec3.Y.scale(1.6))) { seen.lost += 1 }
+            seen.least = std.f32.min(seen.least, far)
+            seen.most = std.f32.max(seen.most, (far - last).abs())
+        }
+        last = far
+    }
+}
+
+priv fn empty_world() -> World {
+    let w = World.open(1)
+    w.shards.clear()
+    w.wicks.clear()
+    w.phase = .Play
+    w
+}
+
+priv fn in_view(c: nullblood.r3d.Camera, wide: f32, p: math.Vec3) -> bool {
+    let (right, up, ahead) = c.axes()
+    let to = p.sub(c.eye)
+    let deep = to.dot(ahead)
+    let half = std.f32.tan(c.fov * 0.5) * deep
+    deep > 0.3 && to.dot(right).abs() < half * wide && to.dot(up).abs() < half
+}
+
+test "in the woods the arm of the camera does not jump and the hero stays in the picture" {
+    let w = empty_world()
+    for (skip, turn) in [(0u32, 0.4f32), (9, 1.9), (23, 3.3), (41, 4.9)] {
+        let seen = Seen {}
+        // To the right and ahead, then to the left, so that trunks come between the two.
+        seen.run(mut w, w.in_wood(skip), turn, 900) { t => (if t / 150 % 2 == 0 { 0.8 } else { -0.8 }, -0.6) }
+        dbg("wood $skip: nearest ${seen.least} m, largest step ${seen.most} m, lost ${seen.lost}")
+        assert seen.least > 4.0 && seen.most < 0.35 && seen.lost == 0
+    }
+}
+
+test "at a large rock the camera comes in fast, but not in one tick" {
+    let w = empty_world()
+    let seen = Seen {}
+    let count: u32 = 0
+    for r in rocks(w.valley) {
+        if r.size < 1.2 || count >= 12 { continue }
+        count += 1
+        // Past the rock, then behind it.
+        let turn = count.to_f32()
+        let (ahead, side) = (nullblood.phys.way_of(turn), nullblood.phys.way_of(turn + 1.5708))
+        let from = r.at.sub(ahead.scale(4.0)).add(side.scale(r.size + 0.6))
+        let one = Seen {}
+        one.run(mut w, math.Vec3.new(from.x, w.valley.floor(from.x, from.z).y, from.z), turn, 200) { t => if t < 50 { (0.0, -1.0) } else { (if t / 50 % 2 == 1 { 1.0 } else { -1.0 }, -0.2) } }
+        dbg("rock ${r.size} at ${r.at.x} ${r.at.z}: nearest ${one.least} m, largest step ${one.most} m, lost ${one.lost}")
+        seen = Seen { least: std.f32.min(seen.least, one.least), most: std.f32.max(seen.most, one.most), lost: seen.lost + one.lost }
+    }
+    dbg("$count rocks: nearest ${seen.least} m, largest step ${seen.most} m, lost ${seen.lost}")
+    // The lost ticks are in a jump from a slope, in the open.
+    assert count == 12 && seen.least > 2.3 && seen.most < 1.0 && seen.lost < 12
+}
+
+/// What the camera does when the hero runs over the first ledge and the cloak opens: the largest turn up or down in one tick, and the
+/// steepest view, in radians.
+priv fn over_ledge(name: str, jump: u32, wide: f32) -> (f32, f32, u32) {
+    let w = empty_world()
+    let (i, view) = (nullblood.Input.new(), Follow { title: 0.0 })
+    let (last, most, steep, lost, left): (f32, f32, f32, u32, u32) = (0.0, 0.0, 0.0, 0, 0)
+    for t in 0u32..260 {
+        i.signal("walkY", -1.0)
+        i.signal("sprint", 1.0)
+        // Space comes at the edge or late, when the hero already falls. Then the cloak opens below the edge.
+        if t == jump { left = t }
+        i.signal("jump", if left > 0 { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        let c = view.step(w, wide, 1.0, 1.0, nullblood.DT)
+        let look = c.target.sub(c.eye).normalize_or_zero()
+        let pitch = 0.0 - std.f32.asin(look.y)
+        let feet = w.hero.at()
+        if t >= 20 {
+            most = std.f32.max(most, (pitch - last).abs())
+            steep = std.f32.max(steep, pitch)
+            if !in_view(c, wide, feet.add(math.Vec3.Y.scale(0.5))) || !in_view(c, wide, feet.add(math.Vec3.Y.scale(1.6))) { lost += 1 }
+        }
+        last = pitch
+    }
+    dbg("$name jump at $left: largest turn $most, steepest $steep, lost $lost")
+    (most, steep, lost)
+}
+
+/// Before, the view turned 0.050 in one tick and went down to 0.69.
+test "over the first ledge the camera stays level" {
+    let (most, steep, lost): (f32, f32, u32) = (0.0, 0.0, 0)
+    for (name, jump, wide) in [("phone edge", 33u32, 0.66f32), ("phone late", 60, 0.66), ("large phone", 76, 0.9), ("laptop", 60, 1.78)] {
+        let one = over_ledge(name, jump, wide)
+        most = std.f32.max(most, one.0)
+        steep = std.f32.max(steep, one.1)
+        lost += one.2
+    }
+    assert most < 0.03 && steep < 0.56 && lost == 0
+}

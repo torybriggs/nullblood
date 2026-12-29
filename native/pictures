@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// The desktop host and Chrome must draw the same picture: native/pictures [GAME...] [--at 120,600] [--device laptop] [--on HOST]
+// It plays the first stored play of each game and compares the picture at some ticks. The limits are those of the picture checks in tools/test.
+// Results: .build/native/pictures/<game>-<tick>-{chrome,native}.png and a line with the difference. Both share the GPU with other captures.
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { root } from '../tools/lib/files.mjs'
+import { openGame } from '../tools/lib/browser.mjs'
+import { advance, segments, underGPU } from '../tools/harness/run.mjs'
+import { plan } from '../tools/harness/replay.mjs'
+import { acts, runNative, shelf } from './lib.mjs'
+
+const { values: o, positionals } = parseArgs({ allowPositionals: true, options: {
+  at: { type: 'string', default: '120,600' }, device: { type: 'string', default: 'laptop' }, on: { type: 'string' }, quality: { type: 'string', default: '2' }, play: { type: 'string' } } })
+await underGPU([], true)
+const games = positionals.length ? positionals : shelf().map((g) => g.id)
+const folder = join(root, '.build/native/pictures')
+mkdirSync(folder, { recursive: true })
+
+/** The difference of two PNG files, in the page of a browser: it has the decoder. */
+const difference = (page, files) => page.evaluate(async (urls) => {
+  const [a, b] = await Promise.all(urls.map(async (url) => {
+    const image = new Image()
+    image.src = url
+    await image.decode()
+    const c = new OffscreenCanvas(image.width, image.height).getContext('2d')
+    c.drawImage(image, 0, 0)
+    return c.getImageData(0, 0, image.width, image.height)
+  }))
+  if (a.width !== b.width || a.height !== b.height) return { same: false, text: `size ${a.width}x${a.height} and ${b.width}x${b.height}` }
+  let sum = 0, large = 0
+  for (let i = 0; i < a.data.length; i += 4) {
+    let peak = 0
+    for (let c = 0; c < 4; c++) { const d = Math.abs(a.data[i + c] - b.data[i + c]); sum += d; peak = Math.max(peak, d) }
+    if (peak > 16) large++
+  }
+  const mean = sum / a.data.length, part = large / (a.width * a.height)
+  return { same: mean <= 0.5 && part <= 0.001, text: `mean ${mean.toFixed(3)}, >16 on ${(part * 100).toFixed(3)}%` }
+}, files.map((f) => 'data:image/png;base64,' + readFileSync(f).toString('base64')))
+
+for (const game of games) {
+  const dir = join(root, 'games', game, 'plays')
+  const play = o.play ? `${o.play}.play` : existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.play')).sort()[0] : undefined
+  const { events, info } = plan(game, { script: play ? join(dir, play) : '600 idle', device: o.device, quality: o.quality })
+  const stops = o.at.split(',').map(Number).filter((t) => t <= info.ticks)
+  info.ticks = stops.at(-1)
+  const part = events.filter((e) => e[0] < info.ticks)
+  const file = (tick, who) => join(folder, `${game}-${tick}-${who}.png`)
+  const { page, browser, errors } = await openGame(game, { device: o.device, query: `paused&seed=1&quality=${info.quality}&scale=${info.scale}` })
+  try {
+    const chrome = async () => {
+      for (const s of segments(part, stops)) {
+        await page.evaluate(advance, s)
+        writeFileSync(file(s.stop, 'chrome'), Buffer.from((await page.evaluate(() => nullblood.capture())).split(',')[1], 'base64'))
+      }
+    }
+    // Chrome draws each tick, so this host does it too: some looks use the last picture.
+    const ticks = Array.from({ length: info.ticks }, (_, i) => i + 1)
+    const place = (tick) => o.on ? `/tmp/ichor-${game}-${tick}.png` : file(tick, 'native')
+    const list = acts(info, part, ticks, (t) => stops.includes(t) ? ['shot', place(t)] : ['draw', 0])
+    const lines = (await Promise.all([runNative(game, [...list, ['numbers']], { gpu: true, on: o.on }), chrome()]))[0]
+    if (o.on) execFileSync('scp', ['-q', '-o', 'BatchMode=yes', ...stops.map((t) => `${o.on}:${place(t)}`), folder])
+    if (o.on) for (const t of stops) execFileSync('mv', [join(folder, `nullblood-${game}-${t}.png`), file(t, 'native')])
+    for (const t of stops) {
+      const { same, text } = await difference(page, [file(t, 'chrome'), file(t, 'native')])
+      if (!same) process.exitCode = 1
+      console.log(`${same ? 'PASS' : 'FAIL'} ${game} tick ${t}: ${text}`)
+    }
+    const n = lines.find((l) => l.gpu)
+    if (positionals.length) console.log(`     ${n.gpu.trim()} caps ${n.caps}, pipelines ${n.compileMs} ms`)
+    if (errors.length) throw Error(errors.join(' '))
+  } catch (e) { process.exitCode = 1; console.log(`FAIL ${game} ${e.message}`) } finally { await browser.close() }
+}

@@ -1,0 +1,96 @@
+namespace nullblood.phys
+
+@derive(Copy, Eq)
+pub enum JointKind { Rope, Spring, Hinge }
+
+@derive(Copy)
+pub struct Joint {
+    pub kind: JointKind
+    pub a: u64
+    pub b: u64
+    pub local_a: math.Vec3 = math.Vec3.ZERO
+    pub local_b: math.Vec3 = math.Vec3.ZERO
+    pub length: f32 = 0.0
+    pub stiffness: f32 = 0.0
+    pub damping: f32 = 0.0
+    pub enabled: bool = true
+    total: f32 = 0.0
+}
+
+/// Limit the distance between body centres. Adjust the two local anchors on
+/// the joint to pull at other points. Connected bodies still collide.
+pub fn World.rope(mut w: World, a: u64, b: u64, length: f32) -> u64 {
+    assert a != b && length >= 0.0
+    let id = w.joints.len()
+    w.joints.push(Joint { kind: .Rope, a, b, length })
+    id
+}
+
+/// Stiffness is in N/m. Damping is in N s/m.
+pub fn World.spring(mut w: World, a: u64, b: u64, length: f32, stiffness: f32, damping: f32) -> u64 {
+    assert a != b && length >= 0.0 && stiffness > 0.0 && damping >= 0.0
+    let id = w.joints.len()
+    w.joints.push(Joint { kind: .Spring, a, b, length, stiffness, damping })
+    id
+}
+
+/// Join two bodies at a world point. This gives a hinge in XY and a ball
+/// joint in 3D. It leaves rotation about the anchor free.
+pub fn World.hinge(mut w: World, a: u64, b: u64, point: math.Vec3) -> u64 {
+    assert a != b
+    let id = w.joints.len()
+    let local_a = w.bodies[a].rotation.conjugate().mul_vec3(point.sub(w.bodies[a].position))
+    let local_b = w.bodies[b].rotation.conjugate().mul_vec3(point.sub(w.bodies[b].position))
+    w.joints.push(Joint { kind: .Hinge, a, b, local_a, local_b })
+    id
+}
+
+priv fn joint_axis(mut bodies: [Body], mut j: Joint, ra: math.Vec3, rb: math.Vec3,
+                   n: math.Vec3, error: f32, dt: f32) {
+    let va = speed(bodies[j.a],ra)
+    let vb = speed(bodies[j.b],rb)
+    let inverse = resistance(bodies[j.a],ra,n)+resistance(bodies[j.b],rb,n)
+    let bias = 0.2*error/dt
+    let gamma: f32 = 0.0
+    if j.kind == .Spring {
+        gamma = 1.0/(dt*(j.damping+dt*j.stiffness))
+        bias = error*dt*j.stiffness*gamma
+    }
+    if j.kind == .Rope && error < 0.0 { bias = error/dt }
+    let change = -(vb.sub(va).dot(n)+bias+gamma*j.total)*reciprocal(inverse+gamma)
+    if j.kind == .Rope { change = std.f32.min(-j.total,change) }
+    j.total += change
+    kick(mut bodies[j.a],ra,n.scale(-change))
+    kick(mut bodies[j.b],rb,n.scale(change))
+}
+
+// Effective velocity change per unit impulse at the anchor.
+priv fn response(b: Body, r: math.Vec3, axis: math.Vec3) -> math.Vec3 {
+    axis.scale(b.inv_mass).add(inertia(b,r.cross(axis)).cross(r))
+}
+
+priv fn pin_column(a: Body, b: Body, ra: math.Vec3, rb: math.Vec3, n: math.Vec3) -> math.Vec3 {
+    response(a,ra,n).add(response(b,rb,n))
+}
+
+priv fn solve_joint(mut bodies: [Body], mut j: Joint, spatial: bool, dt: f32) {
+    if !j.enabled || !bodies[j.a].enabled || !bodies[j.b].enabled { return }
+    let ra = bodies[j.a].rotation.mul_vec3(j.local_a)
+    let rb = bodies[j.b].rotation.mul_vec3(j.local_b)
+    let d = bodies[j.b].position.add(rb).sub(bodies[j.a].position.add(ra))
+    if j.kind == .Hinge {
+        let x = pin_column(bodies[j.a],bodies[j.b],ra,rb,math.Vec3.X)
+        let y = pin_column(bodies[j.a],bodies[j.b],ra,rb,math.Vec3.Y)
+        let z = if spatial { pin_column(bodies[j.a],bodies[j.b],ra,rb,math.Vec3.Z) } else { math.Vec3.Z }
+        let det = x.dot(y.cross(z))
+        if det <= 0.0 { return }
+        let v = speed(bodies[j.a],ra).sub(speed(bodies[j.b],rb)).sub(d.scale(0.4/dt))
+        let impulse = math.Vec3.new(v.dot(y.cross(z)),v.dot(z.cross(x)),v.dot(x.cross(y))).scale(1.0/det)
+        kick(mut bodies[j.a],ra,impulse.neg())
+        kick(mut bodies[j.b],rb,impulse)
+    } else {
+        let size = d.length_sq().sqrt()
+        let n = if size > 0.000001 { d.scale(1.0/size) } else { math.Vec3.X }
+        joint_axis(mut bodies,mut j,ra,rb,n,size-j.length,dt)
+    }
+}

@@ -1,0 +1,140 @@
+namespace nullblood
+
+priv struct Shelf {
+    best: u32 = 0
+    level: u32 = 1
+    time: f64 = 0.0
+    ghost: bool = true
+    reef: u32 = 0
+    rows: Vec<u32> = []
+    splits: Vec<f64> = []
+    settings: Settings = Settings {}
+}
+
+priv fn visit(mut w: Shelf, mut s: Save) {
+    s.count("best", mut w.best)
+    s.count("level", mut w.level, 1, 12)
+    s.number("time", mut w.time, 0.0, 6000.0)
+    s.switch("ghost", mut w.ghost)
+    s.within("reef")
+    s.count("best", mut w.reef, 0, 99)
+    s.counts("rows", mut w.rows, 5)
+    s.numbers("splits", mut w.splits, 0.0, 60.0)
+    s.within("")
+    s.settings(mut w.settings)
+}
+priv fn text_of(mut w: Shelf) -> str { let s = Save.writing(w.settings); visit(mut w, mut s); s.text.clone() }
+priv fn from(text: str) -> Shelf { let w = Shelf {}; let s = Save.reading(text, w.settings); visit(mut w, mut s); move w }
+
+priv const FULL: str = "settings.music=3\nsettings.sound=0\nsettings.calm=1\nsettings.quality=2\nsettings.language=zh-Hant\nbest=4294967295\nlevel=7\ntime=28.25\nghost=0\nreef.best=5\nreef.rows=7,4294967295\nreef.splits=1.5,28.25,30.0\n"
+
+test "each value comes back in the next visit" {
+    let w = from(FULL)
+    assert w.best == 4294967295 && w.level == 7 && w.time == 28.25 && !w.ghost && w.reef == 5
+    assert w.rows == [7, 4294967295] && w.splits == [1.5, 28.25, 30.0]
+    let s = Settings { music: 3, sound: 0, calm: true, quality: 2 }
+    s.speak("zh-Hant")
+    assert w.settings == s && s.language() == "zh-Hant"
+    assert text_of(mut w) == FULL
+}
+
+test "a new version reads an old save, and an old version reads a new one" {
+    let w = from("coins=8\nbest=30\nlevel=40\n")
+    assert w.best == 30 && w.level == 12 && w.ghost && w.settings == Settings {}
+}
+
+test "one damaged line loses only itself" {
+    let w = from("best=1e\nlevel=\ntime=-5\nghost\nreef.best=7\nsettings.music=99\nsettings.sound=4 \nsettings.calm=yes\n=\n\n")
+    assert w.best == 0 && w.level == 1 && w.time == 0.0 && w.ghost && w.reef == 7
+    assert w.settings == Settings { music: 10 }
+    // A cut text has half of a number.
+    assert from("best=1200").best == 0 && from("best=12\nlevel=1").level == 1
+}
+
+test "a very large and a very small number come back" {
+    for v in [0.0000125f64, 123456789012.25, 1.0 / 3.0, 0.0000000000004, 0.1] {
+        let w = Shelf { time: v }
+        let s = Save.writing(w.settings)
+        s.number("x", mut w.time, 0.0, 1000000000000.0)
+        let r = Save.reading(s.text, w.settings)
+        let back: f64 = 0.0
+        r.number("x", mut back, 0.0, 1000000000000.0)
+        assert (back - v).abs() <= v * 0.00000000000001
+    }
+}
+
+test "a list with one wrong number stays as it was" {
+    for bad in ["7,,8", "7,", ",7", "7,8x", "7,4", "7;8", "7e-", "e7", "7e123", "7e1x"] {
+        let w = Shelf { rows: [9] }
+        let s = Save.reading("reef.rows=$bad\n", w.settings)
+        visit(mut w, mut s)
+        assert w.rows == [9]
+    }
+    let w = Shelf { rows: [9] }
+    let s = Save.reading("reef.rows=\n", w.settings)
+    visit(mut w, mut s)
+    assert w.rows.is_empty()
+}
+
+test "a language is a code of 8 letters or fewer" {
+    let s = Settings {}
+    assert s.language() == ""
+    s.speak("fr")
+    for bad in ["f1", "f r", "zh-Hans-CN", "é"] { s.speak(bad) }
+    assert s.language() == "fr"
+    s.speak("")
+    assert s.language() == "" && from("settings.language=pt-BR\n").settings.language() == "pt-BR"
+}
+
+test "no text stops a start" {
+    let bytes: [u8] = FULL
+    for end in 0..=bytes.len() {
+        let cut = Vec.with_capacity<u8>(bytes.len())
+        for i in 0..end { cut.push(bytes[i]) }
+        check(std.text.from_utf8_slice(cut) ?? "")
+        // One byte of the text changes to each kind of sign.
+        for sign in [0u8, 10, 32, 45, 46, 61, 57, 101, 126] {
+            let bad = Vec.with_capacity<u8>(bytes.len())
+            for i in 0..bytes.len() { bad.push(if i == end { sign } else { bytes[i] }) }
+            check(std.text.from_utf8_slice(bad) ?? "")
+        }
+    }
+    check("best=99999999999999999999999999999999999999\ntime=.\nlevel=-\nreef.best=-0\n")
+    check("{\"records\":[{\"level\":\"reef\"}],\"settings\":{\"music\":3}}")
+}
+priv fn check(text: str) {
+    let w = from(text)
+    assert w.level >= 1 && w.level <= 12 && w.time >= 0.0 && w.time <= 6000.0 && w.reef <= 99
+    assert w.settings.music <= 10 && w.settings.sound <= 10 && w.settings.quality <= 4
+}
+
+@budget(max_heap_allocs: 0)
+priv fn watch(mut w: Shelf) -> u64 { let s = Save.watching(Settings {}, Settings {}); visit(mut w, mut s); s.sum }
+
+test "a look for changes finds each change and allocates nothing" {
+    let w = Shelf {}
+    let before = watch(mut w)
+    assert watch(mut w) == before
+    w.ghost = false
+    let quiet = watch(mut w)
+    assert quiet != before
+    w.ghost = true
+    w.reef = 1
+    assert watch(mut w) != before && watch(mut w) != quiet
+    w.reef = 0
+    w.rows = [5, 6]
+    let two = watch(mut w)
+    w.rows = [6, 5]
+    assert two != before && watch(mut w) != two
+}
+
+test "a best result changes for a better run only" {
+    let best: u32 = 0
+    assert !keep_most(mut best, 0) && best == 0
+    assert keep_most(mut best, 12) && best == 12
+    assert !keep_most(mut best, 12) && !keep_most(mut best, 11) && best == 12
+    best = 0
+    assert keep_least(mut best, 900) && best == 900
+    assert !keep_least(mut best, 900) && !keep_least(mut best, 901) && best == 900
+    assert keep_least(mut best, 899) && best == 899
+}

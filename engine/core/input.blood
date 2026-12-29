@@ -1,0 +1,207 @@
+namespace nullblood
+
+/// Physical keys, named as in `KeyboardEvent.code`. Add a name here to make a key usable.
+/// `MouseLeft` comes only while the game holds the mouse (`Sim.asks`). Else the left button is a contact in `Input.pointers`.
+@derive(Copy, Eq, std.Json, std.arena.Ordinal)
+pub enum Key {
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown
+    Space, Enter, Escape, Tab, Backspace
+    ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight
+    KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM
+    KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ
+    Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9
+    PadA, PadB, PadX, PadY, PadL, PadR, PadLT, PadRT, PadBack, PadStart, PadLS, PadRS
+    PadUp, PadDown, PadLeft, PadRight
+    Pad2A, Pad2B, Pad2X, Pad2Y, Pad2L, Pad2R, Pad2LT, Pad2RT, Pad2Back, Pad2Start, Pad2LS, Pad2RS
+    Pad2Up, Pad2Down, Pad2Left, Pad2Right
+    MouseLeft, MouseMiddle, MouseRight
+    Backquote, Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Comma, Period, Slash, CapsLock
+    Insert, Delete, Home, End, PageUp, PageDown
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+    Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9
+    NumpadAdd, NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadDecimal, NumpadEnter, Unbound
+}
+
+/// The key with this name, or `Unbound`. `std.json.decode` can do this too, but it puts the full JSON parser in each game.
+pub fn Key.named(name: str) -> Key {
+    let i: u64 = 0
+    let text = "\"$name\""
+    loop {
+        let key = std.arena.Ordinal.of<Key>(i)
+        if key == .Unbound || std.json.encode(key) == text { return key }
+        i += 1
+    }
+}
+
+/// A point in the canvas. The origin is the top left. Positive y is down.
+@derive(Copy, std.Json)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+    pub px: f32
+    pub py: f32
+}
+
+/// One contact. A release is visible for one tick, even for a short tap.
+@derive(Copy, std.Json)
+pub struct Pointer {
+    pub id: u32
+    pub start: Point
+    pub previous: Point
+    pub at: Point
+    pub pressed: bool = true
+    pub held: bool = true
+}
+
+/// The keys and contacts for the current tick.
+@derive(std.Json)
+pub struct Input {
+    down: Vec<Key> = []
+    fresh: Vec<Key> = []
+    gone: Vec<Key> = []
+    named: Vec<Signal> = []
+    pub pointers: Vec<Pointer> = []
+    pub cursor: Option<Point> = .None
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn Input.new() -> Input { Input {} }
+
+pub fn Input.held(i: Input, key: Key) -> bool { i.down.contains(key) }
+pub fn Input.pressed(i: Input, key: Key) -> bool { i.fresh.contains(key) }
+/// A new press of any key or button.
+pub fn Input.any_pressed(i: Input) -> bool { !i.fresh.is_empty() }
+pub fn Input.released(i: Input, key: Key) -> bool { i.gone.contains(key) }
+
+/// True in one tick after the page lost the focus. Its keys and fingers go up in the same tick, but the player did not release them.
+pub fn Input.lost(i: Input) -> bool { i.named.any({ s => s.pressed && s.name == "lost" }) }
+/// True in the first tick after the page was hidden: a game can pause here.
+pub fn Input.away(i: Input) -> bool { i.named.any({ s => s.pressed && s.name == "away" }) }
+
+/// A part of a gamepad with a range: `padX`, `padY`, `padRX` and `padRY` are the sticks from -1 to 1, `padLT` and `padRT` are the triggers
+/// from 0 to 1. The second gamepad has `pad2X`, `pad2LT` and so on.
+pub fn Input.range(i: Input, name: str) -> f32 { i.axis(name, .Unbound, .Unbound, 0.0) }
+
+priv fn Input.pair(i: Input, x: str, y: str) -> math.Vec2 { math.Vec2.new(i.range(x), i.range(y)) }
+
+/// The left and the right stick of a gamepad: x right, y down, length 0 to 1. The dead zone is round and a small push starts at 0.
+pub fn Input.sticks(i: Input, second: bool = false) -> (math.Vec2, math.Vec2) {
+    if second { return (i.pair("pad2X", "pad2Y"), i.pair("pad2RX", "pad2RY")) }
+    (i.pair("padX", "padY"), i.pair("padRX", "padRY"))
+}
+
+/// Does the player use a gamepad now? Keep the answer and give it back as `was`: `w.pad = input.on_pad(w.pad)`. Then a picture of a
+/// button (`Canvas.key`) shows the device of the last act.
+pub fn Input.on_pad(i: Input, was: bool) -> bool {
+    let (left, right) = i.sticks()
+    if left.length() > 0.35 || right.length() > 0.35 { return true }
+    for k in [Key.PadA, .PadB, .PadX, .PadY, .PadL, .PadR, .PadLT, .PadRT, .PadBack, .PadStart, .PadLS, .PadRS, .PadUp, .PadDown, .PadLeft, .PadRight] { if i.pressed(k) { return true } }
+    was && !i.any_pressed() && i.pointers.is_empty()
+}
+
+/// Does the player use the mouse now? As `on_pad`: `w.mouse = input.on_mouse(w.mouse, [.KeyJ, .KeyK])`, for `Canvas.mouse`. The other hand
+/// stays on the keys, so only a key of `instead` ends it: the keys that do the work of the mouse buttons.
+pub fn Input.on_mouse(i: Input, was: bool, instead: [Key]) -> bool {
+    if instead.any({ k => i.pressed(k) }) { return false }
+    if i.mouse().length() > 1.0 || i.pressed(.MouseLeft) || i.pressed(.MouseRight) || i.pressed(.MouseMiddle) { return true }
+    was && i.pointers.is_empty() && !i.on_pad(false)
+}
+
+/// How far the mouse moved since the last tick, in CSS px: x right, y down. It is 0 when the game does not hold the mouse (`Sim.asks`).
+pub fn Input.mouse(i: Input) -> math.Vec2 { i.pair("mouseX", "mouseY") }
+
+/// The steps of the wheel since the last tick. Down is positive. A trackpad gives small parts of a step.
+pub fn Input.wheel(i: Input) -> f32 { i.range("wheel") }
+
+/// Supply a physical key or a script signal such as ":jump" or ":steer=-0.5".
+pub fn Input.set(mut i: Input, code: str, down: bool) {
+    if code.starts_with(":") {
+        let bytes: [u8] = code
+        let end: u64 = 1
+        while end < bytes.len() && bytes[end] != 61 { end += 1 } // "="
+        let value: f32 = if end < bytes.len() { decimal(bytes[end + 1..bytes.len()]) } else { 1.0 }
+        i.signal(code[1..end].clone(), if down { value } else { 0.0 })
+        return
+    }
+    i.key(Key.named(code), down)
+}
+
+/// Reads "-0.25" and "-8.9e-5". `std.num.parse_f64` is exact for each length, but its tables add 15 kB to each game.
+pub fn decimal(text: [u8]) -> f32 {
+    let value: f64 = 0.0
+    let scale: f64 = 0.0
+    let power: f32 = 0.0
+    for i in 0..text.len() {
+        let c = text[i]
+        if c == 101 { // "e"
+            power = decimal(text[i + 1..text.len()])
+            break
+        }
+        if c == 46 { scale = 1.0 } // "."
+        if c < 48 || c > 57 { continue }
+        value = value * 10.0 + (c - 48).to_f64()
+        scale *= 10.0
+    }
+    let size = if scale > 0.0 { value / scale } else { value }
+    while power < 0.0 {
+        size /= 10.0
+        power += 1.0
+    }
+    (if text.len() > 0 && text[0] == 45 { -size } else { size }).to_f32() // "-"
+}
+
+/// `-12.5`. No exponent, so a line stays easy to read, and each machine reads the same bits.
+pub fn number_of(word: str) -> Option<f32> {
+    let bytes: [u8] = word
+    let (digits, points) = (0u32, 0u32)
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == 45 && i == 0 { continue }
+        if c == 46 { points += 1 } else if c >= 48 && c <= 57 { digits += 1 } else { return .None }
+    }
+    if digits == 0 || digits > 15 || points > 1 { return .None }
+    .Some(decimal(word))
+}
+
+pub fn Input.key(mut i: Input, key: Key, down: bool) {
+    if key == .Unbound || down == i.held(key) { return }
+    if down {
+        i.down.push(key)
+        i.fresh.push(key)
+    } else {
+        i.down.retain { k => k != key }
+        i.gone.push(key)
+    }
+}
+
+/// x and y are fractions of the CSS viewport. Also keep coordinates outside the canvas.
+pub fn Input.pointer(mut i: Input, id: u32, x: f32, y: f32, width: f32, height: f32, down: bool) {
+    let at = Point { x, y, px: x * width, py: y * height }
+    i.width = width
+    i.height = height
+    i.cursor = .Some(at)
+    for p in mut i.pointers {
+        if p.id == id && p.held {
+            p.at = at
+            p.held = down
+            return
+        }
+    }
+    if down { i.pointers.push(Pointer { id, start: at, previous: at, at }) }
+}
+
+pub fn Input.end_tick(mut i: Input) {
+    i.fresh.clear()
+    i.gone.clear()
+    i.named.retain { s => s.value != 0.0 && !adds(s.name) }
+    for s in mut i.named {
+        s.pressed = false
+        s.released = false
+    }
+    i.pointers.retain { p => p.held }
+    for p in mut i.pointers {
+        p.pressed = false
+        p.previous = p.at
+    }
+}

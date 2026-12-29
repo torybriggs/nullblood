@@ -1,0 +1,129 @@
+/// The view with a wall behind the hero, and the first seconds of a fight after a film.
+namespace slumberfell
+
+/// What a player sees with a wall behind the hero.
+@derive(Copy, std.Show)
+struct AtWall {
+    /// The steepest view down in radians: at all times, and after 1.7 s.
+    steep: f32 = 0.0
+    calm: f32 = 0.0
+    /// Ticks after the first half second in which the hero is not in the picture.
+    lost: u32 = 0
+    /// The fastest turn that the game makes, and its largest change in one tick. Radians in a second.
+    fast: f32 = 0.0
+    jerk: f32 = 0.0
+}
+/// `drag`: radians in each tick with which the player pulls the view.
+priv fn back_to(mut w: World, at: math.Vec3, yaw: f32, wide: f32, drag: f32) -> AtWall {
+    w.put(at, yaw)
+    w.still = 100
+    let (i, view, seen, speed) = (nullblood.Input.new(), Follow { title: 0.0 }, AtWall {}, 0.0f32)
+    for t in 0u32..200 {
+        if drag != 0.0 { w.aim.yaw += drag; w.still = 0 }
+        let before = w.aim.yaw
+        w.run(mut i, 1)
+        let turn = nullblood.feel.wrap_angle(w.aim.yaw - before) / nullblood.DT
+        if t > 0 { seen.fast = std.f32.max(seen.fast, turn.abs()); seen.jerk = std.f32.max(seen.jerk, (turn - speed).abs()) }
+        speed = turn
+        let c = view.step(w, wide, 1.0, 1.0, nullblood.DT)
+        let steep = -c.target.sub(c.eye).normalize_or_zero().y.asin()
+        seen.steep = std.f32.max(seen.steep, steep)
+        if t >= 100 { seen.calm = std.f32.max(seen.calm, steep) }
+        if t >= 30 && !in_view(c, wide, w.hero.at().add(math.Vec3.Y.scale(1.5))) { seen.lost += 1 }
+    }
+    seen
+}
+
+test "with the back to the bronze or to a column the view turns aside softly, and then it is level" {
+    let w = empty_world()
+    let bad: u32 = 0
+    for wide in [382.0f32 / 580.0, 0.9, 1.78] {
+        // The place and the view of a player in the full walk.
+        let s = back_to(mut w, math.Vec3.new(-7.17, 14.0, 203.23), -1.351, wide, 0.0)
+        if s.steep > 1.25 || s.calm > 0.6 || s.lost > 0 || s.fast > 2.51 || s.jerk > 0.4 { bad += 1; dbg("bronze wide $wide: $s") }
+        for column in 0u32..4 {
+            let turn = column_turn(column)
+            for (out, yaw) in [(1.1f32, turn), (-1.1, turn + std.f32.PI)] {
+                let at = around(turn, COLUMN_AT + out, RING_FLOOR)
+                at.y = std.f32.max(at.y, w.valley.floor(at.x, at.z).y)
+                let s = back_to(mut w, at, yaw, wide, 0.0)
+                if s.steep > 1.25 || s.calm > 0.6 || s.lost > 0 || s.fast > 2.51 || s.jerk > 0.4 { bad += 1; dbg("column $column out $out wide $wide: $s") }
+            }
+        }
+    }
+    assert bad == 0
+}
+
+test "at a wall the game does not turn the view while the player turns it, and the player sees the ground before the hero" {
+    let w = empty_world()
+    let bad: u32 = 0
+    for wide in [382.0f32 / 580.0, 0.9, 1.78] {
+        for drag in [0.004f32, -0.004] {
+            let s = back_to(mut w, math.Vec3.new(-7.17, 14.0, 203.23), -1.351, wide, drag)
+            if s.fast > 0.0001 || s.steep > 1.25 || s.lost > 0 { bad += 1; dbg("wide $wide drag $drag: $s") }
+        }
+    }
+    assert bad == 0
+}
+
+test "a post that passes behind the hero for a quarter of a second does not turn the view" {
+    let w = empty_world()
+    let i = nullblood.Input.new()
+    w.still = 100
+    for _ in 0u32..4 {
+        w.put(math.Vec3.new(-7.17, 14.0, 203.23), -1.351)
+        w.run(mut i, 15)
+        assert nullblood.feel.wrap_angle(w.aim.yaw + 1.351).abs() < 0.0001
+        w.put(math.Vec3.new(-14.0, 14.0, 206.0), -1.351)
+        w.run(mut i, 5)
+    }
+}
+
+test "a cairn between the camera and the hero opens, one at the lens is not there, and the arm of a blow stays whole" {
+    let view = Sight { eye: math.Vec3.new(0.0, 2.4, -5.0), hero: math.Vec3.new(0.0, 1.0, 0.0) }
+    for (x, z, open) in [(0.2f32, -2.5f32, VEIL), (0.0, -4.6, 1.0), (0.2, 1.6, 0.0), (2.5, -1.5, 0.0)] {
+        assert Shard { at: math.Vec3.new(x, 0.0, z), home: math.Vec3.ZERO, group: 0, mood: .Hunt }.veil(view) == open
+    }
+    // In its blow the light and the arm stay whole. Only at the lens the arm opens too.
+    for (mood, i, lens, takes) in [(Mood.Lift, STRIKES, 2.0f32, 0.0f32), (.Slam, COAL, 2.0, 0.0), (.Lift, 0, 2.0, 1.0), (.Hunt, STRIKES, 2.0, 1.0), (.Slam, STRIKES, 0.4, 1.0)] {
+        assert Shard { at: math.Vec3.ZERO, home: math.Vec3.ZERO, group: 0, mood }.takes(i, 10.0, lens) == takes
+    }
+}
+
+test "after a film all enemies lie down for 3.5 s, then they come one after the other" {
+    let w = World.open(1)
+    w.enter(.Play)
+    let at = math.Vec3.new(-7.17, 14.0, 203.23)
+    w.put(at, -1.351)
+    w.wicks.clear()
+    let post = at.add(math.Vec3.new(-9.0, 0.0, 3.0))
+    w.wicks.push(Wick { at: post, home: post, glow: .Float })
+    let near: u32 = 0
+    for k in 0..w.shards.len() {
+        if w.shards[k].group != 1 { continue }
+        w.shards[k].at = at.add(math.Vec3.new(-2.5, 0.0, near.to_f32() * 2.0 - 2.0))
+        w.shards[k].mood = .Hunt
+        near += 1
+    }
+    assert near == 3
+    w.heard = true
+    w.film = .Some(Film { scene: .Bell, since: 178 })
+    let i = nullblood.Input.new()
+    let full = w.hero.health
+    let (most, least, burns) = (0u32, full, false)
+    for t in 0u32..700 {
+        w.run(mut i, 1)
+        if w.film is .Some(_) { continue }
+        let awake: u32 = 0
+        for s in w.shards { if s.awake() { awake += 1 } }
+        if t < 205 { assert awake == 0 && w.hero.health == full }
+        if t < 290 { assert awake <= 1 }
+        if t < 370 { assert awake <= 2 }
+        most = std.num.max(most, awake)
+        least = std.f32.min(least, w.hero.health)
+        if t < 470 { assert !w.wicks[0].awake() }
+        burns = burns || w.wicks[0].awake()
+    }
+    // The bell stays a place with danger.
+    assert most == 3 && burns && least < full * 0.5
+}

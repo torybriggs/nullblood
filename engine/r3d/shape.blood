@@ -1,0 +1,202 @@
+/// The parts of a look that change its form: `bend` moves a vertex, `cut` makes holes, two sides, and light that goes
+/// `through` a leaf. A look without them has none of this code, and uses the depth pipelines of the solid meshes.
+///
+///     fn bend(in: BendIn) -> vec3f       // The new world place. Use `in.time`: the prepass also asks for the last frame.
+///     fn cut(in: CutIn) -> f32           // Coverage 0 to 1. The edge is at 0.5.
+///     fn open(in: CutIn) -> f32          // 0 to 1: how much of it the camera looks through, in a soft pattern. Its shadow stays.
+///     fn through() -> f32                // The part of the light from behind that comes through.
+///
+/// They read `frame`, `materials` and group 2, and not group 1: the shadow pass has no light.
+namespace nullblood.r3d
+
+const BEND: str = "fn bend("
+const CUT: str = "fn cut("
+const OPEN: str = "fn open("
+const THROUGH: str = "fn through("
+
+/// Looks with a different form do not share a shader.
+@derive(Copy, Eq)
+struct Form { bend: bool = false, cut: bool = false, through: bool = false, two_sided: bool = false }
+
+fn Form.of(code: str, two_sided: bool) -> Form { Form { bend: code.contains(BEND), cut: code.contains(CUT) || code.contains(OPEN), through: code.contains(THROUGH), two_sided } }
+
+/// True if the usual shadow pipeline does not have the shape.
+fn Form.own_shadow(f: Form) -> bool { f.bend || f.cut }
+fn Form.own_depth(f: Form) -> bool { f.bend || f.cut || f.two_sided }
+
+/// The names of the functions of look `i`.
+fn own_names(move code: str, i: u64) -> str {
+    code.replace("fn surface(", "fn surface_${i}(").replace(GLOW, "fn glow_${i}(").replace(MATTE, "fn surface_${i}(")
+        .replace(BEND, "fn bend_${i}(").replace(CUT, "fn cut_${i}(").replace(OPEN, "fn open_${i}(").replace(THROUGH, "fn through_${i}(")
+}
+
+const TO_WORLD: str = "to_world(i, position)"
+const OBJECT_NORMAL: str = "in.object_normal = normalize(v.normal);"
+const MATTE_NORMAL: str = "let n = turn_normal(instances[id], normal.xyz);"
+const MATTE_SUN: str = "saturate(dot(n, frame.sun.xyz)) / PI * sun_here(v.world, n)"
+const MATTE_LAMP: str = "var power = saturate(dot(n, l))"
+const DARK_SIDE: str = "if (nl <= 0) { return vec3f(0); }"
+const SUN_SIDE: str = "let sun_normal = in.normal;"
+const CONTACT: str = "if (shadow > 0) { shadow *= contact_shadow("
+const SUN_SEEN: str = "facing > -0.1 && dot(s.normal, frame.sun.xyz) > 0"
+
+/// The code of the usual vertex and light shaders, changed for a form.
+fn shaped(code: str, f: Form) -> str {
+    let out = code.clone()
+    if f.bend { out = out.replace(TO_WORLD, "bent(i, position, normal, uv, object, frame.time.x)") }
+    if f.two_sided {
+        out = out.replace(OBJECT_NORMAL, "in.object_normal = normalize(v.normal) * side;")
+        // A vertex does not know its side, so a dull look turns the normal to the camera.
+        out = out.replace(MATTE_NORMAL, "var n = turn_normal(instances[id], normal.xyz); n *= select(-1.0, 1.0, dot(n, frame.eye.xyz - v.world) > 0);")
+    }
+    if f.through {
+        out = out.replace(MATTE_SUN, "thin(dot(n, frame.sun.xyz), id) / PI * sun_here(v.world, n * sign(dot(n, frame.sun.xyz)))")
+        out = out.replace(MATTE_LAMP, "var power = thin(dot(n, l), id)")
+        out = out.replace(DARK_SIDE, "if (nl <= 0) { return s.color * (leaf * saturate(-dot(s.normal, l)) / PI); }")
+        out = out.replace(SUN_SIDE, "leaf = through_of(look_of(i)); facing = abs(facing); let sun_normal = in.normal * sign(dot(in.normal, frame.sun.xyz));")
+        out = out.replace(SUN_SEEN, "true")
+        // The depth image has the leaf itself in the way of the light from behind.
+        out = out.replace(CONTACT, "if (shadow > 0 && dot(in.normal, frame.sun.xyz) > 0) { shadow *= contact_shadow(")
+    }
+    out
+}
+
+/// The dispatch for the functions of the looks, and the entry points. `input` is the varying of `lit`.
+fn shape_code(looks: Vec<LookCode>, members: Vec<u64>, f: Form, format: SceneFormat, input: str) -> str {
+    let (bends, cuts, opens, leaves): (str, str, str, str) = ("", "", "", "")
+    for i in members {
+        if looks[i].code.contains(BEND) { bends.push("if (look == ${i}u) { return bend_${i}(in); }\n") }
+        if looks[i].code.contains(CUT) { cuts.push("if (look == ${i}u) { return cut_${i}(in); }\n") }
+        if looks[i].code.contains(OPEN) { opens.push("if (look == ${i}u) { return open_${i}(in); }\n") }
+        if looks[i].code.contains(THROUGH) { leaves.push("if (look == ${i}u) { return through_${i}(); }\n") }
+    }
+    let out: str = ""
+    if f.bend || f.cut { out.push(WGSL_SEED) }
+    if f.bend { out.push("$WGSL_BEND_IN fn bend_of(look: u32, in: BendIn) -> vec3f {\n${bends}return in.world; }\n$WGSL_BENT") }
+    if f.cut { out.push("$WGSL_CUT_IN fn cut_of(look: u32, in: CutIn) -> f32 {\n${cuts}return 1; }\nfn open_of(look: u32, in: CutIn) -> f32 {\n${opens}return 0; }\n$WGSL_COVER") }
+    if f.two_sided { out.push("var<private> side: f32 = 1;\n") }
+    if f.through { out.push("var<private> leaf: f32;\nfn through_of(look: u32) -> f32 {\n${leaves}return 0; }\n$WGSL_THIN") }
+
+    let front = if f.two_sided { ", @builtin(front_facing) front: bool" } else { "" }
+    let start = if f.two_sided { "side = select(-1.0, 1.0, front); " } else { "" }
+    out.push("@fragment fn fs(v: ${input}${front}) -> @location(0) vec4f { ${start}return lit(v); }\n")
+    // With a prepass the depth has the holes already.
+    if f.cut && !format.equal_depth {
+        let hole = if format.samples > 1 { "c.y <= 0" } else if opens.is_empty() { "c.x < 0.5" } else { "c.y <= shape_dither(v.clip.xy)" }
+        out.push("@fragment fn fs_holes(v: ${input}) -> @location(0) vec4f { let c = cover(instances[v.id], v.object, v.uv_edge); if (${hole}) { discard; } return vec4f(c.y); }\n")
+    }
+    if format.mirror { out.push("@fragment fn fs_mirror(v: ${input}${front}) -> ShadedOut { ${start}return lit_mirror(v); }\n") }
+    if f.own_shadow() { out.push("$WGSL_CASCADE${shaped(OWN_SHADOW, f)}") }
+    if f.cut { out.push(CUT_SHADOW) }
+    if f.own_depth() && format.equal_depth {
+        out.push(shaped(OWN_DEPTH, f))
+        if f.bend { out = out.replace(OLD_PLACE, "bent(b, old, normal, uv, object, frame.texel.w)") }
+        let hole = if f.cut { "if (cover(instances[v.id], v.object, v.uv_edge).y <= shape_dither(v.clip.xy)) { discard; } " } else { "" }
+        let turned = if f.two_sided { "v.normal * select(-1.0, 1.0, front)" } else { "v.normal" }
+        out.push("@fragment fn fs_depth(v: DepthVarying${front}) -> DepthOut { ${hole}return depth_out(${turned}, v.now, v.before); }\n")
+    }
+    out
+}
+
+/// The depth pipelines of a kind. `layouts`: the world, the shadow view, the light.
+fn make_shape(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, module: nullblood.gfx.Shader, layouts: [nullblood.gfx.BindLayout; 3], mut kind: Kind) {
+    let f = kind.form
+    if f.own_shadow() {
+        let groups: Vec<nullblood.gfx.BindLayout> = [layouts[0], layouts[1]]
+        if kind.layout is .Some(own) { groups.push(own) }
+        kind.shadow = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "shadow"
+            layout: gpu.pipeline_layout(move groups)
+            vertex: nullblood.gfx.VertexState { module, entry_point: "vs_shadow", buffers: [vertex_layout(), number_layout()] }
+            fragment: if f.cut { .Some(nullblood.gfx.FragmentState { module, entry_point: "fs_shadow", targets: [] }) } else { .None }
+            depth_stencil: .Some(shadow_depth())
+        })
+    }
+    if f.own_depth() && format.equal_depth {
+        let groups: Vec<nullblood.gfx.BindLayout> = [layouts[0], layouts[2]]
+        if kind.layout is .Some(own) { groups.push(own) }
+        kind.depth = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "prepass"
+            layout: gpu.pipeline_layout(move groups)
+            vertex: nullblood.gfx.VertexState { module, entry_point: "vs_depth", buffers: [vertex_layout(), number_layout()] }
+            fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: "fs_depth", targets: [nullblood.gfx.Target { format: "rg16float" }, nullblood.gfx.Target { format: "rg16float" }] })
+            primitive: nullblood.gfx.Primitive { cull_mode: if f.two_sided { "none" } else { "back" } }
+            depth_stencil: .Some(nullblood.gfx.DepthState {})
+        })
+    }
+}
+
+const WGSL_SEED: str = "fn seed_of(i: Instance) -> f32 { return f32(i.seed & 0xffffffu) / 16777216; }\n"
+
+/// `root` is the place of the instance, `object` is in meters, `edge` is the fourth number of the normal, `seed` is 0 to 1.
+const WGSL_BEND_IN: str = r"
+struct BendIn { world: vec3f, root: vec3f, object: vec3f, normal: vec3f, uv: vec2f, edge: f32, seed: f32, data: vec4f, time: f32, material: u32 }
+"
+const WGSL_BENT: str = r"
+fn bent(i: Instance, position: vec3f, normal: vec4f, uv: vec2f, object: vec3f, time: f32) -> vec3f {
+    return bend_of(look_of(i), BendIn(to_world(i, position), vec3f(i.rows[0].w, i.rows[1].w, i.rows[2].w), object * object_scale(i),
+        turn_normal(i, normal.xyz), uv, normal.w, seed_of(i), i.data, time, i.material));
+}
+"
+const WGSL_CUT_IN: str = r"
+struct CutIn { object: vec3f, uv: vec2f, uv_dx: vec2f, uv_dy: vec2f, edge: f32, seed: f32, data: vec4f, material: u32 }
+"
+/// x: the value of `cut`. y: the same with an edge of one pixel, less the part that `open` takes.
+const WGSL_COVER: str = r"
+fn cover(i: Instance, object: vec3f, uv_edge: vec3f) -> vec2f {
+    let in = CutIn(object, uv_edge.xy, dpdx(uv_edge.xy), dpdy(uv_edge.xy), uv_edge.z, seed_of(i), i.data, i.material);
+    let c = cut_of(look_of(i), in);
+    return vec2f(c, saturate((c - 0.5) / max(fwidth(c), 1e-4) + 0.5) * (1 - open_of(look_of(i), in)));
+}
+fn shape_dither(pixel: vec2f) -> f32 {
+    let p = pixel + 5.588238 * (frame.time.y % 64) * frame.tune.w;
+    return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))));
+}
+"
+const WGSL_THIN: str = r"
+/// The light on both sides of a thin leaf.
+fn thin(facing: f32, id: u32) -> f32 { return max(facing, -facing * through_of(look_of(instances[id]))); }
+"
+
+/// The same place as in the scene shader.
+const OWN_SHADOW: str = r"
+struct ShadowVarying { @builtin(position) clip: vec4f, @location(0) object: vec3f, @location(1) uv_edge: vec3f, @location(2) @interpolate(flat) id: u32 }
+@vertex fn vs_shadow(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @builtin(vertex_index) index: u32) -> ShadowVarying {
+    let i = instances[id];
+    let skin = skin_of(i);
+    var object = position;
+    if (skin > 0) { object = place_of(index - skin); }
+    return ShadowVarying(to_shadow(to_world(i, position)), object * object_scale(i), vec3f(uv, normal.w), id);
+}
+"
+const CUT_SHADOW: str = r"
+@fragment fn fs_shadow(v: ShadowVarying) { if (cover(instances[v.id], v.object, v.uv_edge).x < 0.5) { discard; } }
+"
+const OLD_PLACE: str = "to_world(b, old)"
+const OWN_DEPTH: str = r"
+struct DepthVarying {
+    @builtin(position) @invariant clip: vec4f, @location(0) normal: vec3f, @location(1) now: vec3f, @location(2) before: vec3f,
+    @location(3) object: vec3f, @location(4) uv_edge: vec3f, @location(5) @interpolate(flat) id: u32,
+}
+@vertex fn vs_depth(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @builtin(vertex_index) index: u32) -> DepthVarying {
+    let i = instances[id];
+    let b = befores[id];
+    let skin = skin_of(i);
+    var object = position;
+    var old = position;
+    if (skin > 0) { object = place_of(index - skin); old = place_of(index + skin); }
+    let world = to_world(i, position);
+    let now = frame.clean * vec4f(world, 1);
+    let before = frame.previous * vec4f(to_world(b, old), 1);
+    let n = bend_normal(i, normal.xyz);
+    let view = vec3f(dot(n, frame.right.xyz), dot(n, frame.up.xyz), -dot(n, frame.ahead.xyz));
+    return DepthVarying(frame.clip * vec4f(world, 1), view, now.xyw, before.xyw, object * object_scale(i), vec3f(uv, normal.w), id);
+}
+struct DepthOut { @location(0) normal: vec2f, @location(1) motion: vec2f }
+fn depth_out(normal: vec3f, now: vec3f, before: vec3f) -> DepthOut {
+    let v = normalize(normal);
+    let p = v.xy / dot(abs(v), vec3f(1));
+    let square = select(p, (1 - abs(p.yx)) * select(vec2f(-1), vec2f(1), p >= vec2f(0)), v.z < 0);
+    return DepthOut(square, (now.xy / now.z - before.xy / before.z) * vec2f(0.5, -0.5));
+}
+"

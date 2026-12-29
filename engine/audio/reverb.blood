@@ -1,0 +1,175 @@
+/// A room: early reflections and a tail from a feedback network of eight delay lines.
+/// The line lengths, taps and output vectors come from Blood's `pkg/audio` (MIT, Anomaly).
+namespace nullblood.audio
+
+priv const LINE: u64 = 8192
+priv const SPREAD: u64 = 512
+priv const LENGTHS: [f32; 8] = [1117.0, 1361.0, 1607.0, 1879.0, 2143.0, 2411.0, 2689.0, 2971.0]
+priv const TAPS: [f32; 16] = [
+    199.0, 349.0, 563.0, 839.0, 1009.0, 1193.0, 1381.0, 1811.0
+    211.0, 367.0, 577.0, 709.0, 857.0, 1213.0, 1613.0, 1823.0
+]
+priv const TAP_LEVELS: [f32; 8] = [0.42, -0.33, 0.28, -0.23, 0.2, -0.16, 0.13, -0.1]
+
+pub struct Reverb {
+    lines: Vec<f32>
+    early: Vec<f32>
+    spread: Vec<f32>
+    head: u64 = 0
+    cut: Svf
+    length: [f32; 8]
+    gain_a: simd<f32, 4>
+    gain_b: simd<f32, 4>
+    pole_a: simd<f32, 4>
+    pole_b: simd<f32, 4>
+    low_a: simd<f32, 4>
+    low_b: simd<f32, 4>
+    tap: [u64; 16]
+    air_l: f32 = 0.0
+    air_r: f32 = 0.0
+    turn: f32 = 0.0
+    walls: f32 = 1.0
+    tail: f32 = 1.0
+    wait: u64 = 480
+    /// The room that comes when the old tail is silent, and how much of the reverb is open, 0 to 1.
+    next: Option<Room> = .None
+    open: f32 = 1.0
+    /// A sound went in, so there can be a tail.
+    used: bool = false
+}
+
+/// The old tail closes in 40 ms and the new room opens in 80 ms, so a change of the room has no click.
+priv const CLOSE: f32 = 0.00052
+priv const OPEN: f32 = 0.00026
+
+pub fn Reverb.new(room: Room) -> Reverb {
+    let zero = std.simd.f32x4.splat(0.0)
+    let r = Reverb {
+        lines: Vec.filled<f32>(8 * LINE, 0.0), early: Vec.filled<f32>(LINE, 0.0), spread: Vec.filled<f32>(2 * SPREAD, 0.0)
+        cut: Svf {}, length: LENGTHS, gain_a: zero, gain_b: zero, pole_a: zero, pole_b: zero, low_a: zero, low_b: zero
+        tap: [2; 16]
+    }
+    r.cut.tune(140.0, 0.7)
+    r.build(room)
+    r
+}
+
+/// Changes the room without a click. Before the first sound it is immediate.
+pub fn Reverb.set(mut r: Reverb, room: Room) { if r.used { r.next = .Some(room) } else { r.build(room) } }
+
+priv fn Reverb.build(mut r: Reverb, room: Room) {
+    let size = limit(room.size, 0.3, 2.0)
+    let time = limit(room.decay, 0.1, 12.0)
+    let high_time = time * (0.95 - 0.83 * limit(room.damp, 0.0, 1.0))
+    let gain: [f32; 8] = [0.0; 8]
+    let pole: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        let n = LENGTHS[i] * size
+        r.length[i] = n
+        // Each line loses the same decibels for each second, so no line rings after the others.
+        gain[i] = exp(-6.9077553 * n / (time * RATE))
+        let ratio = limit(exp(-6.9077553 * n / (high_time * RATE)) / gain[i], 0.02, 1.0)
+        pole[i] = (1.0 - ratio) / (1.0 + ratio)
+    }
+    r.gain_a = std.simd.f32x4.from_array([gain[0], gain[1], gain[2], gain[3]])
+    r.gain_b = std.simd.f32x4.from_array([gain[4], gain[5], gain[6], gain[7]])
+    r.pole_a = std.simd.f32x4.from_array([pole[0], pole[1], pole[2], pole[3]])
+    r.pole_b = std.simd.f32x4.from_array([pole[4], pole[5], pole[6], pole[7]])
+    for i in 0..16 { r.tap[i] = (TAPS[i] * size).to_u64() + 2 }
+    // A long tail holds more energy, so this keeps the level of the room the same.
+    let level = room.level * std.f32.sqrt(0.7 / time)
+    r.walls = level * room.walls
+    r.tail = level * room.tail
+    r.wait = (limit(room.wait, 0.002, 0.16) * RATE).to_u64()
+}
+
+@inline
+priv fn spread_step(mut ring: [f32], at: u64, delay: u64, x: f32) -> f32 {
+    let old = ring[(at + SPREAD - delay) & (SPREAD - 1)]
+    let v = x - 0.64 * old
+    ring[at & (SPREAD - 1)] = v
+    old + 0.64 * v
+}
+
+/// Adds the reverb of `send` to `left` and `right`.
+pub fn Reverb.render(mut r: Reverb, send: [f32], mut left: [f32], mut right: [f32]) {
+    if r.next is .Some(room) {
+        if r.open <= 0.0 {
+            // The old sound does not fit in lines of a new length.
+            for x in mut r.lines { x = 0.0 }
+            r.low_a = std.simd.f32x4.splat(0.0)
+            r.low_b = r.low_a
+            r.build(room)
+            r.next = .None
+        }
+    }
+    if !r.used { for x in send { if x != 0.0 { r.used = true } } }
+    let turn: f32 = if r.next is .Some(_) { -CLOSE } else { OPEN }
+    let one = std.simd.f32x4.splat(1.0)
+    // The read points move slowly, so the tail has no metallic ring.
+    r.turn = wrap(r.turn + 0.37 * send.len().to_f32() / RATE)
+    let delay: [u64; 8] = [0; 8]
+    let part: [f32; 8] = [0.0; 8]
+    for k in 0..8 {
+        let d = r.length[k] + 6.0 + 5.0 * sine(r.turn + k.to_f32() * 0.37)
+        delay[k] = d.to_u64()
+        part[k] = d - std.f32.floor(d)
+    }
+    let mix_a = std.simd.f32x4.from_array(part_of(part, 0))
+    let mix_b = std.simd.f32x4.from_array(part_of(part, 4))
+    let out_la = std.simd.f32x4.from_array([0.3628, -0.4815, 0.3100, 0.1517])
+    let out_lb = std.simd.f32x4.from_array([-0.5343, 0.2573, -0.4288, 0.3628])
+    let out_ra = std.simd.f32x4.from_array([0.5293, 0.1435, -0.5453, -0.4708])
+    let out_rb = std.simd.f32x4.from_array([-0.1911, 0.5023, 0.1586, -0.1265])
+    let in_a = std.simd.f32x4.from_array([0.42, 0.42, -0.38, -0.38])
+    let in_b = std.simd.f32x4.from_array([0.34, -0.38, 0.34, -0.38])
+    let low_a = r.low_a
+    let low_b = r.low_b
+    for i in 0..send.len() {
+        let h = r.head
+        let m = LINE - 1
+        let x = r.cut.step(send[i]).2 + 1.0e-18
+        r.early[h & m] = x
+        let (el, er): (f32, f32) = (0.0, 0.0)
+        for k in 0..8 {
+            el += r.early[(h + LINE - r.tap[k]) & m] * TAP_LEVELS[k]
+            er -= r.early[(h + LINE - r.tap[k + 8]) & m] * TAP_LEVELS[k]
+        }
+        r.air_l += (el - r.air_l) * 0.45
+        r.air_r += (er - r.air_r) * 0.45
+        let late = r.early[(h + LINE - r.wait) & m]
+        let d = spread_step(mut r.spread.items.slice_mut(0, SPREAD), h, 149, late)
+        d = spread_step(mut r.spread.items.slice_mut(SPREAD, 2 * SPREAD), h, 241, d)
+        let now: [f32; 8] = [0.0; 8]
+        let old: [f32; 8] = [0.0; 8]
+        for k in 0..8 {
+            now[k] = r.lines[k * LINE + ((h + LINE - delay[k]) & m)]
+            old[k] = r.lines[k * LINE + ((h + LINE - delay[k] - 1) & m)]
+        }
+        let now_a = std.simd.f32x4.from_array(part_of(now, 0))
+        let now_b = std.simd.f32x4.from_array(part_of(now, 4))
+        let tap_a = now_a + (std.simd.f32x4.from_array(part_of(old, 0)) - now_a) * mix_a
+        let tap_b = now_b + (std.simd.f32x4.from_array(part_of(old, 4)) - now_b) * mix_b
+        low_a = (one - r.pole_a) * tap_a + r.pole_a * low_a
+        low_b = (one - r.pole_b) * tap_b + r.pole_b * low_b
+        let a = low_a * r.gain_a
+        let b = low_b * r.gain_b
+        let common = std.simd.f32x4.splat(std.simd.f32x4.reduce_add(a + b) * 0.25)
+        let d4 = std.simd.f32x4.splat(d)
+        let wa = std.simd.f32x4.to_array(a - common + in_a * d4)
+        let wb = std.simd.f32x4.to_array(b - common + in_b * d4)
+        for k in 0..4 {
+            r.lines[k * LINE + (h & m)] = wa[k]
+            r.lines[(k + 4) * LINE + (h & m)] = wb[k]
+        }
+        r.head = h + 1
+        r.open = limit(r.open + turn, 0.0, 1.0)
+        left[i] += (r.air_l * r.walls + std.simd.f32x4.reduce_add(low_a * out_la + low_b * out_lb) * r.tail) * r.open
+        right[i] += (r.air_r * r.walls + std.simd.f32x4.reduce_add(low_a * out_ra + low_b * out_rb) * r.tail) * r.open
+    }
+    r.low_a = low_a
+    r.low_b = low_b
+}
+
+@inline
+priv fn part_of(a: [f32; 8], at: u64) -> [f32; 4] { [a[at], a[at + 1], a[at + 2], a[at + 3]] }

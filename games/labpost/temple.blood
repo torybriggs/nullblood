@@ -1,0 +1,175 @@
+namespace labpost
+
+struct Temple {
+    scene: nullblood.r3d.Scene
+    bounce: Vec<nullblood.post.Bounce> = []
+    meter: Option<nullblood.post.Meter> = .None
+    metered: bool = false
+    lens: Option<nullblood.post.Lens> = .None
+    volume: Option<nullblood.post.Volume> = .None
+}
+
+fn gallery_scale(g: nullblood.gfx.Gpu) -> f32 {
+    if g.graphics.level<2 {
+        let pixels: f32 = if g.graphics.level==0 { 1.0 } else { 1.25 }
+        return std.f32.min(1.0,pixels/g.dpr)
+    }
+    if g.width>2800 { return 2560.0/g.width.to_f32() }
+    1.0
+}
+
+/// A fixed row of pillars with gaps for light. The floor reflects the lamps.
+fn Temple.open(mut g: nullblood.gfx.Gpu, gallery: bool = false) -> Temple {
+    let s = nullblood.r3d.Scene.open(mut g, gallery)
+    // Make the prepass at its final size. Avoid a second set of targets at the first draw.
+    s.scale = if gallery { gallery_scale(g) } else { 1.0 }
+    let stone = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x282337), second: nullblood.r3d.rgb(0x14121c), mottle: 0.8, rough: 0.42, finish: .Stone
+    })
+    let gold = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0xffc24a), metal: 1.0, rough: 0.22, finish: .Metal, relief: 0.05, grain: 0.05
+    })
+    let flame = s.material(nullblood.r3d.Material { glow: math.Vec3.new(8.0, 2.2, 0.3) })
+    // Overlap the second and third pillars in the gallery view. A narrow
+    // opening at full camera travel admits a flash of sun on the floor.
+    let width: f32 = if gallery { 1.86 } else { 1.4 }
+    let column = s.mesh(nullblood.r3d.box(width, 10.0, 1.4, 0.07))
+    let base = s.mesh(nullblood.r3d.box(2.5, 0.48, 2.5, 0.055))
+    let step = s.mesh(nullblood.r3d.box(1.9, 0.19, 1.9, 0.035))
+    let lamp = s.mesh(nullblood.r3d.box(0.16, 2.6, 0.08, 0.025))
+    let top = s.mesh(nullblood.r3d.box(11.0, 1.2, 1.8, 0.08))
+    for i in 0..7 {
+        let z = 3.0 - i.to_f32()*4.5
+        let _ = s.place(top, nullblood.r3d.Instance { at: math.Vec3.new(0.0, 9.7, z), material: stone })
+        for side in 0..2 {
+            let x: f32 = if side == 0 { -4.0 } else { 4.0 }
+            let _ = s.place(column, nullblood.r3d.Instance { at: math.Vec3.new(x, 5.0, z), material: stone })
+            let _ = s.place(base, nullblood.r3d.Instance { at: math.Vec3.new(x, 0.24, z), material: stone })
+            let _ = s.place(step, nullblood.r3d.Instance { at: math.Vec3.new(x, 0.57, z), material: gold })
+            s.lights.push(nullblood.r3d.Light {
+                at: math.Vec3.new(x, 2.2, z+1.0), color: nullblood.r3d.rgb(0xff8239), power: 4.5, range: 4.5, radius: 0.62
+            })
+            let _ = s.place(lamp, nullblood.r3d.Instance { at: math.Vec3.new(x, 2.1, z+0.72), material: flame })
+        }
+    }
+    let _ = s.place(s.mesh(nullblood.r3d.plane(64.0, 64.0)), nullblood.r3d.Instance { material: gold })
+    let _ = s.place(s.mesh(nullblood.r3d.sphere(1.25)), nullblood.r3d.Instance { at: math.Vec3.new(0.0, 1.25, -2.0), material: gold })
+    s.sky.gradient = true
+    s.sky.stars = 1.0
+    s.sky.horizon = math.Vec3.new(0.086, 0.092, 0.22)
+    s.sun.to = math.Vec3.new(-0.44, 0.35, -1.0)
+    s.sun.color = nullblood.r3d.rgb(0xaab4e0)
+    s.sun.power = 2.0
+    s.fog = nullblood.r3d.Fog { density: 0.045, falloff: 0.08, base: 0.0, color: math.Vec3.new(0.08, 0.095, 0.24), from_sky: 0.0, glow: 0.01 }
+    let temple = Temple { scene: move s }
+    if temple.scene.inputs(mut g) is .Some(i) {
+        temple.volume = .Some(nullblood.post.Volume.create(mut g, nullblood.r3d.WGSL_FRAME, sources(i)))
+    }
+    temple
+}
+
+fn sources(i: nullblood.r3d.ScreenInputs) -> nullblood.post.FogInputs {
+    nullblood.post.FogInputs {
+        hdr: i.hdr, depth: i.depth, frame: i.frame, frame_bytes: nullblood.r3d.FRAME_BYTES
+        lights: i.lights, shadow: i.shadow, comparison: i.comparison, width: i.width, height: i.height
+    }
+}
+
+fn Temple.resize(mut t: Temple, mut g: nullblood.gfx.Gpu) {
+    t.scene.resize(mut g)
+    if t.scene.inputs(mut g) is .Some(i) {
+        for b in mut t.bounce { b.resize(mut g, sources(i), i.normal) }
+        if t.meter is .Some(meter) {
+            let update = meter
+            update.resize(mut g, i.taa.view, t.scene.post)
+            t.meter = .Some(update)
+            t.metered = false
+        }
+        if t.lens is .Some(lens) {
+            let update = lens
+            update.resize(mut g, i.taa, i.depth, i.motion)
+            t.lens = .Some(update)
+        }
+        if t.volume is .Some(grid) {
+            let v = grid
+            v.resize(mut g, sources(i))
+            t.volume = .Some(v)
+        }
+    }
+}
+
+fn Temple.draw(mut t: Temple, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+    let time = (w.frame.to_f32()+alpha)*nullblood.DT
+    let gallery = w.seed==1
+    let scale = w.scale.to_f32()/100.0
+    if gallery && w.index!=9 { scale = std.f32.min(scale,gallery_scale(g)) }
+    if t.scene.scale != scale {
+        t.scene.scale = scale
+        t.resize(mut g)
+    }
+    // Each optional filter keeps one set of resources after first use.
+    let need_lens = (w.focus || w.motion) && t.lens is .None
+    let need_meter = w.meter && t.meter is .None
+    let need_bounce = w.bounce && t.bounce.is_empty()
+    if need_lens || need_meter || need_bounce {
+        if t.scene.inputs(mut g) is .Some(i) {
+            if need_lens { t.lens = .Some(nullblood.post.Lens.create(mut g, i.taa, i.depth, i.motion)) }
+            if need_meter { t.meter = .Some(nullblood.post.Meter.create(mut g, i.taa.view, t.scene.post)) }
+            if need_bounce { t.bounce.push(nullblood.post.Bounce.create(mut g, nullblood.r3d.WGSL_FRAME, sources(i), i.normal)) }
+        }
+    }
+    let elapsed = std.f32.max(0.0,time-t.scene.time)
+    if elapsed>0.2 { t.scene.cut = true }
+    t.scene.time = time
+    let pan = if w.fast { time*5.8 } else { time }
+    if gallery { pan = time*0.41 }
+    let surge: f32 = if gallery && w.index==6 { 0.47*(time*6.3).sin() } else { 0.0 }
+    let drift: f32 = if gallery { 1.8*(time*0.29).sin() } else { 0.0 }
+    t.scene.camera = nullblood.r3d.Camera {
+        eye: math.Vec3.new(1.6*pan.sin()+surge, 2.0, 9.8-drift), target: math.Vec3.new(0.0, 2.3, -4.0), fov: 1.1
+    }
+    t.scene.fog.density = if w.fog { 0.045 } else { 0.0 }
+    t.scene.shafts = if w.shafts { 0.6 } else { 0.0 }
+    t.scene.reflections = if w.mirror { 1.0 } else { 0.0 }
+    t.scene.smooth = w.taa
+    t.scene.contact = if w.ao { 1.0 } else { 0.0 }
+    let phone = gallery && g.graphics.level<=1
+    let glow = if phone { w.index==8 && w.quarter } else { w.bloom }
+    t.scene.bloom = if glow { 0.17 } else { 0.0 }
+    t.scene.grade = nullblood.post.Settings { contrast: 1.08, saturation: 1.12, vignette: 0.38, phone_bloom: phone && glow }
+    if t.volume is .Some(grid) {
+        let options = nullblood.post.Optics {
+            shutter: if w.motion { 1.0 } else { 0.0 }
+            focus: 11.8, radius: if w.focus { g.height.to_f32()*0.008 } else { 0.0 }
+        }
+        let camera = nullblood.post.Camera { near: t.scene.camera.near, cut: t.scene.cut }
+        let mist = w.mist && w.fog
+        let bounce = t.bounce.view_of()
+        let indirect = w.bounce
+        if indirect {
+            for b in bounce { b.prepare(mut g, 3.2, 1.65) }
+        }
+        let meter = t.meter
+        let auto_gain = w.meter
+        if auto_gain {
+            if meter is .Some(m) { m.prepare(mut g, elapsed, camera.cut || !t.metered) }
+        }
+        t.metered = auto_gain
+        if mist { grid.prepare(mut g, 48.0, if w.shafts { 0.0 } else { 0.34 }, 4.0) }
+        let lens = t.lens
+        if lens is .Some(l) { l.prepare(mut g, camera, options) }
+        t.scene.draw_post(mut g, { mut _gpu => {} },
+            { mut gpu =>
+                if indirect { for b in bounce { b.draw(mut gpu) } }
+                if mist { grid.draw(mut gpu) }
+            },
+            { mut gpu =>
+                if lens is .Some(l) { l.draw(mut gpu, options) }
+                if auto_gain {
+                    if meter is .Some(m) { m.draw(mut gpu) }
+                }
+            }, nullblood.r3d.no_part)
+        return
+    }
+    t.scene.draw(mut g)
+}

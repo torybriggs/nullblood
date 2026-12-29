@@ -1,0 +1,194 @@
+namespace nullblood.fx
+
+priv fn quiet() -> (nullblood.gfx.Gpu, nullblood.r3d.Scene, Effects) {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let s = nullblood.r3d.Scene.open(mut gpu)
+    let e = Effects.open(mut gpu, mut s)
+    (gpu, s, e)
+}
+
+test "a fire burns in its first frame, and it is the same at each frame rate" {
+    let (gpu, s, slow) = quiet()
+    let (_, _, fast) = quiet()
+    slow.begin(s, 5.0)
+    slow.fire(math.Vec3.ZERO)
+    let first = slow.ready(mut gpu, mut s).count
+    assert first > 20
+    for i in 1..5 { slow.begin(s, 5.0 + i.to_f32() * 0.5); slow.fire(math.Vec3.ZERO) }
+    for i in 0..121 { fast.begin(s, 5.0 + i.to_f32() / 60.0); fast.fire(math.Vec3.ZERO) }
+    let (a, b) = (slow.ready(mut gpu, mut s).count.to_i32(), fast.ready(mut gpu, mut s).count.to_i32())
+    assert (a - b).abs() <= 3 && (a - first.to_i32()).abs() < 20
+}
+
+test "a source that stops leaves nothing after the life of its things" {
+    let (gpu, s, e) = quiet()
+    e.begin(s, 1.0)
+    e.fire(math.Vec3.ZERO)
+    e.splash(math.Vec3.ZERO)
+    for i in 1..60 { e.begin(s, 1.0 + i.to_f32() * 0.1) }
+    assert e.ready(mut gpu, mut s).count == 0 && e.crowds.is_empty()
+}
+
+test "a time that goes back removes all things" {
+    let (gpu, s, e) = quiet()
+    e.begin(s, 9.0)
+    e.blast(math.Vec3.ZERO)
+    assert e.ready(mut gpu, mut s).count > 50
+    e.begin(s, 2.0)
+    assert e.ready(mut gpu, mut s).count == 0
+}
+
+test "a pause that moves the time back less than a tick keeps all things" {
+    let (gpu, s, e) = quiet()
+    e.begin(s, 9.0)
+    e.blast(math.Vec3.ZERO)
+    let n = e.ready(mut gpu, mut s).count
+    e.begin(s, 8.99)
+    assert n > 50 && e.ready(mut gpu, mut s).count == n
+}
+
+test "the farthest quad comes first" {
+    let heap = Heap { words: [], far: [], eye: math.Vec3.ZERO, ahead: math.Vec3.Z }
+    let eye = Eye {}
+    for far in [3.0f32, 40.0f32, 0.5f32, 12.0f32] { heap.put(board(math.Vec3.Z.scale(far), eye, 1.0, 1.0, 0.0, math.Vec4.ONE, 0.0)) }
+    heap.sort()
+    let order = heap.order.clone()
+    assert order[0] == 1 && order[1] == 3 && order[2] == 0 && order[3] == 2
+    assert heap.words.len() == 4 * QUAD
+}
+
+/// How much a glow covers at this distance from the camera.
+priv fn cover(mut e: Effects, far: f32, near: f32) -> f32 {
+    e.sprite(Sprite { at: e.eye.at.add(math.Vec3.Z.scale(far)), size: 3.0, near })
+    e.heap.words[e.heap.words.len() - QUAD + 19]
+}
+
+test "a large glow fades before the camera is in it" {
+    let (_gpu, s, e) = quiet()
+    e.begin(s, 1.0)
+    assert cover(mut e, 4.0, 4.0) == 1.0 && cover(mut e, 9.0, 4.0) == 1.0
+    assert (cover(mut e, 2.5, 4.0) - 0.5).abs() < 0.001
+    assert cover(mut e, 1.0, 4.0) == 0.0
+    // Without the value it stays: the picture fades it in the last meter.
+    assert cover(mut e, 1.0, 0.0) == 1.0
+}
+
+test "a list that is full takes no more quads" {
+    let (gpu, s, e) = quiet()
+    e.begin(s, 1.0)
+    for _ in 0..10 { e.burst(Puff {}, Source { at: math.Vec3.ZERO }, 1000) }
+    e.begin(s, 1.2)
+    assert e.ready(mut gpu, mut s).count == ROOM.to_u32()
+}
+
+test "a spark jumps on the floor and does not go below it" {
+    for i in 0u32..200 {
+        let (high, _) = hop(1.5, 2.0, 9.8, 0.42, i.to_f32() * 0.02)
+        assert high >= -0.001 && high < 1.8
+    }
+    // It loses its height at each jump.
+    assert hop(1.5, 0.0, 9.8, 0.42, 4.0).0 == 0.0
+}
+
+test "a trail keeps the places of its life and starts again after a jump" {
+    let (gpu, s, e) = quiet()
+    for i in 0..60 {
+        e.begin(s, i.to_f32() / 60.0)
+        e.trail(4, math.Vec3.X.scale(i.to_f32() * 0.05), Ribbon { life: 0.25 })
+    }
+    let n = e.ready(mut gpu, mut s).count
+    assert n > 10 && n < 18
+    e.begin(s, 1.0)
+    e.trail(4, math.Vec3.Y.scale(50.0), Ribbon { life: 0.25 })
+    assert e.ready(mut gpu, mut s).count == 0
+}
+
+test "the map of the roofs asks only for new places" {
+    let (gpu, s, e) = quiet()
+    e.begin(s, 0.0)
+    e.shelter(mut gpu, { x, _ => if x > 0.0 { 3.0 } else { 0.0 } })
+    let corner = e.weather.corner
+    let (a, b) = corner ?? (0, 0)
+    for i in 0..TOPS {
+        let x = a + i
+        let h = e.weather.heights[((b & (TOPS - 1)) * TOPS + (x & (TOPS - 1))).to_u64()]
+        assert h == if x >= 0 { 3.0f32 } else { 0.0f32 }
+    }
+    s.camera.eye = s.camera.eye.add(math.Vec3.X.scale(TOP_STEP))
+    s.camera.target = s.camera.target.add(math.Vec3.X.scale(TOP_STEP))
+    e.begin(s, 0.1)
+    // A new value shows only in the new column.
+    e.shelter(mut gpu, { _, _ => 7.0 })
+    let new: u32 = 0
+    for h in e.weather.heights { if h == 7.0 { new += 1 } }
+    assert new == TOPS.to_u32()
+}
+
+test "nothing draws when nothing happens" {
+    let (gpu, s, e) = quiet()
+    e.begin(s, 1.0)
+    let air = e.ready(mut gpu, mut s)
+    assert air.count == 0 && air.falls == [0, 0, 0]
+}
+
+test "a wind that changes moves the rain only from now on" {
+    let (_gpu, s, e) = quiet()
+    e.begin(s, 100.0, math.Vec3.ZERO)
+    e.begin(s, 100.5, math.Vec3.X.scale(2.0))
+    assert (e.blown.x - 1.0).abs() < 0.001
+    e.begin(s, 100.6, math.Vec3.ZERO)
+    assert (e.blown.x - 1.0).abs() < 0.001
+}
+
+/// The place of the first quad.
+priv fn first(e: Effects) -> math.Vec3 { math.Vec3.new(e.heap.words[0], e.heap.words[1], e.heap.words[2]) }
+
+test "a new wind takes smoke from now on, and does not move the old smoke at once" {
+    let (gpu, s, e) = quiet()
+    let still = Puff { life: 9.0, vary: 0.0, drift: 1.0, drag: 1.0, lean: 0.0 }
+    e.begin(s, 1.0)
+    e.burst(still, Source { at: math.Vec3.ZERO }, 1)
+    for i in 1..31 { e.begin(s, 1.0 + i.to_f32() * 0.1) }
+    let _ = e.ready(mut gpu, mut s)
+    let before = first(e)
+    e.begin(s, 4.01, math.Vec3.X.scale(10.0))
+    let _ = e.ready(mut gpu, mut s)
+    assert (first(e).x - before.x).abs() < 0.01
+    for i in 1..31 { e.begin(s, 4.01 + i.to_f32() * 0.1, math.Vec3.X.scale(10.0)) }
+    let _ = e.ready(mut gpu, mut s)
+    // 10 m/s for 3 s, less the time to get that speed.
+    assert (first(e).x - before.x - 20.5).abs() < 0.3
+}
+
+test "a trail does not grow while the time stops" {
+    let (gpu, s, e) = quiet()
+    for _ in 0..50 { e.begin(s, 2.0); e.trail(1, math.Vec3.X, Ribbon {}) }
+    assert e.ready(mut gpu, mut s).count == 0 && e.tails[0].at.len() == 1
+    e.begin(s, 2.9)
+    assert e.tails.is_empty()
+}
+
+test "less motion gives fewer things" {
+    let (gpu, s, e) = quiet()
+    gpu.graphics = nullblood.gfx.Graphics.of(2)
+    gpu.motion = 0.0
+    let _ = e.ready(mut gpu, mut s)
+    e.begin(s, 1.0)
+    e.burst(Puff {}, Source { at: math.Vec3.ZERO }, 10)
+    e.fall(Fall { amount: 0.1 })
+    let air = e.ready(mut gpu, mut s)
+    assert e.crowds[0].count == 4 && air.falls[0] == 360
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_upload(mut h: Heap, mut gpu: nullblood.gfx.Gpu, to: nullblood.gfx.Buffer) { h.upload(mut gpu, to) }
+
+test "the order of a warm frame makes no heap allocation" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let to = gpu.buffer(nullblood.gfx.BufferDesc { label: "quads", size: 4096, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+    let h = Heap { words: Vec.filled<f32>(QUAD * 2, 1.0), far: [3, 9], eye: math.Vec3.ZERO, ahead: math.Vec3.Z }
+    h.upload(mut gpu, to)
+    gpu.clear()
+    check_upload(mut h, mut gpu, to)
+    assert h.order[0] == 1 && h.order[1] == 0
+}

@@ -1,0 +1,87 @@
+namespace kernels;
+
+@repr(C) @derive(Copy)
+pub struct Circle { x: f32, y: f32, vx: f32, vy: f32, r: f32 }
+
+/// Build lists as we visit the circles. Index 0 ends a list. Other links hold i+1.
+/// Count each candidate once, at the larger index. Test boxes, not exact distance.
+/// A one-cell border keeps all nine reads in range.
+priv fn candidates(pos: [f32], mut heads: [u32], mut links: [u32], mut counts: [u32]) {
+    let n = counts.len()
+    heads.fill(0)
+    for i in 0..n {
+        let x = pos[i]
+        let y = pos[n+i]
+        let r = pos[2*n+i]
+        let cell = x.to_u64() + 128*y.to_u64()
+        let hits: u32 = 0
+        for row in 0..3 {
+            let start = cell - 129 + row*128
+            for col in 0..3 {
+                let link = heads[start+col]
+                while link != 0 {
+                    let j = link.to_u64() - 1
+                    let limit = r + pos[2*n+j]
+                    if (x-pos[j]).abs() <= limit && (y-pos[n+j]).abs() <= limit {
+                        hits += 1
+                    }
+                    link = links[j]
+                }
+            }
+        }
+        counts[i] = hits
+        links[i] = heads[cell]
+        heads[cell] = i.to_u32() + 1
+    }
+}
+
+@export("k_grid_aos")
+pub fn grid_aos(a: [Circle], dt: f32, mut pos: [f32], mut heads: [u32], mut links: [u32], mut counts: [u32]) {
+    let n = a.len()
+    for i in 0..n {
+        let c = a[i]
+        pos[i] = c.x + c.vx*dt
+        pos[n+i] = c.y + c.vy*dt
+        pos[2*n+i] = c.r
+    }
+    candidates(pos, mut heads, mut links, mut counts)
+}
+
+/// Predict positions one step ahead. Each center must stay in [1,127) on both
+/// axes. Radius must be in [0,0.5]. Input columns follow Circle field order.
+/// Supply 3*n position slots, 128*128 heads, n links and n counts.
+@export("k_grid_soa")
+pub fn grid_soa(a: [f32], dt: f32, mut pos: [f32], mut heads: [u32], mut links: [u32], mut counts: [u32]) {
+    let n = a.len()/5
+    for i in 0..n {
+        pos[i] = a[i] + a[2*n+i]*dt
+        pos[n+i] = a[n+i] + a[3*n+i]*dt
+        pos[2*n+i] = a[4*n+i]
+    }
+    candidates(pos, mut heads, mut links, mut counts)
+}
+
+@export("k_grid_simd")
+pub fn grid_simd(a: [f32], dt: f32, mut pos: [f32], mut heads: [u32], mut links: [u32], mut counts: [u32]) {
+    let n = a.len()/5
+    let d = std.simd.f32x4.splat(dt)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x = std.simd.f32x4.load_slice(a, i)
+        let y = std.simd.f32x4.load_slice(a, n+i)
+        let vx = std.simd.f32x4.load_slice(a, 2*n+i)
+        let vy = std.simd.f32x4.load_slice(a, 3*n+i)
+        let r = std.simd.f32x4.load_slice(a, 4*n+i)
+        (x + vx*d).store_slice(mut pos, i)
+        (y + vy*d).store_slice(mut pos, n+i)
+        r.store_slice(mut pos, 2*n+i)
+        i += 4
+    }
+    while i < n {
+        pos[i] = a[i] + a[2*n+i]*dt
+        pos[n+i] = a[n+i] + a[3*n+i]*dt
+        pos[2*n+i] = a[4*n+i]
+        i += 1
+    }
+    candidates(pos, mut heads, mut links, mut counts)
+}

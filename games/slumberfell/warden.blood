@@ -1,0 +1,148 @@
+/// The Warden: the great cairn that sits in the open hand. It is slow. Each blow starts with ember light and a long lift,
+/// and after each blow it is open for a time.
+namespace slumberfell
+
+@derive(Copy, Eq)
+pub enum Stand { Sit, Rise, Walk, Wind, Blow, Open, Kneel, Broken }
+
+@derive(Copy)
+pub struct Blow {
+    pub wind: u32
+    pub hit: u32
+    pub rest: u32
+    pub reach: f32
+    /// The least cosine between its front and the hero. -1: all around.
+    pub wide: f32
+    pub damage: f32
+}
+/// 0: the arm of stones sweeps. 1: the column falls. 2: the foot stamps, and a jump goes over the wave.
+pub const BLOWS: [Blow; 3] = [
+    Blow { wind: 46, hit: 9, rest: 50, reach: 5.6, wide: -0.15, damage: 28.0 }
+    Blow { wind: 66, hit: 7, rest: 96, reach: 9.2, wide: 0.955, damage: 44.0 }
+    Blow { wind: 54, hit: 6, rest: 62, reach: 7.4, wide: -1.0, damage: 24.0 }
+]
+
+@derive(Copy)
+pub struct Warden {
+    pub at: math.Vec3
+    pub facing: f32 = 0.4
+    pub stand: Stand = .Sit
+    pub since: u32 = 0
+    pub blow: u32 = 0
+    pub health: f32 = WARDEN_HEALTH
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub walked: f32 = 0.0
+    /// Damage until it falls on its knee.
+    pub poise: f32 = POISE
+    count: u32 = 0
+}
+
+pub const WARDEN_HEALTH: f32 = 420.0
+const POISE: f32 = 130.0
+/// The width of its body for the hero.
+pub const GIRTH: f32 = 1.75
+const WARDEN_WAKE: f32 = 19.0
+const WARDEN_LEASH: f32 = 42.0
+const ARENA: f32 = 21.0
+
+pub fn Warden.new() -> Warden { Warden { at: HAND.at() } }
+pub fn Warden.awake(w: Warden) -> bool { w.stand != .Sit && w.stand != .Broken }
+/// It is hurt, so it rests less.
+pub fn Warden.angry(w: Warden) -> bool { w.health < WARDEN_HEALTH * 0.5 }
+priv fn Warden.enter(mut w: Warden, stand: Stand) {
+    w.stand = stand
+    w.since = 0
+}
+
+@derive(Copy, Eq)
+pub enum WardenDeed { None, Woke, Lifted, Struck, Stepped }
+
+pub fn Warden.tick(mut w: Warden, hero: math.Vec3, seen: bool) -> WardenDeed {
+    w.since += 1
+    let deed: WardenDeed = .None
+    let to = math.Vec3.new(hero.x - w.at.x, 0.0, hero.z - w.at.z)
+    let far = to.length()
+    let ahead = to.normalize_or_zero()
+    let front = nullblood.phys.way_of(w.facing).dot(ahead)
+    let from_hand = std.f32.hypot(hero.x - HAND.x, hero.z - HAND.z)
+    let goal = math.Vec3.ZERO
+    let turn: f32 = 0.0
+    match w.stand {
+        .Sit => if seen && from_hand < WARDEN_WAKE && (hero.y - w.at.y).abs() < 4.0 { w.enter(.Rise); deed = .Woke }
+        .Rise => { turn = 0.8; if w.since >= 130 { w.enter(.Walk) } }
+        .Walk => {
+            turn = 1.9
+            if !seen || from_hand > WARDEN_LEASH {
+                // It goes back to its place, and it is whole again.
+                let home = math.Vec3.new(HAND.x - w.at.x, 0.0, HAND.z - w.at.z)
+                if home.length() < 0.6 { w = Warden { at: HAND.at(), facing: w.facing } } else { goal = home.normalize_or_zero().scale(2.6); ahead = goal }
+            } else {
+                if far > 3.6 { goal = ahead.scale(if w.angry() { 3.5 } else { 2.7 }) }
+                let pause: u32 = if w.angry() { 16 } else { 34 }
+                if w.since > pause {
+                    // The same row each time, so a person can learn it. The place of the hero changes it.
+                    let pick: Option<u32> = if far < 4.6 && front < -0.1 { .Some(2) } else if far < 5.0 { .Some([0u32, 1, 0, 2][(w.count % 4).to_u64()]) } else if far < 8.2 && w.since > pause + 40 { .Some(1) } else { .None }
+                    if pick is .Some(b) {
+                        w.blow = b
+                        w.count += 1
+                        w.enter(.Wind)
+                        deed = .Lifted
+                    }
+                }
+            }
+            let old = w.walked
+            w.walked += w.velocity.length() * nullblood.DT
+            if deed == .None && (old / STEP).floor() != (w.walked / STEP).floor() { deed = .Stepped }
+        }
+        .Wind => {
+            // In the last part it cannot turn any more.
+            let b = BLOWS[w.blow]
+            turn = if w.since + 20 < b.wind { if w.blow == 0 { 2.4 } else { 1.5 } } else { 0.0 }
+            if w.since >= b.wind { w.enter(.Blow) }
+        }
+        .Blow => {
+            if w.since == BLOWS[w.blow].hit { deed = .Struck; w.enter(.Open) }
+        }
+        .Open => {
+            let rest = BLOWS[w.blow].rest
+            if w.since >= (if w.angry() { rest * 7 / 10 } else { rest }) { w.enter(.Walk) }
+        }
+        .Kneel => if w.since >= 150 { w.enter(.Walk); w.poise = POISE }
+        .Broken => { w.velocity = math.Vec3.ZERO; return .None }
+    }
+    if turn > 0.0 && ahead != math.Vec3.ZERO {
+        let miss = nullblood.feel.wrap_angle(std.f32.atan2(ahead.x, ahead.z) - w.facing)
+        w.facing = nullblood.feel.wrap_angle(w.facing + std.f32.clamp(miss, -turn * nullblood.DT, turn * nullblood.DT))
+    }
+    w.velocity = w.velocity.lerp(goal, 0.08)
+    w.at.x += w.velocity.x * nullblood.DT
+    w.at.z += w.velocity.z * nullblood.DT
+    let (x, z) = (w.at.x - HAND.x, w.at.z - HAND.z)
+    let out = std.f32.hypot(x, z)
+    if out > ARENA { w.at.x = HAND.x + x / out * ARENA; w.at.z = HAND.z + z / out * ARENA }
+    deed
+}
+/// Meters for one step of a foot.
+pub const STEP: f32 = 1.7
+
+/// Is the hero in the way of the blow now?
+pub fn Warden.hits(w: Warden, hero: math.Vec3) -> bool {
+    let b = BLOWS[w.blow]
+    let to = math.Vec3.new(hero.x - w.at.x, 0.0, hero.z - w.at.z)
+    let far = to.length()
+    if far > b.reach || hero.y - w.at.y > (if w.blow == 2 { 0.35 } else { 2.6 }) { return false }
+    far < 0.1 || to.scale(1.0 / far).dot(nullblood.phys.way_of(w.facing)) > b.wide
+}
+
+/// True if this hit ends it.
+pub fn Warden.hit(mut w: Warden, damage: f32) -> bool {
+    let hurt = if w.stand == .Kneel { damage * 1.7 } else { damage }
+    w.health -= hurt
+    if w.health <= 0.0 { w.enter(.Broken); return true }
+    if w.stand != .Kneel {
+        w.poise -= if w.stand == .Open { damage } else { damage * 0.5 }
+        // It never falls out of a blow that is already on its way.
+        if w.poise <= 0.0 && w.stand != .Blow && w.stand != .Rise { w.enter(.Kneel) }
+    }
+    false
+}

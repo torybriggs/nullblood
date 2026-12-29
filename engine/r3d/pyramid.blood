@@ -1,0 +1,108 @@
+/// The depth pyramid: each texel has the depth of the farthest thing in its area of the screen. A thing that is
+/// farther than that is hidden. The depth is near / distance, so the farthest is the smallest number.
+namespace nullblood.r3d
+
+struct Pyramid {
+    /// `fit` makes them for the first depth image: a scene with no prepass has no use for them.
+    first: nullblood.gfx.ComputePipeline = nullblood.gfx.ComputePipeline { id: 0 }
+    next: nullblood.gfx.ComputePipeline = nullblood.gfx.ComputePipeline { id: 0 }
+    first_layout: nullblood.gfx.BindLayout
+    next_layout: nullblood.gfx.BindLayout
+    texture: Option<nullblood.gfx.Texture> = .None
+    all: nullblood.gfx.TextureView = nullblood.gfx.TextureView { id: 0 }
+    /// One step makes one level.
+    steps: Vec<nullblood.gfx.BindGroup> = []
+    /// Texels of level 0. A power of two in each direction, so each level is exactly half of the one before.
+    width: u32 = 0
+    height: u32 = 0
+    /// The depth image that `steps` reads.
+    source: u32 = 0xffff_ffff
+}
+
+fn Pyramid.open(mut gpu: nullblood.gfx.Gpu) -> Pyramid {
+    let compute = nullblood.gfx.STAGE_COMPUTE
+    let first_layout = gpu.bind_layout("pyramid", [nullblood.gfx.Slot.texture(0, compute, "depth"), nullblood.gfx.Slot.storage_texture(1, compute, "write-only", "r32float")])
+    let next_layout = gpu.bind_layout("pyramid", [nullblood.gfx.Slot.texture(2, compute, "unfilterable-float"), nullblood.gfx.Slot.storage_texture(1, compute, "write-only", "r32float")])
+    Pyramid { first_layout, next_layout }
+}
+
+priv fn power_below(x: u32) -> u32 {
+    let p: u32 = 1
+    while p * 2 <= x { p *= 2 }
+    p
+}
+
+/// Makes the images for a depth image of this size. True if they are new. No depth: an image of one texel.
+fn Pyramid.fit(mut p: Pyramid, mut gpu: nullblood.gfx.Gpu, depth: Option<nullblood.gfx.TextureView>, width: u32, height: u32) -> bool {
+    let id = if depth is .Some(view) { view.id } else { 0 }
+    if id == p.source { return false }
+    p.close(mut gpu)
+    p.source = id
+    p.width = if id == 0 { 1 } else { power_below(width) }
+    p.height = if id == 0 { 1 } else { power_below(height) }
+    let levels: u32 = 1
+    while std.num.max(p.width, p.height) >> levels > 0 { levels += 1 }
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "pyramid", size: nullblood.gfx.Extent { width: p.width, height: p.height }, format: "r32float"
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_STORAGE, mip_level_count: levels
+    })
+    p.texture = .Some(texture)
+    p.all = gpu.view(nullblood.gfx.ViewDesc { texture })
+    p.steps.clear()
+    let last = p.all
+    if depth is .Some(view) {
+        if p.first.id == 0 {
+            let module = gpu.shader("pyramid", PYRAMID_SHADER.clone())
+            p.first = gpu.compute_pipeline("pyramid", gpu.pipeline_layout([p.first_layout]), module, "first")
+            p.next = gpu.compute_pipeline("pyramid", gpu.pipeline_layout([p.next_layout]), module, "next")
+        }
+        for level in 0..levels {
+            let one = gpu.view(nullblood.gfx.ViewDesc { texture, base_mip_level: level, mip_level_count: .Some(1) })
+            let from = if level == 0 { nullblood.gfx.Bind.view(0, view) } else { nullblood.gfx.Bind.view(2, last) }
+            p.steps.push(gpu.bind_group("pyramid", if level == 0 { p.first_layout } else { p.next_layout }, [move from, nullblood.gfx.Bind.view(1, one)]))
+            last = one
+        }
+    }
+    true
+}
+
+/// Reads the depth image. Call it in a compute pass.
+fn Pyramid.run(p: Pyramid, mut gpu: nullblood.gfx.Gpu) {
+    for level in 0..p.steps.len() {
+        if level == 0 { gpu.use_compute(p.first) } else if level == 1 { gpu.use_compute(p.next) }
+        gpu.bind(0, p.steps[level])
+        let k = level.to_u32()
+        gpu.dispatch((std.num.max(p.width >> k, 1) + 7) / 8, (std.num.max(p.height >> k, 1) + 7) / 8)
+    }
+}
+
+fn Pyramid.close(p: Pyramid, mut gpu: nullblood.gfx.Gpu) {
+    if p.texture is .Some(old) { gpu.destroy_texture(old) }
+}
+
+const PYRAMID_SHADER: str = r"
+@group(0) @binding(0) var depth: texture_depth_2d;
+@group(0) @binding(1) var made: texture_storage_2d<r32float, write>;
+@group(0) @binding(2) var before: texture_2d<f32>;
+
+/// Level 0 is smaller than the image. Each texel reads all pixels that it touches.
+@compute @workgroup_size(8, 8) fn first(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(made);
+    if (any(id.xy >= size)) { return; }
+    let pixels = textureDimensions(depth);
+    let a = id.xy * pixels / size;
+    let b = min(((id.xy + 1) * pixels + size - 1) / size, pixels);
+    var far = 1.0;
+    for (var y = a.y; y < b.y; y++) { for (var x = a.x; x < b.x; x++) { far = min(far, textureLoad(depth, vec2u(x, y), 0)); } }
+    textureStore(made, id.xy, vec4f(far));
+}
+@compute @workgroup_size(8, 8) fn next(@builtin(global_invocation_id) id: vec3u) {
+    if (any(id.xy >= textureDimensions(made))) { return; }
+    let last = textureDimensions(before) - 1;
+    let a = min(id.xy * 2, last);
+    let b = min(id.xy * 2 + 1, last);
+    let far = min(min(textureLoad(before, a, 0).r, textureLoad(before, b, 0).r),
+        min(textureLoad(before, vec2u(a.x, b.y), 0).r, textureLoad(before, vec2u(b.x, a.y), 0).r));
+    textureStore(made, id.xy, vec4f(far));
+}
+"

@@ -1,0 +1,298 @@
+/// The rules. The camera is a part of the state, because a thumb on the screen is a point in
+/// the world only through the camera.
+namespace myriad
+
+const START_MOTES: u64 = 12000
+/// The square root of the world area on the screen, in units, at zoom 1.
+const SPAN: f32 = 236.0
+/// The call point is this far above a finger, in CSS pixels, so that the finger does not hide it.
+const LIFT: f32 = 48.0
+
+/// The point that the gold flows to.
+@derive(Copy)
+pub struct Call {
+    pub on: bool = false
+    pub at: Spot = START
+    /// Ticks since the press.
+    pub age: u32 = 0
+}
+
+/// Tells a mouse from a finger: only a mouse moves with no button down.
+@derive(Copy)
+struct Pen { x: f32 = -1.0, y: f32 = -1.0, hovers: bool = false, mouse: bool = false }
+
+/// `Dark`: the gold is lost, and the last heart gives it back in a moment.
+@derive(Copy, Eq)
+pub enum Phase { Wait, Play, Dark, Won }
+
+/// What happened, for the picture and the sound.
+@derive(Copy)
+pub enum Fact {
+    Called
+    HeartStarted { heart: u32, x: f32, y: f32 }
+    ShadeHurt { x: f32, y: f32 }
+    ShadeAte { x: f32, y: f32 }
+    ShadeBurst { x: f32, y: f32, last: bool }
+    Lost
+    Returned
+    Won
+}
+
+pub struct World {
+    seed: u32 = 1
+    pub tick: u32 = 0
+    /// Ticks from the first call to the last heart.
+    pub time: u32 = 0
+    pub phase: Phase = .Wait
+    /// Ticks in this phase.
+    pub since: u32 = 0
+    /// The shortest run in ticks, 0 before the first win.
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub clock: nullblood.feel.Clock = nullblood.feel.Clock {}
+    pub events: nullblood.feel.Events<Fact>
+    pub body: Body
+    pub flow: Flow
+    pub swarm: Swarm
+    pub hearts: [Heart; 5]
+    pub shades: [Shade; 5]
+    /// Where the gold comes back, and how much.
+    haven: Spot = START
+    saved: u64 = START_MOTES
+    pub call: Call = Call {}
+    /// The middle of the largest group. The camera and the keys use it.
+    pub focus: Spot = START
+    pub spread: f32 = 30.0
+    pub cam: Spot = START
+    /// More than 1 shows more of the world.
+    pub wide: f32 = 1.0
+    pen: Pen = Pen {}
+    pilot: Pilot = Pilot {}
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World {
+        let w = World {
+            seed, events: nullblood.feel.Events.new<Fact>(), body: Body.grow(), flow: Flow.new(), swarm: Swarm.new()
+            hearts: Heart.all(), shades: Shade.all()
+        }
+        w.start()
+        w
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.since += 1
+        w.clock.tick()
+        if w.phase == .Won {
+            if w.since > EYES_OPEN + EYES_TIME && w.pressed(input) { w.restart() }
+        }
+        if input.pressed(.KeyR) { w.restart() }
+        w.listen(input)
+        if w.clock.world.steps { w.advance() }
+        // The camera moves in each tick. A camera that waits for a slow world looks like lost frames.
+        w.look()
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: match w.phase { .Wait | .Won => .Title, _ => .Play } } }
+    fn again(mut w: World) { 
+        w.restart()
+        w.phase = .Play
+     }
+
+    fn state(w: World) -> str {
+        let hearts: Vec<str> = []
+        for h in w.hearts { hearts.push("{\"lit\":${h.lit},\"inside\":${h.inside},\"charge\":${h.charge}}") }
+        let shades: Vec<str> = []
+        for s in w.shades { shades.push("{\"x\":${s.at.x},\"y\":${s.at.y},\"life\":${s.life},\"held\":${s.held},\"calm\":${s.calm}}") }
+        let phase = match w.phase { .Wait => "wait", .Play => "play", .Dark => "dark", .Won => "won" }
+        let main = "\"tick\":${w.tick},\"time\":${w.time},\"phase\":\"$phase\",\"won\":${w.phase == .Won},\"since\":${w.since},\"alive\":${w.swarm.alive}"
+        let hand = "\"call\":${w.call.on},\"call_x\":${w.call.at.x},\"call_y\":${w.call.at.y},\"call_age\":${w.call.age},\"stage\":${w.pilot.stage}"
+        let eye = "\"x\":${w.focus.x},\"y\":${w.focus.y},\"spread\":${w.spread},\"cam_x\":${w.cam.x},\"cam_y\":${w.cam.y},\"wide\":${w.wide}"
+        "{$main,$hand,$eye,\"saved\":${w.saved},\"slide_x\":${w.swarm.slide.x},\"slide_y\":${w.swarm.slide.y},\"clock\":${w.clock.world.time},\"rate\":${w.clock.world.rate()},\"hearts\":[${std.text.join(hearts, ",")}],\"shades\":[${std.text.join(shades, ",")}],\"motes\":\"${w.swarm.digest()}\"}"
+    }
+}
+
+/// One step of the gold, the hearts and the shades. In slow motion it runs in fewer ticks.
+priv fn World.advance(mut w: World) {
+    if w.phase == .Play { w.time += 1 }
+    let drive = Drive { calls: w.call.on, seconds: w.tick.to_f32() * nullblood.DT, reach: reach(w.call) }
+    if w.call.on { w.flow.aim(w.body, w.call.at) }
+    w.swarm.step(w.body, w.flow, drive)
+    w.beat()
+    if w.phase == .Play { w.hunt() }
+    w.judge()
+}
+
+/// One heavy drop, high in the hand. Its own pressure breaks it.
+priv fn World.start(mut w: World) {
+    w.swarm.alive = 0
+    w.flow.aim(w.body, START)
+    w.pour(START.x, START.y + 26.0, 9.0, -90.0, START_MOTES)
+}
+
+/// A new run in the same memory.
+priv fn World.restart(mut w: World) {
+    w.seed = std.u32.wrapping_add(w.seed, 1)
+    w.time = 0
+    w.phase = .Wait
+    w.since = 0
+    w.hearts = Heart.all()
+    w.shades = Shade.all()
+    w.haven = START
+    w.saved = START_MOTES
+    w.focus = START
+    w.cam = START
+    w.spread = 30.0
+    w.wide = 1.0
+    w.pilot = Pilot {}
+    w.call = Call {}
+    w.start()
+}
+
+/// Adds `count` motes in a tight disc. The pressure of the liquid makes it burst.
+fn World.pour(mut w: World, x: f32, y: f32, radius: f32, fall: f32, count: u64) {
+    let r = nullblood.feel.Rand.at(w.seed, w.tick.to_u64(), count.to_u32())
+    for i in 0..count {
+        let (s, c) = (i.to_f32() * 2.3999632).sin_cos()
+        let d = radius * (i.to_f32() / count.to_f32()).sqrt()
+        w.swarm.add(x + c * d, y + s * d, r.range(-6.0, 6.0) + c * d * 4.0, fall + s * d * 4.0)
+    }
+}
+
+priv fn World.pressed(w: World, input: nullblood.Input) -> bool {
+    input.action("again", .Space, nullblood.Region {}).pressed || input.pressed(.Enter)
+}
+
+/// The end of a run, and the return after a loss.
+priv fn World.judge(mut w: World) {
+    match w.phase {
+        .Wait => {}
+        .Play => {
+            if w.lit() == 5 {
+                w.flow.aim(w.body, w.haven)
+                w.record = nullblood.keep_least(mut w.best, w.time)
+                w.enter(.Won, .Won)
+            } else if w.swarm.alive < w.need() { w.enter(.Dark, .Lost) }
+        }
+        .Dark => if w.since >= 30 {
+            w.swarm.alive = 0
+            w.focus = w.haven
+            w.cam = w.haven
+            w.pour(w.haven.x, w.haven.y, 9.0, 0.0, w.saved)
+            for s in mut w.shades { if s.life > 0 { s.rest() } }
+            w.enter(.Play, .Returned)
+        }
+        .Won => {}
+    }
+}
+
+priv fn World.enter(mut w: World, phase: Phase, fact: Fact) {
+    w.phase = phase
+    w.since = 0
+    w.events.emit(w.tick.to_u64(), fact)
+}
+
+priv fn reach(c: Call) -> f32 { if c.on && c.age < 16 { 1.0 - c.age.to_f32() / 16.0 } else { 0.0 } }
+
+pub fn World.camera(w: World) -> nullblood.r2d.Camera {
+    nullblood.r2d.Camera { x: w.cam.x, y: w.cam.y, see_w: 1.0, see_h: 1.0, area: SPAN * SPAN * w.wide * w.wide }
+}
+
+priv fn Pen.follow(mut p: Pen, input: nullblood.Input) {
+    let .Some(c) = input.cursor else { return }
+    let moved = c.px != p.x || c.py != p.y
+    if input.pointers.len() == 0 {
+        if moved && p.x >= 0.0 { p.hovers = true }
+    } else if input.pointers[0].pressed {
+        let jump = (input.pointers[0].start.px - p.x).abs() + (input.pointers[0].start.py - p.y).abs() > 2.0
+        if p.hovers { p.mouse = true } else if jump { p.mouse = false }
+        p.hovers = false
+    }
+    p.x = c.px
+    p.y = c.py
+}
+
+/// The camera at the title. The name is above the gold and the hint is below it.
+fn title_view(width: f32, height: f32) -> Spot {
+    if width > height * 1.1 { Spot { x: START.x, y: START.y + 22.0 } } else { Spot { x: START.x, y: START.y + 26.0 } }
+}
+
+/// Turns the input into the call point.
+priv fn World.listen(mut w: World, input: nullblood.Input) {
+    let goal: Option<Spot> = .None
+    w.pen.follow(input)
+    for p in input.pointers {
+        if p.held && goal is .None {
+            // The size of the screen comes with the first touch.
+            if w.phase == .Wait { w.cam = title_view(input.width, input.height) }
+            let lift = if w.pen.mouse { 0.0 } else { LIFT }
+            let (x, y) = w.camera().world_at(input.width, input.height, p.at.px, p.at.py - lift)
+            goal = .Some(Spot { x, y })
+        }
+    }
+    let dx = input.axis("x", .ArrowLeft, .ArrowRight, input.axis("wasd_x", .KeyA, .KeyD, 0.0))
+    let dy = input.axis("y", .ArrowDown, .ArrowUp, input.axis("wasd_y", .KeyS, .KeyW, 0.0))
+    if goal is .None && (dx != 0.0 || dy != 0.0) {
+        let l = std.f32.max((dx * dx + dy * dy).sqrt(), 1.0)
+        goal = .Some(Spot { x: w.focus.x + dx / l * 84.0, y: w.focus.y + dy / l * 84.0 })
+    }
+    if goal is .None && input.held(.Space) { goal = .Some(if w.call.on { w.call.at } else { w.focus }) }
+    if input.action("auto", .Unbound, nullblood.NO_TOUCH).held { goal = w.steer() }
+    if w.phase == .Won || w.phase == .Dark { goal = .None }
+    let .Some(at) = goal else {
+        w.call.on = false
+        w.call.age = 0
+        return
+    }
+    if !w.call.on { w.events.emit(w.tick.to_u64(), .Called) }
+    if w.phase == .Wait { w.phase = .Play }
+    w.call.age = if w.call.on { w.call.age + 1 } else { 0 }
+    w.call.on = true
+    w.call.at = w.body.nearest_open(at.x.round(), at.y.round())
+}
+
+/// Moves the camera to the largest group, and shows more when the group is wide.
+priv fn World.look(mut w: World) {
+    let (x, y, sum, wide): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let i: u64 = 0
+    while i < w.swarm.alive {
+        let (dx, dy) = (w.swarm.x[i] - w.focus.x, w.swarm.y[i] - w.focus.y)
+        let d2 = dx * dx + dy * dy
+        let k = 1.0 / (1.0 + d2 * 0.0002)
+        x += dx * k
+        y += dy * k
+        wide += d2 * k * k
+        sum += k
+        i += 8
+    }
+    if sum > 0.0 {
+        w.focus = Spot { x: w.focus.x + x / sum, y: w.focus.y + y / sum }
+        w.spread += ((wide / sum).sqrt() - w.spread) * 0.05
+    }
+    if w.phase == .Wait { return }
+    let to = w.focus
+    if w.call.on {
+        to.x += (w.call.at.x - to.x) * 0.3
+        to.y += (w.call.at.y - to.y) * 0.3
+    }
+    let k = 5.0 * nullblood.DT
+    w.cam.x += (to.x - w.cam.x) * k
+    w.cam.y += (to.y - w.cam.y) * k
+    // The first heart must be in view before the player knows where to go.
+    let least: f32 = if w.lit() == 0 { 1.28 } else { 1.0 }
+    let open = std.f32.clamp(0.86 + w.spread * 0.006, least, 1.35)
+    w.wide += (open - w.wide) * 0.03
+}
+
+/// One number that changes when any mote changes.
+@overflow(wrap)
+pub fn Swarm.digest(s: Swarm) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.alive {
+        for v in [s.x[i], s.y[i], s.vx[i], s.vy[i], s.gain[i]] { h = (h ^ v.to_bits().to_u64()) * 1099511628211 }
+    }
+    h
+}

@@ -1,0 +1,126 @@
+/// Models and files: `Model.glb` makes the bytes of a `.glb` file from a model in code, for Blender. `report` reads any `.glb` with the
+/// reader of the engine and tells what is in it. Only `tools/blender` uses them, so a game does not get this code.
+namespace nullblood.model
+
+/// The bytes of a binary glTF 2.0 file. Each part is an object with its pivot as the origin, and each mark is an empty with its name.
+/// A pattern of a material has no place in glTF: its color is the mean of `color` and `second`.
+pub fn Model.glb(m: Model) -> Vec<u8> {
+    let f = File { body: [], views: [], tables: [] }
+    let materials: Vec<str> = []
+    for p in m.paints {
+        let k = p.material
+        let color = k.color.lerp(k.second, k.mottle * 0.5)
+        // glTF has light up to 1, and an extension for more.
+        let top = std.f32.max(std.f32.max(k.glow.x, std.f32.max(k.glow.y, k.glow.z)), 0.0)
+        let glow = if top > 1.0 { k.glow.scale(1.0 / top) } else { k.glow }
+        let more = if top > 1.0 { ",\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":$top}}" } else { "" }
+        materials.push("{\"name\":${std.json.encode(p.name)},\"pbrMetallicRoughness\":{\"baseColorFactor\":[${color.x},${color.y},${color.z},1],\"metallicFactor\":${k.metal},\"roughnessFactor\":${k.rough}},\"emissiveFactor\":[${glow.x},${glow.y},${glow.z}]$more}")
+    }
+    let meshes: Vec<str> = []
+    let nodes: Vec<str> = []
+    for i in 0..m.parts.len() {
+        let part = m.parts[i]
+        let draws: Vec<str> = []
+        for p in m.pieces { if p.part.to_u64() == i && p.shape.count() > 0 { draws.push(f.piece(p, part.pivot)) } }
+        if draws.is_empty() { continue }
+        let name = std.json.encode(if part.name.is_empty() { "body" } else { part.name })
+        nodes.push("{\"name\":$name,\"mesh\":${meshes.len()},\"translation\":[${part.pivot.x},${part.pivot.y},${part.pivot.z}]}")
+        meshes.push("{\"name\":$name,\"primitives\":[${row(draws)}]}")
+    }
+    for k in m.marks { nodes.push("{\"name\":${std.json.encode(k.name)},\"translation\":[${k.at.x},${k.at.y},${k.at.z}]}") }
+    let all: Vec<str> = []
+    for i in 0..nodes.len() { all.push("$i") }
+    f.write("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Nullblood\"},\"extensionsUsed\":[\"KHR_materials_emissive_strength\"],\"scene\":0,\"scenes\":[{\"nodes\":[${row(all)}]}],\"nodes\":[${row(nodes)}],\"meshes\":[${row(meshes)}],\"materials\":[${row(materials)}],\"accessors\":[${row(f.tables)}],\"bufferViews\":[${row(f.views)}],\"buffers\":[{\"byteLength\":${f.body.len()}}]}")
+}
+
+priv struct File { body: Vec<u8>, views: Vec<str>, tables: Vec<str> }
+
+/// The texts with a comma between them.
+priv fn row(list: [str]) -> str {
+    let out: str = ""
+    for i in 0..list.len() { if i > 0 { out.push(",") }; out.push(list[i]) }
+    out
+}
+
+/// Four bytes, the lowest first.
+priv fn put(mut out: Vec<u8>, x: u32) { for k in 0u32..4 { out.push((x >> (k * 8) & 255).to_u8()) } }
+
+/// Ends a table that starts at byte `from`, and gives its index. `more` is the box of the positions.
+priv fn File.table(mut f: File, from: u64, count: u64, kind: str, number: u32, more: str) -> u64 {
+    f.views.push("{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":${f.body.len() - from}}")
+    f.tables.push("{\"bufferView\":${f.views.len() - 1},\"componentType\":$number,\"count\":$count,\"type\":\"$kind\"$more}")
+    f.tables.len() - 1
+}
+
+priv fn File.piece(mut f: File, p: Piece, pivot: math.Vec3) -> str {
+    let s = p.shape
+    let n = s.count().to_u64()
+    let (low, high) = s.bounds()
+    let (low, high) = (low.sub(pivot), high.sub(pivot))
+    let a = f.body.len()
+    for i in 0..s.count() { let v = s.position(i).sub(pivot); for x in [v.x, v.y, v.z] { put(mut f.body, x.to_bits()) } }
+    let at = f.table(a, n, "VEC3", FLOAT, ",\"min\":[${low.x},${low.y},${low.z}],\"max\":[${high.x},${high.y},${high.z}]")
+    let b = f.body.len()
+    for i in 0..s.count() { let v = s.normal(i).normalize_or_zero(); let v = if v == math.Vec3.ZERO { math.Vec3.Y } else { v }; for x in [v.x, v.y, v.z] { put(mut f.body, x.to_bits()) } }
+    let normal = f.table(b, n, "VEC3", FLOAT, "")
+    let c = f.body.len()
+    for i in 0..s.count() { let (x, y) = s.uv(i); put(mut f.body, x.to_bits()); put(mut f.body, y.to_bits()) }
+    let uv = f.table(c, n, "VEC2", FLOAT, "")
+    let d = f.body.len()
+    for i in s.indices { put(mut f.body, i) }
+    let indices = f.table(d, s.indices.len(), "SCALAR", WHOLE, "")
+    "{\"attributes\":{\"POSITION\":$at,\"NORMAL\":$normal,\"TEXCOORD_0\":$uv},\"indices\":$indices,\"material\":${p.paint}}"
+}
+
+const FLOAT: u32 = 5126
+const WHOLE: u32 = 5125
+
+priv fn File.write(f: File, json: str) -> Vec<u8> {
+    let text = std.bytes.of_str(json)
+    let size = (text.len() + 3) / 4 * 4
+    let out: Vec<u8> = []
+    for x in [0x4654_6c67u32, 2, (28 + size + f.body.len()).to_u32(), size.to_u32(), 0x4e4f_534a] { put(mut out, x) }
+    for b in text { out.push(b) }
+    while out.len() < 20 + size { out.push(32) }
+    put(mut out, f.body.len().to_u32())
+    put(mut out, 0x004e_4942)
+    for b in f.body { out.push(b) }
+    out
+}
+
+/// What the engine finds in a `.glb`, as JSON: `error`, or the box in meters at rest, triangles, draw calls, materials, pictures, bones,
+/// clips and `left_out`, the things that the engine does not read.
+pub fn report(bytes: [u8]) -> str {
+    let g = nullblood.asset.Glb.read(bytes) catch { nullblood.asset.BadGlb.Bad { why } => return "{\"error\":${std.json.encode(why)}}" }
+    let places = g.pose(.None, 0.0)
+    let (low, high) = (math.Vec3.splat(1.0e30), math.Vec3.splat(-1.0e30))
+    let (triangles, draws, bones): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..g.nodes.len() {
+        let n = g.nodes[i]
+        let .Some(mesh) = n.mesh else { continue }
+        if !n.shown { continue }
+        let skin: Vec<math.Mat4> = if n.skin is .Some(k) { g.skins[k.to_u64()].bones(places) } else { [] }
+        bones += skin.len()
+        for p in g.meshes[mesh.to_u64()] {
+            draws += 1
+            triangles += p.shape.triangles()
+            for v in 0..p.shape.count() {
+                let at = p.shape.position(v)
+                let to = if skin.is_empty() || p.holds.is_empty() { places[i].transform_point3(at) } else {
+                    let h = p.holds[v.to_u64()]
+                    let sum = math.Vec3.ZERO
+                    for k in 0..4 { if h.parts[k] > 0.0 { sum = sum.add(skin[h.bones[k].to_u64()].transform_point3(at).scale(h.parts[k])) } }
+                    sum
+                }
+                low = low.min(to)
+                high = high.max(to)
+            }
+        }
+    }
+    if draws == 0 { low = math.Vec3.ZERO; high = math.Vec3.ZERO }
+    let clips: Vec<str> = []
+    for c in g.clips { clips.push("{\"name\":${std.json.encode(c.name)},\"seconds\":${c.seconds}}") }
+    let notes: Vec<str> = []
+    for n in g.notes { notes.push(std.json.encode(n)) }
+    "{\"low\":[${low.x},${low.y},${low.z}],\"high\":[${high.x},${high.y},${high.z}],\"triangles\":$triangles,\"draws\":$draws,\"materials\":${g.materials.len() - 1},\"pictures\":${g.images.len()},\"bones\":$bones,\"clips\":[${row(clips)}],\"left_out\":[${row(notes)}]}"
+}

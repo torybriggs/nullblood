@@ -1,0 +1,229 @@
+/// The pen that draws a level from left to right. Each call takes the track and gives it back, so a level reads as one line.
+/// Curves have a point each 0.5 m or closer, so they are smooth for the wheels. Machines are in `parts.blood`.
+namespace afterglow.levels
+
+pub struct Track {
+    /// The pen.
+    pub x: f64
+    pub y: f64
+    grounds: Vec<afterglow.ride.Ground> = []
+    /// The piece of ground that the pen draws now.
+    line: Vec<afterglow.ride.Vec2> = []
+    kind: afterglow.ride.GroundKind = .Open
+    stuff: afterglow.ride.Stuff = .Dirt
+    thickness: f64 = 1.0
+    gadgets: Vec<afterglow.ride.Gadget> = []
+    relays: Vec<afterglow.ride.Vec2> = []
+    cells: Vec<afterglow.ride.Vec2> = []
+    start_at: afterglow.ride.Vec2 = afterglow.ride.Vec2 {}
+    finish_at: afterglow.ride.Vec2 = afterglow.ride.Vec2 {}
+}
+
+/// One part of a ribbon: its length and its turn in degrees. A positive turn goes up.
+@derive(Copy)
+pub struct Part { pub length: f64, pub turn: f64 }
+
+pub fn arc(radius: f64, turn: f64) -> Part { Part { length: turn.abs() * std.f64.PI * radius / 180.0, turn } }
+pub fn straight(length: f64) -> Part { Part { length, turn: 0.0 } }
+pub fn radians(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+priv fn parts_of(length: f64, step: f64) -> u32 { (length / step).ceil().to_u32() }
+
+pub fn Track.new() -> Track { Track { x: -14.0, y: 0.0, line: [afterglow.ride.v(-14.0, 0.0)] } }
+
+/// A place relative to the pen.
+pub fn Track.at(t: Track, dx: f64 = 0.0, dy: f64 = 0.0) -> afterglow.ride.Vec2 { afterglow.ride.v(t.x + dx, t.y + dy) }
+
+// Ground.
+
+priv fn Track.draw_to(mut t: Track, x: f64, y: f64) {
+    if t.line.is_empty() { t.line.push(t.at()) }
+    t.line.push(afterglow.ride.v(x, y))
+    t.x = x
+    t.y = y
+}
+
+/// Ends the piece of ground at the pen.
+priv fn Track.lift_pen(mut t: Track) {
+    let points = std.mem.take(mut t.line)
+    if points.len() > 1 {
+        t.grounds.push(afterglow.ride.Ground { kind: t.kind, points: move points, stuff: t.stuff, thickness: t.thickness })
+    }
+}
+
+priv fn Track.surface(mut t: Track, kind: afterglow.ride.GroundKind, stuff: afterglow.ride.Stuff, thickness: f64) {
+    t.lift_pen()
+    t.kind = kind
+    t.stuff = stuff
+    t.thickness = thickness
+    t.line.push(t.at())
+}
+
+/// The next pieces are solid ground of this stuff.
+pub fn Track.open(move t: Track, stuff: afterglow.ride.Stuff) -> Track {
+    t.surface(.Open, stuff, 1.0)
+    t
+}
+/// The next pieces are slabs: roofs, decks, beams.
+pub fn Track.slab(move t: Track, stuff: afterglow.ride.Stuff, thickness: f64) -> Track {
+    t.surface(.Slab, stuff, thickness)
+    t
+}
+
+/// The shape of a curve: how much of `h` it has at 0 to 1 of its length.
+@derive(Copy)
+priv enum Shape { Ease, Bump, Kick, Land }
+
+priv fn Shape.at(s: Shape, t: f64, h: f64) -> f64 {
+    match s {
+        .Ease => h * (t * t * (3.0 - 2.0 * t))
+        .Bump => h * (1.0 - std.f64.cos(2.0 * std.f64.PI * t)) / 2.0
+        .Kick => h * t * t
+        .Land => -h * (1.0 - (1.0 - t) * (1.0 - t))
+    }
+}
+
+priv fn Track.curve(mut t: Track, length: f64, h: f64, shape: Shape) {
+    let from = t.at()
+    let n = std.num.max(2, parts_of(length, 0.5))
+    for i in 1u32..=n {
+        let k = i.to_f64() / n.to_f64()
+        t.draw_to(from.x + length * i.to_f64() / n.to_f64(), from.y + shape.at(k, h))
+    }
+}
+
+/// A straight line with sharp corners.
+pub fn Track.line(move t: Track, length: f64, h: f64) -> Track {
+    t.draw_to(t.x + length, t.y + h)
+    t
+}
+pub fn Track.flat(move t: Track, length: f64) -> Track { t.line(length, 0.0) }
+/// A vertical wall, up or down.
+pub fn Track.step(move t: Track, h: f64) -> Track { t.line(0.02, h) }
+/// Up or down by `h`, soft at both ends.
+pub fn Track.slope(move t: Track, length: f64, h: f64) -> Track {
+    t.curve(length, h, .Ease)
+    t
+}
+/// A bump, or a dip with a negative `h`, that comes back to its height.
+pub fn Track.hill(move t: Track, length: f64, h: f64) -> Track {
+    t.curve(length, h, .Bump)
+    t
+}
+pub fn Track.whoops(move t: Track, n: u32, length: f64, h: f64) -> Track {
+    for _ in 0..n { t.curve(length, h, .Bump) }
+    t
+}
+/// A ramp that is steepest at its end. A gap comes after it.
+pub fn Track.kicker(move t: Track, length: f64, h: f64) -> Track {
+    t.curve(length, h, .Kick)
+    t
+}
+/// A landing: steep first, then flat. It goes down by `h`.
+pub fn Track.lander(move t: Track, length: f64, h: f64) -> Track {
+    t.curve(length, h, .Land)
+    t
+}
+/// The edges have a bevel, so a front wheel that stands against a step can still climb it.
+pub fn Track.stairs(move t: Track, n: u32, run: f64, rise: f64) -> Track {
+    for _ in 0..n {
+        t.draw_to(t.x + 0.12, t.y + rise)
+        t.draw_to(t.x + run, t.y)
+    }
+    t
+}
+/// Ends the ground here. It continues `length` further and `dy` higher.
+pub fn Track.gap(move t: Track, length: f64, dy: f64 = 0.0) -> Track {
+    t.lift_pen()
+    t.x += length
+    t.y += dy
+    t
+}
+
+// Mag-rail. It starts at the pen and moves the pen to its end.
+
+/// The pen moves to the last point.
+pub fn Track.rail(move t: Track, move points: Vec<afterglow.ride.Vec2>, loops: bool) -> Track {
+    t.lift_pen()
+    let end = points[points.len() - 1]
+    t.grounds.push(afterglow.ride.Ground { kind: .Rail, points: move points, stuff: .Mag, thickness: 0.25, loops })
+    t.x = end.x
+    t.y = end.y
+    t.line.push(end)
+    t
+}
+/// Up, over and down again. The end is `shift` further than the entry.
+pub fn Track.ring(move t: Track, radius: f64, shift: f64 = 2.4) -> Track {
+    let n = std.num.max(24, parts_of(2.0 * std.f64.PI * radius, 0.4))
+    let points: Vec<afterglow.ride.Vec2> = []
+    for i in 0u32..n {
+        let a = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        points.push(t.at(std.f64.sin(a) * radius + shift * i.to_f64() / n.to_f64(), radius - std.f64.cos(a) * radius))
+    }
+    points.push(t.at(shift))
+    t.rail(move points, true)
+}
+/// A rail by its heading. It starts level, and it must end with the heading of the next ground.
+pub fn Track.ribbon(move t: Track, parts: [Part]) -> Track {
+    let points: Vec<afterglow.ride.Vec2> = [t.at()]
+    trace(mut points, parts)
+    t.rail(move points, false)
+}
+/// Follows the parts from the last point, level at first.
+pub fn trace(mut points: Vec<afterglow.ride.Vec2>, parts: [Part]) {
+    let p = points[points.len() - 1]
+    let a = 0.0
+    for part in parts {
+        let n = std.num.max(1, parts_of(part.length, 0.4))
+        let turn = radians(part.turn) / n.to_f64()
+        for _ in 0..n {
+            p.x += std.f64.cos(a + turn / 2.0) * part.length / n.to_f64()
+            p.y += std.f64.sin(a + turn / 2.0) * part.length / n.to_f64()
+            a += turn
+            points.push(p)
+        }
+    }
+}
+
+// Marks.
+
+pub fn Track.start(move t: Track) -> Track {
+    t.start_at = t.at()
+    t
+}
+pub fn Track.finish(move t: Track) -> Track {
+    t.finish_at = t.at()
+    t
+}
+pub fn Track.relay(move t: Track) -> Track {
+    t.relays.push(t.at())
+    t
+}
+pub fn Track.cell(move t: Track, dx: f64, dy: f64) -> Track {
+    t.cells.push(t.at(dx, dy))
+    t
+}
+
+/// The names and numbers of a level. Medals are in seconds.
+pub struct Card {
+    pub id: str
+    pub name: str
+    pub tagline: str
+    pub chapter: u32
+    pub theme: afterglow.ride.Theme
+    pub kill_y: f64
+    pub gold: f64
+    pub silver: f64
+    pub bronze: f64
+    pub edition: u32 = 1
+}
+
+pub fn Track.build(move t: Track, move card: Card) -> afterglow.ride.Level {
+    t.lift_pen()
+    let Track { grounds, gadgets, relays, cells, start_at, finish_at, .. } = move t
+    let Card { id, name, tagline, chapter, theme, kill_y, gold, silver, bronze, edition } = move card
+    afterglow.ride.Level {
+        id: move id, name: move name, tagline: move tagline, chapter, theme, start: start_at, finish: finish_at
+        grounds: move grounds, gadgets: move gadgets, relays: move relays, cells: move cells
+        kill_y, gold, silver, bronze, edition
+    }
+}

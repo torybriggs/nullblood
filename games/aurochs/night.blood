@@ -1,0 +1,48 @@
+/// The night in the sky: it comes from behind and over the head of the herd, with its stars. The light in
+/// front goes out when the night is near.
+namespace aurochs
+
+pub struct Night { look: nullblood.r3d.OwnLook }
+
+pub fn Night.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout) -> Night {
+    Night { look: s.own_look(mut gpu, "night", "${nullblood.land.LAND_CODE}${NIGHT_SHADER}", [], .Some(layout), "none", true) }
+}
+
+/// Draws only where the sky is. Group 2 must be bound.
+pub fn Night.layers(n: Night, mut gpu: nullblood.gfx.Gpu) {
+    gpu.use_render(n.look.solid)
+    gpu.draw(3, 1)
+}
+
+const NIGHT_SHADER: str = r"
+struct Out { @builtin(position) clip: vec4f, @location(0) at: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    let at = vec2f(f32(i & 1) * 4 - 1, f32(i >> 1) * 4 - 1);
+    // Almost at the end of the view, so only the sky is behind it.
+    return Out(vec4f(at, 1e-7, 1), at);
+}
+@vertex fn vs_shadow(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(0); }
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let d = normalize(frame.ahead.xyz + frame.right.xyz * v.at.x * frame.right.w + frame.up.xyz * v.at.y * frame.up.w);
+    let near = night_near();
+    // -1 is the horizon in front, 1 is behind or high above.
+    let back = d.y * 1.25 + d.z;
+    let edge = mix(0.55, -0.72, near);
+    // The noise moves the edge by less than 0.36, so most of the sky in front needs no work.
+    if (back + 0.36 < edge - 0.42) { discard; }
+    let ragged = (fbm(d.xz / (abs(d.y) + 0.25) * 1.6 + land.motion.w * 0.03, 4) - 0.5) * 0.7;
+    let dark = smoothstep(edge - 0.42, edge + 0.42, back + ragged) * 0.97;
+    // Stars: one for some of the cells on a cube.
+    let a = abs(d);
+    var uv = d.xy / a.z;
+    if (a.x > a.y && a.x > a.z) { uv = d.yz / a.x + 31; } else if (a.y > a.z) { uv = d.xz / a.y + 67; }
+    let cell = floor(uv * 42);
+    let own = hash21(cell);
+    let spot = vec2f(hash21(cell + 5.3), hash21(cell + 9.1)) * 0.7 + 0.15;
+    let size = max(0.045 + own * 0.03, fwidth(uv.y) * 42);
+    let star = step(0.72, own) * smoothstep(size, 0.0, distance(fract(uv * 42), spot)) * (0.6 + 0.4 * sin(land.motion.w * (2 + own * 5) + own * 90));
+    let deep = smoothstep(0.55, 1.0, dark);
+    let light = mix(vec3f(0.030, 0.045, 0.110), vec3f(0.006, 0.009, 0.028), deep) + vec3f(0.55, 0.68, 1.0) * star * deep * 0.9;
+    return vec4f(light * dark, dark);
+}
+"

@@ -1,0 +1,237 @@
+/// The camera operator. Its rules, in order:
+/// 1. The bike stands 35 to 40% from the left. The rest of the picture is for what comes.
+/// 2. The ground ahead and the landing stay in the frame: move first, then go out.
+/// 3. The springs follow the speed of the bike, so there is no trail, only a soft answer to changes.
+namespace afterglow.fx
+
+const FOV: f64 = 35.0
+/// Further out than this, bike and rider get smaller than 1/14 of the picture.
+const FAR: f64 = 47.0
+const GRAVITY: f64 = afterglow.ride.GRAVITY
+
+pub struct Rig {
+    x: Pull = Pull {}, y: Pull = Pull {}, dist: Pull = Pull { x: 16.0 }
+    lead: Pull = Pull { x: 0.26 }, roll: Pull = Pull {}, kick: Pull = Pull {}, lens: Pull = Pull { x: FOV }
+    trauma: f64 = 0.0
+    time: f64 = 0.0
+    step: u32 = 0
+    cut: bool = true
+    /// 0 to 1: how far the camera is up after the finish.
+    crane: f64 = 0.0
+    /// Lowest and highest ride surface of each half meter.
+    low: Contour = Contour {}, high: Contour = Contour {}
+    finish: f64 = 0.0
+    /// Height of the last place with ground near below.
+    brink: f64 = 0.0
+}
+
+priv fn near(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// Smooth random swing, -1 to 1.
+priv fn wobble(t: f64) -> f64 { std.f64.sin(t * 1.1) * 0.5 + std.f64.sin(t * 2.33 + 1.3) * 0.33 + std.f64.sin(t * 3.71 + 4.1) * 0.17 }
+
+priv fn ease(x: f64, a: f64, b: f64) -> f64 {
+    let t = std.f64.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn Rig.load(mut r: Rig, level: afterglow.ride.Level) {
+    r.finish = level.finish.x
+    r.cut = true
+    let c = Contour.open(level)
+    let n = c.high.len()
+    let (a, b) = (c.start, c.place(n - 1))
+    // End walls are not a place to look at.
+    for i in 0..n {
+        let x = c.place(i)
+        let home = if x < (a + b) * 0.5 { level.start.y } else { level.finish.y }
+        if (x < a + 1.5 || x > b - 2.0) && (c.high[i] - home).abs() > 3.0 { c.high[i] = NONE }
+    }
+    r.low = c.clone()
+    // Rails go over the ground: a loop must fit too.
+    for g in level.grounds {
+        if g.kind != .Rail { continue }
+        for p in g.points {
+            let i = std.num.min(std.f64.round((p.x - a) / STEP).to_u64(), n - 1)
+            c.high[i] = std.f64.max(c.high[i], p.y)
+            r.low.high[i] = if r.low.high[i] > NONE { std.f64.min(r.low.high[i], p.y) } else { p.y }
+        }
+    }
+    r.high = move c
+}
+
+/// What the rig feels of a fact.
+priv fn Rig.feel(mut r: Rig, fact: afterglow.ride.Fact) {
+    match fact {
+        .Respawn(_) => { r.cut = true }
+        .Land { impact, .. } => {
+            r.trauma += std.f64.clamp((impact - 4.0) * 0.05, 0.0, 0.45)
+            r.kick.v -= std.f64.min(impact, 12.0) * 0.28
+        }
+        .Stretch { trick, .. } => { r.lens.v -= 210.0 * afterglow.art.stage(trick).near }
+        .Close(_) => {
+            r.trauma += 0.4
+            r.kick.v -= 3.0
+        }
+        .Hop { power, .. } => { r.kick.v -= 1.1 * power }
+        .Crash { impact, .. } => { r.trauma += std.f64.clamp(0.35 + impact * 0.03, 0.0, 0.8) }
+        .Hit { impact, .. } => { r.trauma += std.f64.clamp((impact - 2.0) * 0.04, 0.0, 0.3) }
+        .Smash { count, .. } => { r.trauma += 0.12 + 0.03 * count.to_f64() }
+        .Launch { .. } => {
+            r.trauma += 0.3
+            r.kick.v -= 2.0
+        }
+        _ => {}
+    }
+}
+
+/// `aspect` is width divided by height. `shake` is 0 for a player who does not want it: then nothing kicks or rolls.
+pub fn Rig.step(mut r: Rig, f: afterglow.art.Frame, s: afterglow.ride.State, aspect: f64, shake: f64 = 1.0) -> nullblood.r3d.Camera {
+    let dt = f.dt.to_f64()
+    r.time += dt
+    if s.step < r.step || f.cut { r.cut = true }
+    r.step = s.step
+    // The tricks of one jump come together: the largest one gives the punch.
+    let punch: f64 = 0.0
+    for fact in f.facts {
+        r.feel(fact)
+        if fact is .Trick { trick, .. } { punch = std.f64.max(punch, afterglow.art.stage(trick).near / 0.16) }
+    }
+    r.trauma += 0.22 * punch
+    r.kick.v -= 1.6 * punch
+    r.lens.v -= 16.0 * punch
+    r.trauma = std.f64.clamp(r.trauma - dt * 1.5, 0.0, 1.0)
+
+    let crashed = s.phase == .Crashed
+    let done = s.phase == .Finished
+    let c = s.chassis
+    // A rider who falls into a pit goes out of the picture. The camera stays at the edge and looks at the bike.
+    let at = if crashed && s.limp && s.ragdoll[0].y > r.brink - 4.5 { s.ragdoll[0] } else { c }
+    if !crashed || at.y - r.low.near(at.x) < 4.0 { r.brink = at.y }
+    let vx = if crashed { 0.0 } else { s.vx }
+    let vy = if crashed { 0.0 } else { s.vy }
+    let fast = ease(vx.abs(), 2.0, 17.0)
+    let tan = std.f64.tan(FOV * std.f64.PI / 360.0)
+    let tall = aspect < 1.0
+    // A tall page shows less land, so that the rider is not small. The rider is then more to the left, and the player sees
+    // almost as far ahead. A long jump gets all of the land back, because its landing is far away.
+    let narrow = if tall && !f.attract { near(1.24, 1.55, ease(s.air_time, 0.5, 1.4)) / aspect } else { std.f64.max(1.0, 1.55 / aspect) }
+
+    // The landing of this jump.
+    let low = at.y - 1.2
+    let high = at.y + 1.6
+    let land = low
+    if s.air_time > 0.08 && !crashed {
+        let t: f64 = 0.1
+        while t < 4.5 {
+            let py = c.y + vy * t - 0.5 * GRAVITY * t * t
+            let g = r.high.near(c.x + vx * t)
+            high = std.f64.max(high, py + 1.0)
+            if g > NONE && py < g + 0.5 {
+                low = std.f64.min(low, g - 0.8)
+                land = low
+                break
+            }
+            t += 0.1
+        }
+    }
+    // The ground ahead, as far as the frame shows it.
+    let reach = r.dist.x * tan * aspect * 1.25
+    let d: f64 = -4.0
+    while d < reach {
+        let w = ease(reach - d, 0.0, 5.0)
+        // Walls and pits out of reach are scenery: they must not pull the camera away.
+        let l = r.low.near(at.x + d)
+        if l > NONE { low = std.f64.min(low, near(at.y - 1.2, l - 0.7, w * (1.0 - ease(at.y - l, 11.0, 17.0)))) }
+        let h = r.high.near(at.x + d)
+        if h > NONE { high = std.f64.max(high, near(at.y + 1.6, h + 1.4, w * (1.0 - ease(h - at.y, 15.0, 20.0)))) }
+        d += STEP
+    }
+
+    // A trick is worth a closer look, but only as far as the landing still fits.
+    let close = if s.stunt is .Some(trick) { afterglow.art.stage(trick).near * s.trick } else { 0.0 }
+    let want = (14.2 + 4.6 * fast + std.f64.min(4.0, s.air_time * 2.2)) * narrow * (1.0 - close)
+    let lead = near(0.2, 0.29, fast) * (if tall { 1.6 } else { 1.0 }) * (if vx < -2.0 { -0.4 } else { 1.0 })
+    let lift = 0.115 * r.dist.x
+    // On the ground the bike stays large, also on a steep slope. 0.8: the part of the half height for content.
+    let flying = s.air_time > 0.08
+    want = std.f64.max(want, std.f64.min(if flying { 40.0 } else { 25.0 }, (high - low) * 0.5 / tan / 0.8))
+    // Only a long fall can go further out: the player must see where it ends.
+    want = std.f64.max(want, std.f64.min(FAR, (at.y + 1.6 - land) * 0.5 / tan / 0.88))
+    if crashed {
+        want = std.f64.max(10.5, want * 0.74 - s.phase_time * 0.7)
+        lead = 0.06
+        lift = 0.5
+    }
+    // The hero picture: first close to the rider, then up and out like a crane, until the land and the sky are in it.
+    // The words of the result are at the left of a wide page, so the gate goes to the middle.
+    let hero = if done { ease(s.phase_time, 0.15, 2.0) } else { 0.0 }
+    if done {
+        // A tall page has words at the top and at the bottom, so the rider stays in the middle.
+        want = near(13.5 * narrow, if tall { 17.5 * 1.55 / aspect } else { 25.0 * narrow }, hero)
+        lead = if tall { 0.0 } else { -0.12 }
+        lift = near(0.115, if tall { 0.07 } else { 0.27 }, hero) * r.dist.x
+    }
+    if f.attract {
+        want = 17.5 * narrow + std.f64.sin(r.time * 0.13) * 1.6
+        lead = -0.3 + std.f64.sin(r.time * 0.09) * 0.05
+        lift = 1.9 + std.f64.sin(r.time * 0.17) * 0.3
+        if tall {
+            want = 10.5 * narrow + std.f64.sin(r.time * 0.13)
+            lead = std.f64.sin(r.time * 0.09) * 0.08
+            lift = 0.01 * r.dist.x
+        }
+    }
+
+    // The bike a little below the middle, then moved only as much as the land needs.
+    let half = r.dist.x * tan
+    let ty = at.y + lift
+    if !f.attract && !crashed {
+        // As in the original, the lower limit gives way when both do not fit.
+        let least = std.f64.min(high - half * 0.86, at.y + half * 0.7)
+        let most = std.f64.max(low + half * 0.86, at.y - half * 0.74)
+        ty = near(std.f64.max(least, std.f64.min(most, ty)), ty, hero)
+    }
+    if crashed { ty = std.f64.max(ty, r.brink - 2.0) }
+    let tx = near(at.x, if tall { (at.x + r.finish) * 0.5 } else { r.finish }, hero) + r.lead.x * half * aspect
+    // The crane goes to the gate, but the rider stays in the picture.
+    if done { tx = std.f64.max(tx, at.x - 0.72 * half * aspect) }
+
+    if r.cut {
+        r.cut = false
+        r.trauma = 0.0
+        r.dist.set(want)
+        r.lead.set(lead)
+        r.kick.set(0.0)
+        r.roll.set(0.0)
+        r.lens.set(FOV)
+        r.x.set(at.x + lead * want * tan * aspect)
+        r.y.set(at.y + lift)
+    } else {
+        // After a landing the bike is large again in about a third of a second.
+        r.dist.step(want, if want > r.dist.x { 2.6 } else if crashed { 1.8 } else if flying || r.dist.x - want < 3.0 { 1.5 } else { 10.0 }, dt)
+        r.lead.step(lead, if done { 6.0 } else if (lead - r.lead.x).abs() > 0.2 { 3.4 } else { 1.8 }, dt)
+        r.x.step(tx, if crashed { 4.0 } else if done { 5.0 } else { 8.0 }, dt, vx * (1.0 - hero))
+        r.y.step(ty, if s.air_time > 0.0 { 4.0 } else { 5.0 }, dt, vy * 0.55)
+        r.kick.step(0.0, 11.0, dt)
+        r.roll.step(if s.air_time > 0.15 && !crashed { std.f64.clamp(s.w * 0.0045, -0.022, 0.022) } else { 0.0 }, 3.0, dt)
+        r.lens.step(FOV + (if s.surging { 3.2 } else { 0.0 }) - 11.0 * close, if s.surging { 7.0 } else { 3.0 }, dt)
+    }
+    r.crane = hero
+    r.view(f.attract, shake)
+}
+
+/// A little above and a little behind, looking forward: the top of the ground shows, and the picture has depth.
+priv fn Rig.view(r: Rig, attract: bool, shake: f64) -> nullblood.r3d.Camera {
+    let t = r.trauma * r.trauma * shake
+    let n = r.time * 21.0
+    let x = r.x.x + t * 0.5 * wobble(n)
+    let y = r.y.x + t * 0.45 * wobble(n + 40.0) + r.kick.x * shake
+    // The crane also goes to the side, so near and far things pass each other.
+    let side = 0.045 * r.dist.x * (if attract { 1.0 } else { -1.0 + 3.4 * r.crane })
+    let roll = r.roll.x * shake + t * 0.03 * wobble(n + 80.0)
+    nullblood.r3d.Camera {
+        eye: afterglow.ride.v(x + side, y + (0.085 + 0.05 * r.crane) * r.dist.x).at(r.dist.x.to_f32()), target: afterglow.ride.v(x, y).at()
+        fov: (near(FOV, r.lens.x, near(0.35, 1.0, shake)) * std.f64.PI / 180.0).to_f32(), roll: 0.0 - roll.to_f32()
+    }
+}

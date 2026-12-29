@@ -1,0 +1,133 @@
+/// The picture: the stone and the lines of its mesh in one pass with four samples. The ground is transparent.
+namespace head
+
+const SAMPLES: u32 = 4
+const FOCUS: f32 = 2.6
+const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.16, z: 3.3 }
+const TARGET: math.Vec3 = math.Vec3 { x: 0.0, y: 0.045, z: 0.0 }
+const FRAME_FLOATS: u32 = 32
+
+pub struct Picture {
+    frame: nullblood.gfx.Buffer
+    group: nullblood.gfx.BindGroup
+    stone: nullblood.gfx.RenderPipeline
+    wire: nullblood.gfx.RenderPipeline
+    /// Empty until the form is ready.
+    mesh: Vec<Mesh> = []
+    targets: Vec<nullblood.gfx.Texture>
+    pass: nullblood.gfx.Pass
+}
+
+priv struct Mesh {
+    corners: nullblood.gfx.Buffer
+    faces: nullblood.gfx.Buffer
+    edges: nullblood.gfx.Buffer
+    face_count: u32
+    edge_count: u32
+}
+
+/// The textures for the four samples, and the pass that draws in them.
+priv fn targets(mut g: nullblood.gfx.Gpu) -> (Vec<nullblood.gfx.Texture>, nullblood.gfx.Pass) {
+    let size = nullblood.gfx.Extent { width: g.width, height: g.height }
+    let color = g.texture(nullblood.gfx.TextureDesc { label: "head", size: size.clone(), format: nullblood.gfx.CANVAS_FORMAT, sample_count: SAMPLES, usage: nullblood.gfx.TEXTURE_TARGET })
+    let depth = g.texture(nullblood.gfx.TextureDesc { label: "depth", size, format: "depth32float", sample_count: SAMPLES, usage: nullblood.gfx.TEXTURE_TARGET })
+    let pass = g.pass(nullblood.gfx.PassDesc {
+        label: "head"
+        color_attachments: [nullblood.gfx.ColorAttachment { view: g.view(nullblood.gfx.ViewDesc { texture: color }), resolve_target: .Some(nullblood.gfx.CANVAS), clear_value: [0.0, 0.0, 0.0, 0.0], store_op: "discard" }]
+        depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: g.view(nullblood.gfx.ViewDesc { texture: depth }), depth_store_op: "discard" })
+    })
+    ([color, depth], pass)
+}
+
+priv fn buffer(mut g: nullblood.gfx.Gpu, move label: str, words: u64, usage: u32) -> nullblood.gfx.Buffer {
+    g.buffer(nullblood.gfx.BufferDesc { label: move label, size: words * 4, usage: usage | nullblood.gfx.BUFFER_COPY_DST })
+}
+
+priv fn Mesh.new(f: Form, mut g: nullblood.gfx.Gpu) -> Mesh {
+    let list = f.carving.net.indices
+    let corners = buffer(mut g, "corners", f.corners.len(), nullblood.gfx.BUFFER_VERTEX)
+    g.write_f32(corners, 0, f.corners)
+    let faces = buffer(mut g, "faces", list.len(), nullblood.gfx.BUFFER_INDEX)
+    g.write_u32(faces, 0, list)
+    let edges = buffer(mut g, "edges", f.edges.len(), nullblood.gfx.BUFFER_INDEX)
+    g.write_u32(edges, 0, f.edges)
+    Mesh { corners, faces, edges, face_count: list.len().to_u32(), edge_count: f.edges.len().to_u32() }
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let frame = buffer(mut g, "frame", FRAME_FLOATS.to_u64(), nullblood.gfx.BUFFER_UNIFORM)
+        let layout = g.bind_layout("frame", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT, "uniform")])
+        let group = g.bind_group("frame", layout, [nullblood.gfx.Bind.buffer(0, frame, 0, FRAME_FLOATS.to_u64() * 4)])
+        let pipes = g.pipeline_layout([layout])
+        let module = g.shader("head", CODE.clone())
+        let (textures, pass) = targets(mut g)
+        let (stone, wire) = (pipe(mut g, pipes, module, "stone", "triangle-list"), pipe(mut g, pipes, module, "wire", "line-list"))
+        // The first picture draws nothing, so it does not ask for them.
+        g.need(stone)
+        g.need(wire)
+        Picture { frame, group, targets: move textures, pass, stone, wire }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        for t in p.targets { g.destroy_texture(t) }
+        let (textures, pass) = targets(mut g)
+        p.targets = move textures
+        p.pass = pass
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        if p.mesh.is_empty() && w.form.ready { p.mesh.push(Mesh.new(w.form, mut g)) }
+        p.pack(Pose.between(w.before, w.now, alpha), mut g)
+        g.begin(p.pass)
+        g.bind(0, p.group)
+        for m in p.mesh {
+            g.vertex_buffer(0, m.corners)
+            g.use_render(p.stone)
+            g.index_buffer(m.faces, true)
+            g.draw_indexed(m.face_count)
+            g.use_render(p.wire)
+            g.index_buffer(m.edges, true)
+            g.draw_indexed(m.edge_count)
+        }
+        g.end()
+    }
+}
+
+priv fn pipe(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, name: str, topology: str) -> nullblood.gfx.RenderPipeline {
+    g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: name.clone(), layout
+        vertex: nullblood.gfx.VertexState { module, entry_point: "vs_$name", buffers: [corner()] }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: "fs_$name", targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT, blend: .Some(nullblood.gfx.Blend.over()) }] })
+        primitive: nullblood.gfx.Primitive { topology: topology.clone() }
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_write_enabled: name == "stone" }), multisample: nullblood.gfx.Multisample { count: SAMPLES }
+    })
+}
+
+/// One vertex, as `Form` writes it.
+priv fn corner() -> nullblood.gfx.VertexBuffer {
+    nullblood.gfx.VertexBuffer { array_stride: CORNER.to_u64() * 4, step_mode: "vertex", attributes: [
+        nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x3" }
+        nullblood.gfx.Attribute { shader_location: 1, offset: 12, format: "float32x4" }
+    ] }
+}
+
+/// Writes the uniforms, in the order of `Frame` in the shader.
+priv fn Picture.pack(p: Picture, a: Pose, mut g: nullblood.gfx.Gpu) {
+    let (width, height) = (g.width.to_f32(), g.height.to_f32())
+    let ahead = TARGET.sub(EYE).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(ahead)
+    let zoom = FOCUS * 2.0
+    let turn = math.Quat.from_rotation_y(a.yaw).mul(math.Quat.from_rotation_x(a.pitch)).mul(math.Quat.from_rotation_z(0.08))
+    let i: u64 = 0
+    g.stage(p.frame, 0, FRAME_FLOATS.to_u64()) { mut out =>
+        for v in [
+            EYE.extend(0.1), right.extend(zoom * height / width), up.extend(zoom), ahead.extend(0.0)
+            turn.mul_vec3(math.Vec3.X).extend(0.0), turn.mul_vec3(math.Vec3.Y).extend(0.0), turn.mul_vec3(math.Vec3.Z).extend(0.0)
+            math.Vec4 { x: a.cut * (width + height), y: a.drawn * (width + height), z: height / 900.0, w: a.breath }
+        ] {
+            for x in [v.x, v.y, v.z, v.w] { out[i] = x; i += 1 }
+        }
+    }
+}

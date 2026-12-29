@@ -1,0 +1,134 @@
+/// The stone of the rooms. It is made one time from the outlines in the rules: what you see is what you stand on.
+namespace heartstitch
+
+const DARK: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x0d151c)
+/// The deep of the stone, far from each surface.
+const STONE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x141d2b)
+const RIM: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x4a6b70)
+const CREAM: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xd9d2bd)
+const CREAM_LOW: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x7f8c86)
+const MIST: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x2f6a6e)
+const MIST_LOW: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x12262e)
+const DUST_TONE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x9db0aa)
+const GOLD: nullblood.r2d.Color = nullblood.r2d.GOLD
+const WHITE_GOLD: nullblood.r2d.Color = nullblood.r2d.WHITE_GOLD
+const EMBER: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xff4a2e)
+/// The air, and small life that does nothing. Gold helps and red hurts, so this is no color.
+const PALE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xc2d6d4)
+const TEAL: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x6fe0cf)
+
+const INSET: f32 = 0.3
+
+/// Stops the light of the lamps, a little below the surface: so the edge itself is bright.
+@derive(Copy)
+struct Wall { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// One rock, or a piece of the stone around the rooms. Its triangles come when it is near the view, or when its turn comes.
+struct Stone { rock: Rock, number: u32, mesh: Option<nullblood.r2d.Mesh> = .None }
+
+struct Stage {
+    walls: Vec<Wall>
+    edges: Vec<Edge>
+    stones: Vec<Stone>
+    planks: nullblood.r2d.Mesh
+    /// The pillars that carry the rocks in the air. They stand behind the play.
+    pillars: nullblood.r2d.Mesh
+    /// The folds and the roots over the deep stone.
+    folds: nullblood.r2d.Mesh
+    /// Places in the deep where mist lies on the stone.
+    mists: Vec<Haze>
+    /// The gold in the stone. It has its own light.
+    veins: nullblood.r2d.Mesh
+    /// The pictures over the stone. The second one is for the rooms near the heart.
+    roots: nullblood.r2d.Sprite
+    tissue: nullblood.r2d.Sprite
+}
+
+/// The numbers of the stones around the rooms start here.
+const AROUND: u32 = 1000
+
+fn Stage.of(g: Giant, art: Art, mut c: nullblood.r2d.Canvas, mut gpu: nullblood.gfx.Gpu) -> Stage {
+    let edges = edges_of(g)
+    let walls: Vec<Wall> = []
+    for e in edges { walls.push(Wall { x0: e.ax - e.nx * INSET, y0: e.ay - e.ny * INSET, x1: e.bx - e.nx * INSET, y1: e.by - e.ny * INSET }) }
+    let stones: Vec<Stone> = []
+    for i in 0..g.rocks.len() { stones.push(Stone { rock: g.rocks[i].clone(), number: i.to_u32() }) }
+    for r in outside_of(g) { stones.push(Stone { rock: r.clone(), number: AROUND + stones.len().to_u32() }) }
+    let (s, legs) = (nullblood.r2d.Shape.new(), nullblood.r2d.Shape.new())
+    for i in 0..g.rocks.len() { paint_leg(mut legs, g, g.rocks[i], i) }
+    for k in g.planks { paint_plank(mut s, k) }
+    let f = paint_folds(g, edges)
+    Stage {
+        walls: move walls, edges: move edges, stones: move stones, planks: c.bake(mut gpu, s), veins: c.bake(mut gpu, f.gold), mists: f.mists.clone(), roots: art.roots, tissue: art.tissue
+        folds: nullblood.r2d.Mesh { rough: 0.2, grain: 1.2, skin: .Some(art.roots), skin_size: 5.0, skin_power: 0.7, ..c.bake(mut gpu, f.form) }
+        pillars: nullblood.r2d.Mesh { rough: 0.2, grain: 0.9, skin: .Some(art.bone), skin_size: 5.0, skin_power: 0.8, ..c.bake(mut gpu, legs) }
+    }
+}
+
+/// Makes the stones that the view needs, and one more. So the load is short, and all rooms are ready some seconds later.
+fn Stage.grow(mut s: Stage, mut c: nullblood.r2d.Canvas, mut gpu: nullblood.gfx.Gpu, g: Giant, view: nullblood.feel.Box2) {
+    let more = true
+    for k in mut s.stones {
+        if k.mesh is .Some(_) || !more && !k.rock.box.touches(view) { continue }
+        if !k.rock.box.touches(view) { more = false }
+        let shape = nullblood.r2d.Shape.new()
+        paint_deep(mut shape, g, k.rock, k.number, s.edges)
+        if k.number < AROUND { paint_sides(mut shape, k.rock, k.number, s.edges) }
+        let b = k.rock.box
+        let warm = if g.room_at((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5) is .Some(i) { g.rooms[i].mood == .Heart } else { false }
+        k.mesh = .Some(nullblood.r2d.Mesh { rough: 0.2, grain: 1.6, skin: .Some(if warm { s.tissue } else { s.roots }), skin_size: 7.0, skin_power: 0.8, ..c.bake(mut gpu, shape) })
+    }
+}
+
+/// The shadow of a figure with its feet at (x, y). It lies on the ground below them, and it gets weak with the height.
+fn Stage.shadow(s: Stage, mut c: nullblood.r2d.Canvas, g: Giant, x: f32, y: f32) {
+    let (floor, turn) = (-1.0e9f32, 0.0f32)
+    for e in s.edges {
+        let (x0, x1) = (std.f32.min(e.ax, e.bx), std.f32.max(e.ax, e.bx))
+        if e.ny < TOP || x < x0 || x > x1 || x1 - x0 < 0.01 { continue }
+        let at = e.ay + (e.by - e.ay) * (x - e.ax) / (e.bx - e.ax)
+        if at < y + 0.3 && at > floor { floor = at; turn = ((e.by - e.ay) / (e.bx - e.ax)).atan() }
+    }
+    for k in g.planks { if x > k.x0 && x < k.x1 && k.y < y + 0.3 && k.y > floor { floor = k.y; turn = 0.0 } }
+    let far = std.f32.max(y - floor, 0.0) / 4.0
+    if far >= 1.0 { return }
+    c.ellipse(x, floor - 0.03, 0.62 - far * 0.25, 0.13 - far * 0.04, nullblood.r2d.Style { fill: rgb(0x05070d).alpha(0.62 * (1.0 - far)), soft: 0.08, turn })
+}
+
+/// What stands behind the play and in its layer: the pillars. Call it before the beams of light.
+fn Stage.behind(s: Stage, mut c: nullblood.r2d.Canvas) { c.mesh(s.pillars, nullblood.r2d.Style {}) }
+
+/// Gives the memory of the meshes back. Then make a new one with `of`.
+fn Stage.free(s: Stage, mut gpu: nullblood.gfx.Gpu) {
+    for k in s.stones { if k.mesh is .Some(m) { m.free(mut gpu) } }
+    s.planks.free(mut gpu)
+    s.veins.free(mut gpu)
+    s.folds.free(mut gpu)
+    s.pillars.free(mut gpu)
+}
+
+fn Stage.draw(s: Stage, mut c: nullblood.r2d.Canvas, art: Art, g: Giant, view: nullblood.feel.Box2, time: f32) {
+    for k in s.walls {
+        if std.f32.max(k.x0, k.x1) < view.x0 || std.f32.min(k.x0, k.x1) > view.x1 || std.f32.max(k.y0, k.y1) < view.y0 || std.f32.min(k.y0, k.y1) > view.y1 { continue }
+        c.block_line(k.x0, k.y0, k.x1, k.y1, 0.1)
+    }
+    c.on(4)
+    for t in g.thorns {
+        if t.box.touches(view) { art.thorns(mut c, t.box.x0, t.box.x1, if t.up { t.box.y0 } else { t.box.y1 }, t.up) }
+    }
+    for k in s.stones { if k.mesh is .Some(m) { c.mesh(m, nullblood.r2d.Style { lit: true }) } }
+    c.mesh(s.folds, nullblood.r2d.Style { lit: true })
+    s.mist(mut c, art, view, time)
+    c.mesh(s.veins, nullblood.r2d.Style { fill: nullblood.r2d.WHITE.times(1.0 + 0.25 * (time * 1.4).sin()).alpha(1.0) })
+    c.mesh(s.planks, nullblood.r2d.Style { lit: true })
+}
+
+/// Mist that lies on the deep stone, so that a large block has air in front of it.
+priv fn Stage.mist(s: Stage, mut c: nullblood.r2d.Canvas, art: Art, view: nullblood.feel.Box2, time: f32) {
+    for i in 0..s.mists.len() {
+        let (x, y) = (s.mists[i].x, s.mists[i].y)
+        if x < view.x0 - 2.0 || x > view.x1 + 2.0 || y < view.y0 - 1.0 || y > view.y1 + 1.0 { continue }
+        let turn = i.to_f32() * 2.4
+        art.clouds[i % 2].show(mut c, x + 0.7 * (time * 0.16 + turn).sin(), y, 0.0, 1.0, 0.62 + 0.14 * turn.sin(), 0.0, nullblood.r2d.Style.of(s.mists[i].tint.alpha(0.20 + 0.08 * (time * 0.23 + turn).cos())))
+    }
+}

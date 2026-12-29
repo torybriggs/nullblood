@@ -1,0 +1,607 @@
+/// Splits a dense mesh into clusters and makes a tree of detail from them, one time, at load.
+///
+/// A level takes groups of neighbor clusters, removes half of their triangles and splits the result into
+/// new clusters. The border of a group does not change, so two groups fit at each level. All clusters of a
+/// group share one error and one ball: their parent values. The new clusters have the same values as their
+/// own. A cluster is in the picture if its own error is small enough and the error of its parent is not.
+/// Both sides of a border thus make the same choice, and there are no cracks.
+/// All levels use the vertices of the source mesh. `dense.blood` draws the result.
+namespace nullblood.r3d
+
+/// Triangles in a cluster. The last cluster of a group can have less.
+const CLUSTER_TRIANGLES: u64 = 128
+const GROUP_CLUSTERS: u64 = 16
+/// The error of a parent that does not exist.
+const NO_PARENT: f32 = 1.0e30
+const NOWHERE: u32 = 0xffff_ffff
+/// The owner of a vertex that more than one group uses.
+const SHARED: u32 = 0xffff_fffe
+
+@derive(Copy)
+struct Ball { at: math.Vec3, radius: f32 }
+
+/// The smallest ball around `a` that holds `b` too, with the center of `a`.
+priv fn Ball.with(a: Ball, b: Ball) -> Ball { Ball { at: a.at, radius: std.f32.max(a.radius, a.at.sub(b.at).length() * 1.00001 + b.radius) } }
+
+/// `own` and `parent` are for the choice of detail, `bound` holds the triangles. All triangles turn away
+/// from an eye in the cone behind `axis`. Errors are in meters.
+@derive(Copy)
+struct DenseCluster {
+    own: Ball
+    parent: Ball
+    bound: Ball
+    axis: math.Vec3
+    cutoff: f32
+    own_error: f32
+    parent_error: f32 = NO_PARENT
+    first: u32
+    count: u32
+}
+
+/// Clusters that one step made. The limits let the GPU skip a level for an object.
+@derive(Copy)
+struct DenseLevel { first: u32, count: u32, least: f32, most: f32 }
+
+struct DenseTree {
+    /// Three vertices of the source mesh for each triangle, level 0 first.
+    triangles: Vec<u32> = []
+    clusters: Vec<DenseCluster> = []
+    levels: Vec<DenseLevel> = []
+    /// Holds the mesh.
+    ball: Ball
+    /// The radius around the same center that holds each `own` and `parent` ball.
+    reach: f32 = 0.0
+}
+
+/// A point to sort in space, and what it stands for.
+@repr(C)
+@derive(Copy)
+struct Spot { at: [f32; 3], id: u32 }
+
+/// Puts neighbors together: after it, each `leaf` spots in sequence are one box of space.
+priv fn split_spots(mut s: [Spot], from: u64, to: u64, leaf: u64) {
+    let parts = (to - from + leaf - 1) / leaf
+    if parts <= 1 { return }
+    let low: [f32; 3] = [1.0e30; 3]
+    let high: [f32; 3] = [-1.0e30; 3]
+    for i in from..to {
+        let p = s[i].at
+        for k in 0..3 {
+            low[k] = std.f32.min(low[k], p[k])
+            high[k] = std.f32.max(high[k], p[k])
+        }
+    }
+    let axis: u64 = 0
+    for k in 1..3 { if high[k] - low[k] > high[axis] - low[axis] { axis = k } }
+    let middle = from + parts / 2 * leaf
+    select_spot(mut s, from, to, middle, axis)
+    split_spots(mut s, from, middle, leaf)
+    split_spots(mut s, middle, to, leaf)
+}
+
+/// Quickselect: the spot at `k` is in its sorted place, and smaller ones are before it.
+priv fn select_spot(mut s: [Spot], from: u64, to: u64, k: u64, axis: u64) {
+    let lo = from
+    let hi = to - 1
+    while lo < hi {
+        let (a, b, c) = (s[lo].at[axis], s[(lo + hi) / 2].at[axis], s[hi].at[axis])
+        let pivot = std.f32.max(std.f32.min(a, b), std.f32.min(std.f32.max(a, b), c))
+        let i = lo
+        let j = hi
+        while i <= j {
+            while s[i].at[axis] < pivot { i += 1 }
+            while s[j].at[axis] > pivot { j -= 1 }
+            if i > j { break }
+            let t = s[i]
+            s[i] = s[j]
+            s[j] = t
+            i += 1
+            if j == 0 { break }
+            j -= 1
+        }
+        if k <= j { hi = j } else if k >= i { lo = i } else { return }
+    }
+}
+
+/// The sum of squared distances to planes, and the sum of their weights.
+@derive(Copy)
+struct Quadric { xx: f64, yy: f64, zz: f64, xy: f64, xz: f64, yz: f64, x: f64, y: f64, z: f64, one: f64, weight: f64 }
+
+const EMPTY_QUADRIC: Quadric = Quadric { xx: 0.0, yy: 0.0, zz: 0.0, xy: 0.0, xz: 0.0, yz: 0.0, x: 0.0, y: 0.0, z: 0.0, one: 0.0, weight: 0.0 }
+
+priv fn Quadric.plane(n: math.Vec3, p: math.Vec3, w: f64) -> Quadric {
+    let (x, y, z) = (n.x.to_f64(), n.y.to_f64(), n.z.to_f64())
+    let d = 0.0 - (x * p.x.to_f64() + y * p.y.to_f64() + z * p.z.to_f64())
+    Quadric { xx: x * x * w, yy: y * y * w, zz: z * z * w, xy: x * y * w, xz: x * z * w, yz: y * z * w, x: x * d * w, y: y * d * w, z: z * d * w, one: d * d * w, weight: w }
+}
+
+priv fn Quadric.add(a: Quadric, b: Quadric) -> Quadric {
+    Quadric {
+        xx: a.xx + b.xx, yy: a.yy + b.yy, zz: a.zz + b.zz, xy: a.xy + b.xy, xz: a.xz + b.xz, yz: a.yz + b.yz
+        x: a.x + b.x, y: a.y + b.y, z: a.z + b.z, one: a.one + b.one, weight: a.weight + b.weight
+    }
+}
+
+priv fn Quadric.at(q: Quadric, p: math.Vec3) -> f64 {
+    let (x, y, z) = (p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    let v = q.xx * x * x + q.yy * y * y + q.zz * z * z + 2.0 * (q.xy * x * y + q.xz * x * z + q.yz * y * z + q.x * x + q.y * y + q.z * z) + q.one
+    if v > 0.0 { v } else { 0.0 }
+}
+
+/// The cost of a vertex that cannot move.
+const NO_MOVE: f32 = 1.0e30
+
+/// Removes triangles from one group of clusters. It keeps its memory for the next group.
+struct Reducer {
+    /// Mesh vertex to group vertex. All entries are `NOWHERE` between two groups.
+    local: Vec<u32>
+    /// Group vertex to mesh vertex.
+    global: Vec<u32> = []
+    at: Vec<math.Vec3> = []
+    normal: Vec<math.Vec3> = []
+    quadrics: Vec<Quadric> = []
+    locked: Vec<bool> = []
+    /// Three group vertices for each triangle.
+    triangles: Vec<u32> = []
+    /// The triangles around vertex `v` are `around[starts[v]..starts[v + 1]]`.
+    starts: Vec<u32> = []
+    around: Vec<u32> = []
+    moved: Vec<u32> = []
+    touched: Vec<bool> = []
+    /// The best place for each vertex to move to.
+    goal: Vec<u32> = []
+    /// The cost of that move. It is correct until the triangles or the error of a neighbor change: then the vertex is `stale`.
+    least: Vec<f32> = []
+    stale: Vec<bool> = []
+    /// Possible moves to sort: the cost in the high bits and the vertex in the low bits.
+    list: Vec<u64> = []
+}
+
+fn Reducer.clear(mut r: Reducer) {
+    for v in r.global { r.local[v.to_u64()] = NOWHERE }
+    r.global.clear()
+    r.at.clear()
+    r.normal.clear()
+    r.quadrics.clear()
+    r.locked.clear()
+    r.triangles.clear()
+    r.moved.clear()
+    r.touched.clear()
+    r.goal.clear()
+    r.least.clear()
+    r.stale.clear()
+}
+
+/// Adds the triangles of one cluster. A vertex that two groups share cannot move, so the groups fit.
+fn Reducer.take(mut r: Reducer, triangles: [u32], at: [math.Vec3], normal: [math.Vec3], owner: [u32]) {
+    for v in triangles {
+        let k = v.to_u64()
+        let id = r.local[k]
+        if id == NOWHERE {
+            id = r.global.len().to_u32()
+            r.local[k] = id
+            r.global.push(v)
+            r.at.push(at[k])
+            r.normal.push(normal[k])
+            r.quadrics.push(EMPTY_QUADRIC)
+            r.locked.push(owner[k] == SHARED)
+            r.moved.push(id)
+            r.touched.push(false)
+            r.goal.push(id)
+            r.least.push(NO_MOVE)
+            r.stale.push(true)
+        }
+        r.triangles.push(id)
+    }
+}
+
+/// Finds the triangles around each vertex.
+priv fn Reducer.connect(mut r: Reducer) {
+    let n = r.global.len()
+    r.starts.clear()
+    for _ in 0..n + 1 { r.starts.push(0) }
+    for v in r.triangles { r.starts[v.to_u64()] += 1 }
+    let sum: u32 = 0
+    for s in mut r.starts {
+        sum += s
+        s = sum
+    }
+    r.around.clear()
+    for _ in 0..r.triangles.len() { r.around.push(0) }
+    let i = r.triangles.len()
+    while i > 0 {
+        i -= 1
+        let v = r.triangles[i].to_u64()
+        r.starts[v] -= 1
+        r.around[r.starts[v].to_u64()] = (i / 3).to_u32()
+    }
+}
+
+/// The two other corners of triangle `t`, in its direction.
+@inline
+priv fn others(triangles: [u32], t: u32, v: u32) -> (u32, u32) {
+    let k = t.to_u64() * 3
+    let (a, b, c) = (triangles[k], triangles[k + 1], triangles[k + 2])
+    if a == v { (b, c) } else if b == v { (c, a) } else { (a, b) }
+}
+
+/// Gives each open edge of the mesh a wall, so that a hole or a rim keeps its shape. The border of the group
+/// does not need it: its vertices are locked.
+priv fn Reducer.fence(mut r: Reducer) {
+    for v in 0..r.global.len() {
+        let (from, to) = (r.starts[v].to_u64(), r.starts[v + 1].to_u64())
+        for k in from..to {
+            let (next, third) = others(r.triangles, r.around[k], v.to_u32())
+            let n = next.to_u64()
+            if r.locked[v] && r.locked[n] { continue }
+            // The edge v to next must be next to v in one more triangle.
+            let found = false
+            for j in from..to {
+                let (_, last) = others(r.triangles, r.around[j], v.to_u32())
+                if last == next { found = true }
+            }
+            if found { continue }
+            let edge = r.at[n].sub(r.at[v])
+            let out = edge.cross(edge.cross(r.at[third.to_u64()].sub(r.at[v]))).normalize_or_zero()
+            let q = Quadric.plane(out, r.at[v], edge.length_sq().to_f64())
+            r.quadrics[v] = r.quadrics[v].add(q)
+            r.quadrics[n] = r.quadrics[n].add(q)
+        }
+    }
+}
+
+/// Removes triangles until `target` remain or no vertex can move. Call it one time after `take`. The answer is the error in meters.
+fn Reducer.reduce(mut r: Reducer, target: u64) -> f32 {
+    r.connect()
+    r.fence()
+    let t: u64 = 0
+    while t < r.triangles.len() {
+        let (a, b, c) = (r.triangles[t].to_u64(), r.triangles[t + 1].to_u64(), r.triangles[t + 2].to_u64())
+        let face = r.at[b].sub(r.at[a]).cross(r.at[c].sub(r.at[a]))
+        let twice = face.length()
+        if twice > 0.0 {
+            let q = Quadric.plane(face.scale(1.0 / twice), r.at[a], twice.to_f64())
+            for v in [a, b, c] { r.quadrics[v] = r.quadrics[v].add(q) }
+        }
+        t += 3
+    }
+    let worst: f64 = 0.0
+    for _ in 0..60 {
+        let live = r.triangles.len() / 3
+        if live <= target { break }
+        // Small steps: a move changes the cost of its neighbors, and the cheap moves must come first.
+        let removed = r.sweep(std.num.min((live - target + 1) / 2, live / 24 + 1), mut worst)
+        if removed == 0 { break }
+        r.compact()
+        r.cancel()
+        r.connect()
+    }
+    worst.sqrt().to_f32()
+}
+
+/// Finds the best move of vertex `v`.
+fn Reducer.look(mut r: Reducer, v: u64) {
+    let q = r.quadrics[v]
+    let least = NO_MOVE
+    for k in r.starts[v].to_u64()..r.starts[v + 1].to_u64() {
+        let (next, _) = others(r.triangles, r.around[k], v.to_u32())
+        let n = next.to_u64()
+        let p = r.at[n]
+        // A flat place has no error, so short edges go first. Keep places where the normal turns.
+        let length = p.sub(r.at[v]).length_sq()
+        let bend = 1.0 - r.normal[v].dot(r.normal[n])
+        let rank = (q.at(p) + r.quadrics[n].at(p) + q.weight * (length * (0.00001 + 0.02 * bend)).to_f64()).to_f32()
+        if rank < least && r.folds(v.to_u32(), next) { rank = rank * 64.0 + q.weight.to_f32() * length }
+        if rank < least {
+            least = rank
+            r.goal[v] = next
+        }
+    }
+    r.least[v] = least
+    r.stale[v] = false
+}
+
+/// Makes at most `most` moves, cheapest first. Two moves of one sweep do not touch each other.
+priv fn Reducer.sweep(mut r: Reducer, most: u64, mut worst: f64) -> u64 {
+    r.list.clear()
+    for v in 0..r.global.len() {
+        r.touched[v] = false
+        if r.locked[v] || r.starts[v] == r.starts[v + 1] { continue }
+        if r.stale[v] { r.look(v) }
+        // The bits of positive floats have the order of the floats.
+        if r.least[v] < NO_MOVE { r.list.push(r.least[v].to_bits().to_u64() << 32 | v) }
+    }
+    if r.list.is_empty() { return 0 }
+    std.slice.sort_u64(mut r.list)
+    // A costly move waits for the next sweep, when more cheap ones are possible.
+    let limit = r.list[std.num.min(most * 3 / 2, r.list.len() - 1)]
+    let done: u64 = 0
+    for i in 0..r.list.len() {
+        if done >= most || r.list[i] > limit { break }
+        let v = r.list[i] & 0xffff_ffff
+        let from = v.to_u32()
+        let to = r.goal[v]
+        let n = to.to_u64()
+        if r.touched[v] || r.touched[n] { continue }
+        let q = r.quadrics[v].add(r.quadrics[n])
+        r.quadrics[n] = q
+        let error = q.at(r.at[n]) / q.weight
+        if error > worst { worst = error }
+        r.moved[v] = to
+        for k in r.starts[v].to_u64()..r.starts[v + 1].to_u64() {
+            let (a, b) = others(r.triangles, r.around[k], from)
+            r.touched[a.to_u64()] = true
+            r.touched[b.to_u64()] = true
+        }
+        r.touched[v] = true
+        r.spoil(v)
+        r.spoil(n)
+        done += 1
+    }
+    done
+}
+
+/// Each vertex of the triangles around `v` must find its best move again.
+priv fn Reducer.spoil(mut r: Reducer, v: u64) {
+    for k in r.starts[v].to_u64()..r.starts[v + 1].to_u64() {
+        let t = r.around[k].to_u64() * 3
+        for c in t..t + 3 { r.stale[r.triangles[c].to_u64()] = true }
+    }
+}
+
+/// True if the move turns a triangle over or almost over. Such a move is a last choice. A move can also close
+/// a hole or join two parts: the border of the group stays, and each edge keeps as many triangles on one side
+/// as on the other.
+priv fn Reducer.folds(r: Reducer, from: u32, to: u32) -> bool {
+    let v = from.to_u64()
+    let p = r.at[v]
+    let q = r.at[to.to_u64()]
+    for k in r.starts[v].to_u64()..r.starts[v + 1].to_u64() {
+        let (a, b) = others(r.triangles, r.around[k], from)
+        if a == to || b == to { continue }
+        let (x, y) = (r.at[a.to_u64()], r.at[b.to_u64()])
+        let edge = y.sub(x)
+        let before = edge.cross(p.sub(x))
+        let after = edge.cross(q.sub(x))
+        if before.dot(after) < 0.2 * before.length() * after.length() { return true }
+    }
+    false
+}
+
+/// Drops pairs of triangles with the same corners and opposite fronts. They hold no space.
+priv fn Reducer.cancel(mut r: Reducer) {
+    if r.global.len() > 0x7fff { return }
+    r.list.clear()
+    for t in 0..r.triangles.len() / 3 {
+        let (a, b, c) = (r.triangles[t * 3].to_u64(), r.triangles[t * 3 + 1].to_u64(), r.triangles[t * 3 + 2].to_u64())
+        let low = std.num.min(a, std.num.min(b, c))
+        let high = std.num.max(a, std.num.max(b, c))
+        let middle = a + b + c - low - high
+        let front: u64 = if (a == low && b == middle) || (b == low && c == middle) || (c == low && a == middle) { 1 } else { 0 }
+        r.list.push(low << 49 | middle << 34 | high << 19 | front << 18 | t)
+    }
+    std.slice.sort_u64(mut r.list)
+    let i: u64 = 0
+    while i + 1 < r.list.len() {
+        // Between two neighbors with different fronts.
+        if r.list[i] >> 19 == r.list[i + 1] >> 19 && r.list[i] >> 18 != r.list[i + 1] >> 18 {
+            for k in [r.list[i], r.list[i + 1]] {
+                let t = (k & 0x3ffff) * 3
+                for c in t..t + 3 { r.stale[r.triangles[c].to_u64()] = true }
+                r.triangles[t + 1] = r.triangles[t]
+            }
+            i += 1
+        }
+        i += 1
+    }
+    r.compact()
+}
+
+/// Applies the moves and drops the triangles that became lines.
+priv fn Reducer.compact(mut r: Reducer) {
+    let kept: u64 = 0
+    let t: u64 = 0
+    while t < r.triangles.len() {
+        let a = r.moved[r.triangles[t].to_u64()]
+        let b = r.moved[r.triangles[t + 1].to_u64()]
+        let c = r.moved[r.triangles[t + 2].to_u64()]
+        if a != b && b != c && a != c {
+            r.triangles[kept] = a
+            r.triangles[kept + 1] = b
+            r.triangles[kept + 2] = c
+            kept += 3
+        } else {
+            for k in t..t + 3 { r.stale[r.triangles[k].to_u64()] = true }
+        }
+        t += 3
+    }
+    r.triangles.truncate(kept)
+}
+
+/// Splits `triangles` into clusters with the given own values, and adds them to the tree.
+priv fn DenseTree.split(mut t: DenseTree, triangles: [u32], at: [math.Vec3], mut spots: Vec<Spot>, own: Option<(Ball, f32)>) {
+    spots.clear()
+    for i in 0..triangles.len() / 3 {
+        let sum = at[triangles[i * 3].to_u64()].add(at[triangles[i * 3 + 1].to_u64()]).add(at[triangles[i * 3 + 2].to_u64()])
+        spots.push(Spot { at: [sum.x, sum.y, sum.z], id: i.to_u32() })
+    }
+    let count = spots.len()
+    split_spots(mut spots, 0, count, CLUSTER_TRIANGLES)
+    let from: u64 = 0
+    while from < count {
+        let to = std.num.min(from + CLUSTER_TRIANGLES, count)
+        let first = t.triangles.len()
+        for i in from..to {
+            let k = spots[i].id.to_u64() * 3
+            for j in 0..3 { t.triangles.push(triangles[k + j]) }
+        }
+        let (bound, axis, cutoff) = enclose(t.triangles.view_of()[first..], at)
+        let (ball, error) = own ?? (bound, 0.0)
+        t.clusters.push(DenseCluster { own: ball, parent: ball, bound, axis, cutoff, own_error: error, first: (first / 3).to_u32(), count: (to - from).to_u32() })
+        from = to
+    }
+}
+
+/// The ball around some triangles, and the cone of their normals.
+priv fn enclose(triangles: [u32], at: [math.Vec3]) -> (Ball, math.Vec3, f32) {
+    let low = at[triangles[0].to_u64()]
+    let high = low
+    for v in triangles {
+        low = low.min(at[v.to_u64()])
+        high = high.max(at[v.to_u64()])
+    }
+    let center = low.add(high).scale(0.5)
+    let far: f32 = 0.0
+    for v in triangles { far = std.f32.max(far, at[v.to_u64()].sub(center).length_sq()) }
+    let sum = math.Vec3.ZERO
+    for i in 0..triangles.len() / 3 { sum = sum.add(face_of(triangles, i, at)) }
+    let axis = sum.normalize_or_zero()
+    let least: f32 = 1.0
+    for i in 0..triangles.len() / 3 {
+        let n = face_of(triangles, i, at)
+        if n.length_sq() > 0.0 { least = std.f32.min(least, n.dot(axis)) }
+    }
+    // A wide cone has no eye that sees only backs.
+    let cutoff = if least <= 0.05 { 2.0 } else { (1.0 - least * least).sqrt() + 0.001 }
+    (Ball { at: center, radius: far.sqrt() * 1.0001 }, axis, cutoff)
+}
+
+priv fn face_of(triangles: [u32], i: u64, at: [math.Vec3]) -> math.Vec3 {
+    let a = at[triangles[i * 3].to_u64()]
+    at[triangles[i * 3 + 1].to_u64()].sub(a).cross(at[triangles[i * 3 + 2].to_u64()].sub(a)).normalize_or_zero()
+}
+
+/// The vertices that have the same place as one more vertex.
+@overflow(wrap)
+priv fn twins_of(at: [math.Vec3]) -> Vec<bool> {
+    assert at.len() < 1 << 24
+    let list: Vec<u64> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        let p = at[i]
+        let h = p.x.to_bits().to_u64() * 0x9e37_79b9_7f4a_7c15
+        h = (h ^ (h >> 29) ^ p.y.to_bits().to_u64()) * 0xbf58_476d_1ce4_e5b9
+        h = (h ^ (h >> 32) ^ p.z.to_bits().to_u64()) * 0x94d0_49bb_1331_11eb
+        list.push((h ^ (h >> 31)) << 24 | i)
+    }
+    std.slice.sort_u64(mut list)
+    let out: Vec<bool> = Vec.filled<bool>(at.len(), false)
+    for k in 1..list.len() {
+        if list[k] >> 24 != list[k - 1] >> 24 { continue }
+        out[list[k] & 0xff_ffff] = true
+        out[list[k - 1] & 0xff_ffff] = true
+    }
+    out
+}
+
+/// Makes the tree. Triangles must share their vertices.
+/// Vertices with the same place, as at a hard edge, never move: thus the edge stays closed, but it does not get simpler.
+fn DenseTree.build(shape: Shape) -> DenseTree {
+    let at: Vec<math.Vec3> = Vec.with_capacity(shape.count().to_u64())
+    let normal: Vec<math.Vec3> = Vec.with_capacity(shape.count().to_u64())
+    for i in 0..shape.count() {
+        at.push(shape.position(i))
+        normal.push(shape.normal(i))
+    }
+    let (ball, _, _) = enclose(shape.indices, at)
+    let t = DenseTree { ball }
+    let spots: Vec<Spot> = []
+    t.split(shape.indices, at, mut spots, .None)
+    let ends: Vec<u32> = [0, t.clusters.len().to_u32()]
+    let pool: Vec<u32> = []
+    for i in 0..t.clusters.len() { pool.push(i.to_u32()) }
+    let r = Reducer { local: Vec.filled<u32>(at.len(), NOWHERE) }
+    let order: Vec<Spot> = []
+    let global: Vec<u32> = []
+    let twins = twins_of(at)
+    // The group that uses each vertex.
+    let owner: Vec<u32> = []
+    while pool.len() > 1 {
+        // Each level cuts space in other directions, so the borders of one level are inside the groups of the next.
+        let turn = math.Quat.from_axis_angle(math.Vec3.new(0.8, 0.5, 0.33166).normalize_or_zero(), ends.len().to_f32() * 1.1)
+        order.clear()
+        for id in pool {
+            let p = turn.mul_vec3(t.clusters[id.to_u64()].bound.at)
+            order.push(Spot { at: [p.x, p.y, p.z], id })
+        }
+        let total = order.len()
+        // The last clusters are one group. It has no border, so it can become very simple.
+        let size = if total <= GROUP_CLUSTERS * 3 { total } else { GROUP_CLUSTERS }
+        split_spots(mut order, 0, total, size)
+        pool.clear()
+        owner.clear()
+        for twin in twins { owner.push(if twin { SHARED } else { NOWHERE }) }
+        for i in 0..total {
+            let c = t.clusters[order[i].id.to_u64()]
+            let group = (i / size).to_u32()
+            for v in t.triangles.view_of()[c.first.to_u64() * 3..(c.first + c.count).to_u64() * 3] {
+                let old = owner[v.to_u64()]
+                owner[v.to_u64()] = if old == NOWHERE || old == group { group } else { SHARED }
+            }
+        }
+        let made = t.clusters.len()
+        let from: u64 = 0
+        while from < total {
+            let to = std.num.min(from + size, total)
+            r.clear()
+            let center = math.Vec3.ZERO
+            for i in from..to {
+                let c = t.clusters[order[i].id.to_u64()]
+                let k = c.first.to_u64() * 3
+                r.take(t.triangles.view_of()[k..k + c.count.to_u64() * 3], at, normal, owner)
+                center = center.add(c.own.at.scale(1.0 / (to - from).to_f32()))
+            }
+            let before = r.triangles.len() / 3
+            let error = r.reduce(before / 2)
+            if r.triangles.len() / 3 > before * 4 / 5 || r.triangles.is_empty() {
+                // The border holds it. The next level has other groups.
+                for i in from..to { pool.push(order[i].id) }
+            } else {
+                let group = Ball { at: center, radius: 0.0 }
+                let sum: f32 = 0.0
+                for i in from..to {
+                    let c = t.clusters[order[i].id.to_u64()]
+                    group = group.with(c.own)
+                    sum = std.f32.max(sum, c.own_error)
+                }
+                // The errors of two levels are independent. At least a little more than below, so each group has a range.
+                sum = (sum * sum + error * error).sqrt() * 1.0001 + 0.0000001
+                for i in from..to {
+                    let id = order[i].id.to_u64()
+                    t.clusters[id].parent = group
+                    t.clusters[id].parent_error = sum
+                }
+                global.clear()
+                for v in r.triangles { global.push(r.global[v.to_u64()]) }
+                t.split(global, at, mut spots, .Some((group, sum)))
+            }
+            from = to
+        }
+        if t.clusters.len() == made { break }
+        for i in made..t.clusters.len() { pool.push(i.to_u32()) }
+        ends.push(t.clusters.len().to_u32())
+    }
+    for i in 1..ends.len() {
+        let level = DenseLevel { first: ends[i - 1], count: ends[i] - ends[i - 1], least: NO_PARENT, most: 0.0 }
+        for k in level.first..level.first + level.count {
+            let c = t.clusters[k.to_u64()]
+            level.least = std.f32.min(level.least, c.own_error)
+            level.most = std.f32.max(level.most, c.parent_error)
+            t.reach = std.f32.max(t.reach, std.f32.max(c.own.at.sub(ball.at).length() + c.own.radius, c.parent.at.sub(ball.at).length() + c.parent.radius))
+        }
+        t.levels.push(level)
+    }
+    t
+}
+
+/// The same choice as `objects` on the GPU: false if no cluster of the level can be in the picture.
+fn DenseTree.needs(t: DenseTree, l: DenseLevel, eye: math.Vec3, limit: f32, near: f32) -> bool {
+    let away = t.ball.at.sub(eye).length()
+    let least = limit * std.f32.max(away - t.reach, near)
+    let most = limit * std.f32.max(away + t.reach, near)
+    l.least <= most * 1.001 && l.most > least * 0.999
+}
+
+/// The same choice as on the GPU: the error of a ball, in units of the limit, for an eye.
+fn Ball.shows(b: Ball, error: f32, eye: math.Vec3, limit: f32, near: f32) -> f32 {
+    error / (std.f32.max(b.at.sub(eye).length() - b.radius, near) * limit)
+}

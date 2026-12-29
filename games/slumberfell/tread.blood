@@ -1,0 +1,105 @@
+/// The steps of a figure of stone. A foot on the ground stays there: in a walk, on a curve, and when the body turns on the spot.
+/// No rule reads it.
+namespace slumberfell
+
+/// How a body steps. Lengths in meters, times in ticks.
+@derive(Copy)
+struct Pace {
+    /// How far the body goes while one foot stands.
+    long: f32
+    high: f32
+    /// A body that is slower than this does not walk. It puts each foot below itself.
+    slow: f32
+    /// A foot that is this far from its place makes a step of `ticks`.
+    far: f32
+    ticks: f32
+    /// Both feet can be in the air: a leap.
+    leaps: bool = false
+    /// Above 0: a foot in the air comes down after this many ticks, and `ticks` does not count.
+    left: f32 = 0.0
+}
+
+/// Where the body is, and how it moves. `walked`: in rounds, each foot has one step in a round.
+@derive(Copy)
+struct Going { at: math.Vec3, yaw: f32, velocity: math.Vec3, walked: f32 }
+
+/// One foot. `up`: from 0 to 1 on its way through the air, and 1 when it stands.
+@derive(Copy)
+priv struct Sole { at: math.Vec3 = math.Vec3.ZERO, up: f32 = 1.0 }
+/// 1 in the middle of its way. It leaves the ground and comes down softly.
+priv fn Sole.arc(s: Sole) -> f32 { if s.up < 1.0 { 0.5 - 0.5 * (s.up * std.f32.TAU).cos() } else { 0.0 } }
+/// How much of its way a foot has done.
+priv fn gone(up: f32) -> f32 { std.f32.smoothstep(0.0, 1.0, up) }
+
+/// The left foot is number 0.
+@derive(Copy)
+struct Tread { soles: [Sole; 2] = [Sole {}; 2], walked: f32 = 0.0, yaw: f32 = 0.0 }
+
+/// The body carries its feet: it sleeps, flies or lies. `feet` in the space of the body.
+fn Tread.carry(mut t: Tread, g: Going, feet: [math.Vec3; 2]) {
+    let turn = math.Quat.from_rotation_y(g.yaw)
+    for i in 0..2 { t.soles[i] = Sole { at: g.at.add(turn.mul_vec3(math.Vec3.new(feet[i].x, 0.0, feet[i].z))) } }
+    t.walked = g.walked
+    t.yaw = g.yaw
+}
+
+/// The blow lands now, so a foot that is in the air is on the ground.
+fn Tread.land(mut t: Tread, g: Going, homes: [math.Vec3; 2]) {
+    for i in 0u64..2 { if t.soles[i].up < 1.0 { t.hold(i, g, homes[i], 1.0) } }
+}
+
+/// The pose lifts foot `i`, so the body carries it. `much`: 0 to 1.
+fn Tread.hold(mut t: Tread, i: u64, g: Going, home: math.Vec3, much: f32) {
+    let to = g.at.add(math.Quat.from_rotation_y(g.yaw).mul_vec3(math.Vec3.new(home.x, 0.0, home.z)))
+    t.soles[i] = Sole { at: t.soles[i].at.lerp(to, much) }
+}
+
+/// `ticks` later. `homes`: where the feet want to stand, in the space of the body. Gives the feet in that space, with `y` above the ground.
+fn Tread.step(mut t: Tread, g: Going, homes: [math.Vec3; 2], pace: Pace, ticks: f32) -> [math.Vec3; 2] {
+    let turn = math.Quat.from_rotation_y(g.yaw)
+    let speed = g.velocity.length()
+    let walks = speed > pace.slow
+    // It steps to the place where the body will be in the middle of the time on the ground.
+    let lead = g.velocity.scale(std.f32.min(pace.long * 0.5 / std.f32.max(speed, 0.1), 0.35))
+    let spin = if ticks > 0.0 { std.f32.clamp(nullblood.feel.wrap_angle(g.yaw - t.yaw) / ticks * pace.ticks * 0.5, -0.5, 0.5) } else { 0.0 }
+    let round = g.walked - t.walked
+    let goals = [math.Vec3.ZERO; 2]
+    for i in 0..2 { goals[i] = g.at.add(turn.mul(math.Quat.from_rotation_y(spin)).mul_vec3(math.Vec3.new(homes[i].x, 0.0, homes[i].z))).add(lead) }
+    for i in 0u64..2 {
+        let s = t.soles[i]
+        // The left foot is in the air in the second half of a round.
+        let q = (g.walked + (if i == 0 { 0.5 } else { 0.0 })).fract() * 2.0
+        let miss = flat(goals[i].sub(s.at))
+        if s.up >= 1.0 {
+            let other = t.soles[1 - i]
+            let turns = !walks && miss > pace.far && (pace.leaps || other.up >= 1.0 && miss >= flat(goals[1 - i].sub(other.at)))
+            if walks && q < 0.6 || turns { s.up = 0.0 }
+        }
+        if s.up < 1.0 && ticks > 0.0 {
+            let more = if walks && q < 1.0 { (1.0 - s.up) * std.f32.min(round * 2.0 / std.f32.max(1.0 - q + round * 2.0, 0.001), 1.0) } else if pace.left > 0.0 { (1.0 - s.up) * std.f32.min(ticks / pace.left, 1.0) } else { ticks / pace.ticks }
+            let new = std.f32.min(s.up + more, 1.0)
+            s.at = s.at.lerp(goals[i], (gone(new) - gone(s.up)) / std.f32.max(1.0 - gone(s.up), 0.001))
+            s.up = new
+        }
+        // A foot that the body leaves behind follows.
+        let away = s.at.sub(g.at)
+        let most = pace.long * 0.62 + flat(homes[i])
+        let far = flat(away)
+        if far > most { s.at = g.at.add(away.scale(most / far)) }
+        t.soles[i] = s
+    }
+    t.walked = g.walked
+    t.yaw = g.yaw
+    let back = turn.conjugate()
+    let out = [math.Vec3.ZERO; 2]
+    for i in 0..2 {
+        let p = back.mul_vec3(t.soles[i].at.sub(g.at))
+        out[i] = math.Vec3.new(p.x, pace.high * t.soles[i].arc(), p.z)
+    }
+    out
+}
+
+/// How far the weight is on the right foot: -1 to 1.
+fn Tread.weight(t: Tread) -> f32 { t.soles[0].arc() - t.soles[1].arc() }
+
+priv fn flat(p: math.Vec3) -> f32 { std.f32.hypot(p.x, p.z) }

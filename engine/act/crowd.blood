@@ -1,0 +1,284 @@
+/// Draws hundreds of `Actor` figures. The nearest ones are full figures of `Cast`. Each other one is one instance of one mesh, and its
+/// vertices go to the pose on the GPU: the legs go to the true places of the feet, so no foot slides, at any distance.
+///
+///     let crowd = nullblood.act.Crowd.open(mut s, mut g, 1000)            // in `View.open`: the most figures
+///     p.crowd.begin(p.s.camera)                                       // after the camera of this frame
+///     p.crowd.add(actor, actor.at(alpha), costume, seconds)           // for each figure
+///     p.crowd.end(mut p.s)                                            // before `s.draw`
+///
+/// A far figure shows its walk, its run, its turn and the turn of its head. It has a face that does not move, and it shows no acts, no jump
+/// and no hand that holds a thing. Its body has the proportions of `Build {}`, in the size of the actor.
+namespace nullblood.act
+
+/// The full figures are not farther than this. Up to here they have a face.
+const CROWD_FAR: f32 = 14.0
+const CROWD_BINS: u64 = 28
+
+pub struct Crowd {
+    cast: Cast
+    /// One group for each cap.
+    groups: Vec<nullblood.r3d.Group>
+    lists: Vec<Vec<nullblood.r3d.Instance>>
+    /// The most full figures. A scene that needs its time for other things can lower it at any moment.
+    pub limit: u32
+    room: u32
+    eye: math.Vec3 = math.Vec3.ZERO
+    way: math.Vec3 = math.Vec3.Z
+    wide: f32 = 1.0
+    /// Figures nearer than this are full. It follows the number of figures in each half meter of the last frame.
+    reach: f32 = 8.0
+    bins: [u32; 28] = [0; 28]
+    /// How many full figures this frame has.
+    pub near: u32 = 0
+}
+
+/// `near`: the most full figures. Each one costs about 10 times the processor time of a far one. The boots, the trim and the leaves of all far
+/// figures are those of `base`.
+pub fn Crowd.open(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, most: u64, near: u32 = 60, base: Costume = Costume {}) -> Crowd {
+    let cast = Cast.open(mut s, near.to_u64())
+    let colors = "const CROWD_BOOTS = ${wgsl_color(base.boots)}; const CROWD_TRIM = ${wgsl_color(base.trim)}; const CROWD_LEAF = ${wgsl_color(base.leaf)};"
+    let look = s.leaf_look(mut g, "$colors$CROWD_CODE", 0.5, false)
+    let (groups, lists): (Vec<nullblood.r3d.Group>, Vec<Vec<nullblood.r3d.Instance>>) = ([], [])
+    for kind in [Cap.Acorn, .Mushroom, .Poppy, .Bud] {
+        let mesh = s.mesh_levels([crowd_body(kind, 0), crowd_body(kind, 1), crowd_body(kind, 2), crowd_body(kind, 3)])
+        let list = Vec.with_capacity<nullblood.r3d.Instance>(most)
+        // The group gets its largest size now, so no frame waits for it later.
+        for _ in 0..most { list.push(nullblood.r3d.Instance { scale: math.Vec3.ZERO }) }
+        groups.push(s.group(mesh, list, look))
+        list.clear()
+        lists.push(move list)
+    }
+    Crowd { cast: move cast, groups: move groups, lists: move lists, limit: near, room: near }
+}
+
+priv fn wgsl_color(c: math.Vec3) -> str { "vec3f(${c.x}, ${c.y}, ${c.z})" }
+
+pub fn Crowd.begin(mut c: Crowd, camera: nullblood.r3d.Camera) {
+    c.cast.begin()
+    for list in mut c.lists { list.clear() }
+    c.eye = camera.eye
+    c.way = camera.target.sub(camera.eye).normalize_or_zero()
+    // Wide enough for a canvas of 2 to 1.
+    c.wide = (camera.fov * 0.5).tan() * 2.2
+    c.near = 0
+    c.bins = [0; 28]
+}
+
+pub fn Crowd.add(mut c: Crowd, a: Actor, s: Sway, look: Costume, time: f32) {
+    let way = s.at.sub(c.eye)
+    let far = way.length()
+    if far < CROWD_FAR {
+        let ahead = way.dot(c.way)
+        let seen = way.sub(c.way.scale(ahead)).length() < std.f32.max(ahead, 0.0) * c.wide + 1.5
+        if seen {
+            c.bins[(far * 2.0).to_u64()] += 1
+            if far < c.reach && c.near < std.num.min(c.limit, c.room) {
+                c.near += 1
+                let _ = c.cast.add(a, s, look, time)
+                return
+            }
+        }
+    }
+    c.lists[cap_number(look.cap)].push(crowd_figure(a, s, look, time, c.cast.cloth))
+}
+
+pub fn Crowd.end(mut c: Crowd, mut s: nullblood.r3d.Scene) {
+    c.cast.end(mut s)
+    for i in 0..c.groups.len() { s.set(c.groups[i], c.lists[i]) }
+    let sum: u32 = 0
+    let reach = CROWD_FAR
+    for i in 0..CROWD_BINS {
+        sum += c.bins[i]
+        if sum > c.limit { reach = i.to_f32() * 0.5; break }
+    }
+    // It grows only by a full step, or when some places are free. So a figure at the border does not change in each frame.
+    if reach < c.reach || reach > c.reach + 0.6 || sum + 3 < c.limit { c.reach = reach }
+}
+
+// One far figure. A picture value holds a whole number of 24 bits with no loss, and `Instance.data` has four of them:
+//   x, y  the left and the right ankle from the hips: x and z (8 bits each), y (6), and two bits of the head
+//   z     the facing (9), the phase (7), the pace (4), the run (3), and one bit of the head
+//   w     the skin and the hat: the square roots of red, green and blue (4 bits each)
+
+/// `x` from `low` to `high` as a whole number below `steps`.
+priv fn level(x: f32, low: f32, high: f32, steps: f32) -> u32 { std.f32.clamp((x - low) / (high - low) * (steps - 1.0) + 0.5, 0.0, steps - 1.0).to_u32() }
+
+priv fn color_bits(c: math.Vec3) -> u32 { level(c.x.sqrt(), 0.0, 1.0, 16.0) | (level(c.y.sqrt(), 0.0, 1.0, 16.0) << 4) | (level(c.z.sqrt(), 0.0, 1.0, 16.0) << 8) }
+
+fn crowd_figure(a: Actor, s: Sway, look: Costume, time: f32, material: nullblood.r3d.MaterialId) -> nullblood.r3d.Instance {
+    let own = a.own_time(time)
+    let pose = a.stance(s, own)
+    let k = a.build.scale()
+    let turns = s.facing / TAU
+    let facing = ((turns - turns.floor()) * 512.0 + 0.5).to_u32() & 511
+    let (sin, cos) = (facing.to_f32() / 512.0 * TAU).sin_cos()
+    let ankles: [u32; 2] = [0; 2]
+    for i in 0..2 {
+        let p = pose.feet[i].at.sub(pose.hip).scale(1.0 / k)
+        ankles[i] = level(cos * p.x - sin * p.z, -0.64, 0.64, 256.0) | (level(sin * p.x + cos * p.z, -0.64, 0.64, 256.0) << 8) | (level(p.y, -0.66, -0.10, 64.0) << 16)
+    }
+    let head = level(a.gaze(s, own).x * 0.72, -1.2, 1.2, 32.0)
+    let ground = 1.0 - s.air
+    let stride = level(s.phase - s.phase.floor(), 0.0, 127.0 / 128.0, 128.0) | (level(s.pace * ground, 0.0, 1.0, 16.0) << 7) | (level(s.run, 0.0, 1.0, 8.0) << 11)
+    nullblood.r3d.Instance {
+        at: pose.hip, turn: pose.turn, scale: math.Vec3.splat(k), material, tint: look.coat
+        data: math.Vec4 {
+            x: (ankles[0] | ((head & 3) << 22)).to_f32(), y: (ankles[1] | (((head >> 2) & 3) << 22)).to_f32()
+            z: (facing | (stride << 9) | ((head >> 4) << 23)).to_f32(), w: (color_bits(look.skin) | (color_bits(look.hat) << 12)).to_f32()
+        }
+    }
+}
+
+// The mesh. Its origin is the middle between the hips of a `Build {}` that stands with straight legs and hanging arms.
+// `uv.x` is the part, and `uv.y` is the distance from the origin: the shader gets the size of the figure from it.
+
+const PART_COAT: f32 = 0.0
+const PART_TRIM: f32 = 1.0
+const PART_SKIN: f32 = 2.0
+const PART_HAT: f32 = 3.0
+const PART_LEAF: f32 = 4.0
+const PART_DARK: f32 = 5.0
+const PART_BLUSH: f32 = 6.0
+/// From here each part has a left one and then a right one.
+const PART_LEG: f32 = 7.0
+const PART_BOOT: f32 = 9.0
+const PART_ARM: f32 = 11.0
+const PART_HAND: f32 = 13.0
+/// The light in an eye.
+const PART_LIGHT: f32 = 15.0
+
+priv fn put_part(mut s: nullblood.r3d.Shape, part: f32, other: nullblood.r3d.Shape, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, size: f32 = 1.0) {
+    let base = s.count()
+    for i in 0..other.count() {
+        let p = turn.mul_vec3(other.position(i).scale(size)).add(at)
+        let _ = s.vertex(p, turn.mul_vec3(other.normal(i)), part, p.length())
+    }
+    for x in other.indices { s.indices.push(base + x) }
+}
+
+/// A tube that hangs down from 0, with rings at these heights and radii.
+priv fn hanging(rings: [math.Vec2], sides: u32) -> nullblood.r3d.Shape {
+    let line: Vec<math.Vec2> = []
+    for i in 0..rings.len() { let r = rings[rings.len() - 1 - i]; line.push(math.Vec2.new(r.x, 0.0 - r.y)) }
+    nullblood.r3d.lathe(line, sides)
+}
+
+/// `level` 0 is the best one. The third has no hands and no face, and the last one is for a figure of some pixels.
+priv fn crowd_body(kind: Cap, level: u64) -> nullblood.r3d.Shape {
+    let round: u32 = [16u32, 10, 7, 5][level]
+    let thin: u32 = [8u32, 5, 4, 3][level]
+    let b = Build {}
+    let s = nullblood.r3d.Shape.new()
+    put_part(mut s, PART_COAT, if level < 2 { coat(round) } else { nullblood.r3d.lathe([math.Vec2.new(0.0, -0.06), math.Vec2.new(0.24, -0.12), math.Vec2.new(0.186, 0.13), math.Vec2.new(0.11, 0.35), math.Vec2.new(0.0, 0.385)], round) }, math.Vec3.ZERO)
+    if level < 2 { put_part(mut s, PART_TRIM, nullblood.r3d.torus(0.095, 0.038, round), math.Vec3.new(0.0, 0.365, 0.0)) }
+    let head = Place { at: math.Vec3.new(0.0, b.neck - b.hip + b.head * 0.92, 0.015) }
+    let r = b.head
+    put_part(mut s, PART_SKIN, nullblood.r3d.sphere(r, round), head.at)
+    put_part(mut s, PART_HAT, cap(kind, round), head.at, math.Quat.IDENTITY, r)
+    let leg: Vec<math.Vec2> = if level < 2 { [math.Vec2.new(0.05, 0.0), math.Vec2.new(0.056, 0.08), math.Vec2.new(0.054, 0.17), math.Vec2.new(0.053, 0.24), math.Vec2.new(0.048, 0.41)] } else { [math.Vec2.new(0.056, 0.0), math.Vec2.new(0.054, 0.205), math.Vec2.new(0.048, 0.41)] }
+    let arm: Vec<math.Vec2> = if level < 2 { [math.Vec2.new(0.0, -0.05), math.Vec2.new(0.045, -0.02), math.Vec2.new(0.052, 0.04), math.Vec2.new(0.050, 0.14), math.Vec2.new(0.050, 0.20), math.Vec2.new(0.046, 0.33)] } else { [math.Vec2.new(0.052, 0.0), math.Vec2.new(0.050, 0.17), math.Vec2.new(0.046, 0.33)] }
+    for i in 0..2 {
+        let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let own = i.to_f32()
+        let ankle = math.Vec3.new(side * b.hips, b.ankle - b.hip, 0.0)
+        put_part(mut s, PART_LEG + own, hanging(leg, thin), math.Vec3.new(side * b.hips, 0.0, 0.0))
+        put_part(mut s, PART_BOOT + own, if level < 3 { boot(thin) } else { squashed(3, 0.06, 0.06, 0.10) }, ankle, math.Quat.from_rotation_y(side * 0.12))
+        let shoulder = math.Vec3.new(side * b.shoulders, b.shoulder - b.hip, 0.0)
+        put_part(mut s, PART_ARM + own, hanging(arm, thin), shoulder)
+        if level < 3 { put_part(mut s, PART_HAND + own, nullblood.r3d.sphere(0.058, thin), shoulder.add(math.Vec3.new(0.0, -0.35, 0.0))) }
+        if level < 3 {
+            let turn = math.Quat.from_rotation_y(side * 1.25 + 0.3).mul(math.Quat.from_rotation_x(0.75))
+            put_part(mut s, PART_LEAF, leaf(if level == 0 { 5 } else { 2 }), head.point(math.Vec3.new(0.0, r * 1.28, -0.02)), turn)
+        }
+        if level < 2 {
+            let eye = on_head(head, r, side * 0.40, -0.10, 0.965)
+            put_part(mut s, PART_DARK, squashed(thin, 0.036, 0.052, 0.016), eye.at, eye.turn)
+            put_part(mut s, PART_LIGHT, squashed(4, 0.0105, 0.0125, 0.004), eye.point(math.Vec3.new(0.012, 0.019, 0.0145)), eye.turn)
+            // The brow has almost the color of the hat.
+            let brow = on_head(head, r, side * 0.42, 0.17, 0.985)
+            put_part(mut s, PART_HAT, nullblood.r3d.capsule(0.011, 0.055, 4), brow.at, brow.turn.mul(math.Quat.from_rotation_z(TAU * 0.25 - side * 0.12)))
+            let cheek = on_head(head, r, side * 0.68, -0.38, 0.955)
+            put_part(mut s, PART_BLUSH, squashed(thin, 0.036, 0.024, 0.012), cheek.at, cheek.turn)
+        }
+    }
+    if level < 2 {
+        let mouth = on_head(head, r, 0.0, -0.43, 0.97)
+        put_part(mut s, PART_DARK, squashed(6, 0.048, 0.009, 0.010), mouth.at, mouth.turn)
+    }
+    s
+}
+
+/// The numbers of `Build {}` and the angles of `Actor.arm`.
+const CROWD_CODE: str = r"
+fn crowd_bits(x: f32, first: u32, many: u32) -> f32 { return f32(extractBits(u32(x), first, many)); }
+fn crowd_x(v: vec3f, a: f32) -> vec3f { let s = sin(a); let c = cos(a); return vec3f(v.x, c * v.y - s * v.z, s * v.y + c * v.z); }
+fn crowd_y(v: vec3f, a: f32) -> vec3f { let s = sin(a); let c = cos(a); return vec3f(c * v.x + s * v.z, v.y, c * v.z - s * v.x); }
+fn crowd_z(v: vec3f, a: f32) -> vec3f { let s = sin(a); let c = cos(a); return vec3f(c * v.x - s * v.y, s * v.x + c * v.y, v.z); }
+fn bend(in: BendIn) -> vec3f {
+    let part = u32(in.uv.x + 0.5);
+    if (part < 2) { return in.world; }
+    let size = length(in.object) / in.uv.y;
+    let p = in.object / size;
+    let facing = crowd_bits(in.data.z, 0, 9) / 512 * 6.2831853;
+    if (part < 7 || part == 15) {
+        let turn = (crowd_bits(in.data.x, 22, 2) + crowd_bits(in.data.y, 22, 2) * 4 + crowd_bits(in.data.z, 23, 1) * 16) / 31 * 2.4 - 1.2;
+        return in.world + crowd_y(crowd_y(p, turn) - p, facing) * size;
+    }
+    let left = (part & 1) == 1;
+    let side = select(-1.0, 1.0, left);
+    let phase = crowd_bits(in.data.z, 9, 7) / 128;
+    let pace = crowd_bits(in.data.z, 16, 4) / 15;
+    let run = crowd_bits(in.data.z, 20, 3) / 7;
+    if (part > 10) {
+        // The arm hangs from the shoulder, and the elbow is at 0.17.
+        let step = -side * cos(phase * 6.2831853) * pace;
+        let swing = step * mix(0.55, 0.85, run) + 0.06 + 0.10 * run;
+        let elbow = mix(0.28, 1.55, run * pace) + 0.15 * max(step, 0.0);
+        let shoulder = vec3f(side * 0.155, 0.30, 0);
+        var q = p - shoulder;
+        if (q.y < -0.17) { q = crowd_x(q + vec3f(0, 0.17, 0), -elbow) - vec3f(0, 0.17, 0); }
+        q = crowd_z(crowd_x(q, -swing), side * (0.34 - 0.06 * run)) + shoulder;
+        return in.world + crowd_y(q - p, facing) * size;
+    }
+    let place = select(in.data.y, in.data.x, left);
+    let ankle = vec3f(crowd_bits(place, 0, 8) / 255 * 1.28 - 0.64, crowd_bits(place, 16, 6) / 63 * 0.56 - 0.66, crowd_bits(place, 8, 8) / 255 * 1.28 - 0.64);
+    let hip = vec3f(side * 0.085, 0, 0);
+    var q = p - hip;
+    if (part > 8) {
+        // The boot turns up at the heel when the foot is behind, and when it has just left the floor.
+        let go = saturate((fract(phase + select(0.5, 0.0, left)) - 0.6) / 0.4);
+        let heel = max(smoothstep(0.06, 0.42, -ankle.z - 0.025), (1 - go) * (1 - go) * min(go * 6, 1.0)) * pace;
+        q = ankle + crowd_x(q + vec3f(0, 0.41, 0), heel * 1.1);
+    } else {
+        // Two bones of 0.22 m. The knee goes to the front.
+        let line = ankle - hip;
+        let long = min(length(line), 0.4399);
+        let down = normalize(line);
+        let ahead = vec3f(side * 0.18, 0, 1);
+        let knee = hip + down * long * 0.5 + normalize(ahead - down * dot(ahead, down)) * sqrt(0.0484 - long * long * 0.25);
+        let t = saturate(-q.y / 0.41) * 2;
+        let bone = select(ankle - knee, knee - hip, t < 1);
+        let front = normalize(vec3f(0, bone.z, -bone.y));
+        q = select(mix(knee, ankle, t - 1), mix(hip, knee, t), t < 1) + vec3f(q.x, 0, 0) + front * q.z;
+    }
+    return in.root + crowd_y(q, facing) * size;
+}
+fn crowd_color(x: f32, first: u32) -> vec3f { let c = vec3f(crowd_bits(x, first, 4), crowd_bits(x, first + 4, 4), crowd_bits(x, first + 8, 4)) / 15; return c * c; }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let part = u32(in.uv.x + 0.5);
+    if (part == 0 || part == 11 || part == 12) { return; }
+    let skin = crowd_color(in.data.w, 0);
+    var color = CROWD_BOOTS;
+    var rough = 0.8;
+    if (part == 1) { color = CROWD_TRIM; }
+    if (part == 2 || part > 12) { color = skin; rough = 0.62; }
+    if (part == 3) { color = crowd_color(in.data.w, 12); }
+    if (part == 4) { color = CROWD_LEAF; }
+    if (part == 5) { color = vec3f(0.018, 0.010, 0.008); rough = 0.25; }
+    if (part == 6) { color = skin * vec3f(1, 0.52, 0.5); }
+    if (part == 7 || part == 8) { color *= 1.5; }
+    if (part == 15) { color = vec3f(1); rough = 0.3; }
+    (*s).color = color;
+    (*s).rough = rough;
+}
+"

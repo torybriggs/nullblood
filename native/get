@@ -1,0 +1,49 @@
+#!/bin/sh
+# Get the files of other people that native/build needs: native/get [--linux] [--look]
+# It downloads release files of wgpu-native and SDL from GitHub (42 MB, and 32 MB more with `--linux`), tests their SHA-256, and unpacks them in ~/.cache/ichor/native.
+# `--linux` also gets the files for a Linux build. `--look` changes nothing: it says what is absent. A second run gets only what is absent.
+set -eu
+. "$(dirname "$0")/../tools/lib/os.sh"
+mac_only native/get
+cache="$HOME/.cache/ichor/native" linux= look=
+for word in "$@"; do case $word in --linux) linux=1 ;; --look) look=1 ;; *) sed -n 2,4p "$0" >&2; exit 2 ;; esac; done
+wgpu=https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1 sdl=https://github.com/libsdl-org/SDL/releases/download/release-3.4.22
+
+# get ADDRESS NAME SHA-256: one file in dl/. A file with another content is never kept.
+get() {
+  file="$cache/dl/$2"
+  [ ! -f "$file" ] || return 0
+  echo "get $1/$2"
+  [ -z "$look" ] || return 0
+  mkdir -p "$cache/dl"
+  curl -fL --progress-bar "$1/$2" -o "$file.new"
+  echo "$3  $file.new" | shasum -a 256 -c - > /dev/null 2>&1 || { rm -f "$file.new"; echo "native/get: $2 has another content than expected. Nothing is installed." >&2; exit 1; }
+  mv "$file.new" "$file"
+}
+# wgpu FOLDER NAME: the headers and the library in one folder.
+wgpu() {
+  [ ! -d "$cache/$1/wgpu/lib" ] || return 0
+  mkdir -p "$cache/$1"
+  rm -rf "$cache/$1/wgpu.new"
+  unzip -q "$cache/dl/$2" -d "$cache/$1/wgpu.new"
+  mv "$cache/$1/wgpu.new" "$cache/$1/wgpu"
+}
+
+[ -d "$cache/mac/wgpu/lib" ] || get $wgpu wgpu-macos-aarch64-release.zip a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e
+[ -d "$cache/mac/sdl/SDL3.framework" ] || get $sdl SDL3-3.4.22.dmg 9f5e89a9280b25ed82fc74f647d56fc75e5aac10da3e79851db43c9725365231
+if [ -n "$linux" ]; then
+  [ -d "$cache/linux/wgpu/lib" ] || get $wgpu wgpu-linux-x86_64-release.zip 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
+  get $sdl SDL3-3.4.22.tar.gz 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427 # native/linux builds it on the Linux computer.
+fi
+[ -z "$look" ] || exit 0
+wgpu mac wgpu-macos-aarch64-release.zip
+[ -z "$linux" ] || wgpu linux wgpu-linux-x86_64-release.zip
+if [ ! -d "$cache/mac/sdl/SDL3.framework" ]; then
+  disk=$(mktemp -d)
+  trap 'hdiutil detach -quiet "$disk" 2>/dev/null || true; rmdir "$disk" 2>/dev/null || true' EXIT
+  hdiutil attach -quiet -readonly -nobrowse -mountpoint "$disk" "$cache/dl/SDL3-3.4.22.dmg"
+  mkdir -p "$cache/mac/sdl"
+  ditto "$disk/SDL3.xcframework/macos-arm64_x86_64/SDL3.framework" "$cache/mac/sdl/SDL3.framework.new"
+  mv "$cache/mac/sdl/SDL3.framework.new" "$cache/mac/sdl/SDL3.framework"
+fi
+echo "native: all files are in $cache"

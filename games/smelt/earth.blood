@@ -1,0 +1,207 @@
+/// Makes the ground of the game from the seed: a soft way down through hard rock, with a spring of gold
+/// at the top and five hearts below it.
+///
+/// Each leg of the way has one idea: soft earth, then sand, then water, then a crack full of oil
+/// through the rock, then a wall with a keg of powder in it.
+namespace smelt
+
+pub const SIDE: u64 = 1024
+/// The inner radius of a heart and of the spring, in cells.
+pub const HEART: i32 = 22
+const SPRING: i32 = 27
+const RIM: i32 = 5
+/// The height of the spring and of each heart.
+const LEVELS: [i32; 6] = [886, 760, 608, 444, 276, 108]
+/// The hearts below the spring.
+pub const HEARTS: u32 = 5
+/// A band of rock across the way, with a crack full of oil.
+const CRACK: i32 = 352
+/// A wall across the way, with a keg of powder.
+const WALL: i32 = 196
+const KEG: i32 = 9
+
+@derive(Copy, Eq)
+pub struct Spot { pub x: i32, pub y: i32 }
+
+/// The middle of the soft way at a height.
+fn way(seed: u32, y: i32) -> f32 {
+    let p = y.to_f32() * 0.0175 + (seed % 17).to_f32()
+    512.0 + 26.0 * p.sin() + 9.0 * (p * 2.7).sin()
+}
+
+/// The middle of a lane that has no rock in it. It bends to one side in each leg.
+fn lane(seed: u32, y: i32) -> f32 {
+    let r = nullblood.feel.Rand.stream(seed, 31)
+    for i in 1..LEVELS.len() {
+        let bend = r.range(14.0, 34.0) * if r.chance(0.5) { 1.0 } else { -1.0 }
+        let (top, bottom) = (LEVELS[i - 1], LEVELS[i])
+        if y > top || y < bottom { continue }
+        // The lane goes straight down at each heart.
+        let s = ((top - y).to_f32() / (top - bottom).to_f32() * std.f32.PI).sin()
+        return way(seed, y) + bend * s * s
+    }
+    way(seed, y)
+}
+
+/// The spring is 0, and the hearts are 1 to 5.
+fn place(seed: u32, i: u64) -> Spot {
+    let y = LEVELS[i]
+    Spot { x: way(seed, y).round().to_i32(), y }
+}
+
+@overflow(wrap)
+priv fn dot_at(x: i32, y: i32, salt: u32) -> f32 {
+    let h = ((x + 65536).to_u32() * 0x9e3779b1) ^ ((y + 65536).to_u32() * 0x85ebca77) ^ (salt * 0xc2b2ae3d)
+    h = (h ^ (h >> 15)) * 0x2c1b3c6d
+    h = (h ^ (h >> 12)) * 0x297a2d39
+    ((h ^ (h >> 15)) >> 8).to_f32() / 16777216.0
+}
+
+/// Smooth noise, 0 to 1.
+fn cloud(x: f32, y: f32, salt: u32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor())
+    let (ix, iy) = (fx.to_i32(), fy.to_i32())
+    let (u, v) = (x - fx, y - fy)
+    let (a, b) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let low = dot_at(ix, iy, salt) * (1.0 - a) + dot_at(ix + 1, iy, salt) * a
+    let high = dot_at(ix, iy + 1, salt) * (1.0 - a) + dot_at(ix + 1, iy + 1, salt) * a
+    low * (1.0 - b) + high * b
+}
+
+/// A cell of a hollow that has no material yet.
+const HOLLOW: u8 = 15
+
+/// Fills each hollow to its own level with one material. The surface is flat, so the land is quiet from
+/// the first step. A loose drop would run along its pool for ever and keep nine chunks awake.
+priv fn pool(mut cell: [u8], w: u64, h: u64, seed: u32) {
+    let r = nullblood.feel.Rand.stream(seed, 13)
+    let list: Vec<u32> = []
+    for start in w..w * (h - 1) {
+        if cell[start] & 15 != HOLLOW { continue }
+        // All cells that join this one. The list is also the queue.
+        list.clear()
+        list.push(start.to_u32())
+        cell[start] = cell[start] & 240
+        let (next, top): (u64, u64) = (0, start)
+        while next < list.len() {
+            let i = list[next].to_u64()
+            next += 1
+            top = std.num.max(top, i)
+            for j in [i - 1, i + 1, i - w, i + w] {
+                if cell[j] & 15 == HOLLOW {
+                    cell[j] = cell[j] & 240
+                    list.push(j.to_u32())
+                }
+            }
+        }
+        // The first cell is in the lowest row.
+        let (low, high) = (start / w, top / w)
+        let kind = [WATER, WATER, OIL, SAND, AIR][r.below(5).to_u64()]
+        let level = low + ((high - low).to_f32() * r.range(0.25, 0.8)).to_u64()
+        for i in list { if i.to_u64() / w <= level { cell[i.to_u64()] = cell[i.to_u64()] | kind } }
+    }
+}
+
+/// The middle of the powder.
+fn keg_at(seed: u32) -> Spot { Spot { x: lane(seed, WALL).round().to_i32(), y: WALL } }
+
+/// Fills the land for a new game.
+fn Land.grow(mut l: Land, seed: u32) {
+    let cell = Vec.filled<u8>(l.w * l.h, STONE)
+    let heat = Vec.filled<u8>(l.w * l.h, 0)
+    for y in 1..l.h - 1 {
+        let fy = y.to_f32()
+        let (middle, open) = (way(seed, y.to_i32()), lane(seed, y.to_i32()))
+        // The lane keeps its width where it bends.
+        let slope = lane(seed, y.to_i32() + 1) - open
+        let lean = 1.0 / (1.0 + slope * slope).sqrt()
+        // The first leg is almost free of rock, so that a new player cannot miss.
+        let hard: f32 = if y.to_i32() > LEVELS[1] { 0.92 } else { 0.76 }
+        let band = (y.to_i32() - CRACK).abs() < 15 || (y.to_i32() - WALL).abs() < 8
+        for x in 1..l.w - 1 {
+            let fx = x.to_f32()
+            let far = (fx - middle).abs()
+            let wide = 66.0 + 26.0 * cloud(fx / 34.0, fy / 34.0, seed)
+            let grit = dot_at(x.to_i32(), y.to_i32(), seed ^ 5)
+            let kind = if far > wide {
+                // Hard rock, with old hollows. `pool` fills them.
+                let hole = cloud(fx / 52.0, fy / 34.0, seed ^ 11) * 0.8 + cloud(fx / 15.0, fy / 15.0, seed ^ 12) * 0.2
+                if hole < 0.68 || far < wide + 12.0 { STONE } else { HOLLOW }
+            } else {
+                let ledge = cloud(fx / 30.0, fy / 10.0, seed ^ 21)
+                let lens = cloud(fx / 26.0, fy / 15.0, seed ^ 22)
+                let gap = cloud(fx / 17.0, fy / 13.0, seed ^ 23)
+                let aside = (fx - open).abs() * lean
+                if band { if aside > 9.5 { STONE } else if y.to_i32() > WALL + 8 { OIL } else { POWDER } } else if ledge > hard && aside > 14.0 { STONE } else if lens > 0.8 { SAND } else if gap > 0.83 { AIR } else { EARTH }
+            }
+            cell[y * l.w + x] = kind | ((grit * 15.99).to_u8() << 4)
+        }
+    }
+    pool(mut cell, l.w, l.h, seed)
+    l.fill(cell, heat)
+    let r = nullblood.feel.Rand.stream(seed, 9)
+    let pockets: [(u8, i32, i32); 9] = [
+        (SAND, 716, 10), (SAND, 690, 13), (SAND, 662, 10), (WATER, 560, 15), (WATER, 528, 18), (WATER, 494, 14), (OIL, 392, 12), (WATER, 318, 10), (OIL, 236, 10)
+    ]
+    for (kind, y, size) in pockets {
+        let x = lane(seed, y) + r.range(-20.0, 20.0)
+        l.disc(Spot { x: x.to_i32(), y }, size + 3, EARTH, 0)
+        l.disc(Spot { x: x.to_i32(), y }, size, kind, 0)
+    }
+    // The keg, and a fuse that comes out of the wall.
+    let keg = keg_at(seed)
+    l.disc(keg, KEG, POWDER, 0)
+    l.slab(keg.x - 2, keg.y, keg.x + 2, keg.y + 24, POWDER)
+    for i in 0..LEVELS.len() {
+        let s = place(seed, i)
+        let size = if i == 0 { SPRING } else { HEART }
+        l.disc(s, size + RIM + 16, EARTH, 0)
+        l.disc(s, size + RIM, MARBLE, 0)
+        l.disc(s, size, AIR, 0)
+        if i == 0 {
+            l.pour(s, size, 1500)
+            l.slab(s.x - 8, s.y - size - RIM - 2, s.x + 8, s.y - size + 3, EARTH)
+        } else {
+            // The mouth is wide, so that gold from each side finds it.
+            for k in 0..RIM + 8 {
+                let half = 11 + k * 3 / 4
+                l.slab(s.x - half, s.y + size - 4 + k, s.x + half, s.y + size - 4 + k, if k < 8 { AIR } else { EARTH })
+            }
+        }
+    }
+    l.frame()
+    l.epoch += 1
+    for w in mut l.wake { w = PATIENCE }
+    for b in mut l.band { b = PATIENCE }
+    for g in mut l.gas { g = 2 }
+}
+
+/// Runs `f` for each cell of a disc.
+@inline
+fn disc_at(s: Spot, radius: i32, f: (i32, i32) -> ()) {
+    for dy in -radius..radius + 1 {
+        for dx in -radius..radius + 1 {
+            if dx * dx + dy * dy <= radius * radius { f(s.x + dx, s.y + dy) }
+        }
+    }
+}
+
+fn Land.disc(mut l: Land, s: Spot, radius: i32, kind: u8, heat: u8) {
+    disc_at(s, radius) { x, y => l.set(x.to_u64(), y.to_u64(), kind, heat) }
+}
+
+fn Land.slab(mut l: Land, x0: i32, y0: i32, x1: i32, y1: i32, kind: u8) {
+    for y in y0..y1 + 1 { for x in x0..x1 + 1 { l.set(x.to_u64(), y.to_u64(), kind) } }
+}
+
+/// Puts up to `most` cells of hot gold into the air of a disc, from the bottom. It gives how many.
+fn Land.pour(mut l: Land, s: Spot, radius: i32, most: u32) -> u32 {
+    let n: u32 = 0
+    disc_at(s, radius) { x, y =>
+        if n < most && l.kind(x.to_u64(), y.to_u64()) == AIR {
+            l.set(x.to_u64(), y.to_u64(), ICHOR, 255)
+            n += 1
+        }
+    }
+    n
+}

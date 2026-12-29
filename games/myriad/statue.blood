@@ -1,0 +1,227 @@
+/// The parts of the titan that do not move. They are drawn one time into textures, for the place where the
+/// camera stands at the start and at the end. There, one texel is one pixel. The pass of the titan reads them.
+namespace myriad
+
+/// The whole body takes this many frames, so that no frame is long.
+const STRIPS: u32 = 12
+
+const GROUND_WGSL: str = "
+const AMBER = vec3f(0.462, 0.130, 0.012);
+const GOLD = vec3f(1.0, 0.539, 0.069);
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i],0,1);
+}
+
+fn hash1(n: f32) -> f32 { return fract(sin(n * 91.17) * 43758.5453); }
+fn noise(p: vec2f) -> f32 {
+    let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+    let r = fract(sin(vec4f(0, 1, 57, 58) + i.x + i.y * 57.0) * 43758.5453);
+    return mix(mix(r.x, r.y, u.x), mix(r.z, r.w, u.x), u.y);
+}
+
+/// 0 in the night of the start, 1 at the end.
+fn day() -> f32 { return step(0.0, frame.ending); }
+
+/// The head is bowed at first. It comes up when the eyes open, and the face turns up with it.
+fn head_at(u: vec2f) -> vec2f { return u - vec2f(0.0, -26.0 + 34.0 * frame.lift); }
+fn face_at(u: vec2f) -> vec2f { return head_at(u) - vec2f(0.0, -9.0 + 11.0 * frame.lift); }
+"
+
+/// `u` is the distance from the middle line, so one list of plates gives both sides.
+const STATUE_WGSL: str = "
+struct Body { color: vec3f, cover: f32 }
+/// The edges are lines: `x`, `y` and `off` have one value for each of the four.
+struct Plate { x: vec4f, y: vec4f, off: vec4f, light: vec4f }
+@group(0) @binding(1) var<uniform> plates: array<Plate, $PLATES>;
+
+/// How far `p` is on the right side of the edge from `a` to `b`.
+fn side(p: vec2f, a: vec2f, b: vec2f) -> f32 { let e = b - a; return dot(p - a, vec2f(-e.y, e.x)) / length(e); }
+
+/// Light in a crack from `a` to `b`. It is widest at `a`. The beat of the light needs its sum, and its sum
+/// with the cosine and the sine of the phase.
+fn crack(p: vec2f, a: vec2f, b: vec2f, wide: f32) -> vec3f {
+    let e = b - a;
+    let t = clamp(dot(p - a, e) / dot(e, e), 0.0, 1.0);
+    let r = length(p - a - e * t);
+    let w = wide * (0.10 + 1.5 * pow(1.0 - t, 1.6));
+    let phase = 6.2831853 * 0.7 * t;
+    return vec3f(1.0, cos(phase), sin(phase)) * (smoothstep(w + 0.8, w * 0.3, r) + 0.20 * exp(-r / (5.0 + w * 3.0)) * (1.0 - t * 0.7));
+}
+
+/// The height of the near hills, with small trees on them.
+fn hills(x: f32, seed: f32, tall: f32) -> f32 {
+    let ground = (noise(vec2f(x * 0.0065 + seed, seed)) + 0.4 * noise(vec2f(x * 0.021 + seed, 3.0 + seed))) * tall;
+    var top = ground;
+    for (var k = 0; k < 2; k++) {
+        let wide = 5.5 + 3.0 * f32(k);
+        let i = floor(x / wide);
+        let h = hash1(i + seed * 13.0 + f32(k) * 71.0);
+        let tree = (5.0 + 8.0 * h) * step(0.35, h) * (1.0 - abs(fract(x / wide) - 0.5) * 2.4);
+        top = max(top, ground + tree);
+    }
+    return top;
+}
+
+fn place(pixel: vec4f) -> vec2f { return frame.stand.xy + (pixel.xy - 0.5 * frame.size) * vec2f(1, -1) / frame.stand.z; }
+
+/// The stone. The color is times the cover.
+@fragment fn body(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let p = place(pixel);
+    let px = 0.7 / frame.stand.z;
+    let s = select(-1.0, 1.0, p.x > 320.0);
+    let u = vec2f(abs(p.x - 320.0), p.y);
+    // Most of the sky has no plate near it.
+    if (u.x > 642.0 || p.y > 776.0 || (p.y > 590.0 && u.x > 126.0)) { return vec4f(0); }
+    let grain = noise(p * 0.045) * 0.30 + noise(p * 0.17) * 0.30 + noise(p * 0.55) * 0.25 + noise(p * vec2f(0.05, 0.9)) * 0.15;
+    let q = head_at(u);
+    let face = face_at(u);
+    var body = Body(vec3f(0.0), 0.0);
+
+    for (var i = 0u; i < $PLATES; i++) {
+        if (i == $HEAD && (u.x > 180.0 || p.y < 340.0)) { i = $FRONT; }
+        var at = u;
+        if (i >= $HEAD && i < $FRONT) { at = select(q, face, i >= $FACE); }
+        if (i == $FACE) {
+            // The dark gap for the eyes.
+            let gap = min(min(side(face, vec2f(8, 506), vec2f(74, 520)), side(face, vec2f(74, 520), vec2f(76, 552))), min(side(face, vec2f(76, 552), vec2f(8, 536)), face.x - 7.0));
+            body.color *= 1.0 - 0.93 * smoothstep(-px, px, gap);
+        }
+        let plate = plates[i];
+        let d = plate.x * at.x + plate.y * at.y + plate.off;
+        // Old stone: the edges have small breaks.
+        let dist = min(min(d.x, d.y), min(d.z, d.w)) - max(grain - 0.60, 0.0) * 22.0;
+        if (dist < -60.0) { continue; }
+        // A plate throws a soft shadow on the plates behind it.
+        let cover = smoothstep(-px, px, dist);
+        body.color *= 1.0 - 0.6 * exp(min(dist, 0.0) / 9.0) * (1.0 - cover);
+        if (cover <= 0.0) { continue; }
+        // The sky in front is cold and weak. The dawn behind lights what faces up and out.
+        let light = select(plate.light.zw, plate.light.xy, s > 0.0);
+        var color = vec3f(0.0125, 0.0088, 0.0165) * (0.15 + 1.35 * light.x) + mix(vec3f(0.018, 0.023, 0.052), vec3f(0.20, 0.052, 0.014), day()) * light.y;
+        color *= 0.25 + 1.5 * grain;
+        // Worn edges take the light. The top edges face the dawn.
+        let edge = dot(exp(-max(d, vec4f(0)) / 1.5), max(-plate.y, vec4f(0)));
+        color += mix(vec3f(0.085, 0.108, 0.210), GOLD * 0.34 + AMBER * 0.35, day()) * edge * (0.5 + 0.7 * grain);
+        body.color = mix(body.color, color, cover);
+        body.cover = max(body.cover, cover);
+    }
+    return vec4f(body.color * body.cover, body.cover);
+}
+
+/// The cracks are thick near the three hearts of the chest.
+@fragment fn cracks(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let p = place(pixel);
+    let w = p + 9.0 * (vec2f(noise(p * 0.055), noise(p * 0.055 + 40.0)) - 0.5) + 5.0 * (vec2f(noise(p * 0.19 + 9.0), noise(p * 0.19 + 70.0)) - 0.5);
+    var gold = vec3f(0);
+    gold += crack(w, vec2f(234, 290), vec2f(196, 384), 3.2) + crack(w, vec2f(234, 290), vec2f(262, 176), 2.6);
+    gold += crack(w, vec2f(406, 290), vec2f(452, 398), 3.2) + crack(w, vec2f(406, 290), vec2f(372, 150), 2.4);
+    gold += crack(w, vec2f(234, 290), vec2f(406, 290), 3.0) + crack(w, vec2f(406, 290), vec2f(560, 262), 2.2);
+    gold += crack(w, vec2f(120, 346), vec2f(26, 402), 2.8) + crack(w, vec2f(120, 346), vec2f(150, 236), 2.2) + crack(w, vec2f(120, 346), vec2f(234, 290), 2.4);
+    gold += crack(w, vec2f(610, 340), vec2f(790, 300), 2.0) + crack(w, vec2f(26, 402), vec2f(-90, 330), 1.6);
+    return vec4f(gold, 0);
+}
+
+/// The tops of three rows of hills: near, far, and nearest.
+@fragment fn tops(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let x = place(pixel).x;
+    return vec4f(hills(x + 300.0, 2.0, 58.0) - 6.0, hills(x + 900.0, 5.0, 60.0) + 56.0, hills(x + 1500.0, 9.0, 70.0) - 176.0, 0);
+}
+"
+
+/// A texture that keeps what is in it. A pass can draw a part of it again.
+@derive(Copy)
+struct Plan { texture: nullblood.gfx.Texture, view: nullblood.gfx.TextureView, pass: nullblood.gfx.Pass, pipeline: nullblood.gfx.RenderPipeline }
+
+struct Statue {
+    body: Plan
+    cracks: Plan
+    tops: Plan
+    group: nullblood.gfx.BindGroup
+    /// How many strips are ready, and for which light and head.
+    done: u32 = 0
+    won: bool = false
+    lift: f32 = 0.0
+}
+
+fn Statue.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer) -> Statue {
+    let layout = gpu.bind_layout("statue", [
+        nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_FRAGMENT, "uniform"), nullblood.gfx.Slot.buffer(1, nullblood.gfx.STAGE_FRAGMENT, "uniform")
+    ])
+    let size = PLATES * PLATE_SIZE
+    let plates = gpu.buffer(nullblood.gfx.BufferDesc { label: "plates", size, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_f32(plates, 0, plate_data())
+    let group = gpu.bind_group("statue", layout, [nullblood.gfx.Bind.buffer(0, frame, 0, FRAME * 4), nullblood.gfx.Bind.buffer(1, plates, 0, size)])
+    let module = gpu.shader("statue", "$FRAME_WGSL$GROUND_WGSL$STATUE_WGSL")
+    let made: Vec<Plan> = []
+    for entry in ["body", "cracks", "tops"] {
+        let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "statue ${entry}", layout: gpu.pipeline_layout([layout])
+            vertex: nullblood.gfx.VertexState { module }
+            fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: entry.clone(), targets: [nullblood.gfx.Target { format: HDR.clone() }] })
+        })
+        made.push(Plan.of(mut gpu, pipeline, if entry == "tops" { 1 } else { gpu.height }))
+    }
+    Statue { body: made[0], cracks: made[1], tops: made[2], group }
+}
+
+priv fn Plan.of(mut gpu: nullblood.gfx.Gpu, pipeline: nullblood.gfx.RenderPipeline, height: u32) -> Plan {
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "statue", size: nullblood.gfx.Extent { width: gpu.width, height }, format: HDR.clone(), usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+    let view = gpu.view(nullblood.gfx.ViewDesc { texture })
+    let pass = gpu.pass(nullblood.gfx.PassDesc { label: "statue", color_attachments: [nullblood.gfx.ColorAttachment { view, load_op: "load" }] })
+    Plan { texture, view, pass, pipeline }
+}
+
+fn Statue.resize(mut s: Statue, mut gpu: nullblood.gfx.Gpu) {
+    for p in [s.body, s.cracks, s.tops] { gpu.destroy_texture(p.texture) }
+    s.body = Plan.of(mut gpu, s.body.pipeline, gpu.height)
+    s.cracks = Plan.of(mut gpu, s.cracks.pipeline, gpu.height)
+    s.tops = Plan.of(mut gpu, s.tops.pipeline, 1)
+    s.done = 0
+}
+
+/// Draws what is not ready: one strip, or all of it when the titan is on the screen now.
+/// A head that moves is drawn again in each frame.
+fn Statue.carve(mut s: Statue, mut gpu: nullblood.gfx.Gpu, stand: Stand, lift: f32, won: bool, now: bool) {
+    if won != s.won {
+        s.won = won
+        s.done = 0
+    }
+    let (width, height) = (gpu.width, gpu.height)
+    if s.done < STRIPS {
+        let from = height * s.done / STRIPS
+        s.done = if now { STRIPS } else { s.done + 1 }
+        let part = Part { x: 0, y: from, width, height: height * s.done / STRIPS - from }
+        s.plan(mut gpu, s.body, part)
+        if won { s.plan(mut gpu, s.cracks, part) }
+        if from == 0 { s.plan(mut gpu, s.tops, Part { x: 0, y: 0, width, height: 1 }) }
+    } else if lift != s.lift {
+        s.plan(mut gpu, s.body, head_part(stand, width.to_f32(), height.to_f32()))
+    }
+    s.lift = lift
+}
+
+@derive(Copy)
+struct Part { x: u32, y: u32, width: u32, height: u32 }
+
+/// The pixels that the head and its shadow can cover.
+priv fn head_part(stand: Stand, width: f32, height: f32) -> Part {
+    let s = stand.scale
+    let x = std.f32.clamp(width * 0.5 + (140.0 - stand.x) * s, 0.0, width - 1.0)
+    let right = std.f32.clamp(width * 0.5 + (500.0 - stand.x) * s, x + 1.0, width)
+    let y = std.f32.clamp(height * 0.5 - (780.0 - stand.y) * s, 0.0, height - 1.0)
+    let down = std.f32.clamp(height * 0.5 - (340.0 - stand.y) * s, y + 1.0, height)
+    Part { x: x.to_u32(), y: y.to_u32(), width: (right - x).to_u32(), height: (down - y).to_u32() }
+}
+
+priv fn Statue.plan(s: Statue, mut gpu: nullblood.gfx.Gpu, plan: Plan, part: Part) {
+    if part.width == 0 || part.height == 0 { return }
+    gpu.begin(plan.pass)
+    gpu.scissor(part.x, part.y, part.width, part.height)
+    gpu.use_render(plan.pipeline)
+    gpu.bind(0, s.group)
+    gpu.draw(3)
+    gpu.end()
+}

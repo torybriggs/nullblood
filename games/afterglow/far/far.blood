@@ -1,0 +1,93 @@
+/// Far: the country behind the road: hills, windmills, quarry, city, mountains, water.
+/// `stage` has the tools, `looks` the paint, `props` the things, and one file for each chapter puts them in place.
+namespace afterglow.far
+
+pub struct Far {
+    looks: Looks
+    vapor: nullblood.r3d.Look
+    spins: Vec<Spin> = []
+    wheels: nullblood.r3d.Group = nullblood.r3d.Group { index: 0 }
+    fleets: Vec<Fleet> = []
+}
+
+/// One time: the looks of all chapters, because a new look makes the shader again.
+pub fn Far.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Far {
+    Far { looks: Looks.open(mut s, mut gpu), vapor: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}$AIR$VAPOR", true) }
+}
+
+/// A new level. The scene is empty before this call, so all groups, meshes and materials are new.
+pub fn Far.load(mut p: Far, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, level: afterglow.ride.Level, palette: afterglow.art.Palette) {
+    p.spins.clear()
+    set_colors(mut s, palette, gpu.graphics.level, match level.theme { .Dusk => 0.28, .Quarry => 0.25, _ => 0.0 })
+    let theme: f32 = match level.theme { .Dusk => 0.0, .Quarry => 1.0, .City => 2.0, .Summit => 3.0 }
+    let seed: u64 = 7
+    let name: [u8] = level.id
+    for b in name { seed = (seed * 31 + b.to_u64()) % 1000003 }
+    let st = Stage { road: Road.of(level), palette, theme, seed: (seed % 1000).to_f32() / 1000.0, r: std.rand.seeded(seed), looks: p.looks, variant: variant(level.id) }
+    match level.theme {
+        .Dusk => dusk(mut st, mut s, mut p.spins)
+        .Quarry => quarry(mut st, mut s, mut p.spins)
+        .City => {
+            st.water = level.kill_y.to_f32() + 0.6
+            city(mut st, mut s)
+        }
+        .Summit => summit(mut st, mut s)
+    }
+    let turning = if level.theme == .Quarry { bucket_wheel() } else { turbine_blades() }
+    p.wheels = s.group(s.mesh(turning.shape), [], p.looks.land, false)
+    p.turn(mut s)
+    let riders = std.mem.take(mut st.riders)
+    st.fleet(mut s, if level.theme == .City { train() } else { cabin() }, move riders)
+    p.fleets = move st.fleets
+    p.ride(mut s, 0.0)
+    if !st.vapors.is_empty() { let _ = s.group(s.mesh(plate()), st.vapors, p.vapor, false) }
+    let _ = s.group(s.mesh(plate()), st.halos, p.looks.halo, false)
+}
+
+/// The place of a level in its chapter.
+priv fn variant(id: str) -> u32 {
+    match id {
+        "long-swell" | "night-shift" | "thunderhead" => 1
+        "sleeping-giants" | "fire-in-the-hole" | "daybreak" => 2
+        _ => 0
+    }
+}
+
+/// Each frame, before the scene draws. `s.lights` starts empty: each part adds its own.
+pub fn Far.step(mut p: Far, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, level: afterglow.ride.Level, ride: afterglow.ride.State) {
+    p.ride(mut s, f.time)
+    if p.spins.is_empty() { return }
+    for one in mut p.spins {
+        // A blade needs four seconds to reach its speed.
+        let goal: f32 = if f.relight.age(one.at.x, one.at.z) > 0.0 { one.speed } else { 0.0 }
+        one.pace += std.f32.clamp(goal - one.pace, 0.0 - f.dt * 0.6, f.dt * one.speed.abs() * 0.25)
+        one.angle = std.f32.rem_euclid(one.angle + one.pace * f.dt, std.f32.TAU)
+    }
+    p.turn(mut s)
+}
+
+priv fn Far.ride(p: Far, mut s: nullblood.r3d.Scene, time: f32) {
+    for fleet in p.fleets {
+        let riders = fleet.riders.view_of()
+        let flap = fleet.flap
+        s.fill(fleet.group, riders.len().to_u32()) { mut out =>
+            for i in 0..riders.len() {
+                let c = riders[i]
+                // The picture in the water stands on its head.
+                let turn = if c.data.w > 7.0 { math.Quat.from_rotation_z(std.f32.PI) } else { math.Quat.IDENTITY }
+                let wing = if flap > 0.0 { std.f32.sin((time * flap + c.phase * 7.0 + i.to_f32() * 0.37) * std.f32.TAU) } else { 1.0 }
+                nullblood.r3d.Instance { at: c.at(time), scale: v3(c.size, c.size * wing, c.size), turn, data: c.data }.write(mut out, i.to_u32())
+            }
+        }
+    }
+}
+
+priv fn Far.turn(p: Far, mut s: nullblood.r3d.Scene) {
+    let spins = p.spins.view_of()
+    s.fill(p.wheels, spins.len().to_u32()) { mut out =>
+        for i in 0..spins.len() {
+            let w = spins[i]
+            nullblood.r3d.Instance { at: w.at, scale: even(w.size), turn: math.Quat.from_rotation_z(w.phase + w.angle), data: w.data }.write(mut out, i.to_u32())
+        }
+    }
+}

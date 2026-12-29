@@ -1,0 +1,132 @@
+/// The wave of light. Each relay, and the finish, owns a zone of the level. When the bike reaches it, a wave leaves its
+/// pole and lamp after lamp goes on. All that wakes up is a function of `age(x, z)`: seconds since the wave passed.
+namespace afterglow.art
+
+const NEAR_SPEED: f32 = 24.0
+const NEAR: f32 = 30.0
+const FAR_SPEED: f32 = 62.0
+/// Depth counts less than width, so far lights join while the player still looks.
+const DEPTH_COST: f32 = 0.35
+pub const DARK: f32 = -1000.0
+const FAR: f32 = 10000.0
+
+/// One zone: its pole, its left and right border, and the seconds since its start (-1: not yet).
+@derive(Copy)
+pub struct Wave { pub pole: f32, pub left: f32, pub right: f32, pub age: f32 = -1.0 }
+
+pub struct Relight { pub waves: Vec<Wave> = [], step: u32 = 0, relay: i32 = -1 }
+
+fn delay(d: f32) -> f32 { std.f32.min(d, NEAR) / NEAR_SPEED + std.f32.max(d - NEAR, 0.0) / FAR_SPEED }
+
+priv fn edge(a: f32, b: f32) -> f32 { a + std.f32.max((b - a) * 0.7, std.f32.min(30.0, (b - a) * 0.8)) }
+
+pub fn Relight.open(level: afterglow.ride.Level) -> Relight {
+    let r = Relight {}
+    let poles: Vec<f32> = []
+    for p in level.relays { poles.push(p.x.to_f32()) }
+    poles.push(level.finish.x.to_f32())
+    let n = poles.len()
+    for i in 0..n {
+        // The finish wakes all once more.
+        let left = if i == 0 || i + 1 == n { -FAR } else { edge(poles[i - 1], poles[i]) }
+        r.waves.push(Wave { pole: poles[i], left, right: if i + 1 == n { FAR } else { edge(poles[i], poles[i + 1]) } })
+    }
+    r
+}
+
+/// One time for each frame, before all that reads it.
+pub fn Relight.advance(mut r: Relight, s: afterglow.ride.State, dt: f32) {
+    if s.relay < r.relay || s.step < r.step { for w in mut r.waves { w.age = -1.0 } }
+    r.step = s.step
+    r.relay = s.relay
+    let last = r.waves.len().to_i32() - 1
+    let reached = if s.phase == .Finished { last } else { std.num.min(s.relay, last) }
+    for i in 0..r.waves.len() {
+        if r.waves[i].age >= 0.0 { r.waves[i].age += dt } else if i.to_i32() <= reached { r.waves[i].age = 0.0 }
+    }
+}
+
+/// Seconds since the light came to this place. Below 0: still dark.
+pub fn Relight.age(r: Relight, x: f32, z: f32 = 0.0) -> f32 {
+    let best = DARK
+    let dz = z.abs()
+    for w in r.waves {
+        if w.age < 0.0 || x < w.left - dz * 0.6 || x > w.right + dz * 0.3 { continue }
+        best = std.f32.max(best, w.age - delay((x - w.pole).abs() + dz * DEPTH_COST))
+    }
+    best
+}
+
+/// 0 to 1, in half a second.
+pub fn Relight.lit(r: Relight, x: f32, z: f32 = 0.0) -> f32 { std.f32.smoothstep(0.0, 0.5, r.age(x, z)) }
+
+/// 0 to 1: how much of the land in the view has light. It changes softly while the camera moves.
+pub fn Relight.share(r: Relight, x: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..9 { sum += r.lit(x - 16.0 + 5.0 * i.to_f32()) }
+    sum / 9.0
+}
+
+/// For shaders: `frame.params[0]` and `[1]`. The two newest waves; all to the left of the older one is lit.
+/// Each is (pole, left, right, age).
+pub fn Relight.params(r: Relight) -> [math.Vec4; 2] {
+    let none = math.Vec4.new(0.0, FAR, FAR, -1.0)
+    let out = [none, none]
+    for w in r.waves {
+        if w.age < 0.0 { continue }
+        let left = if out[1].w >= 0.0 { w.left } else { -FAR }
+        out[0] = out[1]
+        out[1] = math.Vec4.new(w.pole, left, w.right, w.age)
+    }
+    if out[0].w >= 0.0 { out[0].y = -FAR }
+    out
+}
+
+/// Put it in front of the code of a look: `relit(in.world.xz)` is 0 to 1, `relight_front` is the front of the wave.
+/// Each look that uses it must use this same text.
+pub const RELIGHT_WGSL: str = r"
+fn relight_age(w: vec4f, xz: vec2f) -> f32 {
+  let d = abs(xz.x - w.x) + abs(xz.y) * 0.35;
+  return w.w - min(d, 30.0) / 24.0 - max(d - 30.0, 0.0) / 62.0;
+}
+fn relight_zone(w: vec4f, xz: vec2f) -> f32 {
+  let s = 7.0 + abs(xz.y) * 0.3;
+  return smoothstep(w.y - s, w.y + s, xz.x) * (1.0 - smoothstep(w.z - s, w.z + s, xz.x));
+}
+fn relit(xz: vec2f) -> f32 {
+  var sum = 0.0;
+  for (var i = 0; i < 2; i++) {
+    let w = frame.params[i];
+    if (w.w >= 0.0) { sum += smoothstep(0.0, 0.5, relight_age(w, xz)) * relight_zone(w, xz); }
+  }
+  return min(sum, 1.0);
+}
+fn relight_front(xz: vec2f) -> f32 {
+  var sum = 0.0;
+  for (var i = 0; i < 2; i++) {
+    let w = frame.params[i];
+    if (w.w < 0.0 || w.w > 12.0) { continue; }
+    let age = relight_age(w, xz);
+    sum += smoothstep(0.0, 0.24, age) * exp(-max(age, 0.0) * 4.0) * 1.5 * relight_zone(w, xz);
+  }
+  return min(sum, 1.0);
+}
+"
+
+/// What each part of the picture gets in each frame.
+pub struct Frame {
+    /// Game time and its step in this frame, in seconds. Slow motion makes the step small.
+    pub time: f32 = 0.0
+    pub dt: f32 = 0.0
+    /// A new run or a respawn: do not smooth from the old place.
+    pub cut: bool = false
+    /// The menu is in front.
+    pub attract: bool = false
+    /// False: the player does not want the camera to shake.
+    pub shake: bool = true
+    pub quality: u32 = 2
+    pub palette: Palette
+    pub relight: Relight
+    /// Facts since the last frame.
+    pub facts: Vec<afterglow.ride.Fact> = []
+}

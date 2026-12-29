@@ -1,0 +1,100 @@
+/// The gold on the floor. The drop paints it into an image that lies over the island, seen from above.
+/// Red is the strength (a cone around the drop), green is the second at which the gold came.
+/// The largest value stays, so a second visit does not make a hole.
+namespace gilt
+
+/// The image covers this many metres, centred on 0.
+pub const MAP_METRES: f32 = 128.0
+/// The cone of a stamp ends here. The gold covers a little less.
+pub const STAMP_REACH: f32 = 1.45
+/// More steps than one slow frame has.
+const STAMPS: u64 = 32
+
+pub struct GiltMap {
+    pub view: nullblood.gfx.TextureView
+    pub sampler: nullblood.gfx.Sampler
+    pipeline: nullblood.gfx.RenderPipeline
+    group: nullblood.gfx.BindGroup
+    stamps: nullblood.gfx.Buffer
+    add: nullblood.gfx.Pass
+    clear: nullblood.gfx.Pass
+    waiting: Vec<f32> = []
+    empty: bool = true
+}
+
+pub fn GiltMap.open(mut gpu: nullblood.gfx.Gpu) -> GiltMap {
+    // 0.125 m for each pixel. The surface code adds the ragged edge.
+    let side: u32 = 1024
+    let image = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "gilt map", size: nullblood.gfx.Extent { width: side, height: side }, format: "rg16float"
+        usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+    let view = gpu.view(nullblood.gfx.ViewDesc { texture: image })
+    let stamps = gpu.buffer(nullblood.gfx.BufferDesc { label: "gilt stamps", size: STAMPS * 32, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+    let layout = gpu.bind_layout("gilt stamps", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX, "read-only-storage")])
+    let module = gpu.shader("gilt stamps", "const SIZE = ${MAP_METRES}; const REACH = ${STAMP_REACH};\n${STAMP_SHADER}")
+    let most = nullblood.gfx.Blend {
+        color: nullblood.gfx.BlendPart { dst_factor: "one", operation: "max" }
+        alpha: nullblood.gfx.BlendPart { dst_factor: "one", operation: "max" }
+    }
+    GiltMap {
+        view, stamps
+        sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "gilt map", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+        pipeline: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "gilt stamps", layout: gpu.pipeline_layout([layout])
+            vertex: nullblood.gfx.VertexState { module }
+            fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rg16float", blend: .Some(most) }] })
+            primitive: nullblood.gfx.Primitive { topology: "triangle-strip" }
+        })
+        group: gpu.bind_group("gilt stamps", layout, [nullblood.gfx.Bind.buffer(0, stamps, 0, STAMPS * 32)])
+        add: gpu.pass(nullblood.gfx.PassDesc { label: "gilt", color_attachments: [nullblood.gfx.ColorAttachment { view, load_op: "load" }] })
+        clear: gpu.pass(nullblood.gfx.PassDesc { label: "gilt clear", color_attachments: [nullblood.gfx.ColorAttachment { view, clear_value: [0.0, 0.0, 0.0, 0.0] }] })
+    }
+}
+
+pub fn GiltMap.wipe(mut m: GiltMap) {
+    m.empty = true
+    m.waiting.clear()
+}
+
+/// Gold from one place to the next. `at` is the time in seconds.
+pub fn GiltMap.stamp(mut m: GiltMap, from: math.Vec3, to: math.Vec3, at: f32, size: f32 = 1.0) {
+    if m.waiting.len() >= STAMPS * 8 { return }
+    for x in [from.x, from.z, to.x, to.z, at, size, 0.0, 0.0] { m.waiting.push(x) }
+}
+
+/// Call it one time for each frame, before the scene.
+pub fn GiltMap.run(mut m: GiltMap, mut gpu: nullblood.gfx.Gpu) {
+    if m.waiting.len() == 0 && !m.empty { return }
+    if m.waiting.len() > 0 { gpu.write_f32(m.stamps, 0, m.waiting) }
+    gpu.begin(if m.empty { m.clear } else { m.add })
+    if m.waiting.len() > 0 {
+        gpu.use_render(m.pipeline)
+        gpu.bind(0, m.group)
+        gpu.draw(4, (m.waiting.len() / 8).to_u32())
+    }
+    gpu.end()
+    m.waiting.clear()
+    m.empty = false
+}
+
+const STAMP_SHADER: str = r"
+struct Stamp { from_to: vec4f, at: f32, size: f32, a: f32, b: f32 }
+@group(0) @binding(0) var<storage, read> stamps: array<Stamp>;
+struct Varying { @builtin(position) clip: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) ends: vec4f, @location(2) @interpolate(flat) at: vec2f }
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Varying {
+    let s = stamps[i];
+    let low = min(s.from_to.xy, s.from_to.zw) - REACH * s.size;
+    let high = max(s.from_to.xy, s.from_to.zw) + REACH * s.size;
+    let p = mix(low, high, vec2f(f32(v & 1), f32(v >> 1)));
+    return Varying(vec4f(p / SIZE * vec2f(2, -2), 0, 1), p, s.from_to, vec2f(s.at, s.size));
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let a = v.ends.xy;
+    let line = v.ends.zw - a;
+    let t = saturate(dot(v.p - a, line) / max(dot(line, line), 1e-6));
+    let k = 1 - length(v.p - a - line * t) / (REACH * v.at.y);
+    if (k <= 0) { discard; }
+    return vec4f(k, v.at.x, 0, 0);
+}
+"

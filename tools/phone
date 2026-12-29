@@ -1,0 +1,268 @@
+#!/usr/bin/env node
+// The results of site/bench as a short table: tools/phone [run | --list] [--mac RUN] [--dir captures/telemetry].
+// `tools/phone --replay [SESSION]` plays a visit again on this Mac, with the same build and the same inputs, and gives the GPU time of each pass beside
+// the phone, for each row (10 s). Without SESSION: the newest visit. `--rules` only checks the rules, with no GPU. `--now` uses the build of `dist`.
+// `tools/phone --table` prints the newest visit of each game on the phone for docs/devices.md, from the records of the main checkout or `--dir`.
+// Exit code of --replay: 0 the same state at each row, 1 not the same, 2 no result. The parts: tools/harness/visit.mjs, tools/lib/visits.mjs.
+// Default: the last run on the phone, next to the last run on this Mac with the same viewport.
+// Run the Mac side with: node tools/lib/bench-run.mjs phone-large main
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { folder } from './lib/telemetry.mjs'
+import { newRecord } from './lib/old.mjs'
+import { local } from './lib/visits.mjs'
+
+const { values: o, positionals: [asked] } = args(import.meta.url, {
+  allowPositionals: true, options: { list: { type: 'boolean' }, mac: { type: 'string' }, dir: { type: 'string' }, replay: { type: 'boolean' }, rules: { type: 'boolean' }, now: { type: 'boolean' }, inside: { type: 'string' }, table: { type: 'boolean' } },
+})
+if (o.replay) {
+  const { replay } = await import('./harness/visit.mjs')
+  process.exit(await replay(asked, o))
+}
+if (o.table) {
+  const [{ table }, { samples }, { mainCheckout }] = await Promise.all([import('./harness/phone-table.mjs'), import('./harness/phone.mjs'), import('./lib/visits.mjs')])
+  console.log(table(samples([resolve(o.dir ?? join(mainCheckout(), 'captures/telemetry'))])))
+  process.exit()
+}
+const dir = resolve(o.dir ?? folder)
+
+function load(id) {
+  const rows = readFileSync(join(dir, id, 'events.jsonl'), 'utf8').trim().split('\n').map((line) => newRecord(JSON.parse(line)))
+  const device = rows.find((r) => r.step === 'device')?.data
+  return { id, rows, device, plan: rows[0].plan, phone: /iPhone|iPad/.test(rows[0].agent ?? '') }
+}
+/** Old records do not have the number of steps. A step that stopped has parts only. */
+const progress = ({ rows }) => {
+  const done = new Set(rows.filter((r) => r.status !== 'part').map((r) => r.seq)).size
+  const { of } = rows[0]
+  return of ? `${done} of ${of} steps${done === of ? ', complete' : ', NOT complete'}` : `${done} steps`
+}
+const runs = existsSync(dir)
+  ? readdirSync(dir).filter((id) => existsSync(join(dir, id, 'events.jsonl'))).sort().map(load) : []
+if (o.list) {
+  for (const r of runs) console.log(`${r.id}  ${r.phone ? 'phone' : 'mac  '}  ${r.plan}  ${progress(r)}  ${local(r.rows[0].time)}`)
+  process.exit()
+}
+const pick = (id) => runs.find((r) => r.id === id) ?? (console.error(`no run ${id}: use tools/phone --list`), process.exit(2))
+const run = asked ? pick(asked) : runs.findLast((r) => r.phone)
+if (!run) { console.error(`no run from a phone in ${dir}. tools/phone --list shows all runs`); process.exit(1) }
+const mac = o.mac ? pick(o.mac) : runs.findLast((r) => r.id !== run.id && !r.phone && r.plan === run.plan && `${r.rows[0].viewport}` === `${run.rows[0].viewport}`)
+
+const fixed = (x, digits = 1) => (x == null ? '-' : x.toFixed(digits))
+/** Prints rows of cells with equal column widths. */
+function table(rows) {
+  const width = rows[0].map((_, i) => Math.max(...rows.map((r) => `${r[i]}`.length)))
+  for (const r of rows) console.log(r.map((c, i) => (i ? `${c}`.padStart(width[i]) : `${c}`.padEnd(width[i]))).join('  '))
+  console.log()
+}
+const key = (r) => [r.step, r.target, r.quality, r.variant].join()
+const other = (r) => mac?.rows.find((m) => key(m) === key(r))?.data
+
+console.log(`Run ${run.id}, plan ${run.plan}, commit ${run.rows[0].commit}${run.rows[0].dirty ? '+' : ''}, ${progress(run)}. Mac: ${mac?.id ?? 'no run'}\n`)
+if (run.device) {
+  const d = run.device
+  console.log(`${d.userAgent}`)
+  console.log(`viewport ${d.viewport.join('x')}  dpr ${d.dpr}  empty page ${fixed(d.emptyPageFrameMs?.p50)} ms  timer step ${d.timerStepMs} ms  wake lock ${d.wakeLock}`)
+  console.log(`GPU ${d.adapter ? `${d.adapter.vendor} ${d.adapter.architecture}` : 'none'}: ${d.features?.join(' ')}\n`)
+}
+
+for (const r of run.rows.filter((r) => r.step === 'audio' && r.data?.full)) {
+  const m = other(r)
+  table([['sound, % of one core', 'layers', 'phone', 'mac', 'slowest block ms'],
+    ...['music', 'full'].map((k) => [k, r.data[k].layers, fixed(r.data[k].load), fixed(m?.[k]?.load), fixed(r.data[k].maxMs, 2)])])
+}
+const hashes = run.rows.filter((r) => r.step === 'hash')
+if (hashes.length) {
+  table([['hash, 2000 ticks', 'phone', 'node', 'result', 'first bad tick', 'steps/s', 'mac', 'compile ms'], ...hashes.map((r) => {
+    const { node, data: d } = r
+    const bad = d.hashes?.findIndex((h, i) => h !== node?.hashes?.[i])
+    return [r.target, d.stateHash ?? '-', node?.stateHash ?? '-', node?.same ? 'same' : node?.error ?? (d.hashes ? 'DIFFERENT' : 'FAILED'),
+      node?.hashes && bad >= 0 ? `<= ${(bad + 1) * 500}` : '-', d.stepsPerSecond ?? '-', other(r)?.stepsPerSecond ?? '-', fixed(d.compileMs)]
+  })])
+}
+const plays = run.rows.filter((r) => r.data?.frameMs)
+if (plays.length) {
+  table([['frames', 'p50', 'p95', 'p99', 'dropped', 'cpu p50', 'cpu p99', 'gpu p50', 'gpu p99', 'gpu n', 'work', 'mac cpu', 'mac gpu', 'pixels', 'scale lowest/middle', 'load ms'], ...plays.map((r) => {
+    const d = r.data, m = other(r)
+    return [[r.target ?? r.step, r.quality, r.variant].filter(Boolean).join(' '), fixed(d.frameMs.p50), fixed(d.frameMs.p95), fixed(d.frameMs.p99), `${d.droppedFrames}/${d.frameMs.n}`,
+      fixed(d.cpuMs?.p50, 2), fixed(d.cpuMs?.p99, 2), fixed(d.gpuPassMs?.total?.p50), fixed(d.gpuPassMs?.total?.p99), d.gpuPassMs?.total?.n ?? '-', fixed(d.gpuPassMs?.total?.p50 / d.calibrationMs?.p50 || undefined),
+      fixed(m?.cpuMs?.p50, 2), fixed(m?.gpuPassMs?.total?.p50), d.width ? `${d.width}x${d.height}` : '-', d.renderScale?.middle ? `${fixed(d.renderScale.min, 2)}/${fixed(d.renderScale.middle, 2)}` : '-', fixed(d.firstFrameMs, 0)]
+  })])
+}
+const parts = run.rows.filter((r) => r.step === 'parts' && r.data?.places)
+if (parts.length) {
+  const places = Object.keys(parts[0].data.places)
+  table([['AFTERGLOW, ms for one picture', ...places.map((p) => (parts[0].data.places[p].finished ? `${p} finish` : `${p} ride`)), 'calibration', 'scene pass', 'mac'], ...parts.map((r) => {
+    const at = Object.values(r.data.places)
+    const m = other(r)?.places
+    return [r.variant, ...at.map((p) => fixed(p.pictureMs?.p50, 2)), fixed(at[2].calibrationMs?.p50, 2), fixed(at[2].sceneMs?.p50, 2), fixed(m && Object.values(m)[2].pictureMs?.p50, 2)]
+  })])
+}
+const costs = run.rows.filter((r) => r.data?.costs)
+if (costs.length) {
+  const cells = (d, name) => [fixed(d?.costs[name].ms, 2), d ? `${fixed(d.costs[name].from, 2)} to ${fixed(d.costs[name].to, 2)}` : '-']
+  const { width, height } = costs[0].data
+  table([[`ms more for each part, ${width}x${height}`, ...costs.flatMap((r) => [r.quality, 'rounds', 'mac'])],
+    ['the plain picture, all of it', ...costs.flatMap((r) => [fixed(r.data.plainMs.p50, 2), `most ${fixed(r.data.plainMs.max, 2)}`, fixed(other(r)?.plainMs.p50, 2)])],
+    ...Object.keys(costs[0].data.costs).map((name) => [name, ...costs.flatMap((r) => [...cells(r.data, name), fixed(other(r)?.costs[name]?.ms, 2)])])])
+}
+const where = run.rows.filter((r) => r.step === 'where' && r.data?.places)
+if (where.length) {
+  // One column for each quality and place. `less`: what the picture gains without the part.
+  const columns = where.filter((r) => r.data.where === 'parts').flatMap((r) => Object.keys(r.data.places).map((place) => ({ quality: r.quality, place, row: r.data.places[place] })))
+  const other = (c, variant) => where.find((r) => r.quality === c.quality && r.data.where === variant)?.data.places[c.place]?.allMs.p50
+  const mean = (list) => { const real = list.filter(Number.isFinite); return real.length ? real.reduce((a, b) => a + b, 0) / real.length : -Infinity }
+  const gains = Object.keys(columns[0]?.row.gainMs ?? {}).map((name) => [name, columns.map((c) => c.row.gainMs[name])])
+  for (const [name, variant] of [['1 sample in place of 4', 'one-sample'], ['half of the width and the height', 'half-size']]) gains.push([name, columns.map((c) => c.row.allMs.p50 - other(c, variant))])
+  gains.sort((a, b) => mean(b[1]) - mean(a[1]))
+  const head = columns.map((c) => `${c.quality} ${c.place}`), all = columns.map((c) => c.row.allMs.p50), first = where[0].data
+  table([[`without this part, ms less, ${first.width}x${first.height}`, ...head, 'mean', 'part of the picture'], ...gains.map(([name, list]) => [name, ...list.map((ms) => fixed(ms, 2)), fixed(mean(list), 2), `${fixed(100 * mean(list) / mean(all), 0)}%`]),
+    ['the full picture, ms', ...all.map((ms) => fixed(ms, 2)), fixed(mean(all), 2), ''], ['the slowest full picture, ms', ...columns.map((c) => fixed(c.row.allMs.max, 2)), '', '']])
+  const labels = [...new Set(columns.flatMap((c) => Object.keys(c.row.passes)))]
+  const real = columns.some((c) => Object.values(c.row.passes).some((p) => p.ms > 0 && p.steps > 2))
+  if (real) table([['time of each pass from the card, ms', ...head], ...labels.map((l) => [l, ...columns.map((c) => fixed(c.row.passes[l]?.ms, 2))])])
+  else console.log(labels.length ? 'The times of the passes are not real on this device: they are 0 or always equal.\n' : 'This browser gives no time for each pass.\n')
+  const parts = [...new Set(columns.flatMap((c) => Object.keys(c.row.draws)))]
+  table([['draw calls and triangles in the scene pass', ...head], ...parts.map((p) => [p, ...columns.map((c) => (c.row.draws[p] ? `${c.row.draws[p].calls} / ${c.row.draws[p].triangles}` : '-'))])])
+}
+const sampled = run.rows.filter((r) => r.step === 'samples' && r.data?.pictureMs)
+if (sampled.length) table([['4 samples or 1, ms for one picture', 'samples', 'scene', 'p50', 'slowest', 'part of the first', 'pass `scene`'], ...sampled.map((r) => {
+  const d = r.data, first = sampled.find((o) => o.target === r.target).data
+  return [r.target, d.samples, d.size?.join('x'), fixed(d.pictureMs.p50, 2), fixed(d.pictureMs.max, 2), `${fixed(100 * d.pictureMs.p50 / first.pictureMs.p50, 0)}%`, fixed(d.passes?.scene?.ms, 2)]
+})])
+// The full picture of Slumberfell, before and after the parts.
+const forms = [...new Set(run.rows.filter((r) => r.step === 'slumberfell' && r.data?.form).map((r) => r.variant))].map((v) => run.rows.findLast((r) => r.step === 'slumberfell' && r.variant === v && r.data?.views).data)
+if (forms.length) {
+  const names = Object.keys(forms[0].views), first = forms[0].views
+  table([['SLUMBERFELL, ms for one picture', 'scene', ...names, ...names.map((n) => `${n}, part of the first`), 'pass `scene`', 'frame p50', 'frame p95', 'GPU p50', 'calibration'],
+    ...forms.map(({ form, views }) => { const v = views[names[0]], l = v.live; return [form, v.size?.join('x'), ...names.map((n) => fixed(views[n]?.allMs.p50, 2)), ...names.map((n) => (views[n] ? `${fixed(100 * views[n].allMs.p50 / first[n].allMs.p50, 0)}%` : '-')),
+      names.map((n) => fixed(views[n]?.passes?.scene?.ms, 2)).join(' '), fixed(l?.frameMs.p50), fixed(l?.frameMs.p95), fixed(l?.gpuMs?.p50), fixed(v.calibrationMs?.p50, 2)] })])
+}
+// A run that stopped has parts only. The last one of a build has all views that are ready.
+const now = run.rows.findLast((r) => r.step === 'slumberfell' && r.variant === 'parts' && r.data?.views)?.data
+if (now) {
+  const names = Object.keys(now.views), at = (d, f) => names.map((n) => (d?.views[n] ? f(d.views[n]) : undefined))
+  const mean = (list) => { const real = list.filter(Number.isFinite); return real.length ? real.reduce((a, b) => a + b, 0) / real.length : undefined }
+  const line = (name, list, of) => [name, ...list.map((ms) => fixed(ms, 2)), fixed(mean(list), 2), of ? `${fixed(100 * mean(list) / mean(of), 0)}%` : '']
+  const all = at(now, (v) => v.allMs.p50), list = (key) => Object.keys(now.views[names[0]][key] ?? {}).map((k) => [k, at(now, (v) => v[key]?.[k])])
+  const size = now.views[names[0]].size
+  table([[`SLUMBERFELL part by part, 1 sample, ms for one picture, scene ${(size ?? [now.width, now.height]).join('x')}`, ...names, 'mean', 'share'], line('the full picture', all, all), line('  the slowest of its rounds', at(now, (v) => v.allMs.max)),
+    ...list('gainMs').sort((a, b) => mean(b[1]) - mean(a[1])).map(([part, ms]) => line(`less without: ${part}`, ms, all)), ...list('sizeMs').map(([size, ms]) => line(`the full picture at size ${size}`, ms, all)),
+    line('processor for one picture', at(now, (v) => v.cpuMs), all), line('calibration, for the clock of the GPU', at(now, (v) => v.calibrationMs?.p50))])
+  const passes = [...new Set(names.flatMap((n) => Object.keys(now.views[n].passes ?? {})))]
+  if (passes.length) table([['time of each pass from the card, ms', ...names, 'mean', 'share'], ...passes.map((p) => [p, at(now, (v) => v.passes?.[p]?.ms)]).sort((a, b) => mean(b[1]) - mean(a[1])).map(([p, ms]) => line(p, ms))])
+  const heavy = names.flatMap((n) => (now.views[n].heavy ?? []).slice(0, 5).map(([part, corners, copies, triangles]) => [n, part, corners, copies, triangles]))
+  if (heavy.length) table([['the heaviest draws', 'part', 'corners', 'copies', 'triangles'], ...heavy])
+}
+const versus = run.rows.filter((r) => r.step === 'versus' && r.data?.places)
+for (const r of versus.filter((r) => r.data.versus === 'pictures')) {
+  const d = r.data, m = other(r)?.places
+  const mean = (name) => { const all = Object.values(d.places).map((p) => p[name].pictureMs); return all.reduce((a, b) => a + b, 0) / all.length }
+  const cells = (name, original, port, rest) => [name, fixed(original, 2), fixed(port, 2), `${fixed(original / port, 2)}x`, ...rest]
+  table([[`${r.quality}, ms for one picture, ${d.width}x${d.height}`, 'original', 'port', 'port is faster', 'original rounds', 'port rounds', 'calibration', 'mac original', 'mac port'],
+    ...Object.entries(d.places).map(([id, { original: a, port: b }]) => cells(id, a.pictureMs, b.pictureMs, [
+      ...[a, b].map((x) => x.rounds.map((ms) => fixed(ms, 2)).join(' ')), [a, b].map((x) => fixed(x.calibrationMs[0], 2)).join(' '), fixed(m?.[id].original.pictureMs, 2), fixed(m?.[id].port.pictureMs, 2)])),
+    cells('mean', mean('original'), mean('port'), ['', '', '', '', ''])])
+  if (d.edges) console.log(`soft edges: original ${d.edges.original}, port ${d.edges.port}.${d.drawn ? ` 3D picture: original ${d.drawn.original.join('x')}, port ${d.drawn.port.join('x')}` : ''}`)
+  else if (r.quality === 'medium') console.log('This run is older than the row for the 3D picture. At Medium the port drew it smaller than the canvas, about 1.25 pixels for each CSS pixel.')
+  if (d.gpuMemory) console.log(`GPU memory, MB: ${Object.entries(d.gpuMemory).map(([name, x]) => `${name} ${fixed(x.gpu / 2 ** 20, 0)}`).join(', ')}\n`)
+}
+const rides = versus.filter((r) => r.data.versus === 'live')
+if (rides.length) {
+  table([['real frames, own look of each game', 'look', '3D picture', 'p50', 'p95', 'p99', 'late', 'cpu p50', 'cpu p99'], ...rides.flatMap((r) => {
+    const d = r.data, look = ({ step, scale, limit }) => `${step} ${fixed(scale, 2)}${limit ? `, limit ${limit}` : ''}`
+    const row = (name, f, l, { drawn, size }, cpu) => [name, l, drawn?.join('x') ?? `canvas ${size.join('x')}`, fixed(f.p50), fixed(f.p95), fixed(f.p99), `${f.late}/${f.n}`, fixed(cpu?.p50, 2), fixed(cpu?.p99, 2)]
+    return [row(`${r.variant.replace('live-', '')}, all places`, d.all, look(d.look), d),
+      ...Object.entries(d.places).map(([id, p]) => row(`  ${id}`, p.frameMs, look(p.look[1]), p, p.cpuMs))]
+  })])
+  console.log('late: more than 19.7 ms after the picture before it. The clock of Safari has steps of 1 ms, so 17 ms is in time.\n')
+}
+const step = (rows, name) => rows?.findLast((r) => r.step === name)?.data
+const kernels = step(run.rows, 'kernels')?.nsPerItem
+if (kernels) {
+  const m = step(mac?.rows, 'kernels')?.nsPerItem
+  const best = (row) => Math.min(...Object.entries(row).filter(([k, v]) => k !== 'C' && k !== 'best/C' && v).map(([, v]) => v))
+  table([['kernel, ns/item', 'blood', 'C', 'mac blood', 'mac C'], ...Object.entries(kernels).map(([name, row]) =>
+    [name, fixed(best(row), 2), fixed(row.C, 2), m ? fixed(best(m[name]), 2) : '-', fixed(m?.[name].C, 2)])])
+}
+const compiler = step(run.rows, 'compiler')
+if (compiler) console.log(`${compiler.count} new pipelines: ${compiler.inTurnMs.join(' and ')} ms in turn, ${compiler.togetherMs.join(' and ')} ms together, ${compiler.gain} times faster\n`)
+const particles = step(run.rows, 'particles')
+if (particles?.steps) {
+  const m = step(mac?.rows, 'particles')?.steps
+  table([['particles', 'serial p50', 'serial p99', 'gpu p50', 'calibration', 'gpu at 60 Hz', 'calibration', 'mac p99', 'mac gpu'], ...particles.steps.map((s) => {
+    const o = m?.find((x) => x.n === s.n)
+    return [s.n, fixed(s.serialMs.p50), fixed(s.serialMs.p99), fixed(s.gpuMs?.p50), fixed(s.calibrationMs?.p50, 2), fixed(s.paced?.gpuMs?.p50), fixed(s.paced?.calibrationMs?.p50, 2), fixed(o?.serialMs.p99), fixed(o?.gpuMs?.p50)]
+  })])
+  console.log(`Limit at 60 fps: ${particles.limit}${particles.stopped ? ` (stopped at ${particles.stopped})` : ''}\n`)
+}
+const samples = step(run.rows, 'heat')?.samples // A run that stopped has parts only. The last part has all samples.
+if (samples) {
+  table([[`heat, ${run.rows.at(-1).target}`, 'frame', 'slow', 'cpu', 'gpu', 'gpu max', 'calibration', 'dropped'], ...Array.from({ length: Math.ceil(samples.length / 15) }, (_, i) => {
+    const part = samples.slice(i * 15, i * 15 + 15)
+    const middle = (k) => fixed(part.map((s) => s[k]).filter((x) => x !== undefined).sort((a, b) => a - b)[part.length >> 1])
+    return [`${i * 15} to ${i * 15 + part.length} s`, middle('frame'), middle('slow'), middle('cpu'), middle('gpu'), fixed(Math.max(...part.map((s) => s.gpuMax ?? 0))), middle('calibration'), part.reduce((n, s) => n + s.dropped, 0)]
+  })])
+}
+const lost = run.rows.filter((r) => ['drops', 'idle'].includes(r.step) && r.data?.dropped)
+if (lost.length) {
+  console.log('Late frames (time ms: interval, next interval, CPU before, callback delay):')
+  for (const r of lost) console.log(`  ${[r.target ?? r.step, r.variant].join(' ')}: ${r.data.dropped.slice(0, 12).map((d) => `${Math.round(d.at)}: ${d.ms.toFixed(0)}, ${d.next?.toFixed(0)}, ${d.cpuBefore ?? '-'}, ${d.late ?? '-'}`).join(' | ') || 'none'}`)
+  console.log()
+}
+const loads = plays.filter((r) => r.data.readyMs)
+if (loads.length) {
+  table([['load, ms', 'adapter', 'device', 'wasm', 'ready', 'objects', 'first frame', 'mac', 'slowest'], ...loads.map((r) => {
+    const d = r.data
+    return [`${r.target} ${r.quality} ${r.variant ?? ''}`, ...[d.adapterMs, d.deviceMs, d.wasmDownloadMs, d.readyMs, d.objectsTotalMs, d.firstFrameMs, other(r)?.firstFrameMs].map((x) => fixed(x, 0)),
+      d.slowest?.slice(0, 3).map((o) => `${o.label} ${o.ms.toFixed(0)}`).join(', ') ?? '-']
+  })])
+}
+const session = step(run.rows, 'session')
+if (session) {
+  table([['play', 'p50', 'p99', 'late', 'cpu p99', 'callback delay p99', 'audio gaps'], ...['quiet', 'playing', 'after'].filter((k) => session[k]).map((k) => {
+    const d = session[k]
+    return [k, fixed(d.frameMs.p50), fixed(d.frameMs.p99), `${d.droppedFrames}/${d.frameMs.n}`, fixed(d.cpuMs.p99, 2), fixed(d.lateMs.p99, 2), d.audio?.gaps ?? '-']
+  })])
+  for (const k of ['quiet', 'playing', 'after']) for (const d of session[k]?.dropped ?? []) console.log(`  ${k} ${JSON.stringify(d)}`)
+}
+const late = run.rows.filter((r) => r.step === 'late' && r.data?.frameMs)
+if (late.length) {
+  table([['touch test', 'late', 'p99', 'touches', 'since touch, late p50', 'since touch, all p50', 'sound'], ...late.map((r) => {
+    const d = r.data
+    const since = d.dropped.map((x) => x.sinceTouch).filter((x) => x !== undefined).sort((x, y) => x - y)
+    return [r.variant, `${d.droppedFrames}/${d.frameMs.n}`, fixed(d.frameMs.p99), d.touches ?? '-', fixed(since[since.length >> 1]), fixed(d.sinceTouchMs?.p50), d.sound?.state ?? '-']
+  })])
+}
+const visits = run.rows.filter((r) => r.step === 'visit')
+if (visits.length) {
+  const stops = run.rows.filter((r) => r.step === 'page' && r.data.stoppedByBrowser).map((r) => `step ${r.seq + 1}`)
+  console.log(`Visits: ${visits.filter((r) => r.status === 'ok').length} of ${visits.length} games opened. The browser stopped the page ${stops.length} times${stops.length ? ` (${stops.join(', ')})` : ''}.`)
+  table([['start of a visit, ms', 'still picture', 'live picture', 'all pipelines'], ...visits.map((r) => {
+    const { still, frame, rest } = r.data?.loadMs ?? {}
+    return [`${r.variant} ${r.target}`, fixed(still, 0), fixed(frame, 0), fixed(rest, 0)]
+  })])
+}
+const sized = run.rows.filter((r) => r.data?.memory?.gpu && r.step !== 'visit')
+if (sized.length) {
+  const mb = (x) => fixed(x && x / 2 ** 20, 0)
+  table([['memory, MB', 'GPU', 'peak', 'screen', 'wasm', 'old games not collected', 'largest'], ...sized.map((r) => {
+    const m = r.data.memory
+    return [[r.target, r.quality, r.variant].filter(Boolean).join(' '), mb(m.gpu), mb(m.peak), mb(m.canvas), mb(m.wasm), m.alive, (m.top ?? []).slice(0, 3).map((t) => t.join(' ')).join(', ')]
+  })])
+}
+if (run.rows.some((r) => r.data?.standalone)) console.log('from the home screen icon (standalone)')
+for (const { data: d } of run.rows.filter((r) => r.step === 'page' && r.data.start > 1)) {
+  console.log(`PAGE START ${d.start} (${d.navigation}): ${d.stoppedByBrowser ? 'the browser stopped the page' : 'a normal reload'} in "${d.last?.text}"`)
+}
+for (const name of ['taps', 'fingers', 'fold', 'sounds']) {
+  const data = step(run.rows, name)
+  if (data) console.log(`${name}: ${JSON.stringify(data)}`)
+}
+for (const r of run.rows) {
+  const lines = [...new Set([...r.errors ?? [], ...r.data?.messages ?? []])]
+  if (lines.length) console.log(`${r.status === 'ok' ? 'note' : 'FAIL'} ${key(r).replaceAll(',', ' ').trim()}:\n  ${lines.join('\n  ')}`)
+}
+const images = readdirSync(join(dir, run.id)).filter((f) => f.endsWith('.png'))
+if (images.length) console.log(`\nPictures:\n${images.map((f) => join(dir, run.id, f)).join('\n')}`)

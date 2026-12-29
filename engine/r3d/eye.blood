@@ -1,0 +1,245 @@
+/// A second camera: the other half of a split screen, a map from above, a mirror, a screen on a wall. It is a part:
+///
+///     let eye = nullblood.r3d.Eye.open(mut gpu, mut s, nullblood.post.Part { x: 0.7, y: 0.05, wide: 0.25, high: 0.25 })     // in `open`
+///     eye.camera = nullblood.r3d.Camera { eye: high, target: hero }                                                    // in `draw`
+///     s.draw_extra(mut gpu, { mut s, mut gpu, m => eye.part(mut s, mut gpu, m) })
+///     eye.show(mut gpu, s)
+///
+/// It has its own images, light grid and list of visible things. It shares the shadow maps, the light of the sky and all looks.
+/// It has no TAA and no passes that read the screen.
+namespace nullblood.r3d
+
+pub struct Eye {
+    pub camera: Camera = Camera {}
+    /// False: it draws nothing, and its picture stays as it was.
+    pub on: bool = true
+    /// Where `show` puts it. Its size is also that of its images, so a small picture costs less.
+    pub part: nullblood.post.Part
+    /// It shows the groups that have one of these bits (`Scene.seen_in`).
+    pub views: u32 = 1
+    /// What comes to the canvas: exposure, color, vignette. `.None`: the grade of the scene.
+    pub grade: Option<nullblood.post.Settings> = .None
+    /// A mirror: the camera looks from below this height, and nothing below it shows.
+    level: Option<f32> = .None
+    /// World to clip of the last picture.
+    clip: math.Mat4 = math.Mat4.IDENTITY
+    targets: Targets
+    /// Adds to the picture without a depth image.
+    over: nullblood.gfx.Pass
+    frame: nullblood.gfx.Buffer
+    masks: nullblood.gfx.Buffer
+    clusters: ClusterPass
+    /// `open_picture`: the size, and the copy that a look reads. A look cannot read an image while the eye draws the same look into it.
+    picture: Option<Copied> = .None
+    worlds: Vec<nullblood.gfx.BindGroup> = []
+    light: nullblood.gfx.BindGroup = nullblood.gfx.BindGroup { id: 0 }
+    /// The groups of the scene when `worlds` and `light` were made.
+    seen: [u32; 2] = [0; 2]
+    white: nullblood.gfx.TextureView
+    /// Only after the first `show`.
+    post: Option<nullblood.post.Post> = .None
+    /// Its spans in `Culled`.
+    from: u64 = 0
+    to: u64 = 0
+    packed: Vec<f32> = []
+    own: Vec<f32> = []
+}
+
+@derive(Copy)
+struct Copied { width: u32, height: u32, texture: nullblood.gfx.Texture, view: nullblood.gfx.TextureView }
+
+/// Its images have as many pixels as this part of the scene. `show` puts it on the canvas.
+pub fn Eye.open(mut gpu: nullblood.gfx.Gpu, mut s: Scene, part: nullblood.post.Part = nullblood.post.Part {}) -> Eye { open_eye(mut gpu, mut s, part, .None) }
+
+/// A picture for a look, for example a screen on a wall: `view()` always gives the same image, with this number of pixels.
+/// The screen can show itself. Then it has the picture of the last frame.
+pub fn Eye.open_picture(mut gpu: nullblood.gfx.Gpu, mut s: Scene, width: u32, height: u32) -> Eye {
+    let texture = gpu.texture(nullblood.gfx.TextureDesc { label: "eye picture", size: nullblood.gfx.Extent { width, height }, format: HDR_FORMAT, usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST })
+    open_eye(mut gpu, mut s, nullblood.post.Part {}, .Some(Copied { width, height, texture, view: gpu.view(nullblood.gfx.ViewDesc { texture }) }))
+}
+
+priv fn open_eye(mut gpu: nullblood.gfx.Gpu, mut s: Scene, part: nullblood.post.Part, picture: Option<Copied>) -> Eye {
+    let _ = s.inputs(mut gpu)
+    let targets = eye_targets(mut gpu, s, part, picture)
+    let bytes = cluster_bytes(targets.width, targets.height)
+    let frame = gpu.buffer(nullblood.gfx.BufferDesc { label: "eye", size: FRAME_BYTES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let masks = gpu.buffer(nullblood.gfx.BufferDesc { label: "eye masks", size: bytes, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+    let white = gpu.texture(nullblood.gfx.TextureDesc { label: "white", size: nullblood.gfx.Extent { width: 1, height: 1 }, format: "rgba8unorm", usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST })
+    gpu.write_texture(white, 0, 0, nullblood.gfx.Extent { width: 1, height: 1 }, 4, [0xffff_ffff])
+    Eye {
+        part, picture, over: over_pass(mut gpu, targets.hdr), targets: move targets, frame, masks, white: gpu.view(nullblood.gfx.ViewDesc { texture: white })
+        clusters: ClusterPass.open(mut gpu, frame, s.buffers.lights, masks, bytes)
+    }
+}
+
+priv fn eye_size(gpu: nullblood.gfx.Gpu, s: Scene, part: nullblood.post.Part, picture: Option<Copied>) -> (u32, u32) {
+    if picture is .Some(p) { (p.width, p.height) } else { targets_size(gpu, s.wanted_scale(gpu), part) }
+}
+
+priv fn eye_targets(mut gpu: nullblood.gfx.Gpu, s: Scene, part: nullblood.post.Part, picture: Option<Copied>) -> Targets {
+    Targets.open(mut gpu, s.quality.samples, s.screen is .Some(_), eye_size(gpu, s, part, picture), "eye ", if picture is .Some(_) { nullblood.gfx.TEXTURE_COPY_SRC } else { 0 })
+}
+
+priv fn over_pass(mut gpu: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView) -> nullblood.gfx.Pass {
+    gpu.pass(nullblood.gfx.PassDesc { label: "eye over", color_attachments: [nullblood.gfx.ColorAttachment { view: hdr, load_op: "load" }] })
+}
+
+/// The picture in linear light. For a look, open the eye with `open_picture`. Else it is another image after a new size.
+pub fn Eye.view(e: Eye) -> nullblood.gfx.TextureView { if e.picture is .Some(p) { p.view } else { e.targets.hdr } }
+
+/// Its depth, 0 where it has nothing. Only in a scene with a prepass. After `reflect` the near plane is the mirror.
+pub fn Eye.depth(e: Eye) -> nullblood.gfx.TextureView { e.targets.depth }
+
+/// Looks at the scene as a flat mirror at the height `level` does. `Water.add_mirror` uses it.
+pub fn Eye.reflect(mut e: Eye, camera: Camera, level: f32) {
+    e.camera = Camera { eye: turned(camera.eye).add(math.Vec3.Y.scale(2.0 * level)), target: turned(camera.target).add(math.Vec3.Y.scale(2.0 * level)), ..camera }
+    e.level = .Some(level)
+}
+
+priv fn turned(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x, 0.0 - v.y, v.z) }
+
+pub fn Eye.part(mut e: Eye, mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment) { e.part_with(mut s, mut gpu, moment, { mut _s, mut _gpu, _m => {} }) }
+
+/// The same, with what other parts and the game draw: `parts` runs in the picture of the eye with the moments `Prepass`, `Solid`,
+/// `Between` and, if `Scene.over` is true, `Over`.
+pub fn Eye.part_with(mut e: Eye, mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment, parts: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    if !e.on { return }
+    if moment is .Cull { e.look(mut s, mut gpu) }
+    if moment is .Views { e.draw(mut s, mut gpu, parts) }
+}
+
+/// The camera of this frame: its uniforms and what it sees.
+priv fn Eye.look(mut e: Eye, mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    let (width, height) = eye_size(gpu, s, e.part, e.picture)
+    if e.targets.width != width || e.targets.height != height || (e.targets.prepass is .Some(_)) != (s.screen is .Some(_)) {
+        e.targets.close(mut gpu)
+        e.targets = eye_targets(mut gpu, s, e.part, e.picture)
+        e.over = over_pass(mut gpu, e.targets.hdr)
+        gpu.destroy_buffer(e.masks)
+        let bytes = cluster_bytes(width, height)
+        e.masks = gpu.buffer(nullblood.gfx.BufferDesc { label: "eye masks", size: bytes, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+        e.clusters.link(mut gpu, e.frame, s.buffers.lights, e.masks, bytes)
+        e.worlds.clear()
+        let post = std.mem.take(mut e.post)
+        if post is .Some(old) {
+            let p = move old
+            p.part = e.part
+            p.resize(mut gpu, e.targets.hdr)
+            e.post = .Some(move p)
+        }
+    }
+    let c = e.camera
+    let tan_y = (c.fov * 0.5).tan()
+    let tan_x = tan_y * width.to_f32() / height.to_f32()
+    let (right, up, ahead) = c.axes()
+    if e.level is .Some(_) {
+        // The camera is already below. Its right side stays right, so only `up` turns.
+        let straight = Camera { eye: turned(c.eye), target: turned(c.target), ..c }.axes()
+        right = turned(straight.0)
+        up = right.cross(ahead)
+    }
+    e.clip = math.Mat4.perspective_infinite_reverse_rh(c.fov, width.to_f32() / height.to_f32(), c.near).mul(math.Mat4.look_to_rh(c.eye, ahead, up))
+    if e.level is .Some(level) {
+        // The mirror is the near plane, so nothing below it shows. A little lower, or a wave has no picture at the edge. The plane must
+        // stay above the camera. `most` is how fast the steepest ray goes up.
+        let most = 0.001f32
+        for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] { most = std.f32.max(most, ahead.y + right.y * tan_x * x + up.y * tan_y * y) }
+        e.clip = cut_below(e.clip, level - std.f32.min(0.02, (level - c.eye.y) * 0.5), 0.999 / most)
+    }
+
+    let limit = s.packed[119]
+    e.packed.clear()
+    for x in s.packed { e.packed.push(x) }
+    let at = 0u64
+    let own = std.mem.replace(mut e.own, [])
+    own.clear()
+    for _ in 0..3 { push_mat(mut own, e.clip) }
+    for x in own { e.packed[at] = x; at += 1 }
+    own.clear()
+    push_vec(mut own, c.eye, c.near)
+    push_vec(mut own, right, tan_x)
+    push_vec(mut own, up, tan_y)
+    push_vec(mut own, ahead, GRID_FAR)
+    for x in [width.to_f32(), height.to_f32(), 1.0 / width.to_f32(), 1.0 / height.to_f32(), 0.0, 0.0, 0.0, limit] { own.push(x) }
+    at = 96
+    for x in own { e.packed[at] = x; at += 1 }
+    e.own = move own
+    // `sun_shadow` looks for the first map that has the point.
+    e.packed[132] = -1.0
+    // No images of the screen.
+    e.packed[166] = 0.0
+    e.packed[167] = 0.0
+    gpu.write_f32(e.frame, 0, e.packed)
+
+    e.from = s.culled.spans.len()
+    s.cull_view(cull_view(e.clip, true, 0.0, tan_y / height.to_f32()), false, false, height.to_f32() * 0.5 / tan_y, e.views)
+    e.to = s.culled.spans.len()
+}
+
+/// Changes a matrix with reversed Z so that the plane y = `level` is its near plane. `steep` is 1 / the slope of the steepest ray.
+fn cut_below(m: math.Mat4, level: f32, steep: f32) -> math.Mat4 {
+    let out = m
+    out.x_axis.z = m.x_axis.w
+    out.y_axis.z = m.y_axis.w - steep
+    out.z_axis.z = m.z_axis.w
+    out.w_axis.z = m.w_axis.w + steep * level
+    out
+}
+
+/// The groups of the scene with the buffers and images of this camera.
+priv fn Eye.link(mut e: Eye, mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if !e.worlds.is_empty() && e.seen == [s.worlds[0].id, s.light_group.id] { return }
+    e.seen = [s.worlds[0].id, s.light_group.id]
+    e.worlds = s.world_groups(mut gpu, e.frame, e.masks, cluster_bytes(e.targets.width, e.targets.height))
+    e.light = s.light_with(mut gpu, e.white)
+}
+
+priv fn Eye.draw(mut e: Eye, mut s: Scene, mut gpu: nullblood.gfx.Gpu, parts: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    e.link(mut s, mut gpu)
+    let t = e.targets
+    let world = e.worlds[(s.frame % 2).to_u64()]
+    e.clusters.run(mut gpu, t.width, t.height, s.lights.len())
+    if t.prepass is .Some(pass) && s.prepass is .Some(pipes) {
+        gpu.begin(pass)
+        gpu.use_render(pipes.pipeline)
+        gpu.bind(0, world)
+        s.draw_batches(mut gpu, .Depth, 0, e.from, e.to)
+        parts(mut s, mut gpu, .Prepass)
+        gpu.end()
+    }
+    gpu.begin(t.scene)
+    gpu.bind(0, world)
+    gpu.bind(1, e.light)
+    s.draw_batches(mut gpu, .Solid, 0, e.from, e.to)
+    parts(mut s, mut gpu, .Solid)
+    if s.background is .Some(far) {
+        gpu.use_render(far)
+        gpu.bind(1, s.sky_group)
+        gpu.draw(3)
+    }
+    gpu.bind(0, world)
+    gpu.bind(1, e.light)
+    parts(mut s, mut gpu, .Between)
+    s.draw_batches(mut gpu, .Glass, 0, e.from, e.to)
+    if s.over {
+        // As in the scene: with the screen passes, `Over` has no depth image.
+        if s.screen is .Some(_) { gpu.end(); gpu.begin(e.over) }
+        gpu.bind(0, world)
+        gpu.bind(1, e.light)
+        parts(mut s, mut gpu, .Over)
+    }
+    gpu.end()
+    if e.picture is .Some(p) { gpu.copy_texture(t.textures[0], p.texture, nullblood.gfx.Extent { width: p.width, height: p.height }) }
+}
+
+/// Puts the picture on its `part` of the canvas, after `draw` of the scene. It has the bloom and the colors of the scene.
+pub fn Eye.show(mut e: Eye, mut gpu: nullblood.gfx.Gpu, s: Scene) {
+    let grade = if e.grade is .Some(own) { own } else { s.grade }
+    // One sample has steps at the edges, so this level smooths them.
+    let used = nullblood.post.Settings { smooth: s.quality.screen || s.quality.filter || grade.smooth, part_x: 1.0, part_y: 1.0, ..grade }
+    let post = std.mem.take(mut e.post)
+    let p = if post is .Some(old) { move old } else { nullblood.post.Post.create(mut gpu, e.targets.hdr, false, e.part, true) }
+    p.part = e.part
+    p.run(mut gpu, used)
+    e.post = .Some(move p)
+}

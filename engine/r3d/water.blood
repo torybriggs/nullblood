@@ -1,0 +1,449 @@
+/// Water for a free camera: a river, a lake or a flooded hall. It has waves, the color of its depth, foam at the edge, and it
+/// reflects the sky and the scene. It draws after all solid things and before glass (`Moment.Between`):
+///
+///     let water = nullblood.r3d.Water.open(mut gpu, mut s, BED)                     // in `open`, after `lamp_shadows` if you use it
+///     s.draw_extra(mut gpu, { mut s, mut gpu, m => water.part(mut s, mut gpu, m) })
+///
+/// The game can give four WGSL functions. All are optional:
+///
+///     fn water_bed(p: vec2f) -> f32                       // Height of the ground at x, z. Without it, quality 0 and 1 have no shore.
+///     fn water_flow(p: vec2f) -> vec2f                    // Meters for each second. Without it: `WaterLook.flow`.
+///     fn water_sky(way: vec3f) -> vec3f                   // The light from this direction. Without it: the sky of the scene.
+///     fn water_land(start: vec3f, way: vec3f) -> vec4f     // What a ray from the water hits: color, and 1 for a hit. Without it: nothing.
+///
+/// `add_mirror` draws the scene a second time from below, so the water shows each thing above it at each quality.
+/// At quality 2 and 3 the water also reflects what is on the screen, and its shore follows each solid thing.
+namespace nullblood.r3d
+
+/// Change it at any time.
+@derive(Copy)
+pub struct WaterLook {
+    /// Height of the surface.
+    pub level: f32 = 0.0
+    /// The light that comes back from deep water. The colors that it has not get lost first.
+    pub deep: math.Vec3 = math.Vec3 { x: 0.012, y: 0.085, z: 0.075 }
+    /// Meters that you can look into it.
+    pub clear: f32 = 2.5
+    /// Height of the waves and length of the longest one, in meters.
+    pub waves: f32 = 0.05
+    pub length: f32 = 4.0
+    /// The small waves, 0 to 1.
+    pub ripple: f32 = 0.5
+    /// Meters for each second. The waves go with it.
+    pub flow: math.Vec2 = math.Vec2 { x: 0.0, y: 0.4 }
+    /// Foam at the edge and on fast water, 0 to 1, and the depth in meters at which it ends.
+    pub foam: f32 = 0.6
+    pub shore: f32 = 0.22
+    /// Light patterns on the ground, 0 to 1.
+    pub caustics: f32 = 0.5
+    /// Reflections: 0 is off, 1 is real.
+    pub mirror: f32 = 1.0
+    /// The water ends here, meters from the camera.
+    pub reach: f32 = 600.0
+    /// The part of the world with water: the smallest and the largest x and z.
+    pub from: math.Vec2 = math.Vec2 { x: -1.0e5, y: -1.0e5 }
+    pub to: math.Vec2 = math.Vec2 { x: 1.0e5, y: 1.0e5 }
+}
+
+pub struct Water {
+    pub look: WaterLook = WaterLook {}
+    code: str
+    pipeline: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    layout: nullblood.gfx.BindLayout = nullblood.gfx.BindLayout { id: 0 }
+    group: nullblood.gfx.BindGroup = nullblood.gfx.BindGroup { id: 0 }
+    data: nullblood.gfx.Buffer
+    sampler: nullblood.gfx.Sampler
+    mirror: Option<Eye> = .None
+    /// The part of the width and the height of the scene that the mirror has.
+    mirror_size: f32 = 0.5
+    /// The picture that `group` has: of the mirror, or the smooth one of the last frame.
+    seen: u32 = 0
+    /// The pipeline has the depth of the scene.
+    screen: bool = false
+    lamps: bool = false
+    /// The light layout of the pipeline. Probes change it.
+    light: u32 = 0
+    packed: Vec<f32> = []
+}
+
+const WATER_BYTES: u64 = 176
+/// Cells of the grid: around the camera and to the horizon.
+const WATER_SIDES: u32 = 144
+const WATER_RINGS: u32 = 110
+
+pub fn Water.open(mut gpu: nullblood.gfx.Gpu, mut s: Scene, code: str = "", look: WaterLook = WaterLook {}) -> Water {
+    s.soft = true
+    let screen = s.inputs(mut gpu) is .Some(_)
+    let w = Water {
+        look, code: code.clone(), screen
+        data: gpu.buffer(nullblood.gfx.BufferDesc { label: "water", size: WATER_BYTES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+        sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "water", mag_filter: "linear", min_filter: "linear", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+    }
+    w.compile(mut gpu, s)
+    w
+}
+
+/// Real reflections: the scene draws again, as a flat mirror sees it. `size` is the part of the width and the height that its picture has.
+/// It costs about as much as the scene with fewer pixels, so use it for calm water or for a phone, where the water has no other reflections.
+pub fn Water.add_mirror(mut w: Water, mut gpu: nullblood.gfx.Gpu, mut s: Scene, size: f32 = 0.5) {
+    w.mirror_size = size
+    w.mirror = .Some(Eye.open(mut gpu, mut s, w.mirror_part(s)))
+    w.group = nullblood.gfx.BindGroup { id: 0 }
+    w.compile(mut gpu, s)
+}
+
+/// It has the shape of the picture of the scene, which can be one half of a split screen.
+priv fn Water.mirror_part(w: Water, s: Scene) -> nullblood.post.Part { nullblood.post.Part { wide: s.part.wide * w.mirror_size, high: s.part.high * w.mirror_size } }
+
+/// The part for `Scene.draw_extra` and the like.
+pub fn Water.part(mut w: Water, mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment) { w.part_with(mut s, mut gpu, moment, { mut _s, mut _gpu, _m => {} }) }
+
+/// The same. `parts` draws what is not in the scene in the mirror of `add_mirror`, as in `Eye.part_with`.
+pub fn Water.part_with(mut w: Water, mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment, parts: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    if w.mirror is .Some(_) && (moment is .Cull || moment is .Views) {
+        let taken = std.mem.take(mut w.mirror)
+        if taken is .Some(old) {
+            let eye = move old
+            eye.part = w.mirror_part(s)
+            eye.on = w.look.mirror > 0.0 && s.camera.eye.y > w.look.level + 0.001
+            if eye.on { eye.reflect(s.camera, w.look.level) }
+            eye.part_with(mut s, mut gpu, moment, parts)
+            w.mirror = .Some(move eye)
+        }
+    }
+    if moment is .Upload { w.send(mut s, mut gpu) }
+    if moment is .Between {
+        gpu.use_render(w.pipeline)
+        gpu.bind(2, w.group)
+        gpu.draw(WATER_SIDES * WATER_RINGS * 6)
+    }
+}
+
+priv fn Water.send(mut w: Water, mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    // The first lamp with a shadow and the probes can come after `open`.
+    if w.lamps != !s.lamps.text.soft.is_empty() || w.light != s.light_layout.id { w.compile(mut gpu, s) }
+    let seen = if w.mirror is .Some(eye) { eye.view() } else if s.inputs(mut gpu) is .Some(i) { i.taa.view } else { nullblood.gfx.TextureView { id: 0 } }
+    if w.group.id == 0 || seen.id != w.seen {
+        let binds: Vec<nullblood.gfx.Bind> = [nullblood.gfx.Bind.buffer(0, w.data, 0, WATER_BYTES)]
+        if seen.id > 0 {
+            binds.push(nullblood.gfx.Bind.view(1, seen))
+            binds.push(nullblood.gfx.Bind.sampler(2, w.sampler))
+        }
+        w.group = gpu.bind_group("water", w.layout, binds)
+        w.seen = seen.id
+    }
+    // After a new size or a cut, the last picture does not fit to this one.
+    let last = if s.inputs(mut gpu) is .Some(i) { i.taa.drawn && !s.cut } else { false }
+    let l = w.look
+    let most = std.f32.max(std.f32.max(l.deep.x, l.deep.y), std.f32.max(l.deep.z, 0.0001))
+    w.packed.clear()
+    for x in [
+        l.level, l.waves, std.f32.max(l.length, 0.1), l.reach
+        lost(l.deep.x / most, l.clear), lost(l.deep.y / most, l.clear), lost(l.deep.z / most, l.clear), l.ripple
+        l.deep.x, l.deep.y, l.deep.z, l.foam
+        l.flow.x, l.flow.y, std.f32.max(l.shore, 0.001), l.caustics
+        l.from.x, l.from.y, l.to.x, l.to.y
+        l.mirror, if last { 1.0 } else { 0.0 }, 0.0, 0.0
+        0.0, 0.0, 0.0, 0.0
+    ] { w.packed.push(x) }
+    push_mat(mut w.packed, if w.mirror is .Some(eye) { eye.clip } else { math.Mat4.IDENTITY })
+    gpu.write_f32(w.data, 0, w.packed)
+}
+
+/// The part of a color that one meter of water takes. `part` is this color in deep water, from 0 to 1.
+priv fn lost(part: f32, clear: f32) -> f32 { (1.25 - part) / std.f32.max(clear, 0.01) }
+
+/// The function `name`, if the game does not give it.
+priv fn usual(code: str, name: str, text: str) -> str { if code.contains("fn ${name}(") { "" } else { text.clone() } }
+
+priv fn Water.compile(mut w: Water, mut gpu: nullblood.gfx.Gpu, s: Scene) {
+    let format = s.format()
+    let lamps = s.lamps.text.soft.clone()
+    w.lamps = !lamps.is_empty()
+    w.light = s.light_layout.id
+    let mirror = w.mirror is .Some(_)
+    let slots: Vec<nullblood.gfx.Slot> = [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT, "uniform")]
+    if w.screen || mirror {
+        slots.push(nullblood.gfx.Slot.texture(1, nullblood.gfx.STAGE_FRAGMENT, "float"))
+        slots.push(nullblood.gfx.Slot.sampler(2, nullblood.gfx.STAGE_FRAGMENT, "filtering"))
+    }
+    w.layout = gpu.bind_layout("water", slots)
+    // The surface has no other reflections, so it also covers the image `mirror`.
+    let out = if format.mirror { "struct Out { @location(0) color: vec4f, @location(1) mirror: vec4f }\nfn out_of(c: vec4f) -> Out { return Out(c, vec4f(0, 0, 0, c.a)); }" }
+        else { "struct Out { @location(0) color: vec4f }\nfn out_of(c: vec4f) -> Out { return Out(c); }" }
+    let module = gpu.shader("water", shader_text([
+        WGSL_FRAME, WGSL_NOISE, WGSL_SKY_LIGHT, WGSL_LIGHT, SOFT_NOISE, WGSL_SUN, sun_filter(format.softness), WGSL_LIGHTS
+        lamps
+        if w.lamps { "" } else { "fn lamp_shadow(k: u32, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 { return 1; }" }
+        WATER_DATA, move out, w.code.clone()
+        usual(w.code, "water_bed", "fn water_bed(p: vec2f) -> f32 { return -1e4; }")
+        usual(w.code, "water_flow", "fn water_flow(p: vec2f) -> vec2f { return water.flow.xy; }")
+        usual(w.code, "water_sky", "fn water_sky(way: vec3f) -> vec3f { return sky_mirror(way, 0.0); }")
+        usual(w.code, "water_land", "fn water_land(start: vec3f, way: vec3f) -> vec4f { return vec4f(0); }")
+        if w.screen { WATER_DEPTH } else { "fn solid_at(uv: vec2f) -> f32 { return 0; }" }
+        if w.screen || mirror { WATER_PICTURE } else { "" }
+        if mirror { WATER_MIRROR } else if w.screen { WATER_SCREEN } else { "fn screen_mirror(start: vec3f, way: vec3f, pixel: vec2f) -> vec4f { return vec4f(0); }" }
+        WATER_SHADER
+    ]))
+    w.pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "water"
+        layout: gpu.pipeline_layout([s.world_layout, s.light_layout, w.layout])
+        vertex: nullblood.gfx.VertexState { module, buffers: [] }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: water_targets(format.mirror) })
+        primitive: nullblood.gfx.Primitive { cull_mode: "none" }
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_write_enabled: false })
+        multisample: nullblood.gfx.Multisample { count: format.samples }
+    })
+}
+
+priv fn water_targets(mirror: bool) -> Vec<nullblood.gfx.Target> {
+    let out: Vec<nullblood.gfx.Target> = [nullblood.gfx.Target { format: HDR_FORMAT, blend: .Some(nullblood.gfx.Blend.over()) }]
+    if mirror { out.push(nullblood.gfx.Target { format: "rgba8unorm", blend: .Some(nullblood.gfx.Blend.over()) }) }
+    out
+}
+
+/// - `size`: level, height of the waves, length of the longest one, reach.
+/// - `lost`: the part of each color that one meter takes, and the small waves.
+/// - `deep`: the light of deep water, and foam.
+/// - `flow`: meters for each second, depth of the shore, caustics.
+/// - `area`: from x, z to x, z.
+/// - `more`: mirror, 1 if the picture of the last frame is good.
+const WATER_DATA: str = r"
+struct Water { size: vec4f, lost: vec4f, deep: vec4f, flow: vec4f, area: vec4f, more: vec4f, spare: vec4f, mirror: mat4x4f }
+@group(2) @binding(0) var<uniform> water: Water;
+"
+
+/// The distance along the view axis to the solid thing in this pixel.
+const WATER_DEPTH: str = r"
+@group(1) @binding(9) var solid_depth: texture_depth_2d;
+fn solid_at(uv: vec2f) -> f32 { return frame.eye.w / max(textureLoad(solid_depth, vec2i(uv * frame.size.xy), 0), 1e-7); }
+"
+const WATER_PICTURE: str = r"
+@group(2) @binding(1) var picture: texture_2d<f32>;
+@group(2) @binding(2) var picture_sampler: sampler;
+"
+/// The picture of the mirror. A wave turns the ray, and the thing that it hits is some meters away. In a calm place the distance does not count.
+const WATER_MIRROR: str = r"
+fn screen_mirror(start: vec3f, way: vec3f, pixel: vec2f) -> vec4f {
+    if (frame.splits.x < 0) { return vec4f(0); }
+    let c = water.mirror * vec4f(start + way * (1.5 + 0.12 * distance(start, frame.eye.xyz)), 1);
+    let uv = clamp(c.xy / max(c.w, 1e-3) * vec2f(0.5, -0.5) + 0.5, vec2f(0.003), vec2f(0.997));
+    return vec4f(min(textureSampleLevel(picture, picture_sampler, uv, 0).rgb, vec3f(frame.jitter.w)), 1);
+}
+"
+
+/// What a ray along the screen hits. The color is that of the last frame.
+const WATER_SCREEN: str = r"
+fn on_screen(p: vec3f) -> vec3f { let c = frame.clip * vec4f(p, 1); return vec3f(c.xy / c.w * vec2f(0.5, -0.5) + 0.5, c.w); }
+fn screen_mirror(start: vec3f, way: vec3f, pixel: vec2f) -> vec4f {
+    if (frame.tune.z == 0 || water.more.y == 0) { return vec4f(0); }
+    var s = 0.0;
+    var step = max(0.12, distance(start, frame.eye.xyz) * 0.03);
+    var before = 0.0;
+    let shift = dither(pixel);
+    for (var i = 0; i < 26; i++) {
+        s += step * select(1.0, 0.3 + 0.7 * shift, i == 0);
+        let p = on_screen(start + way * s);
+        if (p.z < frame.eye.w || any(p.xy <= vec2f(0)) || any(p.xy >= vec2f(1))) { break; }
+        let behind = p.z - solid_at(p.xy);
+        if (behind > 0 && behind < step * 1.6 + 0.1) {
+            var low = before;
+            var high = s;
+            for (var k = 0; k < 5; k++) {
+                let middle = (low + high) * 0.5;
+                let q = on_screen(start + way * middle);
+                if (q.z > solid_at(q.xy)) { high = middle; } else { low = middle; }
+            }
+            let old = frame.previous * vec4f(start + way * high, 1);
+            if (old.w < frame.eye.w) { return vec4f(0); }
+            let uv = old.xy / old.w * vec2f(0.5, -0.5) + 0.5;
+            let rim = smoothstep(vec2f(0), vec2f(0.06), uv) * smoothstep(vec2f(0), vec2f(0.06), 1 - uv);
+            let color = textureSampleLevel(picture, picture_sampler, uv, 0).rgb;
+            return vec4f(min(color, vec3f(frame.jitter.w)), rim.x * rim.y);
+        }
+        before = s;
+        step *= 1.22;
+    }
+    return vec4f(0);
+}
+"
+/// - `swell`: Height of the long waves, and its slope. `wide` is the size of a cell or a pixel: waves that are too short for it go away.
+/// - `ripples`: Slope of the small waves. Two copies move with the flow and change places, so no place gets stretched.
+/// - `foam_at`: The same two copies of a net pattern.
+/// - `below`: How far the view goes through the water to the ground.
+const WATER_SHADER: str = r"
+const WATER_SIDES = 144u;
+const WATER_RINGS = 110u;
+struct WaterOut { @builtin(position) clip: vec4f, @location(0) world: vec3f }
+
+fn swell(p: vec2f, wide: f32) -> vec3f {
+    let speed = length(water.flow.xy);
+    var main = vec2f(0.6, 0.8);
+    if (speed > 0.01) { main = water.flow.xy / speed; }
+    var out = vec3f(0);
+    for (var i = 0; i < 4; i++) {
+        let k = f32(i);
+        let a = (k - 1.4) * 0.75 * (1 - 0.35 * k * 0.3);
+        let way = vec2f(main.x * cos(a) - main.y * sin(a), main.x * sin(a) + main.y * cos(a));
+        let size = water.size.z * pow(0.61, k);
+        let turn = 6.2831853 / size;
+        let high = water.size.y * pow(0.58, k) * 0.5 * saturate(size / max(wide, 1e-4) * 0.33 - 0.7);
+        let at = dot(way, p) * turn - frame.time.x * (sqrt(9.8 * turn) * 0.8 + speed * turn * 0.5) + k * 2.1;
+        out += vec3f(sin(at), cos(at) * turn * way) * high;
+    }
+    return out;
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> WaterOut {
+    let corner = array<vec2u, 6>(vec2u(0, 0), vec2u(1, 0), vec2u(0, 1), vec2u(0, 1), vec2u(1, 0), vec2u(1, 1))[i % 6];
+    let cell = i / 6;
+    let at = vec2f(vec2u(cell % WATER_SIDES, cell / WATER_SIDES) + corner);
+    // Only the part in front of the camera, if it does not look down or roll.
+    let level = length(frame.ahead.xz);
+    let open = level - abs(frame.ahead.y) * frame.up.w;
+    var half = PI;
+    if (open > 0.2 && abs(frame.right.y) < 0.01) { half = min(atan(frame.right.w / open) + 0.06, PI); }
+    // A camera that looks straight down has no direction.
+    let a = atan2(frame.ahead.z, frame.ahead.x + select(0.0, 1.0, level < 1e-4)) + (at.x / f32(WATER_SIDES) * 2 - 1) * half;
+    let near = 0.25 * max(abs(frame.eye.y - water.size.x), 0.4);
+    let d = select(near * pow(water.size.w / near, (at.y - 1) / f32(WATER_RINGS - 1)), 0.0, at.y < 1);
+    let p = clamp(frame.eye.xz + vec2f(cos(a), sin(a)) * d, water.area.xy, water.area.zw);
+    let wide = d * max(2 * half / f32(WATER_SIDES), log(water.size.w / near) / f32(WATER_RINGS));
+    let world = vec3f(p.x, water.size.x + swell(p, wide).x, p.y);
+    return WaterOut(frame.clip * vec4f(world, 1), world);
+}
+
+fn water_tile(p: vec2f, size: f32, dx: vec2f, dy: vec2f) -> vec2f { return textureSampleGrad(detail, detail_sampler, p / size, 0, dx / size, dy / size).rg - 0.5; }
+struct Drift { a: vec2f, b: vec2f, part: f32 }
+fn drift(p: vec2f, flow: vec2f) -> Drift {
+    let t = frame.time.x * 0.42;
+    let one = fract(t);
+    let two = fract(t + 0.5);
+    return Drift(p - flow * (one - 0.5) / 0.42 + floor(t) * 3.7, p - flow * (two - 0.5) / 0.42 + floor(t + 0.5) * 5.3 + 11.0, abs(1 - 2 * one));
+}
+fn ripples(d: Drift, dx: vec2f, dy: vec2f) -> vec2f {
+    let t = frame.time.x;
+    var sum = vec2f(0);
+    for (var i = 0; i < 2; i++) {
+        let k = f32(i);
+        let size = 5.1 - 3.2 * k;
+        let wind = vec2f(0.11, -0.07) * t * (1 - 2 * k);
+        sum += mix(water_tile(d.a + wind, size, dx, dy), water_tile(d.b + wind, size, dx, dy), d.part) * (1 - 0.35 * k);
+    }
+    return sum;
+}
+fn net(p: vec2f) -> f32 { return 1 - abs(soft_fbm(p * 6.0, 4) * 2 - 0.94) * 2.4; }
+fn froth(p: vec2f) -> f32 { return net(p) * (0.45 + 0.8 * soft_noise(p * 13.0)); }
+fn foam_at(d: Drift) -> f32 { return mix(froth(d.a), froth(d.b), d.part); }
+
+fn below(world: vec3f, down: vec3f, axis: f32, uv: vec2f) -> f32 {
+    if (frame.tune.z > 0) { return (solid_at(uv) / axis - 1) * distance(world, frame.eye.xyz); }
+    // The water is black after `most` meters, so the search ends there.
+    let most = 4.5 / min(water.lost.x, min(water.lost.y, water.lost.z));
+    var before = 0.0;
+    var above = max(world.y - water_bed(world.xz), 0.0);
+    for (var i = 1; i <= 8; i++) {
+        let s = most * f32(i * i) / 64.0;
+        let p = world + down * s;
+        let high = p.y - water_bed(p.xz);
+        if (high <= 0) { return mix(before, s, above / max(above - high, 1e-5)); }
+        before = s;
+        above = high;
+    }
+    return most;
+}
+
+fn water_shine(n: vec3f, v: vec3f, l: vec3f, rough: f32) -> f32 {
+    let h = normalize(v + l);
+    let a2 = rough * rough * rough * rough;
+    let nh = saturate(dot(n, h));
+    let d = nh * nh * (a2 - 1) + 1;
+    return a2 / (PI * d * d) * 0.25 / max(dot(l, h) * dot(l, h), 0.05) * (0.02 + 0.98 * pow(1 - saturate(dot(v, h)), 5)) * saturate(dot(n, l) * 4);
+}
+
+@fragment fn fs(in: WaterOut) -> Out {
+    let to_eye = frame.eye.xyz - in.world;
+    let far = length(to_eye);
+    let v = to_eye / far;
+    let dx = dpdx(in.world.xz);
+    let dy = dpdy(in.world.xz);
+    let pixel = in.clip.xy;
+    let axis = dot(-to_eye, frame.ahead.xyz);
+    let wide = max(length(dx), length(dy));
+
+    let flow = water_flow(in.world.xz);
+    let run = drift(in.world.xz, flow);
+    let wave = swell(in.world.xz, wide);
+    let fast = length(flow);
+    let slope = wave.yz + ripples(run, dx, dy) * water.lost.w * (0.5 + min(fast, 2.5) * 0.4);
+    var n = normalize(vec3f(-slope.x, 1, -slope.y));
+    // A wave that turns away from the camera shows its edge.
+    let nv = max(dot(n, v), 0.03);
+
+    let through = below(in.world, -v, axis, pixel * frame.size.zw);
+    let deep = through * max(v.y, 0.02);
+    // The ground right below, if the game gives it: the edge then stays at its place when the camera turns.
+    let shallow = min(deep, max(in.world.y - water_bed(in.world.xz), 0.0));
+    let clear = exp(-water.lost.rgb * through);
+
+    let sun = sun_shadow(in.world, vec3f(0, 1, 0), axis, pixel);
+    let light = frame.sunlight.rgb * sun * saturate(frame.sun.y * 1.4 + 0.05);
+    let sky = sky_diffuse(vec3f(0, 1, 0));
+    var body = light / PI + sky;
+    var shine = frame.sunlight.rgb * sun * water_shine(n, v, frame.sun.xyz, 0.06 + 0.12 * water.lost.w);
+    var mask = masks[cluster_at(pixel, axis)];
+    while (any(mask != vec2u(0))) {
+        let w = select(1u, 0u, mask.x != 0);
+        let k = w * 32 + firstTrailingBit(mask[w]);
+        mask[w] &= mask[w] - 1;
+        let lamp = lights[k];
+        let d = lamp.at - in.world;
+        let d2 = dot(d, d);
+        if (d2 > lamp.range * lamp.range || d.y <= 0) { continue; }
+        let l = d / sqrt(d2);
+        let q = d2 / (lamp.range * lamp.range);
+        var power = lamp.color * ((1 - q * q) * (1 - q * q) / (d2 + lamp.radius * lamp.radius + 0.01));
+        if (lamp.cone > -1.5) { power *= smoothstep(lamp.cone, lamp.soft, dot(-l, lamp.aim)); }
+        power *= lamp_shadow(k, in.world, vec3f(0, 1, 0), pixel);
+        body += power * l.y / PI;
+        shine += power * water_shine(n, v, l, 0.07 + 0.18 * water.lost.w);
+    }
+
+    // A smooth surface shows the lamp itself, and its light has a limit. Without one the bloom makes a cloud of it.
+    shine /= 1 + max(shine.r, max(shine.g, shine.b)) / 16;
+
+    // The mirror.
+    var way = reflect(-v, n);
+    way.y = abs(way.y) + 0.002;
+    way = normalize(way);
+    let fresnel = 0.02 + 0.98 * pow(1 - nv, 5) / (1 + 2 * water.lost.w);
+    var around = water_sky(way);
+    let land = water_land(in.world, way);
+    around = mix(around, land.rgb, land.a);
+    let near = screen_mirror(in.world + vec3f(0, 0.01, 0), way, pixel);
+    around = mix(around, near.rgb, near.a);
+
+    // Bands of foam go to the shore, and fast water breaks.
+    let edge = 1 - saturate(shallow / water.flow.z);
+    let band = 0.5 + 0.5 * sin(shallow / water.flow.z * 9 + frame.time.x * 1.7);
+    let crest = saturate(wave.x / max(water.size.y, 0.001) - 0.45) * saturate(water.size.y * 3);
+    let amount = saturate(edge * edge * (0.75 + 0.5 * band) + crest + saturate(fast - 1.6) * 0.45) * water.deep.w;
+    let foam = smoothstep(1 - amount, 1.25 - amount * 0.7, foam_at(run)) * saturate(amount * 6);
+
+    // Light patterns on the ground.
+    let ground = in.world - v * through;
+    let turn = frame.time.x * 0.09;
+    let lines = net(ground.xz * 0.34 + vec2f(turn, -turn)) * net(ground.xz * 0.41 - vec2f(turn, turn * 0.6) + 7.0);
+    let spots = pow(saturate(lines), 3) * water.flow.w * saturate(deep * 5) * saturate(1.4 - deep * 0.5);
+
+    var color = around * fresnel * water.more.x + shine;
+    color += (1 - fresnel) * (water.deep.rgb * body * PI * (1 - clear) + clear * light * spots * 0.12);
+    var cover = 1 - (1 - fresnel) * dot(clear, vec3f(0.3, 0.5, 0.2));
+    // No line where the water starts.
+    let start = saturate(shallow * 40);
+    color = mix(color, 0.75 * body, foam);
+    cover = mix(cover, 1.0, foam) * start;
+    color = fogged(color * start / max(cover, 0.02), -v, far) * max(cover, 0.02);
+    return out_of(vec4f(min(color, vec3f(frame.jitter.w)), cover));
+}
+"

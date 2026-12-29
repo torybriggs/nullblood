@@ -1,0 +1,141 @@
+/// Things that a frame makes again: light with no body, ropes, and lamps. Each kind is one draw call.
+namespace afterglow.gear
+
+/// The numbers are in `LIGHT` and `SOFT_LIGHT`.
+@derive(Copy, Eq)
+pub enum Shine {
+    Halo
+    /// `a` meters long, `b` meters each second. Below 0 it runs to the left.
+    Chevron
+    Cone
+    Beam
+    /// `a` is the run of the segment, `b` the run of the bike.
+    Aura
+    Glass
+    /// One arrow head along x.
+    Arrow
+    /// `a` long, `b` wide.
+    Air
+    /// `a` long, `b` is the charge.
+    Bolt
+    Ring
+    /// A quarter of a disc, from the corner of the card. `a` is its angle: above 0 it starts at the upper side.
+    Sector
+}
+
+const LAMPS: u64 = 16
+
+pub struct Stage {
+    lights: nullblood.r3d.Group
+    /// Halos, cones and beams.
+    soft: nullblood.r3d.Group
+    ropes: nullblood.r3d.Group
+    list: Vec<nullblood.r3d.Instance> = []
+    wide: Vec<nullblood.r3d.Instance> = []
+    lines: Vec<nullblood.r3d.Instance> = []
+    /// For groups with many copies.
+    scratch: Vec<nullblood.r3d.Instance> = Vec.with_capacity<nullblood.r3d.Instance>(256)
+    lamps: Vec<nullblood.r3d.Light> = []
+    machine: nullblood.r3d.Look
+    white: nullblood.r3d.MaterialId
+    /// Number of the first material.
+    first: f32
+    palette: afterglow.art.Palette
+    time: f32 = 0.0
+    dt: f32 = 0.0
+    cut: bool = true
+    /// The middle of the picture.
+    x: f32 = 0.0
+}
+
+fn Stage.open(mut s: nullblood.r3d.Scene, palette: afterglow.art.Palette, light: nullblood.r3d.Look, soft_light: nullblood.r3d.Look, machine: nullblood.r3d.Look) -> Stage {
+    // With no pattern: each look calculates the pattern of its own part.
+    let white = s.material(nullblood.r3d.Material { color: math.Vec3.ONE, rough: 0.5, relief: 0.0, grain: 0.0 })
+    let first: f32 = -1.0
+    for m in materials(palette) {
+        let id = s.material(m)
+        if first < 0.0 { first = id.number() }
+    }
+    let card = nullblood.r3d.Shape.new()
+    for p in [(-0.5f32, -0.5f32), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+        let (x, y) = p
+        let _ = card.vertex(v3(x, y, 0.0), math.Vec3.Z, x + 0.5, y + 0.5)
+    }
+    card.quad(0, 1, 2, 3)
+    let rope = Build.new()
+    rope.bar(math.Vec3.ZERO, math.Vec3.Y, 1.0, STEEL, 1.0, 7)
+    let none: Vec<nullblood.r3d.Instance> = []
+    let ropes = s.group(s.mesh(rope.shape), none, machine)
+    let sheet = s.mesh(card)
+    let lights = s.group(sheet, none, light, false)
+    let soft = s.group(sheet, none, soft_light, false)
+    // The lists have space for the fullest place of a level, so they do not grow in a ride.
+    Stage {
+        lights, soft, ropes, machine, white, first, palette
+        list: Vec.with_capacity<nullblood.r3d.Instance>(256), wide: Vec.with_capacity<nullblood.r3d.Instance>(256)
+        lines: Vec.with_capacity<nullblood.r3d.Instance>(256), lamps: Vec.with_capacity<nullblood.r3d.Light>(64)
+    }
+}
+
+fn Stage.begin(mut t: Stage) {
+    t.list.clear()
+    t.wide.clear()
+    t.lines.clear()
+    t.lamps.clear()
+}
+
+/// Gives the lists to the scene. Of the lamps it keeps the ones that are nearest to the middle of the picture.
+fn Stage.end(mut t: Stage, mut s: nullblood.r3d.Scene) {
+    s.set(t.lights, t.list)
+    s.set(t.soft, t.wide)
+    s.set(t.ropes, t.lines)
+    let n = std.num.min(t.lamps.len(), LAMPS)
+    for i in 0..n {
+        let best = i
+        for k in i + 1..t.lamps.len() { if (t.lamps[k].at.x - t.x).abs() < (t.lamps[best].at.x - t.x).abs() { best = k } }
+        let l = t.lamps[best]
+        t.lamps[best] = t.lamps[i]
+        s.lights.push(l)
+    }
+}
+
+fn Stage.near(t: Stage, x: f32, reach: f32 = 0.0) -> bool { (x - t.x).abs() < reach + 34.0 }
+
+fn Stage.shine(mut t: Stage, kind: Shine, tone: Tone, power: f32, at: math.Vec3, w: f32, h: f32, turn: math.Quat = math.Quat.IDENTITY, a: f32 = 0.0, b: f32 = 0.0) {
+    if power < 0.004 { return }
+    let card = nullblood.r3d.Instance { at, turn, scale: v3(w, h, 1.0), material: t.white, data: t.light(kind, tone, power, a, b) }
+    match kind { .Halo | .Cone | .Beam => t.wide.push(card), _ => t.list.push(card) }
+}
+
+fn Stage.light(t: Stage, kind: Shine, tone: Tone, power: f32, a: f32, b: f32) -> math.Vec4 {
+    let k: u32 = match kind { .Halo => 0, .Chevron => 1, .Cone => 2, .Beam => 3, .Aura => 4, .Glass => 5, .Arrow => 6, .Air => 7, .Bolt => 8, .Ring => 9, .Sector => 10 }
+    let c: u32 = match tone { .Lamp => 0, .Accent => 1, .Danger => 2, .Blue => 3, .Cell => 4, .Against => 5, .Air => 6, .White => 7 }
+    math.Vec4.new((k + 32 * (t.first.to_u32() + TONES + c)).to_f32(), power, a, b)
+}
+
+/// A soft spot of light. `size` is its radius.
+fn Stage.halo(mut t: Stage, tone: Tone, power: f32, at: math.Vec3, size: f32) { t.shine(.Halo, tone, power, at, size * 2.0, size * 2.0) }
+
+fn Stage.rope(mut t: Stage, from: math.Vec3, to: math.Vec3, r: f32, p: Paint = STEEL) {
+    let d = to.sub(from)
+    let long = std.f32.max(d.length(), 0.001)
+    t.lines.push(nullblood.r3d.Instance {
+        at: from, turn: math.Quat.from_rotation_arc(math.Vec3.Y, d.scale(1.0 / long)), scale: v3(r, long, r)
+        material: t.white, data: math.Vec4.new(t.first + p.code.to_f32(), 1.0, 0.0, 0.0)
+    })
+}
+
+fn Stage.lamp(mut t: Stage, tone: Tone, power: f32, at: math.Vec3, range: f32) {
+    if power > 0.02 && t.near(at.x) { t.lamps.push(nullblood.r3d.Light { at, color: tone_color(t.palette, tone), power, range, radius: 0.2 }) }
+}
+
+/// One body at its place.
+fn Stage.one(t: Stage, at: math.Vec3, turn: math.Quat, d: Drive, p: Paint = STEEL) -> nullblood.r3d.Instance {
+    nullblood.r3d.Instance { at, turn, material: t.white, data: math.Vec4.new(t.first + p.code.to_f32(), d.power, d.hot, d.more) }
+}
+
+fn Stage.put(mut t: Stage, mut s: nullblood.r3d.Scene, g: nullblood.r3d.Group, at: math.Vec3, turn: math.Quat, d: Drive) {
+    t.scratch.clear()
+    t.scratch.push(t.one(at, turn, d))
+    s.set(g, t.scratch)
+}

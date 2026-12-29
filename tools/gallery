@@ -1,0 +1,74 @@
+#!/usr/bin/env node
+// Make dist/index.html and dist/site/ from site/. tools/publish runs it after the builds.
+// site/bench is a page of its own: tools/publish copies it. site/engine is one too, and it goes to dist/engine.
+// `ready` in `show` puts a showcase game on the page. `--show` puts them there without it, to look at the page.
+// The page shows a game only if dist/ has it, and a fact only if a measurement has it.
+import { execFileSync } from 'node:child_process'
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { brotliCompressSync } from 'node:zlib'
+import { clips } from './lib/clips.mjs'
+import { root } from './lib/files.mjs'
+import { oldLinks } from './lib/links.mjs'
+import { fill } from './lib/parts.mjs'
+
+const dist = join(root, 'dist')
+const { show, games, made, lab } = JSON.parse(readFileSync(join(root, 'site/games.json')))
+const meshes = JSON.parse(readFileSync(join(root, 'site/meshes.json'))) // tools/mesh counts the triangles of each picture.
+const media = (file) => existsSync(join(root, 'site/media', file)) ? `site/media/${file}` : undefined
+const ready = (list) => list.filter(({ id }) => existsSync(join(dist, id, 'game.wasm')))
+  .map((game) => ({ ...game, poster: media(`${game.id}.webp`), clip: media(`${game.id}.mp4`), mesh: media(`${game.id}-mesh.webp`), triangles: meshes[game.id], cut: clips[game.id]?.cut }))
+
+/** The good records of the newest full run of each game. tools/score writes an array of records for each run. */
+function scores() {
+  const dir = join(root, 'bench/results')
+  if (!existsSync(dir)) return []
+  const records = readdirSync(dir).filter((f) => f.endsWith('.json')).flatMap((f) => {
+    const run = JSON.parse(readFileSync(join(dir, f)))
+    return Array.isArray(run) ? run.map((r) => ({ ...r, run: f })) : []
+  }).filter((r) => r.status === 'ok').sort((a, b) => a.time < b.time ? 1 : -1)
+  return records.filter((r) => r.run === records.find((n) => n.game === r.game).run)
+}
+
+const median = (list) => list.toSorted((a, b) => a - b)[Math.floor(list.length / 2)]
+
+function facts(games) {
+  const records = scores().filter((r) => r.source === 'headless' && games.some((g) => g.id === r.game) && r.serialMs?.p99 > 0)
+  const list = []
+  for (const { id, name } of games) {
+    const own = records.filter((r) => r.game === id)
+    const n = Math.max(...own.map((r) => r.n ?? 0))
+    const best = own.filter((r) => (r.n ?? 0) === n)
+    if (!best.length) continue
+    list.push({ label: name, value: `${median(best.map((r) => r.serialMs.p99)).toFixed(1)} ms` })
+  }
+  return list
+}
+
+/** The compression is slow, and only the largest result counts. */
+function largest(games) {
+  const codes = games.map(({ id }) => readFileSync(join(dist, id, 'game.wasm'))).sort((a, b) => b.length - a.length).slice(0, 2)
+  return Math.round(Math.max(...codes.map((code) => brotliCompressSync(code).length)) / 1000)
+}
+
+const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+// The large cards: the showcase games that are ready. Before that, the first two games.
+const first = ready(show.filter((g) => g.ready || process.argv.includes('--show'))), rest = ready(games)
+if (!first.length) first.push(...rest.splice(0, 2))
+const all = [...first, ...rest]
+const page = {
+  show: first, games: rest, made: ready(made), lab: ready(lab), facts: facts(all), largest: largest(all),
+  date: new Date().toLocaleDateString('en', { day: 'numeric', month: 'long', year: 'numeric' }),
+  engine: existsSync(join(root, 'site/engine/index.html')),
+  build: git('rev-parse', '--short', 'HEAD') + (git('status', '--porcelain', '--untracked-files=no') ? '+' : ''),
+}
+oldLinks(dist)
+rmSync(join(dist, 'site'), { recursive: true, force: true })
+cpSync(join(root, 'site'), join(dist, 'site'), { recursive: true, filter: (f) => !/site\/(index\.html|games\.json|start\.json|parts|bench|engine)$/.test(f) })
+if (page.engine) {
+  cpSync(join(root, 'site/engine'), join(dist, 'engine'), { recursive: true })
+  writeFileSync(join(dist, 'engine/index.html'), fill(readFileSync(join(root, 'site/engine/index.html'), 'utf8')))
+}
+const html = fill(readFileSync(join(root, 'site/index.html'), 'utf8'), { first: first[0].id, name: first[0].name })
+writeFileSync(join(dist, 'index.html'), html.replace('data = {}', () => `data = ${JSON.stringify(page).replaceAll('<', '\\u003c')}`))
+console.log(`dist/index.html: ${first.map((g) => g.id).join(' and ')} first, ${rest.length} other games, ${page.lab.length} of ${lab.length} lab scenes, ${page.facts.length} facts`)

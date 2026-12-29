@@ -1,0 +1,249 @@
+namespace nullblood.act
+
+test "a foot on the floor does not move, and each foot comes down in its turn" {
+    for speed in [1.4f32, 3.0, 5.0] {
+        let a = Actor.new(1, math.Vec3.ZERO)
+        let lefts: u32 = 0
+        let rights: u32 = 0
+        let last: u32 = 9
+        let old = a
+        let slid: f32 = 0.0
+        let twice = false
+        for t in 0..300 {
+            let z = speed * nullblood.DT * (t + 1).to_f32()
+            let steps = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, z), velocity: math.Vec3.new(0.0, 0.0, speed) }) { _ => 0.0 }
+            for k in 0..2 { if old.feet[k].down && a.feet[k].down { slid = std.f32.max(slid, a.now.feet[k].distance(old.now.feet[k])) } }
+            if steps.left { lefts += 1; if last == 0 { twice = true }; last = 0 }
+            if steps.right { rights += 1; if last == 1 { twice = true }; last = 1 }
+            old = a
+        }
+        assert slid == 0.0 && !twice
+        // The number of steps follows from the speed.
+        let want = speed * 5.0 / stride(speed)
+        assert ((lefts + rights).to_f32() - want).abs() < 2.5
+        // The feet stay with the body.
+        for k in 0..2 { assert a.now.feet[k].distance(a.now.at) < 0.8 }
+    }
+}
+
+test "the change from still to run and back has no jump, and it ends on two feet" {
+    let a = Actor.new(1, math.Vec3.ZERO)
+    let z: f32 = 0.0
+    let v: f32 = 0.0
+    let most: f32 = 0.0
+    let old = a.figure(a.now, 0.0)
+    for t in 0..240 {
+        v = nullblood.feel.approach(v, if t > 20 && t < 120 { 5.0 } else { 0.0 }, 0.8)
+        z += v * nullblood.DT
+        let _ = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, z), velocity: math.Vec3.new(0.0, 0.0, v) }) { _ => 0.0 }
+        let f = a.figure(a.now, t.to_f32() * nullblood.DT)
+        // Places relative to the feet of the body.
+        let here = math.Vec3.new(0.0, 0.0, z)
+        let there = math.Vec3.new(0.0, 0.0, z - v * nullblood.DT)
+        for pair in [(f.head.at, old.head.at), (f.hands[0].at, old.hands[0].at), (f.hands[1].at, old.hands[1].at), (f.body.at, old.body.at)] {
+            most = std.f32.max(most, pair.0.sub(here).distance(pair.1.sub(there)))
+        }
+        old = f
+    }
+    assert most < 0.12
+    let home = math.Vec3.new(0.0, 0.0, z)
+    assert a.feet[0].down && a.feet[1].down && a.now.pace == 0.0
+    for k in 0..2 { assert a.now.feet[k].distance(home) < 0.2 }
+}
+
+test "one arm waves while the legs run, and a hand holds a point" {
+    let a = Actor.new(1, math.Vec3.ZERO)
+    let b = a
+    a.act(.Wave, 200)
+    let hold = math.Vec3.ZERO
+    for t in 0..100 {
+        let z = 4.0 * nullblood.DT * (t + 1).to_f32()
+        let m = Motion { at: math.Vec3.new(0.0, 0.0, z), velocity: math.Vec3.new(0.0, 0.0, 4.0) }
+        hold = math.Vec3.new(0.3, 0.9, z + 0.1)
+        b.hold(0, hold)
+        let _ = a.tick(m) { _ => 0.0 }
+        let _ = b.tick(m) { _ => 0.0 }
+    }
+    let (f, g) = (a.figure(a.now, 1.0), b.figure(b.now, 1.0))
+    assert f.hands[1].at.y > a.build.shoulder && g.hands[1].at.y < b.build.shoulder
+    for k in 0..2 { assert f.feet[k].at == g.feet[k].at }
+    assert g.hands[0].at.distance(hold) < 0.001
+}
+
+test "a figure turns on the spot with steps, and it rides a floor that moves" {
+    let a = Actor.new(1, math.Vec3.ZERO)
+    let steps: u32 = 0
+    for t in 0..120 {
+        let down = a.tick(Motion { at: math.Vec3.ZERO, facing: std.f32.min(t.to_f32() * 0.05, 1.57) }) { _ => 0.0 }
+        if down.any() { steps += 1 }
+    }
+    assert steps >= 2 && steps < 8
+    for t in 0..100 {
+        let step = math.Vec3.new(0.03, 0.02, 0.0)
+        let _ = a.tick(Motion { at: step.scale((t + 1).to_f32()), facing: 1.57, ride: step }) { p => p.y }
+    }
+    for k in 0..2 { assert (a.now.feet[k].distance(a.now.at)) < 0.2 }
+}
+
+test "eyes blink for a short time, and not together" {
+    let closed: [u32; 2] = [0; 2]
+    let both: u32 = 0
+    for t in 0..3600 {
+        let one = blink(3, t.to_f32() * nullblood.DT) < 0.5
+        let two = blink(4, t.to_f32() * nullblood.DT) < 0.5
+        if one { closed[0] += 1 }
+        if two { closed[1] += 1 }
+        if one && two { both += 1 }
+    }
+    for n in closed { assert n > 100 && n < 360 }
+    assert both < 40
+}
+
+test "a tick and a figure ask for no memory" {
+    let a = Actor.new(1, math.Vec3.ZERO)
+    a.act(.Talk, 100)
+    let before = std.perf.heap_allocs()
+    let sum: f32 = 0.0
+    for t in 0..200 {
+        let _ = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, t.to_f32() * 0.05), velocity: math.Vec3.new(0.0, 0.0, 3.0), grounded: t % 60 < 40 }) { _ => 0.0 }
+        sum += a.figure(a.at(0.5), t.to_f32() * nullblood.DT).head.at.y
+    }
+    assert std.perf.heap_allocs() == before && sum > 100.0
+}
+
+test "a tall figure takes long steps, and its feet stay in reach of its legs" {
+    let build = Build { hip: 0.86, hips: 0.10, thigh: 0.41, shin: 0.41, ankle: 0.08, shoulder: 1.40, shoulders: 0.19, arm: 0.29, forearm: 0.27, neck: 1.48, head: 0.14 }
+    // A walk, a run and a sprint: meters each second, and the least and the most steps each second.
+    for part in [(2.2f32, 1.8f32, 2.6f32), (4.0, 2.4, 3.6), (5.4, 3.0, 4.0), (8.0, 3.5, 4.6)] {
+        let a = Actor.new(1, math.Vec3.ZERO, 0.0, build)
+        let steps = 0.0f32
+        let far: f32 = 0.0
+        for t in 0..600 {
+            let z = part.0 * nullblood.DT * (t + 1).to_f32()
+            let s = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, z), velocity: math.Vec3.new(0.0, 0.0, part.0) }) { _ => 0.0 }
+            if s.any() { steps += 0.1 }
+            let f = a.figure(a.now, 0.0)
+            for k in 0..2 { if a.feet[k].down { far = std.f32.max(far, f.legs[k].root.distance(f.feet[k].at)) } }
+        }
+        assert far < 0.88
+        assert steps > part.1 && steps < part.2
+    }
+}
+
+test "after a jump in a run the feet come down in turn again" {
+    for air in 28..44 {
+        let a = Actor.new(1, math.Vec3.ZERO)
+        let last: u32 = 9
+        let at: u64 = 12 + air
+        for t in 0..160 {
+            let z = 5.0 * nullblood.DT * (t + 1).to_f32()
+            let steps = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, z), velocity: math.Vec3.new(0.0, 0.0, 5.0), grounded: t < 12 || t >= 12 + air }) { _ => 0.0 }
+            // The landing itself is on both feet.
+            if t <= 12 + air { continue }
+            if steps.any() {
+                let foot: u32 = if steps.left { 0 } else { 1 }
+                assert !(steps.left && steps.right) && foot != last && t - at > 4
+                last = foot
+                at = t
+            }
+            if last == 9 { assert t < 12 + air + 25 }
+        }
+        assert last != 9
+    }
+}
+
+test "a landing in a run keeps the feet in reach of the legs, also to the side" {
+    for way in [math.Vec3.Z, math.Vec3.X, math.Vec3.X.neg(), math.Vec3.Z.neg()] {
+        let a = Actor.new(1, math.Vec3.ZERO)
+        let far: f32 = 0.0
+        for t in 0..180 {
+            let velocity = way.scale(5.28)
+            let _ = a.tick(Motion { at: velocity.scale(nullblood.DT * (t + 1).to_f32()), velocity, grounded: t < 60 || t >= 120 }) { _ => 0.0 }
+            let f = a.figure(a.now, 0.0)
+            for k in 0..2 { if t >= 120 && a.feet[k].down { far = std.f32.max(far, f.legs[k].root.distance(f.feet[k].at)) } }
+        }
+        assert far < (a.build.thigh + a.build.shin) * 1.08
+    }
+}
+
+test "a small figure is the same figure: its foot on the floor does not move" {
+    let a = Actor.new(1, math.Vec3.ZERO, 0.0, Build {}.sized(0.86))
+    let old = a
+    let slid: f32 = 0.0
+    for t in 0..200 {
+        let z = nullblood.DT * (t + 1).to_f32()
+        let _ = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, z), velocity: math.Vec3.Z }) { _ => 0.0 }
+        for k in 0..2 { if old.feet[k].down && a.feet[k].down { slid = std.f32.max(slid, toe(a, k).distance(toe(old, k))) } }
+        old = a
+    }
+    assert slid < 0.001
+}
+
+/// The foot rolls around this point.
+priv fn toe(a: Actor, k: u64) -> math.Vec3 { a.figure(a.now, 0.0).feet[k].point(math.Vec3.new(0.0, -a.build.ankle, 0.10 * a.build.scale())) }
+
+test "a figure at a new place is at rest, and stays at rest" {
+    let a = Actor.new(1, math.Vec3.ZERO)
+    a.act(.Wave, 300)
+    for i in 0..90 { let _ = a.tick(Motion { at: math.Vec3.new(0.0, 0.0, i.to_f32() * 0.08), velocity: math.Vec3.new(0.0, 0.0, 4.8) }, { _p => 0.0 }) }
+    assert a.now.lean.x > 0.01 && a.now.acts[0] > 0.5
+    let at = math.Vec3.new(5.0, 0.0, 0.0)
+    a.stand(at, 0.0)
+    let _ = a.tick(Motion { at }, { _p => 0.0 })
+    assert a.now.lean.length() < 0.001 && a.now.acts[0] == 0.0
+}
+
+test "a hand on a thing that moves goes smoothly between two ticks" {
+    let a = Actor.new(1, math.Vec3.ZERO)
+    for i in 0..30 {
+        a.hold(0, math.Vec3.new(0.1 * i.to_f32(), 1.0, 0.3))
+        let _ = a.tick(Motion { at: math.Vec3.ZERO }, { _p => 0.0 })
+    }
+    assert (a.at(0.5).hands[0].x - 2.85).abs() < 0.0001
+}
+
+test "a foot makes no jump when the speed changes at each moment, as between other people" {
+    let r = nullblood.feel.Rand.stream(5, 1)
+    let most: f32 = 0.0
+    for who in 0u32..20 {
+        let a = Actor.new(who, math.Vec3.ZERO)
+        let (at, v, want) = (math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO)
+        let facing: f32 = 0.0
+        for t in 0..1200 {
+            if t % 25 == 0 { want = if r.unit() < 0.3 { math.Vec3.ZERO } else { math.Vec3.new(r.spread() * 2.0, 0.0, r.spread() * 2.0) } }
+            v.x = nullblood.feel.approach(v.x, want.x + r.spread() * 0.3, 0.15)
+            v.z = nullblood.feel.approach(v.z, want.z + r.spread() * 0.3, 0.15)
+            at = at.add(v.scale(nullblood.DT))
+            if v.length() > 0.25 { facing += std.f32.clamp(nullblood.feel.wrap_angle(std.f32.atan2(v.x, v.z) - facing) * 0.16, -0.075, 0.075) }
+            let old = a.now.feet
+            let _ = a.tick(Motion { at, facing, velocity: v }) { _ => 0.0 }
+            for k in 0..2 { most = std.f32.max(most, a.now.feet[k].distance(old[k])) }
+        }
+    }
+    // A long step of 1.1 m in 6 ticks makes 0.28 m in its fastest tick.
+    assert most < 0.3
+}
+
+test "a far figure of a crowd has its ankles where the full figure has them" {
+    let a = Actor.new(4, math.Vec3.new(3.0, 1.0, -2.0), 0.7, Build {}.sized(0.9))
+    let most: f32 = 0.0
+    for t in 0u32..200 {
+        let speed: f32 = if t < 90 { 1.3 } else if t < 150 { 3.5 } else { 0.0 }
+        let facing = 0.7 + t.to_f32() * 0.01
+        let v = math.Vec3.new(facing.sin() * speed, 0.0, facing.cos() * speed)
+        let _ = a.tick(Motion { at: a.now.at.add(v.scale(nullblood.DT)), facing, velocity: v }) { _ => if t < 120 { 1.0 } else { 0.74 } } // a stair down
+        let f = a.figure(a.now, 0.5)
+        let one = crowd_figure(a, a.now, Costume {}, 0.5, nullblood.r3d.MaterialId { index: 0 })
+        // The same steps as `bend` in `CROWD_CODE`.
+        let words: [f32; 2] = [one.data.x, one.data.y]
+        let turn = math.Quat.from_rotation_y((one.data.z.to_u32() & 511).to_f32() / 512.0 * TAU)
+        for k in 0..2 {
+            let w = words[k].to_u32()
+            let ankle = math.Vec3.new((w & 255).to_f32() / 255.0 * 1.28 - 0.64, ((w >> 16) & 63).to_f32() / 63.0 * 0.56 - 0.66, ((w >> 8) & 255).to_f32() / 255.0 * 1.28 - 0.64)
+            most = std.f32.max(most, one.at.add(turn.mul_vec3(ankle.scale(one.scale.x))).distance(f.feet[k].at))
+        }
+        assert one.at == f.body.at
+    }
+    // Half of a step of the packed numbers, in each direction.
+    assert most > 0.0 && most < 0.006
+}

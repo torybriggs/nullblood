@@ -1,0 +1,202 @@
+/// Stone that a mason cut: flat faces between planes, sharp edges, and broken corners. It needs few triangles.
+namespace slumberfell.models
+
+/// The planes around a stone: a direction, and the distance from the middle of the stone.
+pub struct Cut { planes: Vec<math.Vec4>, seed: f32 }
+
+/// A number from 0 to 1 that is always the same for `k`.
+fn chance(k: f32) -> f32 { let x = (k * 12.9898 + 4.137).sin() * 43758.547; x - x.floor() }
+
+/// A block of this size around the origin. `flare` makes its top wider (below 0: narrower) and `deep` makes its top deeper, in meters for each meter of height.
+fn cut_block(size: math.Vec3, seed: f32, flare: f32 = 0.0, deep: f32 = 0.0) -> Cut {
+    let c = Cut { planes: [], seed }
+    for i in 0u32..6 {
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        // No face is exactly straight.
+        let (a, b) = ((chance(seed * 7.1 + i.to_f32()) - 0.5) * 0.22, (chance(seed * 3.3 + i.to_f32() * 1.7) - 0.5) * 0.22)
+        match i / 2 {
+            0 => c.face(v(side, a - flare, b), v(side * size.x * 0.5, 0.0, 0.0))
+            1 => c.face(v(a, side, b), v(0.0, side * size.y * 0.5, 0.0))
+            _ => c.face(v(a, b - deep, side), v(0.0, 0.0, side * size.z * 0.5))
+        }
+    }
+    c
+}
+
+/// One more flat face: all beyond `through` in the direction `to` goes away.
+fn Cut.face(mut c: Cut, to: math.Vec3, through: math.Vec3) {
+    let n = to.normalize_or_zero()
+    c.planes.push(math.Vec4.new(n.x, n.y, n.z, n.dot(through)))
+}
+
+/// The corners of each face.
+priv fn faces(planes: [math.Vec4]) -> Vec<Vec<math.Vec3>> {
+    let all: Vec<Vec<math.Vec3>> = []
+    for i in 0..planes.len() {
+        let q = planes[i]
+        let n = v(q.x, q.y, q.z)
+        let a = n.cross(if n.y.abs() < 0.8 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero()
+        let b = n.cross(a)
+        let middle = n.scale(q.w)
+        let ring: Vec<math.Vec3> = [middle.add(a.scale(20.0)), middle.add(b.scale(20.0)), middle.sub(a.scale(20.0)), middle.sub(b.scale(20.0))]
+        for j in 0..planes.len() {
+            if j == i || ring.is_empty() { continue }
+            let o = planes[j]
+            let next: Vec<math.Vec3> = []
+            for k in 0..ring.len() {
+                let (p, r) = (ring[k], ring[(k + 1) % ring.len()])
+                let (d, e) = (p.x * o.x + p.y * o.y + p.z * o.z - o.w, r.x * o.x + r.y * o.y + r.z * o.z - o.w)
+                if d <= 0.0 { next.push(p) }
+                if (d < 0.0) != (e < 0.0) && d != e { next.push(p.lerp(r, d / (d - e))) }
+            }
+            ring = move next
+        }
+        all.push(move ring)
+    }
+    all
+}
+
+/// The stone at its place. `chip` is the width of its worn edges in meters, and `breaks` is how many corners are gone.
+/// The UV has the direction of the face at rest (1 is up), for moss, and `kind` with a part of 1 that is different for each stone.
+fn Cut.stone(c: Cut, at: math.Vec3, turn: math.Quat, chip: f32, breaks: u32 = 2, kind: f32 = 0.0) -> nullblood.r3d.Shape {
+    let planes: Vec<math.Vec4> = []
+    for q in c.planes { planes.push(q) }
+    // The corners that are gone.
+    for i in 0u32..breaks {
+        let whole = faces(planes)
+        let ring = whole[(chance(c.seed * 5.7 + i.to_f32() * 2.3) * whole.len().to_f32()).to_u64() % whole.len()].clone()
+        if ring.is_empty() { continue }
+        let p = ring[(chance(c.seed * 9.1 + i.to_f32() * 4.9) * ring.len().to_f32()).to_u64() % ring.len()]
+        let k = c.seed + i.to_f32() * 3.7
+        let n = p.normalize_or_zero().add(v(chance(k) - 0.5, chance(k + 1.0) - 0.5, chance(k + 2.0) - 0.5).scale(0.7)).normalize_or_zero()
+        planes.push(math.Vec4.new(n.x, n.y, n.z, n.dot(p) - chip * (2.0 + 5.0 * chance(k + 3.0))))
+    }
+    // A narrow face along each edge, and its width is different each time.
+    let sharp = planes.len()
+    let whole = faces(planes)
+    for i in 0..(if chip > 0.0 { sharp } else { 0 }) {
+        for k in 0..whole[i].len() {
+            let p = whole[i][k].lerp(whole[i][(k + 1) % whole[i].len()], 0.5)
+            for j in i + 1..sharp {
+                let (a, b) = (planes[i], planes[j])
+                if (p.x * b.x + p.y * b.y + p.z * b.z - b.w).abs() > 0.0005 { continue }
+                let n = v(a.x + b.x, a.y + b.y, a.z + b.z)
+                if n.length() > 1.92 { continue }
+                let n = n.add(v(chance(p.x) - 0.5, chance(p.y) - 0.5, chance(p.z) - 0.5).scale(0.18)).normalize_or_zero()
+                planes.push(math.Vec4.new(n.x, n.y, n.z, n.dot(p) - chip * (0.12 + 0.88 * chance(p.x + p.y * 3.0 + p.z * 7.0))))
+            }
+        }
+    }
+    let s = nullblood.r3d.Shape.new()
+    let last = faces(planes)
+    let tone = kind + 0.05 + 0.9 * chance(c.seed * 2.9)
+    // Ember has in place of the direction its way across: 0 in the middle line of its long side, and 1 at the edge.
+    let most = math.Vec3.ZERO
+    for ring in last { for p in ring { most = v(std.f32.max(most.x, p.x.abs()), std.f32.max(most.y, p.y.abs()), 0.0) } }
+    let across = if kind != EMBER { math.Vec3.ZERO } else if most.x < most.y { v(1.0 / most.x, 0.0, 0.0) } else { v(0.0, 1.0 / most.y, 0.0) }
+    for i in 0..last.len() {
+        if last[i].len() < 3 { continue }
+        let n = turn.mul_vec3(v(planes[i].x, planes[i].y, planes[i].z))
+        let first = s.count()
+        for p in last[i] { let _ = s.vertex(turn.mul_vec3(p).add(at), n, if kind == EMBER { across.dot(p) } else { n.y }, tone, if i < sharp { 0.0 } else { 1.0 }) }
+        for k in 1..last[i].len().to_u32() - 1 { s.triangle(first, first + k, first + k + 1) }
+    }
+    s
+}
+
+/// The kinds of stone for `STONE_SURFACE`. They are the full number in the second value of the UV.
+const EMBER: f32 = 1.0
+const MARBLE: f32 = 2.0
+const CARVED: f32 = 3.0
+
+/// A creature of cut stones that ember holds together. `chip` is the width of the worn edges.
+struct Mason { m: nullblood.model.Model, rock: nullblood.model.Paint, fire: nullblood.model.Paint, chip: f32 }
+
+/// `size` is how large the grain of its stone is, in meters. The stone goes between the two colors.
+fn mason(size: f32, chip: f32, color: math.Vec3 = nullblood.r3d.rgb(0x756E64), second: math.Vec3 = nullblood.r3d.rgb(0x58524A)) -> Mason {
+    let m = nullblood.model.Model.new()
+    let rock = m.paint("rock", nullblood.r3d.Material {
+        color, second, mottle: 0.35, rough: 0.86, finish: .Stone, size, relief: 1.1
+        wear: 0.40, worn: color.scale(1.8), worn_metal: 0.0
+    })
+    let fire = m.paint("ember", nullblood.r3d.Material { color: nullblood.r3d.rgb(0x1A0A06), rough: 0.9, glow: nullblood.r3d.rgb(0xFF3A0A).scale(1.6) })
+    Mason { m: move m, rock, fire, chip }
+}
+
+fn tilted(x: f32, y: f32, z: f32) -> math.Quat { math.Quat.from_rotation_y(y).mul(math.Quat.from_rotation_x(x)).mul(math.Quat.from_rotation_z(z)) }
+
+fn Mason.stone(mut p: Mason, c: Cut, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, breaks: u32 = 2, kind: f32 = 0.0) { p.m.add(p.rock, c.stone(at, turn, p.chip, breaks, kind)) }
+/// The ember is behind the plates, so only the gaps between them show it.
+fn Mason.ember(mut p: Mason, size: math.Vec3, at: math.Vec3, turn: math.Quat = math.Quat.IDENTITY) { p.m.add(p.fire, cut_block(size, at.y + at.x).stone(at, turn, 0.0, 0, EMBER)) }
+
+/// The look of these stones: a different tone for each stone, dirt in streaks, moss on the upper sides, and the rest of a pattern on some plates.
+/// The ember is dark red and only in thin lines at 1, and all of it is bright gold at 3.
+/// `data.z` is 1 for a small cairn: its size, its dark joints, and less moss. `data.y` is 1 in the first moments of a blow: then the stone is white gold.
+/// `data.w` is how much the camera looks through (`great_stone`): the ember is less bright then.
+pub const STONE_SURFACE: str = r"
+const STRUCK = vec3f(0.95, 0.66, 0.26);
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.object;
+    let kind = floor(in.uv.y);
+    let tone = fract(in.uv.y);
+    let near = fbm(p.xz * 3.1 + p.y * 1.7, 3);
+    if (kind == 1) {
+        let heat = saturate((in.data.x - 1) / 2);
+        // Hot cracks in dark stone: white gold in the middle, and red at the edge.
+        let vein = 1 - abs(2 * fbm(p.xy * mix(3.0, 6.5, in.data.z) + p.z * 2.9, 3) - 1);
+        var open = smoothstep(mix(0.80, 0.60, heat), mix(0.98, 1.0, heat), vein);
+        // In a small cairn it is one thin crack that wanders along the ember.
+        if (in.data.z > 0.5) {
+            let crack = abs(in.uv.x + 1.3 * (fbm(vec2f(p.y * 9.0 + p.x * 2.0, p.z * 7.0 + tone), 2) - 0.5));
+            open = (1 - smoothstep(0.03, mix(0.26, 0.42, heat), crack)) * mix(0.55, 1.0, vein);
+        }
+        (*s).glow = mix(vec3f(1.0, 0.045, 0.008), mix(vec3f(1.0, 0.09, 0.010), vec3f(1.0, 0.36, 0.05), open * open), heat) * (mix(0.10, 0.07, heat) + open * mix(mix(1.9, 1.0, in.data.z), 0.85, heat)) * in.data.x * 1.25;
+        (*s).color = vec3f(0.02, 0.012, 0.01);
+        (*s).glow = ((*s).glow + STRUCK * in.data.y) * (1 - in.data.w);
+        return;
+    }
+    let big = fbm(p.xy * 0.9 + p.z * 0.8 + tone * 9.0, 3);
+    var c = (*s).color * mix(0.72, 1.28, tone);
+    // Rain draws dark lines down the sides.
+    let side = 1 - abs(in.uv.x);
+    let rain = value_noise(vec2f((p.x + p.z * 0.37) * 5.0, p.y * 0.8 + tone * 20.0));
+    c *= 1 - 0.24 * side * smoothstep(0.45, 0.85, rain);
+    if (kind == 3) {
+        // Squares in squares, and time took a part of them.
+        let q = fract(vec2f(p.x + p.z * 0.35, p.y) / 0.36) - 0.5;
+        let d = max(abs(q.x), abs(q.y));
+        let line = smoothstep(0.055, 0.02, min(abs(d - 0.40), min(abs(d - 0.24), abs(d - 0.07))));
+        // One band at the chest and the back, and one at the forearm, with a line below and above.
+        let far = min(abs(p.y - 3.96), abs(p.y - 2.52));
+        let band = max(line * step(far, 0.36), smoothstep(0.045, 0.02, abs(far - 0.42)));
+        c *= 1 - 0.65 * band * smoothstep(0.40, 0.52, big) * smoothstep(0.75, 0.55, abs(in.uv.x));
+    }
+    // On the shoulders of the Warden the moss is a coat, and it hangs down. The head has none.
+    let coat = smoothstep(4.0, 4.5, p.y) * max(smoothstep(0.7, 1.0, abs(p.x)), smoothstep(0.3, 0.0, p.z));
+    let moss = smoothstep(0.42, 0.74, in.uv.x * 0.75 + (near - 0.5) * 0.9 + (big - 0.5) * 0.8 + 0.62 * coat - 0.24 * in.data.z);
+    c = mix(c, mix(vec3f(0.035, 0.050, 0.012), vec3f(0.135, 0.140, 0.035), near), moss);
+    (*s).color = c;
+    (*s).rough = mix((*s).rough, 0.97, moss);
+    // A small cairn is dark in its joints, and its ember lights the stone around it.
+    let deep = in.data.z * (1 - smoothstep(0.16, 0.52, distance(p * vec3f(1, 0.8, 1), vec3f(0.0, 0.70, 0.0))));
+    (*s).color *= 1 - 0.72 * deep;
+    (*s).glow += vec3f(0.55, 0.07, 0.012) * deep * deep * in.data.x * 0.09;
+    // The tone and the dirt of the stone stay in the flash.
+    (*s).glow += STRUCK * in.data.y * mix(0.22, 0.75, tone) * mix(0.5, 1.3, big);
+}
+"
+
+/// The same stone for the Warden. `data.w` is how much of a part the camera looks through, 0 to 1.
+pub fn great_stone() -> str { "${STONE_SURFACE}fn open(in: CutIn) -> f32 { return in.data.w; }\n" }
+
+/// The things of the place to practice, each around its own foot: `block` is stone, and `post` is wood.
+pub fn practice() -> nullblood.model.Model {
+    let p = mason(0.9, 0.03)
+    p.m.part("block", math.Vec3.ZERO)
+    p.stone(cut_block(v(0.90, 1.40, 0.70), 3.0, -0.12), v(0.0, 0.58, 0.0))
+    p.m.part("post", math.Vec3.ZERO)
+    let wood = p.m.paint("wood", old_wood())
+    p.m.add(wood, nullblood.r3d.sweep([knot(0.0, -0.3, 0.0, 0.135), knot(0.01, 0.5, 0.0, 0.125), knot(-0.01, 1.3, 0.01, 0.12), knot(0.0, 1.78, 0.0, 0.10)], 12, 6))
+    for y in [0.72f32, 1.38] { p.m.add(p.fire, nullblood.r3d.torus(0.128, 0.012, 20), v(0.0, y, 0.0)) }
+    p.m
+}

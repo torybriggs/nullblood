@@ -1,0 +1,56 @@
+/// The old stone of the valley: rocks, the ruins, the giant. All of them have moss on their upper sides, lichen, dark lines from the rain, and
+/// a wet, green foot where they come out of the ground or the water. So a stone never meets the grass in a clean line.
+namespace slumberfell
+
+/// The layers of `ground_map`, in the order of `GROUND_PICTURES`. The code of the shaders uses the same numbers.
+const GROUND_PICTURES: [str; 11] = ["skin", "cliff", "soil", "shore", "bark", "ivy", "fern", "reeds", "leaves", "block", "mat"]
+
+fn ground_files(side: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in GROUND_PICTURES { out.push(if side < 1024 { "$name-512.webp" } else { "$name.webp" }) }
+    out
+}
+
+/// `old_stone(in, base, age, seam)`: `base` is the clean stone with its height in alpha. `age` is the amount of moss and lichen, 0 to 1. `seam` is
+/// 1 at the edge of a cut block, where the moss starts.
+const OLD_STONE: str = r"
+struct Old { color: vec3f, normal: vec3f, green: f32, wet: f32 }
+fn wide_noise(p: vec3f) -> vec4f { return textureSampleLevel(air_noise, around_it, p / 7.3, 0); }
+fn stone_pixel(in: SurfaceIn) -> f32 { return max(length(in.world_dx), length(in.world_dy)); }
+fn old_stone(in: SurfaceIn, base: vec4f, age: f32, seam: f32) -> Old {
+    let p = in.world; let pixel = stone_pixel(in);
+    let big = wide_noise(p);
+    var mid = vec4f(0.5);
+    if (pixel < 0.36) { mid = mix(textureSampleLevel(air_noise, around_it, p / 1.9 + 0.3, 0), mid, smoothstep(0.10, 0.36, pixel)); }
+    let run = textureSampleLevel(air_noise, around_it, vec3f(p.x / 1.7 + big.r * 0.6, p.y / 11 + 0.2, p.z / 1.7 + big.g * 0.6), 0).a;
+    return old_stone_of(in, big, mid, run, base, age, seam);
+}
+// The same for a look that has these reads: `big` and `mid` are noise, and `run` is the dirt that rain takes down, 0.5 to 0.7.
+fn old_stone_of(in: SurfaceIn, big: vec4f, mid: vec4f, run: f32, base: vec4f, age: f32, seam: f32) -> Old {
+    let p = in.world;
+    let n = in.normal;
+    // Spots that are smaller than a pixel flash when the camera moves, so they go away with the distance.
+    let pixel = stone_pixel(in);
+    var near = vec4f(0.5);
+    if (pixel < 0.09) { near = mix(textureSampleLevel(air_noise, around_it, p / 0.47 + 0.7, 0), near, smoothstep(0.02, 0.09, pixel)); }
+    var c = base.rgb * (0.62 + 0.75 * big.a) * mix(0.55, 1.12, smoothstep(0.15, 0.75, base.a));
+    // Rain takes dirt down the upright sides.
+    c *= mix(1.0, 0.52, smoothstep(0.48, 0.70, run) * smoothstep(0.7, 0.2, abs(n.y)) * age);
+    // Lichen: pale spots with a clear edge, and some of them are ochre.
+    let spot = smoothstep(0.600, 0.640, mid.g * 0.55 + near.g * 0.45 + (big.r - 0.5) * 0.25);
+    c = mix(c, mix(vec3f(0.36, 0.37, 0.30), vec3f(0.42, 0.27, 0.07), smoothstep(0.52, 0.60, mid.b)) * (0.75 + 0.5 * near.a), spot * 0.75 * age);
+    // The foot: `above` is the height over the ground.
+    let above = min(p.y - land_near(p.xz), 9.0);
+    let ragged = (mid.a - 0.5) * 1.1 + (near.a - 0.5) * 0.4;
+    let foot = smoothstep(0.75, 0.02, above + ragged * 0.8);
+    let bank = smoothstep(1.0, 0.25, p.y + ragged * 0.5);
+    let green = smoothstep(0.80, 1.12, n.y * 0.95 + seam * 0.75 + ragged * 0.75 + (big.g - 0.5) * 0.5 + foot * 0.40 + (0.5 - base.a) * 0.45) * age;
+    let moss = mix(vec3f(0.045, 0.052, 0.012), vec3f(0.185, 0.170, 0.036), saturate(near.a * 1.5 - 0.25)) * (0.6 + 0.8 * near.r);
+    c = mix(c, moss, green);
+    c *= 1 - 0.50 * max(foot * (1 - green), bank);
+    let wet = max(vale.wet.x, bank);
+    c *= 1 - 0.40 * wet;
+    let slope = vec3f(near.r - near.g, near.a - 0.5, near.b - near.r) * mix(0.18, 0.75, green) + vec3f(mid.r - mid.g, 0, mid.b - mid.r) * 0.16;
+    return Old(c, normalize(n - slope), green, wet);
+}
+"

@@ -1,0 +1,75 @@
+/// The air is never empty: dust in the evening, embers in the quarry, mist in the city, snow on the summit.
+/// They stay in a box around the camera, and the headlight and the lamps light them.
+namespace afterglow.fx
+
+/// Width, height and depth of the box.
+const BOX: [f32; 3] = [40.0, 24.0, 18.0]
+
+@derive(Copy)
+struct Mote { x: f32, y: f32, z: f32, w: f32 }
+
+pub struct Motes {
+    all: Vec<Mote> = []
+    drift: [f32; 2] = [0.0; 2]
+    size: f32 = 0.03
+    sway: f32 = 0.5
+    twinkle: f32 = 0.5
+    color: math.Vec3 = math.Vec3.ONE
+    /// How much light of the lamps they take.
+    takes: f32 = 0.6
+    /// The last of `all` that are fireflies.
+    flies: u64 = 0
+}
+
+fn Motes.load(mut m: Motes, theme: afterglow.ride.Theme, palette: afterglow.art.Palette, count: u32) {
+    let (drift, size, sway, twinkle, hex, power): ([f32; 2], f32, f32, f32, u32, f32) = match theme {
+        .Dusk => ([-0.5, 0.06], 0.026, 0.5, 0.6, palette.sun, 0.8)
+        .Quarry => ([-0.3, 0.7], 0.024, 0.7, 0.9, palette.lamp, 1.5)
+        .City => ([-0.15, 0.12], 0.026, 0.3, 0.8, palette.sky_low, 1.0)
+        .Summit => ([-3.4, -1.5], 0.04, 0.8, 0.1, palette.ground_top, 0.6)
+    }
+    m.drift = drift
+    m.size = size
+    m.sway = sway
+    m.twinkle = twinkle
+    m.color = nullblood.r3d.rgb(hex).scale(power)
+    m.flies = if theme == .Dusk { 26 } else { 0 }
+    let rand = nullblood.feel.Rand.stream(11, 5)
+    m.all.clear()
+    for _ in 0..count { m.all.push(Mote { x: rand.unit(), y: rand.unit(), z: rand.unit(), w: rand.unit() }) }
+}
+
+/// `x` in the box of size `n` around `middle`.
+priv fn wrap(x: f32, middle: f32, n: f32) -> f32 {
+    let t = (x - middle) / n + 0.5
+    (t - std.f32.floor(t) - 0.5) * n + middle
+}
+
+fn Motes.write(m: Motes, mut out: [f32], from: u64, eye: Eye, air: AirLight, ground: Contour, camera: nullblood.r3d.Camera, time: f32) {
+    let first_fly = m.all.len() - std.num.min(m.flies, m.all.len())
+    let hue = packed(m.color.scale(1.0 / std.f32.max(m.color.x, std.f32.max(m.color.y, m.color.z))))
+    let bright = std.f32.max(m.color.x, std.f32.max(m.color.y, m.color.z))
+    for i in 0..m.all.len() {
+        let q = m.all[i]
+        let pace = 0.5 + q.w
+        let (a, b) = (std.f32.sin(time * 0.9 + q.x * 40.0), std.f32.sin(time * 1.3 + q.y * 40.0 + 1.57))
+        let x = wrap(q.x * BOX[0] + m.drift[0] * pace * time + a * m.sway * 0.4, camera.target.x, BOX[0])
+        let y = wrap(q.y * BOX[1] + m.drift[1] * pace * time + b * m.sway * 0.4, camera.target.y, BOX[1])
+        let z = wrap(q.z * BOX[2], -2.0, BOX[2])
+        let edge = std.f32.max((x - camera.target.x).abs() / (BOX[0] * 0.5), (y - camera.target.y).abs() / (BOX[1] * 0.5))
+        let fade = std.f32.clamp((1.0 - edge) * 4.0, 0.0, 1.0)
+        let size = m.size * (0.5 + q.w * q.w * 1.4)
+        let light = air.at(x, y)
+        let gain = (light.x + light.y + light.z) * 0.333 - 1.0
+        let (color, k) = (hue, bright * fade * (1.0 - m.twinkle * (0.5 - 0.5 * std.f32.sin(time * (1.0 + 3.0 * q.z) + q.x * 90.0))) * (1.0 + std.f32.max(gain, 0.0) * m.takes))
+        if i >= first_fly {
+            // A firefly stays low over the grass, and its light goes on for one second at a time.
+            let floor = ground.under(x)
+            let blink = std.f32.max(0.0, std.f32.sin(time * (0.7 + q.w) + q.x * 60.0))
+            let low = floor + 0.35 + q.y * 1.3 + b * 0.3
+            put_card(mut out, from + i, math.Vec3.new(x + a * 0.8, low, -0.8 - q.z * 4.0), eye.right.scale(0.085), eye.up.scale(0.085), math.Vec4.new(MOTE + 0.5, 0.0, packed(math.Vec3.new(0.75, 1.0, 0.25)), blink * blink * 3.0 * fade))
+            continue
+        }
+        put_card(mut out, from + i, math.Vec3.new(x, y, z), eye.right.scale(size), eye.up.scale(size), math.Vec4.new(MOTE + 0.5, 0.0, color, k))
+    }
+}

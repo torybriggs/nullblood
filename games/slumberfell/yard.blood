@@ -1,0 +1,110 @@
+/// What the staff meets that is no enemy, and a place to practice it.
+///
+/// `?seed=77` opens the practice: a cairn and a wick that stand up again, a block of stone and a post of wood. Nothing there hurts, and it changes
+/// no save. `?seed=79` is the same place, but there the cairn and the wick fight.
+namespace slumberfell
+
+pub const YARD: u32 = 77
+pub const FIGHT: u32 = 79
+/// `?seed=78` starts in front of the Warden.
+pub const WARDEN_SEED: u32 = 78
+/// `?seed=76` starts on the road, 26 m before the split bell.
+pub const BELL_SEED: u32 = 76
+/// Where the hero stands, and the turn to the cairn.
+pub const YARD_AT: math.Vec3 = math.Vec3 { x: -186.0, y: 13.0, z: 228.0 }
+pub const YARD_VIEW: f32 = 2.757
+/// The places of the four things from the hero: to the left, and to the front.
+const CAIRN_AT: math.Vec2 = math.Vec2 { x: 0.0, y: 5.0 }
+const WICK_AT: math.Vec2 = math.Vec2 { x: 4.6, y: 6.5 }
+const BLOCK_AT: math.Vec2 = math.Vec2 { x: -3.4, y: 4.6 }
+const POST_AT: math.Vec2 = math.Vec2 { x: 3.0, y: 2.2 }
+/// How far the staff reaches from the middle of the hero.
+const STAFF: f32 = 1.95
+
+priv fn World.yard_place(w: World, p: math.Vec2) -> math.Vec3 {
+    let (s, c) = YARD_VIEW.sin_cos()
+    let (x, z) = (YARD_AT.x + p.x * c + p.y * s, YARD_AT.z + p.y * c - p.x * s)
+    math.Vec3.new(x, w.valley.height(x, z), z)
+}
+pub fn World.block_at(w: World) -> math.Vec3 { w.yard_place(BLOCK_AT) }
+pub fn World.post_at(w: World) -> math.Vec3 { w.yard_place(POST_AT) }
+
+fn World.open_yard(mut w: World, tame: bool) {
+    w.yard = true
+    w.shards.clear()
+    w.wicks.clear()
+    let (cairn, wick) = (w.yard_place(CAIRN_AT), w.yard_place(WICK_AT))
+    w.shards.push(Shard { at: cairn, home: cairn, group: 0, facing: YARD_VIEW + std.f32.PI, tame, again: true })
+    w.wicks.push(Wick { at: wick, home: wick, tame, again: true })
+    let _ = w.room.add(nullblood.phys.box3(math.Vec3.new(0.45, 0.7, 0.35), math.Quat.from_rotation_y(YARD_VIEW)), w.block_at().add(math.Vec3.Y.scale(0.6)), 0.0)
+    w.post = w.room.bodies.len().to_u32()
+    let _ = w.room.add(nullblood.phys.capsule3(math.Vec3.ZERO, math.Vec3.Y.scale(1.7), 0.13), w.post_at(), 0.0)
+    w.hour = 9.0
+    w.wake()
+}
+
+fn World.open_gate(mut w: World) {
+    w.wake()
+    // Behind the Warden stand the fingers.
+    let (s, c) = HAND_TURN
+    w.warden.facing = std.f32.atan2(s, -c)
+    let at = w.warden.at.add(nullblood.phys.way_of(w.warden.facing).scale(7.5))
+    w.starts(at, w.warden.facing + std.f32.PI)
+}
+fn World.open_bell(mut w: World) {
+    w.wake()
+    let at = BELL.at().sub(nullblood.phys.way_of(BELL_YAW).scale(26.0))
+    w.starts(math.Vec3.new(at.x, w.valley.floor(at.x, at.z).y, at.z), BELL_YAW)
+    w.hour = 7.6
+}
+/// The hero stands there, and the view goes the same way.
+priv fn World.starts(mut w: World, at: math.Vec3, yaw: f32) {
+    let c = w.feel.walk
+    w.hero.walk.place(mut w.room, c, at, yaw)
+    w.hero.good = at
+    w.aim = nullblood.phys.Aim.new(yaw, 0.17)
+}
+
+/// At the tick of contact with no enemy: the staff meets a wall, a trunk or the ground, or it goes through the air.
+fn World.meet(mut w: World) {
+    let h = w.hero
+    if h.act != .Strike || h.since != SWINGS[h.swing].wind || h.struck != 0 { return }
+    let (heavy, way) = (h.swing == 2, h.blow())
+    let chest = h.at().add(math.Vec3.Y.scale(1.05))
+    // The middle first, and then the two sides of the arc.
+    for angle in [0.0f32, 0.5, -0.5] {
+        let to = chest.add(nullblood.phys.way_of(h.walk.facing + angle).scale(STAFF))
+        let .Some(hit) = w.room.sweep(nullblood.phys.Shape { spatial: true }, chest, to, h.walk.body) else { continue }
+        if w.bell.has(hit.id) { w.rings(hit.point, way, heavy); return }
+        let trunk = hit.id >= w.woods.body.to_u64() && hit.id < w.woods.body.to_u64() + TRUNKS
+        let stuff: Stuff = if trunk || w.yard && hit.id == w.post.to_u64() { .Wood } else { .Stone }
+        w.hero.bounces()
+        w.emit(.Knocked { at: hit.point, way, stuff, heavy })
+        w.clock.world.stop(if heavy { 6 } else { 4 })
+        return
+    }
+    let far = h.at().add(nullblood.phys.way_of(h.walk.facing).scale(1.5))
+    let on_stone = h.walk.floor is .Some(_)
+    let ground: Ground = if on_stone { .Stone } else { w.valley.kind(far.x, far.z) }
+    let at = math.Vec3.new(far.x, if on_stone { h.at().y } else { w.valley.height(far.x, far.z) }, far.z)
+    // The third strike comes down on the ground.
+    if heavy && ground == .Stone {
+        w.hero.bounces()
+        w.emit(.Knocked { at, way, stuff: .Stone, heavy })
+        w.clock.world.stop(6)
+        return
+    }
+    w.emit(.Swept { at, way, ground, heavy })
+    if heavy { w.clock.world.stop(3) }
+}
+
+/// The block of stone and the post of wood, for the picture.
+pub fn open_yard(mut s: nullblood.r3d.Scene, w: World) -> nullblood.model.Prop {
+    let p = slumberfell.models.practice().open(mut s)
+    p.put(mut s, "block", [nullblood.r3d.Instance { at: w.block_at(), turn: math.Quat.from_rotation_y(YARD_VIEW) }])
+    p.put(mut s, "post", [nullblood.r3d.Instance { at: w.post_at() }])
+    p
+}
+pub fn shake_post(mut s: nullblood.r3d.Scene, p: nullblood.model.Prop, w: World, blow: Impact) {
+    if blow.wood < 1.0 { p.put(mut s, "post", [nullblood.r3d.Instance { at: w.post_at(), turn: blow.tremble() }]) }
+}

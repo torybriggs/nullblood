@@ -1,0 +1,265 @@
+/// Lantern Yard: a gold drop rolls through a dark yard and lights the lamps. The level is data (`levels/yard.blood`),
+/// so this game is also the example of `nullblood.level`: the kinds, the way in, and the live settings.
+namespace lablevel
+
+const RADIUS: f32 = 0.35
+/// A lamp takes the light of a drop that is this near.
+const REACH: f32 = 1.3
+/// Below this height the drop is lost and starts again.
+const DEEP: f32 = -8.0
+const REST: u32 = 60
+/// Ticks that a gate needs to go down.
+const OPENS: u32 = 50
+
+/// A box that stops the drop. `up` is the middle of the box above its place.
+@derive(Copy)
+struct Block { kind: BlockKind, at: math.Vec3, turn: math.Quat, scale: math.Vec3, half: math.Vec3, up: f32, open: f32 = 0.0, wait: u32 = 0 }
+@derive(Copy, Eq)
+enum BlockKind { Slab, Wall, Gate }
+/// A round thing that stops the drop.
+@derive(Copy)
+struct Post { kind: PostKind, at: math.Vec3, turn: math.Quat, scale: math.Vec3, radius: f32, height: f32 }
+@derive(Copy, Eq)
+enum PostKind { Pillar, Tree }
+/// `lit_at`: the tick at which the drop lit it, or 0 for a lamp that is on from the start.
+@derive(Copy)
+struct Lamp { at: math.Vec3, turn: math.Quat, scale: math.Vec3, color: math.Vec3, power: f32, range: f32, lit_at: Option<u32> = .None }
+/// `gate` is its place in `blocks`. `stay`: ticks that the gate is open after the drop leaves.
+@derive(Copy)
+struct Plate { at: math.Vec3, turn: math.Quat, scale: math.Vec3, gate: Option<u64>, stay: u32, down: bool = false }
+
+@derive(Copy)
+struct Feel { speed: f32, grip: f32, gravity: f32, bounce: f32 }
+
+pub struct World {
+    seed: u32
+    t: u32 = 0
+    level: nullblood.level.Level
+    look: nullblood.level.Look
+    feel: Feel
+    start: math.Vec3 = math.Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    at: math.Vec3 = math.Vec3.ZERO
+    v: math.Vec3 = math.Vec3.ZERO
+    roll: math.Quat = math.Quat.IDENTITY
+    blocks: Vec<Block>
+    posts: Vec<Post>
+    lamps: Vec<Lamp>
+    plates: Vec<Plate>
+    lit: u32 = 0
+    falls: u32 = 0
+    /// The ticks of the last events, for the sound and the picture.
+    lit_at: u32 = 0
+    fell_at: u32 = 0
+    pressed_at: u32 = 0
+    gate_at: u32 = 0
+    /// The drop is on a floor, and its speed into the thing that it hit in this tick.
+    ground: bool = false
+    bump: f32 = 0.0
+    ended: u32 = 0
+}
+
+impl nullblood.level.Stage for World {
+    fn kinds(mut k: nullblood.level.Kinds) {
+        k.level("yard", YARD)
+        k.level("bridge", BRIDGE)
+        k.look()
+        k.one("feel", "How the drop rolls")
+        k.number("speed", 6.0, 1.0, 14.0, "Meters each second")
+        k.number("grip", 4.0, 1.0, 12.0, "More starts and stops faster")
+        k.number("gravity", 18.0, 4.0, 40.0)
+        k.number("bounce", 0.25, 0.0, 0.9)
+        k.thing("start", "The drop starts here", 0.7, 0.7, 0.7)
+        k.thing("slab", "Stone to roll on: a floor, a step or a ramp", 2.0, 0.5, 2.0)
+        k.thing("wall", "It stops the drop", 2.0, 2.0, 0.5)
+        k.thing("pillar", "A round column", 0.8, 3.0, 0.8)
+        k.thing("tree", "A dark cypress", 1.2, 4.0, 1.2)
+        k.thing("lamp", "The goal: roll near it to light it", 0.6, 1.9, 0.6)
+        k.color("color", 0xffb545)
+        k.number("power", 9.0, 0.0, 40.0)
+        k.number("range", 8.0, 1.0, 20.0, "Meters")
+        k.switch("lit", false, "It is on from the start")
+        k.thing("gate", "It goes down when its plate is pressed", 2.0, 2.0, 0.4)
+        k.thing("plate", "Roll on it to open a gate", 1.4, 0.1, 1.4)
+        k.link("opens", "The name of a gate")
+        k.number("stay", 0.0, 0.0, 20.0, "Seconds that it stays open. 0: always")
+    }
+
+    fn enter(seed: u32, level: nullblood.level.Level) -> World {
+        let w = World { seed, level: level.clone(), look: level.look(), feel: feel_of(level), blocks: [], posts: [], lamps: [], plates: [] }
+        for t in level.things {
+            match t.kind {
+                "start" => w.start = t.at.add(math.Vec3.Y.scale(RADIUS))
+                "slab" => w.blocks.push(block(.Slab, t, math.Vec3.new(1.0, 0.25, 1.0)))
+                "wall" => w.blocks.push(block(.Wall, t, math.Vec3.new(1.0, 1.0, 0.25)))
+                "gate" => w.blocks.push(block(.Gate, t, math.Vec3.new(1.0, 1.0, 0.2)))
+                "pillar" => w.posts.push(Post { kind: .Pillar, at: t.at, turn: t.turn, scale: t.scale, radius: 0.36 * t.scale.x, height: 3.0 * t.scale.y })
+                "tree" => w.posts.push(Post { kind: .Tree, at: t.at, turn: t.turn, scale: t.scale, radius: 0.25 * t.scale.x, height: 4.0 * t.scale.y })
+                "lamp" => {
+                    w.posts.push(Post { kind: .Pillar, at: t.at, turn: t.turn, scale: math.Vec3.ZERO, radius: 0.2 * t.scale.x, height: 1.9 * t.scale.y })
+                    w.lamps.push(Lamp { at: t.at, turn: t.turn, scale: t.scale, color: t.color("color"), power: t.number("power"), range: t.number("range"), lit_at: if t.is_on("lit") { .Some(0) } else { .None } })
+                }
+                "plate" => {
+                    w.plates.push(Plate { at: t.at, turn: t.turn, scale: t.scale, gate: gate_of(level, t.link("opens")), stay: (t.number("stay") * 60.0).to_u32() })
+                }
+                _ => {}
+            }
+        }
+        for l in w.lamps { if l.lit_at is .Some(_) { w.lit += 1 } }
+        w.at = w.start
+        w
+    }
+
+    fn adjust(mut w: World, level: nullblood.level.Level) -> bool {
+        w.look = level.look()
+        w.feel = feel_of(level)
+        true
+    }
+}
+
+priv fn feel_of(level: nullblood.level.Level) -> Feel {
+    let f = level.one("feel")
+    Feel { speed: f.number("speed"), grip: f.number("grip"), gravity: f.number("gravity"), bounce: f.number("bounce") }
+}
+
+priv fn block(kind: BlockKind, t: nullblood.level.Thing, half: math.Vec3) -> Block {
+    let half = half.mul(t.scale)
+    Block { kind, at: t.at, turn: t.turn, scale: t.scale, half, up: half.y }
+}
+
+/// The place in `blocks` of a gate of the level.
+priv fn gate_of(level: nullblood.level.Level, link: Option<u64>) -> Option<u64> {
+    let .Some(thing) = link else { return .None }
+    if level.things[thing].kind != "gate" { return .None }
+    let n: u64 = 0
+    for i in 0..thing {
+        let k = level.things[i].kind
+        if k == "slab" || k == "wall" || k == "gate" { n += 1 }
+    }
+    .Some(n)
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World.enter(seed, nullblood.level.load<World>(YARD)) }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.t += 1
+        let stick = input.stick(nullblood.Region {}, 60.0)
+        let x = input.axis("side", .ArrowLeft, .ArrowRight, stick.x)
+        let z = input.axis("ahead", .ArrowUp, .ArrowDown, stick.y)
+        if w.won() {
+            w.ended += 1
+            if w.ended >= REST && input.action("again", .Space, nullblood.Region {}).pressed { w.again(); return }
+        }
+        let way = math.Vec3.new(x, 0.0, z)
+        let long = way.length()
+        if long > 1.0 { way = way.scale(1.0 / long) }
+        let goal = way.scale(w.feel.speed)
+        let ease = 1.0 - (0.0 - w.feel.grip * nullblood.DT).exp()
+        w.v.x += (goal.x - w.v.x) * ease
+        w.v.z += (goal.z - w.v.z) * ease
+        w.v.y -= w.feel.gravity * nullblood.DT
+        w.ground = false
+        w.bump = 0.0
+        for _ in 0..2 {
+            w.at = w.at.add(w.v.scale(nullblood.DT * 0.5))
+            w.touch()
+        }
+        let turn = math.Vec3.new(w.v.z, 0.0, 0.0 - w.v.x).scale(1.0 / RADIUS)
+        w.roll = w.roll.integrate(turn, nullblood.DT)
+        if w.at.y < w.start.y + DEEP {
+            w.at = w.start
+            w.v = math.Vec3.ZERO
+            w.falls += 1
+            w.fell_at = w.t
+        }
+        w.press()
+        for l in mut w.lamps {
+            if l.lit_at is .Some(_) || !near(l.at, w.at, REACH) { continue }
+            l.lit_at = .Some(w.t)
+            w.lit += 1
+            w.lit_at = w.t
+        }
+    }
+
+    fn state(w: World) -> str {
+        "{\"t\":${w.t},\"x\":${w.at.x},\"y\":${w.at.y},\"z\":${w.at.z},\"vx\":${w.v.x},\"vy\":${w.v.y},\"vz\":${w.v.z},\"lit\":${w.lit},\"lamps\":${w.lamps.len()},\"falls\":${w.falls},\"open\":${w.opened()},\"won\":${w.won()},\"ended\":${w.ended}}"
+    }
+}
+
+fn World.won(w: World) -> bool { !w.lamps.is_empty() && w.lit.to_u64() == w.lamps.len() }
+
+/// How far all gates are open together, 0 to their number.
+fn World.opened(w: World) -> f32 {
+    let sum = 0.0f32
+    for b in w.blocks { sum += b.open }
+    sum
+}
+
+/// The same level from the start.
+priv fn World.again(mut w: World) {
+    let level = w.level.clone()
+    w = World.enter(std.u32.wrapping_add(w.seed, 1), level)
+}
+
+/// Near on the ground, and not on another floor.
+fn near(a: math.Vec3, b: math.Vec3, reach: f32) -> bool {
+    let (x, z) = (a.x - b.x, a.z - b.z)
+    x * x + z * z < reach * reach && b.y > a.y - 0.2 && b.y < a.y + 2.0
+}
+
+/// Pushes the drop out of all that it is in, and takes the speed into it away.
+priv fn World.touch(mut w: World) {
+    for i in 0..w.blocks.len() {
+        let b = w.blocks[i]
+        let middle = b.middle()
+        let p = b.turn.conjugate().mul_vec3(w.at.sub(middle))
+        let q = p.clamp(b.half.neg(), b.half)
+        let gap = p.sub(q)
+        let far = gap.length()
+        if far >= RADIUS { continue }
+        if far > 0.0001 { w.push_out(b.turn.mul_vec3(gap.scale(1.0 / far)), RADIUS - far); continue }
+        // The middle of the drop is in the box: the way out is up.
+        w.push_out(b.turn.mul_vec3(math.Vec3.Y), b.half.y - p.y + RADIUS)
+    }
+    for i in 0..w.posts.len() {
+        let o = w.posts[i]
+        if w.at.y < o.at.y - RADIUS || w.at.y > o.at.y + o.height + RADIUS { continue }
+        let side = math.Vec3.new(w.at.x - o.at.x, 0.0, w.at.z - o.at.z)
+        let far = side.length()
+        if far >= o.radius + RADIUS || far < 0.0001 { continue }
+        w.push_out(side.scale(1.0 / far), o.radius + RADIUS - far)
+    }
+}
+
+fn Block.middle(b: Block) -> math.Vec3 {
+    let drop = if b.kind == .Gate { b.open * (b.half.y * 2.0 - 0.02) } else { 0.0 }
+    b.at.add(b.turn.mul_vec3(math.Vec3.Y.scale(b.up - drop)))
+}
+
+priv fn World.push_out(mut w: World, normal: math.Vec3, by: f32) {
+    w.at = w.at.add(normal.scale(by))
+    let into = w.v.dot(normal)
+    if normal.y > 0.5 { w.ground = true }
+    if into >= 0.0 { return }
+    w.bump = std.f32.max(w.bump, 0.0 - into)
+    // A slow touch does not bounce, so the drop lies still.
+    let back = if into < -2.0 { 1.0 + w.feel.bounce } else { 1.0 }
+    w.v = w.v.sub(normal.scale(into * back))
+}
+
+priv fn World.press(mut w: World) {
+    for i in 0..w.plates.len() {
+        let p = w.plates[i]
+        let down = near(p.at, w.at, 0.7 * p.scale.x) && w.at.y < p.at.y + 0.6
+        if down && !p.down { w.pressed_at = w.t }
+        w.plates[i].down = down
+        if down && p.gate is .Some(g) { w.blocks[g].wait = if p.stay == 0 { 1000000000 } else { p.stay } }
+    }
+    for b in mut w.blocks {
+        if b.kind != .Gate { continue }
+        if b.wait > 0 && b.open == 0.0 { w.gate_at = w.t }
+        let step = 1.0 / OPENS.to_f32()
+        b.open = std.f32.clamp(b.open + if b.wait > 0 { step } else { 0.0 - step }, 0.0, 1.0)
+        if b.wait > 0 { b.wait -= 1 }
+    }
+}

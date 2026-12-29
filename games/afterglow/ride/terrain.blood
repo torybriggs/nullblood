@@ -1,0 +1,85 @@
+/// Static ground. A loop can have any shape. It has two halves, the way up and the way down. Near the entry only the way up
+/// is solid, near the exit only the way down, and in the middle both.
+namespace afterglow.ride
+
+/// A mag-rail that crosses its own entry. `at` is the index of the line point next to the bike, 0 while it is away.
+struct Loop {
+    /// Index in `Level.grounds`.
+    ground: u64
+    up: nullblood.box2d.FixtureId
+    down: nullblood.box2d.FixtureId
+    at: u64 = 0
+    min: Vec2
+    max: Vec2
+}
+
+struct Terrain { loops: Vec<Loop> = [] }
+
+fn line(mut w: nullblood.box2d.World, body: nullblood.box2d.BodyId, points: [nullblood.box2d.V2], closed: bool, stuff: Stuff) -> nullblood.box2d.FixtureId {
+    w.create_fixture(body, nullblood.box2d.FixtureDef { shape: nullblood.box2d.Shape.chain(points, closed), friction: stuff.friction(), tag: tag_of(stuff, -1), category: WORLD, mask: ALL })
+}
+
+fn Terrain.open(mut w: nullblood.box2d.World, level: Level) -> Terrain {
+    let t = Terrain {}
+    let body = w.create_body(nullblood.box2d.BodyDef {})
+    for k in 0..level.grounds.len() {
+        let kind = level.grounds[k].kind
+        let stuff = level.grounds[k].stuff
+        let n = level.grounds[k].points.len()
+        if kind == .Open {
+            let all: Vec<nullblood.box2d.V2> = Vec.with_capacity(n + 2)
+            all.push(p2(level.grounds[k].points[0].x, level.kill_y - 5.0))
+            for p in level.grounds[k].points { all.push(p.p2()) }
+            all.push(p2(level.grounds[k].points[n - 1].x, level.kill_y - 5.0))
+            let _ = line(mut w, body, all, false, stuff)
+        } else if !level.grounds[k].loops {
+            let _ = line(mut w, body, slab_outline(level.grounds[k].points, level.grounds[k].thickness), true, stuff)
+        } else {
+            let mid = n / 2
+            let first: Vec<nullblood.box2d.V2> = []
+            let second: Vec<nullblood.box2d.V2> = []
+            let lo = v(std.f64.INFINITY, std.f64.INFINITY)
+            let hi = v(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+            for i in 0..n {
+                let p = level.grounds[k].points[i]
+                if i <= mid { first.push(p.p2()) }
+                if i >= mid { second.push(p.p2()) }
+                lo = v(least(lo.x, p.x), least(lo.y, p.y))
+                hi = v(most(hi.x, p.x), most(hi.y, p.y))
+            }
+            let up = line(mut w, body, first, false, stuff)
+            let down = line(mut w, body, second, false, stuff)
+            t.loops.push(Loop { ground: k, up, down, min: v(lo.x - 1.5, lo.y - 1.5), max: v(hi.x + 1.5, hi.y + 1.5) })
+        }
+    }
+    t.gate(mut w, level, p2(-1.0e9, 0.0))
+    t
+}
+
+/// Opens the part of each loop that would block the bike. Progress follows the line, so it cannot jump.
+fn Terrain.gate(mut t: Terrain, mut w: nullblood.box2d.World, level: Level, bike: nullblood.box2d.V2) {
+    for k in 0..t.loops.len() {
+        let ground = t.loops[k].ground
+        let n = level.grounds[ground].points.len() - 1
+        let (lo, hi) = (t.loops[k].min, t.loops[k].max)
+        let at = t.loops[k].at
+        if bike.x < lo.x || bike.x > hi.x || bike.y < lo.y || bike.y > hi.y { at = 0 } else {
+            let best = at
+            let d = gap2(level.grounds[ground].points[best], bike)
+            let first = if at > 8 { at - 8 } else { 0 }
+            for i in first..=std.num.min(n, at + 8) {
+                let e = gap2(level.grounds[ground].points[i], bike)
+                if e < d {
+                    d = e
+                    best = i
+                }
+            }
+            // Within reach of the rail. A bike that falls through the middle keeps its last place.
+            if d < 2.6 { at = best }
+        }
+        t.loops[k].at = at
+        w.set_sensor(t.loops[k].up, at.to_f64() > n.to_f64() * 0.7)
+        w.set_sensor(t.loops[k].down, at.to_f64() < n.to_f64() * 0.3)
+    }
+}
+fn gap2(a: Vec2, b: nullblood.box2d.V2) -> f64 { (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) }

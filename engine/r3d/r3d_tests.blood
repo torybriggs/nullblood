@@ -1,0 +1,556 @@
+namespace nullblood.r3d
+
+priv fn camera_view() -> CullView {
+    let eye = math.Vec3.new(0.0, 2.0, 10.0)
+    let m = math.Mat4.perspective_infinite_reverse_rh(1.0, 1.5, 0.1).mul(math.Mat4.look_to_rh(eye, math.Vec3.NEG_Z, math.Vec3.Y))
+    cull_view(m, true, 0.0, 0.001)
+}
+
+test "camera sees only its field" {
+    let v = camera_view()
+    assert v.sees(0.0, 2.0, 0.0, 0.5)
+    assert v.sees(0.0, 2.0, -2000.0, 10.0)
+    assert !v.sees(0.0, 2.0, 12.0, 1.0)
+    assert !v.sees(30.0, 2.0, 0.0, 1.0)
+    assert !v.sees(0.0, -20.0, 0.0, 1.0)
+    // The center is out of the field, but a part is in it.
+    assert v.sees(9.0, 2.0, 0.0, 2.0)
+    // Too small to see at this distance.
+    assert !v.sees(0.0, 2.0, -490.0, 0.4)
+}
+
+test "sun keeps casters before its near side" {
+    let (m, texel) = cascade(math.Vec3.ZERO, math.Vec3.NEG_Z, 0.5, 0.5, 0.1, 20.0, math.Vec3.Y, 1024)
+    let v = cull_view(m, false, texel, 0.0)
+    assert v.sees(0.0, 0.0, -5.0, 1.0)
+    assert v.sees(0.0, 5000.0, -5.0, 1.0)
+    assert !v.sees(0.0, -5000.0, -5.0, 1.0)
+    assert !v.sees(500.0, 0.0, -5.0, 1.0)
+}
+
+/// Each triangle must turn to the outside. It finds wrong winding, which culling hides.
+priv fn turns_out(s: Shape) -> bool {
+    let bad: u32 = 0
+    let t: u64 = 0
+    while t < s.indices.len() {
+        let (a, b, c) = (s.position(s.indices[t]), s.position(s.indices[t + 1]), s.position(s.indices[t + 2]))
+        let face = b.sub(a).cross(c.sub(a))
+        let n = s.normal(s.indices[t]).add(s.normal(s.indices[t + 1])).add(s.normal(s.indices[t + 2]))
+        if face.length() > 0.0000001 && face.dot(n) < 0.0 { bad += 1 }
+        t += 3
+    }
+    bad == 0
+}
+
+test "shapes turn out" {
+    assert turns_out(box(1.0, 2.0, 3.0))
+    assert turns_out(sphere(1.0))
+    assert turns_out(capsule(0.5, 1.0))
+    assert turns_out(cylinder(1.0, 2.0))
+    assert turns_out(cylinder(1.0, 2.0, 0.3))
+    assert turns_out(torus(2.0, 0.3))
+    assert turns_out(plane(2.0, 2.0))
+    assert turns_out(tube(2.0, 6, 40) { a, y => 1.0 + 0.05 * (a * 5.0).sin() + 0.1 * y })
+    assert turns_out(extrude([math.Vec2.new(0.0, 0.0), math.Vec2.new(2.0, 0.0), math.Vec2.new(2.0, 1.0), math.Vec2.new(1.0, 1.0), math.Vec2.new(1.0, 2.0), math.Vec2.new(0.0, 2.0)], 1.0))
+    // A bar with a tight bend, a point at one end and a loop back.
+    let bar = sweep([
+        Knot { at: math.Vec3.ZERO, radius: 0.2 }, Knot { at: math.Vec3.new(0.0, 1.0, 0.0), radius: 0.15 }, Knot { at: math.Vec3.new(1.0, 1.4, 0.3), radius: 0.1 }
+        Knot { at: math.Vec3.new(1.4, 0.4, 0.0), radius: 0.05 }, Knot { at: math.Vec3.new(1.0, 0.0, -0.4), radius: 0.0 }
+    ])
+    assert turns_out(bar)
+}
+
+test "a warp bends a shape, and a mirror does not turn it inside out" {
+    let s = box(1.0, 2.0, 0.5, 0.05, 2)
+    s.warp { p => math.Vec3.new(0.0 - p.x, p.y, p.z) }
+    assert turns_out(s)
+    let t = box(0.4, 4.0, 0.4, 0.05, 2)
+    t.warp { p => let (sin, cos) = (p.y * 0.4).sin_cos(); math.Vec3.new(p.x * cos - p.z * sin, p.y, p.x * sin + p.z * cos) }
+    assert turns_out(t)
+    for i in 0..t.count() { assert (t.normal(i).length() - 1.0).abs() < 0.01 }
+    let (low, high) = t.bounds()
+    assert (high.y - 2.0).abs() < 0.001 && (low.y + 2.0).abs() < 0.001
+}
+
+test "a bar goes through its knots with their thickness" {
+    let s = sweep([Knot { at: math.Vec3.ZERO, radius: 0.5 }, Knot { at: math.Vec3.new(0.0, 3.0, 0.0), radius: 0.25 }], 32, 4)
+    let (low, high) = s.bounds()
+    assert low.distance(math.Vec3.new(-0.5, 0.0, -0.5)) < 0.02
+    assert (high.y - 3.0).abs() < 0.001 && (high.x - 0.5).abs() < 0.02
+}
+
+test "bumps stay between -1 and 1" {
+    let (low, high): (f32, f32) = (0.0, 0.0)
+    for i in 0..4000 {
+        let k = i.to_f32()
+        let n = bumps(math.Vec3.new(k * 0.37 - 700.0, k * 0.11, 0.0 - k * 0.23))
+        low = std.f32.min(low, n)
+        high = std.f32.max(high, n)
+    }
+    assert low >= -1.0 && high <= 1.0 && low < -0.4 && high > 0.4
+}
+
+test "a view that goes straight down does not roll" {
+    for z in [0.05f32, 0.04, 0.001, 0.0001] {
+        let right = level_right(math.Vec3.new(0.0, -1.0, 0.0 - z).normalize_or_zero())
+        assert right.x > 0.999
+    }
+    assert level_right(math.Vec3.NEG_Y).x == 1.0
+}
+
+/// Commands of one kind in the frame with this first operand.
+priv fn commands(gpu: nullblood.gfx.Gpu, op: u32, first: u32) -> u32 {
+    let (at, found): (u64, u32) = (0, 0)
+    while at < gpu.words.len() {
+        let head = gpu.words[at]
+        if (head & 255) == op && gpu.words[at + 1] == first { found += 1 }
+        at += (head >> 8).to_u64()
+    }
+    found
+}
+
+test "a scene with no mesh binds no buffer" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.draw(mut gpu)
+    // The bind group has the vertices, so an empty scene has a small buffer.
+    assert s.buffers.vertices.id > 0
+    // 10 is a vertex buffer in slot 0.
+    assert commands(gpu, 10, 0) == 0
+}
+
+test "neighbor groups share uploads and draws" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let s = Scene.open(mut gpu)
+    s.sun.shadow = false
+    let ball = s.mesh(sphere(0.5))
+    let groups: Vec<Group> = []
+    for i in 0..100 { groups.push(s.place(ball, Instance { at: math.Vec3.new(i.to_f32() * 0.01, 0.0, 0.0) })) }
+    s.draw(mut gpu)
+    assert s.load().0 == 1
+    assert s.culled.spans[0].count == 100
+    // An instance that appears again starts with no motion: its place goes to both buffers.
+    s.set(groups[5], [])
+    s.draw(mut gpu)
+    assert s.culled.spans[0].count == 99 && s.batches[5].known == 0
+    s.set(groups[5], [Instance {}])
+    s.draw(mut gpu)
+    assert s.culled.spans[0].count == 100 && s.batches[5].known == 1
+}
+
+test "looks share equal declarations" {
+    let parts = declarations("const A = array<f32, 2>(1, 2); // B; {\nfn f(x: f32) -> f32 { if (x > 0) { return 1; } return x; }\n")
+    assert parts.len() == 2
+    assert parts[0] == "const A = array<f32, 2>(1, 2);"
+    assert declarations("const A = array<f32, 2>(1, 2);")[0] == parts[0]
+}
+
+test "small counts give finite closed shapes" {
+    let shapes: Vec<Shape> = [
+        sphere(1.0, 3), torus(1.0, 0.3, 0), tube(1.0, 0, 2) { _, _ => 0.5 }, heightfield(2.0, 2.0, 0, 3) { _, _ => 0.0 }
+        box(1.0, 1.0, 1.0, 0.03, 0), lathe([math.Vec2.new(1.0, 0.0)]), extrude([math.Vec2.new(1.0, 0.0)], 1.0)
+    ]
+    for s in shapes {
+        for i in 0..s.count() { assert s.position(i).length() < 9.0 && s.normal(i).length() > 0.9 }
+    }
+    assert shapes[5].count() == 0 && shapes[6].count() == 0
+}
+
+test "load counts the draws of all passes" {
+    for glass in [false, true] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+        let s = Scene.open(mut gpu)
+        let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) {}", glass)
+        let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {}, look)
+        s.draw(mut gpu)
+        // Three cascades, the prepass and the scene, or only the scene.
+        assert s.load().0 == (if glass { 1 } else { 5 })
+        assert s.load().1 == (if glass { 2 } else { 10 })
+    }
+}
+
+test "the GPU culls a large group in each view" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let g = s.place(s.mesh(plane(1.0, 1.0)), Instance {})
+    s.fill(g, 5000) { mut out => for i in 0..5000 { Instance {}.write(mut out, i.to_u32()) } }
+    s.draw(mut gpu)
+    // Three cascades, the prepass and the scene.
+    assert s.load().0 == 5 && s.large.len() == 1
+    assert commands(gpu, 15, s.cullers[0].commands.id) == 5
+    // The last group grows in its place, so no memory is lost.
+    s.fill(g, 5001) { mut out => for i in 0..5001 { Instance {}.write(mut out, i.to_u32()) } }
+    assert s.instances.len() == 5001 * INSTANCE_FLOATS.to_u64()
+    s.draw(mut gpu)
+    s.fill(g, 10) { mut out => for i in 0..10 { Instance {}.write(mut out, i.to_u32()) } }
+    s.draw(mut gpu)
+    assert s.load().0 == 5 && s.large.is_empty()
+}
+
+test "a group shows only in the views that it is for" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let ball = s.mesh(sphere(0.5))
+    // One for the scene, one for a second picture, one for both. Equal neighbors do not join when their views are different.
+    for bits in [1u32, 2, 3] {
+        s.seen_in = bits
+        let _ = s.place(ball, Instance {})
+    }
+    let eye = Eye.open(mut gpu, mut s, nullblood.post.Part { wide: 0.5, high: 0.5 })
+    eye.views = 2
+    eye.camera = s.camera
+    s.draw_extra(mut gpu) { mut s, mut g, m => eye.part(mut s, mut g, m) }
+    let seen: Vec<u32> = []
+    for i in eye.from..eye.to { seen.push(s.blocks[s.culled.spans[i].block.to_u64()].views) }
+    assert seen == [2, 3]
+    let others = 0u32
+    for i in 0..eye.from { if s.blocks[s.culled.spans[i].block.to_u64()].views == 2 { others += 1 } }
+    // Not in the picture of the scene, and not in its shadows.
+    assert others == 0 && eye.from > 0
+    // A large group for the second picture only does not wait for the GPU, which culls only for the scene.
+    s.seen_in = 2
+    let many = s.place(ball, Instance {})
+    s.fill(many, 5000) { mut out => for i in 0..5000 { Instance {}.write(mut out, i.to_u32()) } }
+    s.draw(mut gpu)
+    assert s.large.is_empty()
+}
+
+test "the size on the screen selects one level of a mesh" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let s = Scene.open(mut gpu)
+    s.sun.shadow = false
+    s.camera = Camera { eye: math.Vec3.ZERO, target: math.Vec3.NEG_Z }
+    let ball = s.mesh_levels([sphere(0.5, 32), sphere(0.5, 16), sphere(0.5, 8)])
+    let _ = s.group(ball, [
+        Instance { at: math.Vec3.new(0.0, 0.0, -2.0) }, Instance { at: math.Vec3.new(0.0, 0.0, -8.0) }
+        Instance { at: math.Vec3.new(0.0, 0.0, -9.0) }, Instance { at: math.Vec3.new(0.0, 0.0, -60.0) }
+    ])
+    s.draw(mut gpu)
+    let spans = s.culled.spans
+    assert spans.len() == 3
+    assert spans[0].count == 1 && spans[1].count == 2 && spans[2].count == 1
+    assert spans[2].mesh == spans[0].mesh + 2
+}
+
+test "a knee keeps the length of both parts" {
+    let foot = math.Vec3.new(0.3, 0.1, 0.2)
+    let hip = math.Vec3.new(0.0, 1.5, 0.0)
+    let k = knee(hip, foot, 0.8, 0.9, math.Vec3.Z)
+    assert (k.sub(hip).length() - 0.8).abs() < 0.001 && (k.sub(foot).length() - 0.9).abs() < 0.001
+    assert k.z > 0.2
+    let b = Bone.new(math.Vec3.Y, math.Vec3.X, math.Quat.from_rotation_z(TAU * 0.25))
+    assert b.turn.mul_vec3(math.Vec3.Y).add(b.shift).sub(math.Vec3.X).length() < 0.001
+}
+
+test "a skin moves two times for each pose" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let s = Scene.open(mut gpu)
+    let arm = s.skin(box(1.0, 1.0, 1.0)) { p => hold(0, 1, if p.y > 0.0 { 1.0 } else { 0.0 }) }
+    let _ = s.place(arm, Instance {})
+    assert s.skins.bones.len() == 24
+    s.draw_extra(mut gpu, skin_part)
+    s.draw_extra(mut gpu, skin_part)
+    assert s.skins.list[0].dirty == 0
+    s.pose(arm, [Bone {}, Bone { shift: math.Vec3.Y }])
+    s.draw_extra(mut gpu, skin_part)
+    assert s.skins.list[0].dirty == 1
+}
+
+/// How many times the skin moves in the next frame. It must move before the first pass that draws a mesh.
+priv fn moves(mut s: Scene, mut gpu: nullblood.gfx.Gpu, work: u32) -> u32 {
+    gpu.clear()
+    s.draw_extra(mut gpu, skin_part)
+    let (at, found, drawn): (u64, u32, bool) = (0, 0, false)
+    while at < gpu.words.len() {
+        let head = gpu.words[at]
+        if (head & 255) == 13 { drawn = true }
+        if (head & 255) == 16 && gpu.words[at + 1] == work { assert !drawn; found += 1 }
+        at += (head >> 8).to_u64()
+    }
+    assert (found > 0) == (gpu.skins == 1) && (found == 0 || drawn)
+    found
+}
+
+test "a skin that no view draws waits, and has its new pose in the frame that shows it" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    s.sun.shadow = false
+    let ball = s.skin(sphere(0.5, 16)) { _ => hold(0) }
+    let work = (sphere(0.5, 16).count() + 63) / 64
+    let one = s.place(ball, Instance {})
+    assert moves(mut s, mut gpu, work) == 2 && moves(mut s, mut gpu, work) == 0
+    // Behind the camera it costs nothing, also when it has a new pose in each frame.
+    s.set(one, [Instance { at: s.camera.eye.scale(2.0) }])
+    for i in 0..3 {
+        s.pose(ball, [Bone { shift: math.Vec3.Y.scale(0.1 * i.to_f32()) }])
+        assert moves(mut s, mut gpu, work) == 0 && s.load().0 == 0
+    }
+    // Two steps: the pose of now, and the same one as the frame before.
+    s.set(one, [Instance {}])
+    assert moves(mut s, mut gpu, work) == 2 && s.load().0 == 1
+    assert moves(mut s, mut gpu, work) == 0
+    // In view, each new pose is one step, and one more to be still.
+    s.pose(ball, [Bone {}])
+    assert moves(mut s, mut gpu, work) == 1 && moves(mut s, mut gpu, work) == 1 && moves(mut s, mut gpu, work) == 0
+    // A larger buffer has only the rest shape in it.
+    let more = sphere(1.0, 128)
+    let _ = s.mesh(more)
+    assert moves(mut s, mut gpu, work) == 2
+}
+
+test "a skin has its new pose when only its shadow is in the picture" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    s.camera = Camera { eye: math.Vec3.new(0.0, 1.0, 0.0), target: math.Vec3.new(0.0, 1.0, -5.0) }
+    let ball = s.skin(sphere(0.5, 16)) { _ => hold(0) }
+    let work = (sphere(0.5, 16).count() + 63) / 64
+    // Behind the camera, near enough for the map of the sun.
+    let _ = s.place(ball, Instance { at: math.Vec3.new(0.0, 1.0, 2.0) })
+    assert moves(mut s, mut gpu, work) == 2
+    s.sun.shadow = false
+    s.pose(ball, [Bone { shift: math.Vec3.X }])
+    assert moves(mut s, mut gpu, work) == 0
+    s.sun.shadow = true
+    assert moves(mut s, mut gpu, work) == 2
+    let camera = s.views.len() - 1
+    assert s.culled.ends[camera] == s.culled.ends[camera - 1] && s.culled.ends[camera - 1] > 0
+}
+
+test "groups move together when the buffer has no room" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let s = Scene.open(mut gpu)
+    s.most = 100
+    let shape = s.mesh(plane(1.0, 1.0))
+    let a = s.place(shape, Instance {})
+    s.fill(a, 60) { mut out => for i in 0..60 { Instance {}.write(mut out, i.to_u32()) } }
+    let b = s.place(shape, Instance { at: math.Vec3.Y })
+    s.draw(mut gpu)
+    s.fill(a, 61) { mut out => for i in 0..61 { Instance {}.write(mut out, i.to_u32()) } }
+    s.draw(mut gpu)
+    assert s.instances.len() == 62 * INSTANCE_FLOATS.to_u64()
+    let place = (s.batches[b.index.to_u64()].first * INSTANCE_FLOATS).to_u64()
+    assert s.instances[place + 7] == 1.0 && s.batches[b.index.to_u64()].count == 1
+}
+
+test "glass keeps its order between levels" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 2)
+    let s = Scene.open(mut gpu)
+    let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) {}", true)
+    s.camera = Camera { eye: math.Vec3.Z.scale(8.0) }
+    let ball = s.mesh_levels([sphere(0.5, 16), sphere(0.5, 8)])
+    let _ = s.place(ball, Instance { at: math.Vec3.new(0.0, 0.0, -1.0), scale: math.Vec3.new(2.0, 2.0, 2.0) }, look)
+    let _ = s.place(ball, Instance { at: math.Vec3.new(0.0, 0.0, 4.0), scale: math.Vec3.new(2.3, 2.3, 2.3) }, look)
+    s.draw(mut gpu)
+    assert s.culled.numbers.len() == 2 && s.culled.numbers[0] == 0 && s.culled.numbers[1] == 1
+    let spans = s.culled.spans
+    assert spans.len() == 2 && spans[0].mesh == spans[1].mesh + 1
+}
+
+test "a pose moves the bound of a skin" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    s.sun.shadow = false
+    let ball = s.skin(sphere(0.5, 16)) { _ => hold(0) }
+    let _ = s.place(ball, Instance { at: math.Vec3.X.scale(6.8) })
+    s.draw_extra(mut gpu, skin_part)
+    assert s.load().0 == 0
+    s.pose(ball, [Bone { shift: math.Vec3.X.scale(-2.0) }])
+    s.draw_extra(mut gpu, skin_part)
+    assert s.load().0 == 1
+}
+
+test "the first use of a screen pass makes the prepass" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {})
+    s.sun.shadow = false
+    s.smooth = false
+    s.contact = 0.0
+    s.draw(mut gpu)
+    assert s.load().0 == 1 && s.screen is .None
+    // A game gets the matrix with the jitter before `draw`.
+    let still = s.view_projection()
+    s.smooth = true
+    assert s.view_projection().z_axis.x != still.z_axis.x
+    s.draw(mut gpu)
+    assert s.load().0 == 2 && s.screen is .Some(_)
+    s.smooth = false
+    s.draw(mut gpu)
+    assert s.load().0 == 2
+}
+
+test "a pose from matrices is the same as a pose from bones" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 0)
+    let s = Scene.open(mut gpu)
+    let shape = box(1.0, 1.0, 1.0)
+    let holds: Vec<Hold> = []
+    for _ in 0..shape.count() { holds.push(hold(0)) }
+    let (a, b) = (s.skin_with(shape, holds), s.skin(shape) { _ => hold(0) })
+    let turn = math.Quat.from_rotation_z(0.7)
+    s.pose(a, [Bone { turn, shift: math.Vec3.X }])
+    s.pose_matrices(b, [math.Mat4.from_translation(math.Vec3.X).mul(turn.to_mat4())])
+    for i in 0..12 { assert (s.skins.bones[i] - s.skins.bones[i + 12]).abs() < 0.00001 }
+    assert (s.meshes[a.index.to_u64()].radius - s.meshes[b.index.to_u64()].radius).abs() < 0.001
+    s.pose_matrices(b, [math.Mat4.from_scale(math.Vec3.splat(3.0))])
+    assert (s.meshes[b.index.to_u64()].radius - shape.radius() * 3.0).abs() < 0.001
+}
+
+test "a game draws its own geometry in the shadow passes and in the scene pass" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 3)
+    let s = Scene.open_plain(mut gpu)
+    assert s.samples() == 4 && s.inputs(mut gpu) is .None
+    let own = s.own_look(mut gpu, "land", "", [])
+    let (shadows, solids) = (0u32, 0u32)
+    s.draw_own(mut gpu, { mut _g => {} }, { mut g, cascade =>
+        assert cascade == shadows
+        g.use_render(own.shadow)
+        shadows += 1
+    }, { mut g =>
+        g.use_render(own.solid)
+        solids += 1
+    }, { mut _g => {} }, no_part)
+    assert shadows == 3 && solids == 1
+    s.sun.shadow = false
+    s.draw_own(mut gpu, { mut _g => {} }, { mut _g, _i => { shadows += 1 } }, { mut _g => { solids += 1 } }, { mut _g => {} }, no_part)
+    assert shadows == 3 && solids == 2
+}
+
+test "a scene with a skin can have layers of the game" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    s.sun.shadow = false
+    let ball = s.skin(sphere(0.5, 16)) { _ => hold(0) }
+    let _ = s.place(ball, Instance {})
+    s.draw_with(mut gpu, { mut _g => {} }, skin_part)
+    assert s.load().0 == 1
+}
+
+test "a form finds each text that it changes, one time and in one shader" {
+    let shaders: [str; 5] = [VERTEX_SHADER, PLAIN_SHADER, SCENE_SHADER, OWN_SHADOW, OWN_DEPTH]
+    for pair in [(OBJECT_NORMAL, 0u64), (MATTE_NORMAL, 1), (MATTE_SUN, 1), (MATTE_LAMP, 1), (DARK_SIDE, 2), (SUN_SIDE, 2), (SUN_SEEN, 2), (CONTACT, 2), (OLD_PLACE, 4)] {
+        let (text, own) = pair
+        for i in 0..5 { assert shaders[i].split(text).len() == (if i == own { 2 } else { 1 }) }
+    }
+    for i in [0u64, 3, 4] { assert shaders[i].split(TO_WORLD).len() == 2 }
+}
+
+test "a look that bends or has holes gets its own depth pipelines, and holes come last" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let sheet = s.mesh(plane(1.0, 1.0))
+    let leaf = s.leaf_look(mut gpu, "fn cut(in: CutIn) -> f32 { return 1; } fn bend(in: BendIn) -> vec3f { return in.world; }", 2.0)
+    let _ = s.place(sheet, Instance {}, leaf)
+    let _ = s.place(sheet, Instance {})
+    s.draw(mut gpu)
+    // Three cascades, the prepass and the scene, for two kinds.
+    assert s.load().0 == 10
+    let (plain, own) = (s.kinds[0], s.kinds[1])
+    assert plain.shadow.id == 0 && plain.depth.id == 0 && own.shadow.id > 0 && own.depth.id > 0
+    assert s.blocks[0].kind == 0 && s.blocks[1].kind == 1
+    assert Form.of("fn open(in: CutIn) -> f32 { return 0.5; }", false).cut
+    // `bend` moves it into the view.
+    s.set(Group { index: 1 }, [])
+    s.set(Group { index: 0 }, [Instance { at: math.Vec3.X.scale(6.0) }])
+    s.sun.shadow = false
+    s.draw(mut gpu)
+    assert s.load().0 == 2
+    s.looks[leaf.index.to_u64()].reach = 0.0
+    s.arranged = false
+    s.draw(mut gpu)
+    assert s.load().0 == 0
+}
+
+/// The place of the photo in the floats of a material.
+priv fn photo_at(m: MaterialId) -> u64 { (m.index * MATERIAL_FLOATS).to_u64() + 22 }
+
+test "each photo has its layer, and a material with no photo has none" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let s = Scene.open(mut gpu)
+    let p = Pictures.open(mut gpu, mut s, 2)
+    let plain = photo_at(s.material(Material {}))
+    let a = photo_at(p.add(mut gpu, mut s, Photo { color: "a.png" }))
+    let b = photo_at(p.add(mut gpu, mut s, Photo { color: "b.png", normal: "n.png", relief: 0.5, wrap: true }))
+    assert s.materials[plain] == 0.0
+    assert s.materials[a] == 1.0 && s.materials[a + 1] == -1.0
+    assert s.materials[b] == 258.0 && s.materials[b + 1] == 0.5
+}
+
+test "two knots of a sweep at one place count one time" {
+    let (a, b) = (Knot { at: math.Vec3.ZERO, radius: 0.1 }, Knot { at: math.Vec3.new(0.0, 1.0, 0.0), radius: 0.1 })
+    assert sweep([a, a, b, b], 6, 2).triangles() == sweep([a, b], 6, 2).triangles()
+    assert sweep([a, a], 6, 2).count() == 0
+}
+
+test "mix gives the bits of the standard lerp" {
+    let r = nullblood.feel.Rand.stream(3, 1)
+    for i in 0u32..20000 {
+        let size = if i % 3 == 0 { 1.0f32 } else if i % 3 == 1 { 0.001 } else { 90000.0 }
+        let (a, b) = (r.range(-1.0, 1.0), r.range(-1.0, 1.0) * size)
+        let near = std.f32.from_bits(a.to_bits() + r.below(4))
+        for t in [r.unit(), r.unit() * 0.0001, 0.0, 1.0] {
+            for (x, y) in [(a, b), (a, near), (a, 0.0), (0.0, b), (a, -a), (a, a)] { assert mix(x, y, t).to_bits() == std.f32.lerp(x, y, t).to_bits() }
+        }
+    }
+}
+
+test "the light masks fit the images after the screen passes open" {
+    let gpu = nullblood.gfx.Gpu.new(3024, 1964, 2)
+    let s = Scene.open(mut gpu)
+    s.scale = 1.0
+    s.smooth = true
+    s.draw(mut gpu)
+    assert s.targets.width == 3024
+    assert s.buffers.mask_bytes == cluster_bytes(s.targets.width, s.targets.height)
+}
+
+test "the part for dense meshes permits a scene with none" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let _ = s.place(s.mesh(box(1.0, 1.0, 1.0)), Instance {})
+    s.draw_extra(mut gpu, dense_part)
+    assert s.frame == 1
+}
+
+test "the sun can get more shadow maps in play" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.sun.maps = 1
+    let many: Vec<Instance> = []
+    for i in 0..5000 { many.push(Instance { at: math.Vec3.new((i % 70).to_f32(), 0.0, 0.0 - (i / 70).to_f32()) }) }
+    let _ = s.group(s.mesh(box(0.5, 0.5, 0.5)), many)
+    s.draw(mut gpu)
+    assert !s.large.is_empty()
+    s.sun.maps = 3
+    s.draw(mut gpu)
+    assert s.cullers[0].views == s.views.len().to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_frame(mut s: Scene, mut eye: Eye, mut gpu: nullblood.gfx.Gpu) {
+    gpu.clear()
+    s.draw_extra(mut gpu, { mut s, mut gpu, m => eye.part(mut s, mut gpu, m) })
+}
+
+test "a warm frame with an eye makes no heap allocation" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let s = Scene.open(mut gpu)
+    let ball = s.mesh(sphere(0.5))
+    for i in 0..20 { let _ = s.place(ball, Instance { at: math.Vec3.new(i.to_f32() - 10.0, 0.0, 0.0) }) }
+    s.lights.push(Light { at: math.Vec3.new(0.0, 2.0, 0.0), power: 10.0, range: 8.0 })
+    let eye = Eye.open(mut gpu, mut s)
+    eye.camera = Camera { eye: math.Vec3.new(0.0, 9.0, 1.0), target: math.Vec3.ZERO }
+    for _ in 0..8 {
+        gpu.clear()
+        s.draw_extra(mut gpu, { mut s, mut gpu, m => eye.part(mut s, mut gpu, m) })
+    }
+    check_frame(mut s, mut eye, mut gpu)
+    assert s.load().0 > 0
+}
+
+test "ultra has shadow maps of 4096, but not on a phone" {
+    for (handheld, size) in [(false, 4096u32), (true, 2048)] {
+        let gpu = nullblood.gfx.Gpu.new(2622, 1206, 3)
+        gpu.caps.handheld = handheld
+        assert Scene.open(mut gpu).shadow_pass.size == size
+    }
+}

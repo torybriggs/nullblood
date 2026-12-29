@@ -1,0 +1,212 @@
+/// The sound of Smelt. The world gives a few levels in each tick, and each level drives one loop.
+/// Fire, gold, falling ground and steam are the bed. The heart is the clock: it beats faster as it fills.
+namespace smelt
+
+/// What the ear must know. All levels are 0 to 1.
+@derive(Copy)
+pub struct Heard {
+    pub burn: bool = false
+    /// The place of the ember: -1 is left, 1 is right.
+    pub x: f32 = 0.0
+    /// How much burns, how much gold moves, how much ground falls, how much water touches heat.
+    pub fire: f32 = 0.0
+    pub flow: f32 = 0.0
+    pub fall: f32 = 0.0
+    pub hiss: f32 = 0.0
+    /// The gold in the heart that is next. It goes back to 0 for the heart below.
+    pub heart: f32 = 0.0
+    /// Powder explodes in this tick.
+    pub blast: bool = false
+    pub won: bool = false
+    pub lost: bool = false
+}
+
+@derive(Copy)
+struct Bed { cave: nullblood.audio.Loop, ember: nullblood.audio.Loop, fire: nullblood.audio.Loop, flow: nullblood.audio.Loop, fall: nullblood.audio.Loop, hiss: nullblood.audio.Loop }
+
+pub struct Voice {
+    bed: Option<Bed> = .None
+    /// The levels as the ear has them: a fast rise and a slow fall, so no loop clicks.
+    now: Heard = Heard {}
+    ember: f32 = 0.0
+    burned: bool = false
+    /// The slow mean of the falling ground. A sudden rise above it is a break.
+    calm: f32 = 0.0
+    rest: u32 = 0
+    beat: u32 = 0
+    full: bool = false
+    hearts: u32 = 0
+    ended: bool = false
+}
+
+pub fn Voice.new() -> Voice { Voice {} }
+
+priv fn follow(mut now: f32, to: f32) {
+    let goal = std.f32.clamp(to, 0.0, 1.0)
+    now += (goal - now) * (if goal > now { 0.3 } else { 0.06 })
+}
+
+/// Call it once in each tick, from `View.hear`.
+pub fn Voice.hear(mut v: Voice, h: Heard, mut audio: nullblood.audio.Audio) {
+    if v.bed is .None {
+        audio.levels(0.9, 1.0)
+        audio.room(nullblood.audio.Room { decay: 2.8, size: 1.3, damp: 0.5, level: 0.9 })
+        v.bed = .Some(Bed {
+            cave: audio.start(nullblood.audio.drone(38.0), 0.0), ember: audio.start(torch(), 0.0), fire: audio.start(crackle(), 0.0)
+            flow: audio.start(molten(), 0.0), fall: audio.start(gravel(), 0.0), hiss: audio.start(steam(), 0.0)
+        })
+    }
+    follow(mut v.now.fire, h.fire)
+    follow(mut v.now.flow, h.flow)
+    follow(mut v.now.fall, h.fall)
+    follow(mut v.now.hiss, h.hiss)
+    follow(mut v.now.heart, h.heart)
+    follow(mut v.ember, if h.burn { 1.0 } else { 0.0 })
+    let pan = h.x * 0.5
+    if v.bed is .Some(b) {
+        audio.tune(b.cave, if h.lost { 0.06 } else { 0.18 + 0.14 * v.now.heart })
+        audio.tune(b.ember, v.ember * 0.26, 0.85 + 0.3 * v.now.fire, pan)
+        audio.tune(b.fire, v.now.fire * 0.3, 0.9 + 0.25 * v.now.fire, pan * 0.6)
+        audio.tune(b.flow, v.now.flow * 0.2, 0.8 + 0.35 * v.now.flow)
+        audio.tune(b.fall, v.now.fall * 0.36, 1.15 - 0.35 * v.now.fall, pan * 0.4)
+        audio.tune(b.hiss, v.now.hiss * 0.17, 0.9 + 0.2 * v.now.hiss)
+    }
+    if h.burn && !v.burned { audio.play(light_up(), 0.55, 1.0, pan) }
+    v.burned = h.burn
+    if h.blast {
+        audio.play(blast(), 0.9, 1.0, pan * 0.4)
+        v.rest = 60
+    }
+    v.crash(h, pan, mut audio)
+    v.pump(h, mut audio)
+    if h.won && !v.ended {
+        audio.play(nullblood.audio.win(), 0.6)
+        audio.play(nullblood.audio.chord([50.0, 57.0, 62.0, 66.0, 69.0], 4.0), 0.5)
+    }
+    if h.lost && !v.ended {
+        audio.play(nullblood.audio.lose(), 0.8)
+        audio.play(steam_burst(), 0.6)
+    }
+    v.ended = h.won || h.lost
+    if v.ended { v.hearts = 0 }
+}
+
+/// A mass of ground breaks: one deep hit. It needs a rest before the next one.
+priv fn Voice.crash(mut v: Voice, h: Heard, pan: f32, mut audio: nullblood.audio.Audio) {
+    if v.rest > 0 { v.rest -= 1 }
+    let jump = h.fall - v.calm
+    v.calm += jump * 0.05
+    if jump < 0.35 || v.rest > 0 { return }
+    v.rest = 45
+    audio.play(nullblood.audio.impact(.Stone, 1.0), 0.4 + 0.5 * std.f32.min(jump, 1.0), 0.7, pan)
+    audio.play(cave_in(), 0.35 + 0.35 * std.f32.min(jump, 1.0), 1.0, pan * 0.5)
+}
+
+/// Two soft beats, then a rest. 50 beats in a minute when the heart is empty, 130 when it is full.
+priv fn Voice.pump(mut v: Voice, h: Heard, mut audio: nullblood.audio.Audio) {
+    let full = h.heart >= 0.999
+    if full && !v.full && !h.lost {
+        // Five hearts, five steps up in D.
+        let low = [50.0f32, 53.0, 57.0, 60.0, 62.0][std.num.min(v.hearts, 4).to_u64()]
+        audio.play(nullblood.audio.toll(low, 1.0, 0.7), 0.6)
+        audio.play(nullblood.audio.star_burst(low + 24.0), 0.5)
+        v.hearts += 1
+    }
+    v.full = full
+    if h.lost || h.won || h.heart <= 0.0 { v.beat = 0; return }
+    let every = (72.0 - 44.0 * v.now.heart).to_u32()
+    let second = 7 + every / 8
+    if v.beat == 0 { audio.play(beat(1.0), 0.2 + 0.35 * v.now.heart) }
+    if v.beat == second { audio.play(beat(0.6), 0.15 + 0.25 * v.now.heart, 1.12) }
+    v.beat += 1
+    if v.beat >= every { v.beat = 0 }
+}
+
+priv fn beat(force: f32) -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Sine, freq: 86.0, freq_end: 43.0, freq_time: 0.05, attack: 0.004, decay: 0.34, gain: 0.95, drive: 0.35, width: 0.0 }
+        nullblood.audio.Layer { source: .Modal, material: .Body, freq: 98.0, contact: 0.008, decay: 0.2, gain: 0.5 * force, grit: 0.3, width: 0.2 }
+    ])
+    s.send = 0.2
+    s.vary_pitch = 0.0
+    s
+}
+
+/// The ember touches the ground: air goes into a flame.
+priv fn light_up() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 240.0, cutoff_end: 1900.0, cutoff_time: 0.09, attack: 0.02, decay: 0.42, gain: 1.0, drive: 0.2, width: 0.6 }
+        nullblood.audio.Layer { source: .Sine, freq: 120.0, freq_end: 58.0, freq_time: 0.08, attack: 0.006, decay: 0.3, gain: 0.6, width: 0.0 }
+        nullblood.audio.Layer { source: .Grains, freq: 2400.0, density: 90.0, density_end: 18.0, freq_time: 0.2, contact: 0.0006, decay: 0.5, gain: 0.16, width: 0.9 }
+    ])
+    s.vary_pitch = 0.08
+    s
+}
+
+priv fn cave_in() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Sine, freq: 74.0, freq_end: 33.0, freq_time: 0.16, attack: 0.004, decay: 1.1, gain: 0.95, drive: 0.5, width: 0.0 }
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 900.0, cutoff_end: 130.0, cutoff_time: 0.3, attack: 0.008, hold: 0.05, decay: 1.2, gain: 0.9, drive: 0.3, width: 0.9 }
+        nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 520.0, freq_end: 260.0, density: 120.0, density_end: 14.0, freq_time: 0.4, contact: 0.002, delay: 0.05, decay: 1.4, gain: 0.4, width: 1.0 }
+    ])
+    s.duck = 0.4
+    s.send = 0.35
+    s.vary_pitch = 0.08
+    s
+}
+
+/// Powder: a hit below all other sounds, a body of fire, and stones that fall for two seconds.
+priv fn blast() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Sine, freq: 92.0, freq_end: 24.0, freq_time: 0.22, attack: 0.002, hold: 0.06, decay: 1.7, gain: 1.0, drive: 0.6, width: 0.0 }
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 3600.0, cutoff_end: 110.0, cutoff_time: 0.24, attack: 0.001, hold: 0.04, decay: 1.5, gain: 1.0, drive: 0.5, width: 0.9 }
+        nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 760.0, freq_end: 210.0, density: 150.0, density_end: 6.0, freq_time: 0.9, contact: 0.0018, delay: 0.16, decay: 2.4, gain: 0.5, width: 1.0 }
+    ])
+    s.duck = 0.6
+    s.send = 0.5
+    s.vary_pitch = 0.04
+    s
+}
+
+priv fn steam_burst() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 5200.0, cutoff_end: 1500.0, cutoff_time: 0.9, q: 0.5, attack: 0.05, hold: 0.2, decay: 2.2, gain: 0.5, width: 1.0 }])
+}
+
+/// The loops.
+priv fn torch() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 330.0, wander: 0.9, gain: 1.0, drive: 0.2, width: 0.5 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1150.0, q: 0.8, wander: 1.2, gain: 0.3, width: 0.7 }
+    ])
+}
+priv fn crackle() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Grains, material: .Wood, freq: 1500.0, density: 26.0, contact: 0.0006, gain: 0.55, wander: 0.6, width: 1.0 }
+        nullblood.audio.Layer { source: .Grains, material: .Wood, freq: 480.0, density: 7.0, contact: 0.0012, gain: 0.5, width: 0.8 }
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 520.0, wander: 1.0, gain: 0.5, width: 0.9 }
+    ])
+}
+/// Thick and warm: a low voice in D, a slow boil, and a few bright drops.
+priv fn molten() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 260.0, q: 1.6, wander: 1.3, gain: 0.9, width: 0.8 }
+        nullblood.audio.Layer { source: .Sine, freq: 73.42, bright: 0.3, wobble: 0.25, wobble_rate: 1.7, gain: 0.35, drive: 0.2, width: 0.5 }
+        nullblood.audio.Layer { source: .Sine, freq: 146.83, bright: 0.2, wobble: 0.12, wobble_rate: 0.9, gain: 0.14, width: 1.0 }
+        nullblood.audio.Layer { source: .Grains, material: .Glass, freq: 1760.0, density: 9.0, contact: 0.001, gain: 0.1, width: 1.0 }
+    ])
+    s.send = 0.3
+    s
+}
+priv fn gravel() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 640.0, density: 70.0, contact: 0.0015, gain: 0.5, width: 1.0 }
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 190.0, wander: 0.5, gain: 1.0, width: 0.6 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1900.0, q: 0.6, wander: 0.6, gain: 0.16, width: 1.0 }
+    ])
+}
+priv fn steam() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .High, cutoff: 3600.0, wander: 0.5, gain: 0.45, width: 1.0 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 6800.0, q: 1.6, wander: 0.8, gain: 0.3, width: 0.8 }
+    ])
+}

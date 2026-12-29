@@ -1,0 +1,580 @@
+/// The land of a `Vale`: rings of one mesh around the camera, down to the far mountains, and the water at the height 0.
+///
+/// The color comes from the slope, the height, the shore, the roads and the woods. No image of the game is necessary.
+namespace nullblood.land
+
+const FIELD_CELLS: u32 = 192
+const FIELD_RINGS: u32 = 9
+/// Without `Graphics.fine_land`, the rings before this one have half of the cells. The far mountains need all of them for their peaks.
+const FULL_RINGS: u32 = 6
+
+/// One ring with a hole, then its middle.
+@derive(Copy)
+priv struct Rings { vertices: nullblood.gfx.Buffer, indices: nullblood.gfx.Buffer, full: u32, hollow: u32 }
+
+/// `near` draws the rings before the number `split`, and `far` draws the others.
+pub struct Terrain {
+    land: Solid
+    water: Solid
+    near: Rings
+    far: Rings
+    split: u32
+    /// The group of `Mirror`, if the water has one.
+    things: Option<nullblood.gfx.BindGroup> = .None
+}
+
+priv fn Rings.open(mut gpu: nullblood.gfx.Gpu, cells: u32) -> Rings {
+    let (points, all, full, hollow) = ring(cells)
+    let vertices = gpu.buffer(nullblood.gfx.BufferDesc { label: "land rings", size: points.len() * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+    let indices = gpu.buffer(nullblood.gfx.BufferDesc { label: "land rings", size: all.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_f32(vertices, 0, points)
+    gpu.write_u32(indices, 0, all)
+    Rings { vertices, indices, full, hollow }
+}
+
+/// `below` gives what a person sees in the deep water: `fn below(p, view, n, deep, body, light, own) -> vec3f`.
+/// `fn quiet(p: vec2f) -> f32` is the size of the waves there: with less, a person sees more of what is below.
+/// `body` is the color of empty deep water. `own` gets the light that a thing below makes: the moon does not take its color.
+pub fn Terrain.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale: Vale, shade: str = "", below: str = NO_VILLAGE, mirror: Option<Mirror> = .None) -> Terrain {
+    let groups: Vec<nullblood.gfx.BindLayout> = [vale.layout]
+    if mirror is .Some(m) { groups.push(m.layout) }
+    let split: u32 = if gpu.graphics.fine_land { 0 } else { FULL_RINGS }
+    let far = Rings.open(mut gpu, FIELD_CELLS)
+    let shape = join([VALE, "const HALF_RINGS = ${split}u;", FIELD_SHAPE])
+    let corner = nullblood.gfx.VertexBuffer { array_stride: 8, attributes: [nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x2" }] }
+    Terrain {
+        land: solid(mut s, mut gpu, "land", shape, FIELD_DARK, join([VALE_LIGHT, ROCK_FACES, FIELD_LIGHT]), [move corner], [vale.layout], false, "none", "", true, false)
+        water: solid(mut s, mut gpu, "water", join([VALE, WATER_SHAPE]), WATER_DARK, join([VALE_LIGHT, RIPPLE_CODE, if mirror is .Some(_) { THINGS } else { NO_THINGS }, below.clone(), WATER_LIGHT]), [], groups, false, "none", shade, true, false)
+        near: if split > 0 { Rings.open(mut gpu, FIELD_CELLS / 2) } else { far }, far, split
+    }
+}
+
+priv fn Rings.bind(r: Rings, mut gpu: nullblood.gfx.Gpu) {
+    gpu.vertex_buffer(0, r.vertices)
+    gpu.index_buffer(r.indices, true)
+}
+
+/// In the prepass and in the light. Group 2 is the group of the vale.
+fn Terrain.draw(t: Terrain, mut gpu: nullblood.gfx.Gpu, lit: bool) {
+    gpu.use_render(if lit { t.land.light } else { t.land.depth })
+    t.near.bind(mut gpu)
+    gpu.draw_indexed(t.near.full, 1)
+    if t.split > 0 {
+        gpu.draw_indexed(t.near.hollow, t.split - 1, 0, 0, 1)
+        t.far.bind(mut gpu)
+    }
+    let first = std.num.max(t.split, 1)
+    gpu.draw_indexed(t.far.hollow, FIELD_RINGS - first, 0, 0, first)
+    gpu.use_render(if lit { t.water.light } else { t.water.depth })
+    if t.things is .Some(group) { gpu.bind(3, group) }
+    gpu.draw(6)
+}
+
+const FIELD_SHAPE: str = r"
+fn field_point(cell: vec2f, ring: u32) -> vec3f {
+    let long = select(1.0, 2.0, ring < HALF_RINGS);
+    let step = 0.5 * long * exp2(f32(ring));
+    let middle = floor(frame.eye.xz / (step * 2)) * step * 2;
+    let edge = max(abs(cell.x), abs(cell.y)) * long / 96;
+    let odd = cell - 2 * floor(cell * 0.5);
+    let p = middle + (cell - odd * smoothstep(0.70, 0.93, edge)) * step;
+    return vec3f(p.x, land_y(p), p.y);
+}
+"
+const FIELD_DARK: str = r"
+@vertex fn vs_depth(@location(0) cell: vec2f, @builtin(instance_index) ring: u32) -> Deep {
+    let w = field_point(cell, ring);
+    return deep(w, w, land_normal(land_map(w.xz)), vec4f(0));
+}
+@vertex fn vs_shadow(@location(0) cell: vec2f) -> Shade { return Shade(to_shadow(vec3f(cell.x, 0, cell.y)), vec4f(0)); }
+"
+
+/// The light of the hour on a surface, for all parts of the vale.
+const VALE_LIGHT: str = r"
+fn vale_around(n: vec3f) -> vec3f {
+    let up = n.y * 0.5 + 0.5;
+    return mix(mix(vale.down.rgb, vale.side.rgb, smoothstep(0.0, 0.5, up)), vale.up.rgb, smoothstep(0.35, 1.0, up));
+}
+/// The part of the sun that comes to a point: shadow maps near the camera, the far shadows, and the clouds.
+fn vale_sun(world: vec3f, n: vec3f, pixel: vec2f) -> f32 {
+    let along = dot(world - frame.eye.xyz, frame.ahead.xyz);
+    let end = frame.splits[max(i32(frame.sunlight.w) - 1, 0)];
+    let far = far_sun(world);
+    let near = 1 - smoothstep(end * 0.75, end, along);
+    var sun = mix(far.y, far.x, near);
+    if (sun > 0.004 && along < end) { sun *= sun_shadow(world, n, along, pixel); }
+    return sun * cloud_sun(world);
+}
+/// The lines of light in the ground. x: the line itself, y: its glow, z: how much of its light is there.
+fn vein_at(p: vec2f) -> vec3f {
+    let m = textureSampleLevel(canopy_map, clamped, map_uv(p), 0).ba;
+    if (m.x > 0.7) { return vec3f(0); }
+    let far = m.x * 16;
+    let at = m.y * 3;
+    let k = min(u32(at), 2u);
+    let part = fract(at);
+    // The light goes along the line, with a bright front.
+    let full = vale.veins[k];
+    let there = smoothstep(part - 0.02, part + 0.02, full * 1.05);
+    let front = exp(-abs(part - full) * 40) * step(0.001, full) * step(full, 0.999) * 3;
+    let pulse = 0.8 + 0.2 * sin(part * 60 - vale.drift.w * 1.5);
+    let line = smoothstep(0.42, 0.16, abs(far - 0.45 + (grain(p / 3.7) - 0.5) * 1.1));
+    // A strong glow at the line, and a weak one that comes some meters far.
+    let glow = exp(-far * 0.7) + 0.10 * exp(-far * 0.22) * smoothstep(0.7, 0.4, m.x);
+    return vec3f(line, glow, there * pulse + front);
+}
+const VEIN = vec3f(1.0, 0.38, 0.04);
+/// The color of the ground is this much softer than a pixel needs. The bumps are smooth, so more than this only makes it blurred.
+const CALM = 1.4;
+fn grain(p: vec2f) -> f32 { return textureSampleLevel(air_noise, around_it, vec3f(p, 0.37), 0).a; }
+/// The leaves of the woods at a place: red, orange, gold and dark green in wide groups.
+fn wood_color(p: vec2f, one: f32) -> vec3f {
+    let wide = grain(p / 620) + (one - 0.5) * 0.34;
+    let part = grain(p / 210 + 0.4) + (one - 0.5) * 0.2;
+    let gold = vec3f(0.450, 0.245, 0.044);
+    let orange = vec3f(0.420, 0.140, 0.026);
+    // It is as light as the orange: a darker red is a stain when the crown is in the shade.
+    let red = vec3f(0.385, 0.068, 0.018);
+    let green = vec3f(0.100, 0.115, 0.030);
+    var c = mix(orange, gold, smoothstep(0.42, 0.60, wide));
+    c = mix(c, red, smoothstep(0.54, 0.68, part));
+    return mix(c, green, smoothstep(0.50, 0.36, part + (wide - 0.5) * 0.4));
+}
+"
+
+/// `rock_faces(p, dx, dy, n)`: the broken faces of rock, one repeat for each unit of `p`. xyz: slope, w: height, dark in the gaps. The scene must have the
+/// layer: `Scene.open(mut gpu, false, true)`. Most walls have one main side, so most pixels need one read.
+pub const ROCK_FACES: str = r"
+fn rock_faces(p: vec3f, dx: vec3f, dy: vec3f, n: vec3f) -> vec4f {
+    var w = pow(abs(n), vec3f(6));
+    w /= w.x + w.y + w.z;
+    w = max(w - 0.03, vec3f(0));
+    w /= w.x + w.y + w.z;
+    var sum = vec4f(0);
+    if (w.x > 0) { let t = textureSampleGrad(detail, detail_sampler, p.zy, 11, dx.zy, dy.zy).rgb; sum += w.x * vec4f(0, t.g - 0.5, t.r - 0.5, t.b); }
+    if (w.y > 0) { let t = textureSampleGrad(detail, detail_sampler, p.xz, 11, dx.xz, dy.xz).rgb; sum += w.y * vec4f(t.r - 0.5, 0, t.g - 0.5, t.b); }
+    if (w.z > 0) { let t = textureSampleGrad(detail, detail_sampler, p.xy, 11, dx.xy, dy.xy).rgb; sum += w.z * vec4f(t.r - 0.5, t.g - 0.5, 0, t.b); }
+    return sum;
+}
+"
+
+const FIELD_LIGHT: str = r"
+/// The layers of `ground_map` for the land.
+const CLIFF = 1; const SOIL = 2; const SHORE = 3; const MAT = 10;
+/// The mean colors of the pictures. Far away the ground has them.
+const SOIL_MEAN = vec3f(0.111, 0.053, 0.031); const SHORE_MEAN = vec3f(0.209, 0.169, 0.124); const MAT_MEAN = vec3f(0.293, 0.181, 0.060);
+const TURN = mat2x2f(0.80, 0.60, -0.60, 0.80);
+/// A picture that is `size` meters wide on flat ground. It is a little softer than a pixel needs.
+fn lay(p: vec2f, dx: vec2f, dy: vec2f, size: f32, layer: i32) -> vec4f { return ground_at(p / size, dx * (CALM / size), dy * (CALM / size), layer); }
+/// The same picture two times: the second one is turned and 1.35 times as large. It takes the place of the first one by `other`, 0 to 1, so nobody sees the
+/// repeats.
+fn lay_two(p: vec2f, dx: vec2f, dy: vec2f, size: f32, layer: i32, other: f32) -> vec4f {
+    var t = vec4f(0);
+    if (other < 1) { t += (1 - other) * lay(p, dx, dy, size, layer); }
+    if (other > 0) { t += other * lay(TURN * p, TURN * dx, TURN * dy, size * 1.35, layer); }
+    return t;
+}
+/// How much of a picture stays when a pixel is `texels` wide. Blades and leaves as thin as a pixel glitter in motion, so there the mean color takes their place.
+fn calmer(texels: f32) -> f32 { return mix(0.92, 0.16, smoothstep(0.4, 2.1, texels)); }
+/// How much of a material shows over another one, from its part and the heights of both. The high points of one stand out of the other, so an edge is
+/// not a line and not a blur. Far away it is soft.
+fn over(part: f32, high: f32, other: f32, near: f32) -> f32 {
+    let mixed = smoothstep(0.0, 0.25, part) * smoothstep(1.0, 0.75, part);
+    return saturate((part * 2 - 1 + (high - other) * 0.9 * near * mixed) * mix(0.5, 2.6, near) + 0.5) * step(0.004, part);
+}
+/// Rings of the drops of rain: the slope of the water.
+fn drops(p: vec2f) -> vec2f {
+    var sum = vec2f(0);
+    for (var k = 0; k < 2; k++) {
+        let q = p * (2.6 + 1.3 * f32(k)) + f32(k) * 7.3;
+        let cell = floor(q);
+        let clock = vale.drift.w * 1.7 + hash21(cell + 3.1) * 9;
+        let age = fract(clock);
+        let at = cell + 0.3 + 0.4 * vec2f(hash21(cell + floor(clock)), hash21(cell + floor(clock) + 5.7));
+        let off = q - at;
+        let r = length(off);
+        sum += off / max(r, 0.01) * sin((r - age * 0.5) * 42) * smoothstep(0.09, 0.0, abs(r - age * 0.5)) * (1 - age);
+    }
+    return sum * 0.22 * vale.wet.y;
+}
+struct Out { @builtin(position) @invariant clip: vec4f, @location(0) @interpolate(perspective, centroid) world: vec3f }
+@vertex fn vs(@location(0) cell: vec2f, @builtin(instance_index) ring: u32) -> Out {
+    let w = field_point(cell, ring);
+    return Out(frame.clip * vec4f(w, 1), w);
+}
+/// `over`: how much stone covers the pixel. `slope`: how its side leans. `shade`: its own color, 0 to 1. `foot`: how dark the ground is beside it.
+struct Pebble { over: f32, slope: vec2f, shade: f32, foot: f32 }
+/// Worn stones on flat ground, one in each cell of `size` meters. `many`: the part of the cells that have one. `sand`: the height of the sand, 0 to 1, that
+/// covers their feet. When a stone is as small as a pixel, only the mean is left.
+fn pebbles(p: vec2f, size: f32, many: f32, sand: f32, pixel: f32) -> Pebble {
+    // Two waves bend the rows of the cells, and a small stone has more room to leave the middle of its cell: no row shows.
+    let q = p / size + 0.55 * sin(p.yx / size * vec2f(0.61, 0.53) + vec2f(0, 2));
+    let small = smoothstep(0.10, 0.28, pixel / size);
+    var top = -1.0; var out = Pebble(0, vec2f(0), 0.5, 0);
+    if (small < 1) {
+        let first = floor(q - 0.5);
+        for (var k = 0; k < 4; k++) {
+            let cell = first + vec2f(f32(k & 1), f32(k >> 1));
+            let one = hash21(cell + 0.5); let two = hash21(cell.yx + 41.5);
+            if (one >= many) { continue; }
+            let way = vec2f(cos(two * 6.3), sin(two * 6.3));
+            let half_long = 0.22 + 0.22 * fract(two * 7.3);
+            let off = q - cell - 0.5 - vec2f(cos(one * 97), sin(one * 97)) * (0.5 - 1.08 * half_long);
+            let at = vec2f(dot(off, way), dot(off, vec2f(-way.y, way.x))) / half_long;
+            // An egg with one flat side: no two outlines are the same.
+            let wide = 1.25 + 0.5 * fract(two * 13.1) + 0.45 * at.x;
+            var high = min(1 - length(vec2f(at.x, wide * at.y)), 0.75 - dot(at, vec2f(0.6, 1.1 * sign(two - 0.5)))) - 0.22 * (sand - 0.35);
+            // A stone grows from nothing when `many` rises, so no line cuts it.
+            high -= 1.5 * (1 - saturate((many - one) / 0.08));
+            if (high > top) { top = high; out.slope = off / max(length(off), 0.02) * smoothstep(0.75, 0.05, high); out.shade = fract(two * 23.7); }
+        }
+        let soft = 0.05 + 2.0 * pixel / size;
+        out.over = smoothstep(-soft, soft, top); out.foot = smoothstep(-0.40, 0.0, top);
+    }
+    out.over = mix(out.over, many * 0.33, small); out.foot = mix(out.foot, many * 0.4, small);
+    out.slope *= out.over * (1 - small); out.shade = mix(out.shade, 0.5, small);
+    return out;
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let p = v.world;
+    let away = p - frame.eye.xyz;
+    let far = length(away);
+    let view = away / far;
+    // At the edge of a hill a neighbour pixel can be behind the camera: then the difference has no limit.
+    let dx = clamp(dpdx(p), vec3f(-far), vec3f(far)); let dy = clamp(dpdy(p), vec3f(-far), vec3f(far));
+    let m = land_map(p.xz);
+    let flat = land_normal(m);
+    let out_there = far_part(p.xz);
+    let a = grain(p.xz / 47);
+    let b = grain(p.xz / 340 + 0.21);
+    let near = 1 - smoothstep(60.0, 260.0, far);
+
+    // Rock: where the land is steep. It has broken faces of 1 m and of 10 m, and the picture of a wall.
+    let steep = 1 - flat.y + (a - 0.5) * 0.16 + (b - 0.5) * 0.10;
+    let rock = smoothstep(0.27, 0.41, steep);
+    var r1 = vec4f(0, 0, 0, 0.5); var r2 = r1;
+    var wall = vec4f(0.05, 0.05, 0.05, 0.5); var bump = 0.5;
+    if (rock > 0.01 || out_there > 0) {
+        if (near > 0) {
+            r1 = rock_faces(p * 0.16, dx * 0.16, dy * 0.16, flat);
+            // The upright sides only: from above, the picture would be a long smear on the wall.
+            // At the edge of the cliff the map of slopes is too soft, so the form of the mesh counts too.
+            let face = cross(dy, dx);
+            let mesh = face / max(length(face), 1e-9);
+            let side = normalize((flat + 2 * mesh * select(-1.0, 1.0, mesh.y > 0)) * vec3f(1, 0.30, 1) + vec3f(0.001, 0, 0));
+            wall = mix(wall, ground_on(p / 12, dx / 7, dy / 7, side, CLIFF), near);
+            let texels = ground_texels(dx / 12, dy / 12);
+            bump = ground_height(p / 12, texels, side, CLIFF, wall.a);
+            // Very near, the picture has no more detail. The same picture at a small size gives the layers and cracks of a hand's width. It goes
+            // away before its grain is as small as two pixels. More contrast than this glitters when the wall goes past.
+            let small = 1 - smoothstep(0.2, 0.7, texels);
+            if (small > 0) {
+                let q = p / 2.1 + 0.37;
+                let t = ground_on(q, dx / 1.4, dy / 1.4, side, CLIFF);
+                wall = vec4f(wall.rgb * mix(1.0, dot(t.rgb, vec3f(4.6)) * (0.45 + t.a), 0.55 * small), wall.a);
+                bump += small * (ground_curve_on(q, side, CLIFF, 2) - 0.55) * 0.08;
+            } }
+        if (far < 1800) { r2 = rock_faces(p * 0.021, dx * 0.021, dy * 0.021, flat); }
+    }
+    // The layers and the picture of the rock are smaller than a pixel on a far mountain. There they are lines and dots, so they go away with the distance.
+    let bands = mix(grain(vec2f(p.y * 0.055 + (p.x + p.z) * 0.0021, 0.3 + b * 0.05)), 0.5, smoothstep(400.0, 1300.0, far));
+    r2 = mix(r2, vec4f(0, 0, 0, 0.5), smoothstep(500.0, 1800.0, far)); r1.w = mix(0.5, r1.w, near);
+    var stone = mix(vec3f(0.115, 0.100, 0.105), vec3f(0.265, 0.225, 0.205), saturate(r2.w * 0.7 + bands * 0.75 - 0.25));
+    stone *= mix(0.55 + 0.75 * r1.w, 1.0, near * 0.7) * mix(vec3f(1), wall.rgb * vec3f(28.0, 23.6, 16.6) * (0.48 + 0.75 * wall.a), near);
+    // Moss and lichen sit on the upper sides.
+    stone = mix(stone, vec3f(0.075, 0.080, 0.028), smoothstep(0.45, 0.75, flat.y + (r1.w + wall.a - 0.5) * 0.25 - 0.1) * 0.65);
+
+    // Grass: gold on the dry ground, olive in the low land.
+    let fine = grain(p.xz / 6.3);
+    let clump = grain(p.xz / 17);
+    let crowns = textureSampleLevel(canopy_map, clamped, map_uv(p.xz), 0).rg * (1 - out_there);
+    let cover = crowns.g;
+    // Few leaves lie below the outside of a crown, and near the trunk all the ground is leaves.
+    let leafy = smoothstep(0.06, 0.52, cover + (a - 0.5) * 0.30 + (fine - 0.5) * 0.40);
+    // The blades of `turf` stand in these patches. The ground is darker below them. From the air a patch is soft and weak, because a hard edge with no
+    // blades on it is a stain.
+    let calm = 1 - 0.5 * smoothstep(3.0, 9.0, frame.eye.y - p.y);
+    let stand = sward(clump, fine);
+    let thick = mix(0.5, stand, calm);
+    let way = beside_road(m.w, clump, fine);
+    let road = (1 - smoothstep(-0.55, 0.55, way)) * (1 - out_there);
+    let bank = over_water(p.y, clump, fine);
+    let field = meadow(fine, a, b, p.y, lushness(clump, fine, way, bank, cover));
+    let sand = 1 - smoothstep(-0.35, 0.35, bank);
+    // High water left two lines of stones on the shore, and leaves lie at the lower one.
+    let tide = p.y + (fine - 0.5) * 0.30 + (clump - 0.5) * 0.15;
+    let strand = max(smoothstep(0.17, 0.05, abs(tide - 0.40)), 0.8 * smoothstep(0.16, 0.05, abs(tide - 0.80))) * sand * (1 - out_there);
+    let bed = smoothstep(0.25, -0.5, p.y);
+    let bare = max(road, sand);
+    // Three pictures: old grass that lies flat, the floor of the woods with its leaves, and the grit of roads and shores.
+    let q = p.xz;
+    var mat = vec4f(MAT_MEAN, 0.78); var soil = vec4f(SOIL_MEAN, 0.5); var grit = vec4f(SHORE_MEAN, 0.5);
+    let close = 1 - smoothstep(20.0, 50.0, far);
+    // Between thin tufts, and in the strip where the grass ends, some earth shows. The blades get fewer in the same places.
+    let worn_land = max(0.38 * (1 - stand * smoothstep(-0.1, 0.9, bank)), 0.62 * smoothstep(1.5, -0.2, way)) * (1 - 0.8 * leafy) * close;
+    // The bumps of the soil and of the grit, from the smooth curve. They go flat before their grain is as small as two pixels.
+    var lumps = 0.0; let lumpy = 1 - smoothstep(0.6, 1.5, ground_texels(dx, dy) / 2.4);
+    if (close > 0 && rock < 0.99) {
+        let other = smoothstep(0.47, 0.53, fine);
+        if (bare < 0.99 && leafy < 0.99) {
+            mat = mix(mat, lay_two(q, dx.xz, dy.xz, 1.6, MAT, other), close * calmer(ground_texels(dx, dy) / 1.6));
+        }
+        if ((bare < 0.99 && leafy > 0.01) || strand > 0.01) {
+            soil = mix(soil, lay_two(q, dx.xz, dy.xz, 3.0, SOIL, other), close * calmer(ground_texels(dx, dy) / 3.0));
+            if (lumpy > 0) {
+                if (other < 1) { lumps += (1 - bare) * leafy * (1 - other) * (ground_curve(q / 3.0, SOIL, 2) - 0.5); }
+                if (other > 0) { lumps += (1 - bare) * leafy * other * (ground_curve(TURN * q / 4.05, SOIL, 2) - 0.5); }
+            }
+        }
+        if (bare > 0.01 || worn_land > 0.02) {
+            // Grit has less contrast than blades and leaves, so more of it stays when a pixel is wide: a road without it looks like clay.
+            grit = mix(grit, lay(TURN * q, TURN * dx.xz, TURN * dy.xz, 2.1, SHORE), close * mix(1.0, 0.5, smoothstep(0.7, 3.5, ground_texels(dx, dy) / 2.1)));
+            if (lumpy > 0 && bare > 0.01) { lumps += bare * (1 - 0.4 * sand) * (ground_curve(TURN * q / 2.1, SHORE, 2) - 0.5); }
+        }
+    }
+    // Far away a wide picture of the same grass gives a field its light and dark bands.
+    let bands_far = smoothstep(18.0, 55.0, far) * (1 - out_there);
+    var band = 0.78;
+    if (bands_far > 0) { band = lay(TURN * q, TURN * dx.xz + 0.9, TURN * dy.xz + vec2f(0.9, -0.9), 41, MAT).a; }
+    let lie = mix(vec3f(dot(mat.rgb, vec3f(1.2, 2.1, 1.3))), mat.rgb / MAT_MEAN, 0.6);
+    var grass = field * lie * mix(vec3f(mix(0.90, 0.58, thick)), MEADOW_FAR * mix(1.02, 0.86, thick), smoothstep(8.0, 60.0, far)) * (1 + (band - 0.78) * 1.1 * bands_far);
+    // The leaves have the color of the crowns that let them fall. They are dry, so they are browner: red leaves in blue shade are a purple stain. Below them
+    // are dark crumbs.
+    var fall = 0.0; var leaf = soil.rgb;
+    if (leafy > 0.004 || strand > 0.01) {
+        let fallen = mix(wood_color(p.xz, fine), vec3f(0.250, 0.150, 0.058), 0.50);
+        leaf = mix(soil.rgb * vec3f(1.5, 1.6, 1.3), fallen * (0.35 + 0.95 * soil.a), 0.45);
+        let litter = mix(mix(soil.rgb * vec3f(1.50, 1.62, 1.45) + vec3f(0.012, 0.008, 0.005), leaf, smoothstep(0.56, 0.74, soil.a)), fallen * (0.62 + 0.26 * fine), smoothstep(14.0, 70.0, far));
+        // Far away the grass shows through them, and least near the trunk.
+        let thin = 1 - bands_far * smoothstep(25.0, 90.0, far) * (0.35 + 0.5 * smoothstep(0.65, 0.85, band)) * (1 - 0.8 * smoothstep(0.5, 0.9, crowns.r));
+        fall = over(leafy, soil.a, mat.a - 0.25, close) * thin * mix(1.0, leafy * mix(0.45, 0.85, smoothstep(0.4, 0.9, crowns.r)), bands_far);
+        grass = mix(grass, litter, fall);
+    }
+    // Feet make the middle of a road lighter. A road is the lightest line of the land, because it shows the way.
+    let trodden = road * smoothstep(0.1, -0.9, way);
+    let earth = grit.rgb * mix(mix(vec3f(0.92, 0.72, 0.50), vec3f(1.22, 1.00, 0.72), fine), vec3f(0.98, 0.87, 0.68), sand) * (0.62 + 0.76 * grit.a) * mix(1.0, 1.22, trodden) * (1 + 0.45 * road * bands_far) * mix(0.80, 1.0, saturate(3 * bare));
+    // On thin land it shows between the old blades, and its stones do not lie on them.
+    let worn = over(max(bare, worn_land), mix(0.45, grit.a, saturate(3 * bare)), mix(mat.a - 0.25, soil.a, leafy), close);
+    var c = mix(grass, earth, worn);
+    // Worn stones lie in groups at both sides of a road, and in lines on the shore. Large ones are few. Their sides take their own light.
+    var lean = vec2f(0);
+    let verge = smoothstep(-0.75, -0.15, way) * smoothstep(0.5, 0.0, way) * (1 - out_there) * (1 - sand);
+    var many = 0.85 * strand * close;
+    if (verge > 0.01 && close > 0) { many = max(many, 0.75 * verge * close * smoothstep(0.50, 0.64, grain(q / 2.7 + 0.4))); }
+    if (many > 0.01) {
+        let pixel = max(length(dx.xz), length(dy.xz));
+        for (var k = 0; k < 2; k++) {
+            let s = pebbles(q + 3.7 * f32(k), select(0.27, 0.13, k == 0), many * select(0.30, 0.8, k == 0), grit.a, pixel);
+            let stone = mix(vec3f(0.082, 0.068, 0.055), vec3f(0.225, 0.178, 0.130), s.shade) * (0.75 + 0.5 * grit.a) * mix(vec3f(1), vec3f(1.35, 1.50, 1.70), strand);
+            c = mix(c * (1 - 0.5 * s.foot), stone, s.over);
+            lean = lean * (1 - s.over) + s.slope;
+        }
+        c = mix(c, leaf, smoothstep(0.58, 0.68, soil.a) * strand * smoothstep(0.09, 0.03, abs(tide - 0.36)));
+    }
+    c = dusk(c, 0.40);
+    c = mix(c, vec3f(0.060, 0.058, 0.042), bed) * wood_floor(cover);
+    c = mix(c, stone, rock);
+
+    // The far land has woods on its hills, bare stone above, and snow.
+    var n = normalize(flat - (r1.xyz * 1.3 * near + r2.xyz * 1.8) * rock);
+    n = ground_bump(n, dx, dy, close * mix(lumps * lumpy * 0.06, (bump - 0.5) * 0.55, rock));
+    n = normalize(n + vec3f(lean.x, 0, lean.y) * 0.9 * (1 - rock));
+    if (out_there > 0) {
+        let one = grain(p.xz / 63); let two = grain(p.xz / 23 + 0.5);
+        let line = 330 + (b - 0.5) * 260;
+        let woods = smoothstep(line + 90, line - 60, p.y) * smoothstep(0.36, 0.44, b * 0.5 + one * 0.5) * smoothstep(0.62, 0.80, flat.y);
+        c = mix(c, wood_color(p.xz, two) * (0.35 + 0.8 * two), woods * out_there);
+        n = normalize(n + vec3f(one - 0.5, 0, two - 0.5) * 1.5 * woods * out_there);
+        let cold = 520 + (b - 0.5) * 420 + (a - 0.5) * 160;
+        let snow = smoothstep(cold, cold + 190, p.y) * smoothstep(0.555, 0.60, flat.y + (r2.w - 0.5) * 0.40 + (r1.w - 0.5) * 0.12 + (bands - 0.5) * 0.35);
+        c = mix(c, vec3f(0.80, 0.82, 0.88), snow * out_there);
+    }
+    // The water leaves the lowest part of the bank wet and dark, with a clear edge.
+    let line = smoothstep(0.56, 0.43, tide + (grit.a - 0.5) * 0.10 * close) * (1 - rock);
+    let wet = max(vale.wet.x * (1 - rock * 0.6), line);
+    c *= 1 - 0.55 * wet;
+
+    // The edge of a long shadow on a field is not a straight line: grass is not flat. Near the hero a shadow keeps its form.
+    let uneven = ((fine - 0.5) * 2.6 + (soil.a - 0.5) * 0.7 * saturate(8 * leafy * (0.99 - bare))) * smoothstep(7.0, 20.0, far) * (1 - rock);
+    let sun = vale_sun(p + vec3f(frame.sun.z, 0, -frame.sun.x) * uneven, flat, v.clip.xy);
+    // Grass stands, so a low sun lights a field well, and light comes through it to a person who looks at the sun.
+    let blades = (1 - rock) * (1 - worn) * (1 - out_there * 0.5) * (1 - 0.75 * fall);
+    let toward = saturate(dot(view, frame.sun.xyz));
+    let face = saturate(dot(n, frame.sun.xyz));
+    let facing = mix(face, saturate(face * 0.7 + 0.30) * (1 + 1.6 * toward * toward * toward), blades);
+    let vein = vein_at(p.xz);
+    c = mix(c, vec3f(0.42, 0.27, 0.09), vein.x * 0.8 * (1 - bed));
+    // Under the trees the sky gives less light, and the leaves give their own warm light to the floor.
+    let shut = screen_occlusion(v.clip.xy) * (1 - 0.30 * cover) * mix(1.0, 0.55 + 0.6 * r1.w, rock);
+    var light = c * (frame.sunlight.rgb * sun * facing / PI + vale_around(n) * shut * mix(mix(SHADE, FLOOR_SHADE, max(leafy, 0.6 * worn)), vec3f(1), saturate(sun)));
+    light += c * frame.sunlight.rgb * vec3f(0.050, 0.034, 0.016) * cover * saturate(frame.sun.y * 3);
+    // Dry leaves mirror a very little of the sky. More than this makes brown leaves violet.
+    light += vale.up.rgb * (0.003 + 0.012 * pow(1 - saturate(dot(n, -view)), 4)) * leafy * shut * (1 - wet);
+    light = moonlit(light);
+    light += VEIN * vein.z * (vein.x * 2.6 + vein.y * 0.35 * (c.r + 0.1)) * (1 - 0.8 * bed);
+    light += c * lamps_at(p, n, 0.45 * blades, v.clip.xy);
+    if (wet > 0.05) {
+        // Between standing blades there is no clear way for a mirror, near or far.
+        let clear = wet * (1 - 0.95 * max(blades, (1 - bare) * (1 - rock) * (1 - leafy) * smoothstep(40.0, 120.0, far)));
+        let h = normalize(frame.sun.xyz - view);
+        // The bumps break the sun into glints. Far away they are lost, and a flat bank would be one white mirror: there the same light is wide and weak.
+        let gloss = mix(10.0, 90.0, lumpy);
+        light += frame.sunlight.rgb * sun * pow(saturate(dot(n, h)), gloss) * (gloss + 2) / 92 * mix(0.06, 0.10, vale.wet.x) * clear * (1 - 0.7 * rock);
+        light += vale.up.rgb * pow(1 - saturate(dot(n, -view)), 5) * mix(0.10, 0.4 - 0.3 * max(leafy, rock), vale.wet.x) * clear;
+        // Puddles on flat ground, most of all on the road. They mirror the sky, and drops make rings in them.
+        if (vale.wet.x > 0.35) {
+            let hole = grain(p.xz / 11 + 0.7) * 0.6 + grain(p.xz / 3.7) * 0.4 + 0.10 * road;
+            let pool = smoothstep(0.60, 0.64, hole) * smoothstep(0.965, 0.99, flat.y) * smoothstep(0.35, 0.9, vale.wet.x) * (1 - bed) * (1 - rock) * (1 - out_there) * smoothstep(160.0, 60.0, far) * max(bare, leafy);
+            if (pool > 0.01) {
+                let r = reflect(view, normalize(vec3f(drops(p.xz), 1).xzy));
+                let d = normalize(vec3f(r.x, abs(r.y) + 0.01, r.z));
+                let sky = sky_clear(d);
+                let clouds = clouds_of(dome_at(dome_uv(d)), sky);
+                let look = (sky * clouds.a + clouds.rgb) * (1 - 0.6 * cover);
+                light = mix(light, mix(c * 0.35 * vale_around(vec3f(0, 1, 0)), look, 0.06 + 0.94 * pow(1 - saturate(dot(vec3f(0, 1, 0), -view)), 3.6)), pool);
+            }
+        }
+    }
+    return vec4f(min(aired(light * contact(p), p), vec3f(frame.jitter.w)), 1);
+}
+"
+
+const NO_VILLAGE: str = "fn quiet(_p: vec2f) -> f32 { return 1; }\nfn below(_p: vec3f, _view: vec3f, _n: vec3f, _deep: f32, body: vec3f, _light: vec3f, _own: ptr<function, vec3f>) -> vec3f { return body; }"
+const WATER_SHAPE: str = r"
+fn water_point(i: u32) -> vec3f {
+    let c = vec2f(f32((0x32u >> i) & 1), f32((0x2cu >> i) & 1)) * 2 - 1;
+    return vec3f(c.x * vale.sun.w, 0, c.y * vale.sun.w);
+}
+"
+const WATER_DARK: str = r"
+@vertex fn vs_depth(@builtin(vertex_index) i: u32) -> Deep { let w = water_point(i); return deep(w, w, vec3f(0, 1, 0), vec4f(0)); }
+@vertex fn vs_shadow(@builtin(vertex_index) i: u32) -> Shade { return Shade(to_shadow(water_point(i)), vec4f(0)); }
+"
+const WATER_LIGHT: str = r"
+struct Out { @builtin(position) @invariant clip: vec4f, @location(0) @interpolate(perspective, centroid) world: vec3f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out { let w = water_point(i); return Out(frame.clip * vec4f(w, 1), w); }
+/// `keep`: the part of the long and of the short waves that is larger than a pixel.
+fn wave_at(p: vec2f, keep: vec2f) -> f32 {
+    let t = vale.drift.w;
+    let long = textureSampleLevel(air_noise, around_it, vec3f(p.x / 34 + t * 0.006, t * 0.021, p.y / 23), 0).a * 0.55 * keep.x;
+    // Far away the short waves are smaller than a pixel: no read.
+    if (keep.y <= 0) { return long; }
+    return long + textureSampleLevel(air_noise, around_it, vec3f(p.x / 4.6 - t * 0.02, t * 0.07, p.y / 2.5), 0).a * 0.075 * keep.y;
+}
+/// The slope of the small waves near the camera. Without them the short waves alone make smooth bands, as on oil.
+/// Two channels of the noise are the two slopes, so it is one read. `keep`: the part of them that is larger than a pixel.
+fn small_waves(p: vec2f, keep: f32) -> vec2f {
+    if (keep <= 0) { return vec2f(0); }
+    let t = vale.drift.w;
+    let s = textureSampleLevel(air_noise, around_it, vec3f((p.x + 0.45 * p.y) / 1.6 + t * 0.06, t * 0.18, (p.y - 0.45 * p.x) / 0.9), 0);
+    return vec2f(s.a - 0.5, (s.g - 0.45) * 0.8) * 0.38 * keep;
+}
+/// The banks and the woods in the mirror. `SHORES` reads of the map of heights give the height of the skyline in this direction, and the
+/// sky starts there with a soft edge: `soft` is its width as a slope. `near`: the part of the small waves, which makes the clouds soft. There is no search along the ray, so the picture has no steps.
+/// `shake`: a small wave takes the reads nearer or farther. Without it, a crown lies on the water as an oval with a clear edge.
+const SHORES = 4;
+fn mirror(p: vec3f, r: vec3f, soft: f32, shake: f32, near: f32, thing: Thing) -> vec3f {
+    let sky = sky_clear(r);
+    let uv = dome_uv(r);
+    var cloud = vec4f(0);
+    // The sharp edge of a cloud is a line around each near wave, as on oil.
+    if (near < 1) { cloud = dome_at(uv) * (1 - near); }
+    if (near > 0) { cloud += dome_wide(uv) * near; }
+    let clouds = clouds_of(cloud, sky);
+    var above = sky * clouds.a + clouds.rgb;
+    let flat = max(length(r.xz), 1e-3);
+    let way = r.xz / flat;
+    let rise = r.y / flat;
+    var open = 1.0;
+    var at = 0.0;
+    var wood = 0.0;
+    var t = 7.0 * shake;
+    // How much of the thing the banks and the woods in front of it leave free.
+    var free = -1.0;
+    for (var i = 0; i < SHORES; i++) {
+        let q = p.xz + way * t;
+        if (THINGS && free < 0 && t > thing.far * flat) { free = open; open *= 1 - thing.color.a; }
+        // A steep ray is soon above all banks and trees.
+        if (open < 0.02 || (rise > 0.6 && t * rise > 60) || max(abs(q.x), abs(q.y)) > vale.sun.w) { break; }
+        let crowns = textureSampleLevel(canopy_map, clamped, map_uv(q), 0).rg;
+        let top = land_near(q) + crowns.r * 29;
+        let hit = open * smoothstep(-soft, soft, top / t - rise);
+        at += hit * t; wood += hit * crowns.g;
+        open -= hit;
+        t *= 3.4;
+    }
+    var shut = 1 - open;
+    if (THINGS && thing.color.a > 0) {
+        if (free < 0) { free = open; open *= 1 - thing.color.a; shut = 1 - open; }
+        shut = saturate(shut - free * thing.color.a);
+        above = (above * open + thing.color.rgb * free) / max(1 - shut, 1e-4);
+    }
+    if (shut < 0.004) { return above; }
+    let q = p.xz + way * at / shut;
+    let c = mix(vec3f(0.14, 0.13, 0.06), wood_color(q, 0.5), smoothstep(0.0, 0.8, wood / shut));
+    let sun = far_sun(vec3f(q.x, land_near(q) + 8, q.y)).y;
+    let lit = moonlit(c * (vale.side.rgb * 0.8 + vale.up.rgb * 0.3 + frame.sunlight.rgb * sun * 0.12));
+    let gone = 1 - exp(-at / shut * vale.haze.w * 3);
+    return mix(above, mix(lit, mix(vale.haze.rgb, vale.haze_sun.rgb, pow(saturate(dot(way, normalize(vale.sun.xz))), 4)), gone), shut);
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let p = v.world;
+    let away = p - frame.eye.xyz;
+    let far = length(away);
+    let view = away / far;
+    let deep = -land_near(p.xz);
+    // The length of a pixel on the water. A wave that is shorter does not turn the mirror: it makes the mirror soft.
+    let wide = far * 2 * frame.up.w * frame.size.w / max(-view.y, 0.02);
+    let still = quiet(p.xz);
+    // Quiet water has no short waves and no small ones.
+    let short = saturate(still * 2.5 - 0.6);
+    let keep = (1 - smoothstep(vec3f(0.3, 0.03, 0.02), vec3f(3.2, 0.20, 0.07), vec3f(wide))) * vec3f(1, short, short);
+    let e = clamp(far * 0.004, 0.12, 3.0);
+    let here = wave_at(p.xz, keep.xy);
+    let slope = vec2f(wave_at(p.xz + vec2f(e, 0), keep.xy) - here, wave_at(p.xz + vec2f(0, e), keep.xy) - here) / e * still;
+    let calm = 1 / (1 + far * 0.032);
+    let fine = ripples_at(p.xz, wide) + small_waves(p.xz, keep.z);
+    let n = normalize(vec3f(-slope.x * calm * 1.1 - fine.x, 1, -slope.y * calm * 1.1 - fine.y));
+    var r = reflect(view, n);
+    r.y = abs(r.y) + 0.004;
+    r = normalize(r);
+    // Near the camera the waves turn the mirror quickly: a hard skyline would draw a line around each one.
+    let look = mirror(p, r, 0.08 + 0.25 * keep.z + 0.10 * (1 - keep.x) + 0.05 * (1 - keep.y), 1 + clamp(dot(slope, normalize(view.xz)) * 11 / (1 + far * 0.03), -0.65, 0.9), keep.z, thing_at(p, r, far, keep.z, v.clip.xy));
+    // Small waves turn many parts of the water to the sky, so it mirrors more than a flat surface.
+    let part = 0.05 + 0.95 * pow(1 - saturate(dot(n, -view)), mix(5.0, 3.4, still));
+    let sun = vale_sun(p + vec3f(0, 0.3, 0), vec3f(0, 1, 0), v.clip.xy);
+    let clear = exp(-max(deep, 0) * vec3f(1.35, 0.62, 0.50));
+    // Wet sand, as on the bank: the water starts with no line.
+    let bed = vec3f(0.135, 0.095, 0.060) * (0.7 + 0.6 * grain(p.xz / 3.1));
+    let glow = vale.up.rgb + frame.sunlight.rgb * sun * 0.10;
+    let night = vale.zenith.w;
+    // The sand below has the light of the bank beside it, so the shallow water is never lighter than the dry sand: a slope can turn from a low sun.
+    var facing = 1.0;
+    if (deep < 0.42) { facing = mix(saturate(dot(land_normal(land_map(p.xz)), frame.sun.xyz) * 10 / PI), 1.0, smoothstep(0.10, 0.42, deep)); }
+    let sand = bed * (vale.up.rgb + frame.sunlight.rgb * sun * 0.10 * facing) * mix(0.42, 1.0, facing) * (1 - 0.18 * night);
+    var own = vec3f(0);
+    let body = below(p, view, n, deep, mix(vec3f(0.010, 0.040, 0.046) * glow, sand, clear), glow, &own);
+    // Foam where the water touches the land. In deeper water `rim` is 0: no reads.
+    var foam = 0.0;
+    if (deep < 0.42) {
+        let lace = textureSampleLevel(air_noise, around_it, vec3f(p.x / 5.5, vale.drift.w * 0.035, p.z / 5.5), 0).g;
+        // Waves run up the bank, and only some places have foam.
+        let run = 0.5 + 0.5 * sin(vale.drift.w * 0.9 - deep * 11 + 9 * grain(p.xz / 41));
+        let some = smoothstep(0.44, 0.66, grain(p.xz / 23 + 0.31));
+        let rim = smoothstep(0.30, 0.02, deep + (here - 0.35) * 0.3) * (0.35 + 0.65 * run) * (0.25 + 0.75 * some);
+        foam = smoothstep(0.55, 0.85, lace + rim * 0.45) * rim * 0.62 / (1 + far * 0.004);
+    }
+    // A low sun makes the river the bright line of the valley.
+    let low = smoothstep(0.35, 0.12, vale.sun.y) * saturate(frame.sunlight.r * 0.2);
+    // At night the water is darker than the land, and only its far part is a bright path of the sky.
+    var light = moonlit(mix(body, look * (1 + 0.75 * low) * (1 - 0.5 * night), mix(max(part, 0.11 * night * still), 1.0, 0.45 * low)));
+    light += own * (1 - part);
+    // The light of a lamp is one warm pool with a soft road to the eye. The waves make it uneven where a person can see them.
+    let uneven = mix(1.0, 0.4 + 1.4 * smoothstep(0.1, 0.5, here), keep.x);
+    light += uneven * lamps_on_water(p, n, view, mix(vec3f(0.062, 0.078, 0.030), bed, clear), v.clip.xy);
+    light = mix(light, moonlit(vec3f(0.75) * glow), foam);
+    // The first centimeters are a film on the sand.
+    light = mix(moonlit(sand * 0.8), light, smoothstep(-0.02, 0.16, deep));
+    return vec4f(min(aired(light, p), vec3f(frame.jitter.w)), 1);
+}
+"

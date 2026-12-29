@@ -1,0 +1,124 @@
+/// Rows of rough stones on a floor. The knobs select the path: `limit` 0 draws all source triangles.
+namespace labdense
+
+pub struct World { tick: u32 = 0, tune: Tune = Tune {} }
+
+@derive(Copy)
+pub struct Tune { colors: bool = false, limit: f32 = 1.0, shadow: f32 = 2.0, occlusion: bool = true, near: bool = false, orbit: f32 = 0.01, sun: bool = true, wild: bool = false, smooth: bool = true }
+
+const SIDE: u32 = 24
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+    fn tick(mut w: World, _input: nullblood.Input) { w.tick += 1 }
+    fn state(w: World) -> str { "{\"tick\":${w.tick}}" }
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.switch("colors", mut w.tune.colors)
+        k.switch("occlusion", mut w.tune.occlusion)
+        k.switch("near", mut w.tune.near)
+        k.switch("sun", mut w.tune.sun)
+        k.switch("wild", mut w.tune.wild)
+        k.switch("smooth", mut w.tune.smooth)
+        k.number("limit", mut w.tune.limit, 0.0, 16.0)
+        k.number("shadow", mut w.tune.shadow, 0.0, 16.0)
+        k.number("orbit", mut w.tune.orbit, 0.0, 1.0)
+    }
+}
+
+pub struct Picture { scene: nullblood.r3d.Scene, group: nullblood.r3d.Group, colored: nullblood.r3d.Group, stones: Vec<nullblood.r3d.Instance>, shown: bool }
+
+/// A stone: a grid on a ball, with each place one time.
+priv fn stone(rings: u32, sides: u32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    rough(mut s, math.Vec3.NEG_Y)
+    for j in 1..rings {
+        let (sin, cos) = (3.14159265 * j.to_f32() / rings.to_f32()).sin_cos()
+        for i in 0..sides {
+            let (z, x) = (6.2831853 * i.to_f32() / sides.to_f32()).sin_cos()
+            rough(mut s, math.Vec3.new(x * sin, 0.0 - cos, 0.0 - z * sin))
+        }
+    }
+    rough(mut s, math.Vec3.Y)
+    let top = s.count() - 1
+    for i in 0..sides {
+        let n = (i + 1) % sides
+        s.triangle(0, 1 + n, 1 + i)
+        for j in 0..rings - 2 { s.quad(1 + j * sides + i, 1 + j * sides + n, 1 + (j + 1) * sides + i, 1 + (j + 1) * sides + n) }
+        s.triangle(top, top - sides + i, top - sides + n)
+    }
+    s.smooth()
+    s
+}
+
+priv fn rough(mut s: nullblood.r3d.Shape, d: math.Vec3) {
+    let r: f32 = 1.0
+    let k: f32 = 3.0
+    let a: f32 = 0.12
+    let p = d
+    for _ in 0..6 {
+        r += a * (p.x * k + p.y * 1.3).sin() * (p.y * k + p.z * 1.7).sin() * (p.z * k + p.x * 0.9).cos()
+        p = math.Vec3.new(p.y * 0.8 + p.z * 0.6, p.z * 0.8 - p.y * 0.6, p.x).add(math.Vec3.new(0.3, 0.1, 0.7))
+        k *= 2.1
+        a *= 0.5
+    }
+    let _ = s.vertex(d.scale(r), d)
+}
+
+const COLORS: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let c = round(in.uv.x);
+    (*s).color = 0.15 + 0.75 * fract(c * vec3f(0.618, 0.2847, 0.4271));
+    (*s).rough = 0.8;
+}
+"
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let marble = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xD8D2C8), rough: 0.35 })
+        let floor = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x555048), rough: 0.6, finish: .Stone })
+        let _ = s.place(s.mesh(nullblood.r3d.box(400.0, 1.0, 400.0)), nullblood.r3d.Instance { at: math.Vec3.new(0.0, -0.5, 0.0), material: floor })
+        let _ = s.place(s.mesh(nullblood.r3d.box(8.0, 5.0, 0.6)), nullblood.r3d.Instance { at: math.Vec3.new(-3.0, 2.5, 6.0), material: floor })
+        let mesh = s.dense(stone(400, 800))
+        let size = s.dense_size(mesh)
+        gpu.log("dense: ${size.clusters} clusters, ${size.levels} levels")
+        let stones: Vec<nullblood.r3d.Instance> = []
+        for j in 0..SIDE { for i in 0..SIDE {
+            stones.push(nullblood.r3d.Instance {
+                at: math.Vec3.new((i.to_f32() - SIDE.to_f32() * 0.5) * 3.0, 1.0, 0.0 - j.to_f32() * 3.0), material: marble
+                turn: math.Quat.from_rotation_y((i * 7 + j * 13).to_f32())
+            })
+        } }
+        let group = s.group(mesh, stones)
+        let look = s.look(mut gpu, COLORS)
+        let colored = s.group(mesh, [], look)
+        s.sun = nullblood.r3d.Sun { to: math.Vec3.new(0.6, 0.5, 0.5) }
+        Picture { scene: move s, group, colored, stones: move stones, shown: false }
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, _alpha: f32) {
+        if p.shown != w.tune.colors {
+            p.shown = w.tune.colors
+            p.scene.set(p.group, p.stones.view_of()[0..if w.tune.colors { 0 } else { p.stones.len() }])
+            p.scene.set(p.colored, p.stones.view_of()[0..if w.tune.colors { p.stones.len() } else { 0 }])
+        }
+        let t = w.tick.to_f32() * w.tune.orbit
+        p.scene.camera = if w.tune.near { nullblood.r3d.Camera { eye: math.Vec3.new(0.4, 1.6, 1.5), target: math.Vec3.new(0.0, 1.2, 0.0) } }
+            else { nullblood.r3d.Camera { eye: math.Vec3.new(t.sin() * 6.0, 4.0, 14.0), target: math.Vec3.new(0.0, 1.0, -8.0) } }
+        // A camera that turns 9 degrees in each frame, moves fast and jumps, with and without `cut`.
+        if w.tune.wild {
+            let k = w.tick.to_f32()
+            let turn = k * 0.16
+            let jump = (w.tick / 7 * 5 % 11).to_f32()
+            let eye = math.Vec3.new((k * 0.9).sin() * 9.0 + jump, 1.2 + (k * 0.31).sin().abs() * 3.0, 9.0 - jump * 5.0)
+            p.scene.camera = nullblood.r3d.Camera { eye, target: eye.add(math.Vec3.new(turn.sin(), -0.1, 0.0 - turn.cos())) }
+            p.scene.cut = w.tick % 14 == 0
+        }
+        p.scene.smooth = w.tune.smooth
+        p.scene.dense = nullblood.r3d.DenseSettings { limit: w.tune.limit, shadow: w.tune.shadow, occlusion: w.tune.occlusion }
+        p.scene.sun.shadow = w.tune.sun
+        let c = p.scene.dense_count(mut gpu)
+        if w.tick % 8 == 0 { gpu.log("clusters ${c.clusters} triangles ${c.triangles} shadow ${c.shadow} hidden ${c.hidden} late ${c.late} lost ${c.lost}") }
+        p.scene.draw_extra(mut gpu, nullblood.r3d.dense_part)
+    }
+}

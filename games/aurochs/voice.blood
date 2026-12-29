@@ -1,0 +1,176 @@
+/// The sound of Aurochs. The view gives a few levels in each tick. Wind and grass carry the speed,
+/// hooves carry the size of the herd, and the growl of the night is behind the player.
+namespace aurochs
+
+/// What the ear must know. The levels are 0 to 1.
+@derive(Copy)
+pub struct Heard {
+    pub speed: f32 = 0.0
+    /// The herd near the player, and its side: -1 is left, 1 is right.
+    pub herd: f32 = 0.0
+    pub side: f32 = 0.0
+    /// -1 to 1.
+    pub turn: f32 = 0.0
+    /// How near the light is, and how near the night is.
+    pub light: f32 = 0.0
+    pub night: f32 = 0.0
+    /// A sleeping herd wakes in this tick. A horn answers.
+    pub joined: bool = false
+    pub won: bool = false
+    pub lost: bool = false
+}
+
+@derive(Copy)
+struct Bed { wind: nullblood.audio.Loop, grass: nullblood.audio.Loop, hooves: nullblood.audio.Loop, ground: nullblood.audio.Loop, night: nullblood.audio.Loop, light: nullblood.audio.Loop }
+
+pub struct Voice {
+    bed: Option<Bed> = .None
+    now: Heard = Heard {}
+    /// The place in the gallop of the bull, in steps. One gallop has three beats and a rest.
+    gait: f32 = 0.0
+    /// Ticks until the next horn, and how long the player has turned hard.
+    rest: u32 = 0
+    leaned: u32 = 0
+    calls: u32 = 0
+    ended: bool = false
+}
+
+pub fn Voice.new() -> Voice { Voice {} }
+
+priv fn follow(mut now: f32, to: f32, rise: f32, fall: f32) {
+    let goal = std.f32.clamp(to, 0.0, 1.0)
+    now += (goal - now) * (if goal > now { rise } else { fall })
+}
+
+/// Call it once in each tick, from `View.hear`.
+pub fn Voice.hear(mut v: Voice, h: Heard, mut audio: nullblood.audio.Audio) {
+    if v.bed is .None {
+        audio.levels(0.9, 1.0)
+        // An open land: a short, dry answer.
+        audio.room(nullblood.audio.Room { decay: 1.6, size: 1.7, damp: 0.7, level: 0.55 })
+        v.bed = .Some(Bed {
+            wind: audio.start(nullblood.audio.wind(), 0.0), grass: audio.start(grass(), 0.0), hooves: audio.start(hooves(), 0.0)
+            ground: audio.start(rumble(), 0.0), night: audio.start(growl(), 0.0), light: audio.start(glow(), 0.0)
+        })
+    }
+    follow(mut v.now.speed, h.speed, 0.08, 0.05)
+    follow(mut v.now.herd, h.herd, 0.05, 0.02)
+    follow(mut v.now.light, h.light, 0.02, 0.02)
+    follow(mut v.now.night, h.night, 0.04, 0.03)
+    v.now.side += (h.side - v.now.side) * 0.06
+    v.now.turn += (h.turn - v.now.turn) * 0.15
+    let (speed, herd, lean) = (v.now.speed, v.now.herd, v.now.turn.abs())
+    if v.bed is .Some(b) {
+        audio.tune(b.wind, 0.06 + 0.2 * speed * speed + 0.08 * lean * speed, 0.7 + 0.55 * speed, v.now.turn * -0.3)
+        audio.tune(b.grass, speed * (0.09 + 0.16 * lean), 0.8 + 0.3 * speed, v.now.turn * 0.35)
+        audio.tune(b.hooves, herd.sqrt() * 0.2 * (0.3 + 0.7 * speed), 0.85 + 0.2 * speed, v.now.side * 0.45)
+        audio.tune(b.ground, herd * 0.24 * (0.3 + 0.7 * speed), 0.8 + 0.3 * herd, v.now.side * 0.15)
+        audio.tune(b.night, v.now.night * v.now.night * 0.24, 0.8 + 0.35 * v.now.night)
+        audio.tune(b.light, 0.03 + 0.32 * v.now.light)
+    }
+    v.gallop(speed, mut audio)
+    v.horns(h, mut audio)
+    if h.won && !v.ended {
+        audio.play(nullblood.audio.win(), 0.6)
+        audio.play(nullblood.audio.chord([50.0, 57.0, 62.0, 66.0, 69.0, 74.0], 6.0), 0.55)
+        audio.play(horn(50.0, 57.0, 1.8), 0.5)
+    }
+    if h.lost && !v.ended {
+        audio.play(nullblood.audio.lose(), 0.8)
+        audio.play(nullblood.audio.whoosh(0.2), 0.8, 0.4)
+    }
+    v.ended = h.won || h.lost
+}
+
+/// The own hooves of the bull: near, dry and in time with its speed.
+priv fn Voice.gallop(mut v: Voice, speed: f32, mut audio: nullblood.audio.Audio) {
+    if speed < 0.08 { v.gait = 0.0; return }
+    let from = v.gait
+    v.gait += (1.3 + 1.0 * speed) / 60.0
+    let beats: [f32; 3] = [0.02, 0.20, 0.38]
+    for i in 0..3 {
+        if from < beats[i] && v.gait >= beats[i] {
+            let force = [0.6f32, 0.75, 1.0][i]
+            audio.play(hoof(force), 0.22 + 0.2 * speed, 1.0 - 0.08 * i.to_f32(), if i == 1 { 0.14 } else { -0.1 })
+        }
+    }
+    if v.gait >= 1.0 { v.gait -= 1.0 }
+}
+
+/// The herd answers: when it joins, and when it follows a long turn.
+priv fn Voice.horns(mut v: Voice, h: Heard, mut audio: nullblood.audio.Audio) {
+    if v.rest > 0 { v.rest -= 1 }
+    v.leaned = if h.turn.abs() > 0.6 { v.leaned + 1 } else { 0 }
+    // A herd that joins always gets its answer. A long turn gets one only after a rest.
+    if h.won || h.lost || !(h.joined || (v.leaned == 45 && v.rest == 0 && h.herd > 0.1)) { return }
+    v.rest = 300
+    let low = [50.0f32, 45.0, 48.0, 53.0][(v.calls % 4).to_u64()]
+    v.calls += 1
+    audio.play(horn(low, low + 7.0, 0.7), (if h.joined { 0.5 } else { 0.3 }) + 0.15 * h.herd, 1.0, h.side * 0.6)
+}
+
+/// A far, wide horn that slides up from `midi` to `to`.
+priv fn horn(midi: f32, to: f32, hold: f32) -> nullblood.audio.Sound {
+    let (f, g) = (nullblood.audio.note(midi), nullblood.audio.note(to))
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Saw, freq: f, freq_end: g, freq_time: 0.16, detune: 9.0, filter: .Low, cutoff: f * 1.5, cutoff_end: f * 5.0, cutoff_time: 0.25, attack: 0.09, hold, decay: 1.1, gain: 0.42, drive: 0.15, width: 0.6 }
+        nullblood.audio.Layer { source: .Triangle, freq: f * 0.5, freq_end: g * 0.5, freq_time: 0.16, attack: 0.1, hold, decay: 1.2, gain: 0.4, width: 0.2 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: f * 4.0, q: 1.2, attack: 0.08, hold, decay: 0.6, gain: 0.07, width: 0.8 }
+    ])
+    s.send = 0.6
+    s.vary_pitch = 0.01
+    s.duck = 0.15
+    s
+}
+
+priv fn hoof(force: f32) -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Sine, freq: 105.0, freq_end: 52.0, freq_time: 0.03, attack: 0.002, decay: 0.13, gain: 0.8 * force, drive: 0.2, width: 0.0 }
+        nullblood.audio.Layer { source: .Modal, material: .Body, freq: 160.0, contact: 0.003, decay: 0.09, gain: 0.45, grit: 0.7, width: 0.2 }
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 1500.0, cutoff_end: 380.0, cutoff_time: 0.03, attack: 0.002, decay: 0.08, gain: 0.35, width: 0.4 }
+    ])
+    s.vary_pitch = 0.09
+    s.vary_gain = 0.25
+    s.send = 0.05
+    s
+}
+
+/// The loops.
+priv fn grass() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 3400.0, q: 0.6, wander: 1.1, gain: 0.45, width: 1.0 }
+        nullblood.audio.Layer { source: .Grains, material: .Wood, freq: 2900.0, density: 55.0, contact: 0.0004, gain: 0.1, width: 1.0 }
+    ])
+}
+/// Thousands of hooves: many small dull hits with no beat that the ear can count.
+priv fn hooves() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Grains, material: .Body, freq: 120.0, density: 42.0, contact: 0.005, gain: 0.8, wander: 0.5, width: 1.0 }
+        nullblood.audio.Layer { source: .Grains, material: .Body, freq: 210.0, density: 64.0, contact: 0.003, gain: 0.4, wander: 0.7, width: 1.0, pan: 0.3 }
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 320.0, wander: 0.8, gain: 0.5, width: 0.9 }
+    ])
+}
+priv fn rumble() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 95.0, q: 1.1, wander: 0.5, gain: 1.5, drive: 0.2, width: 0.3 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 150.0, q: 1.4, wander: 0.9, gain: 0.7, width: 0.7 }
+    ])
+}
+priv fn growl() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Saw, freq: 36.7, detune: 24.0, filter: .Low, cutoff: 190.0, wander: 0.9, wobble: 0.4, wobble_rate: 0.7, gain: 0.7, drive: 0.4, width: 0.6 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 240.0, q: 2.2, wander: 1.4, gain: 0.6, width: 1.0 }
+    ])
+    s.send = 0.3
+    s
+}
+/// The light: an open fifth in D with a soft top.
+priv fn glow() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Saw, freq: 146.83, detune: 12.0, filter: .Low, cutoff: 700.0, wander: 0.5, attack: 1.5, gain: 0.2, width: 1.0 }
+        nullblood.audio.Layer { source: .Triangle, freq: 220.0, detune: 9.0, attack: 1.8, gain: 0.22, width: 1.0 }
+        nullblood.audio.Layer { source: .Sine, freq: 369.99, bright: 0.2, wobble: 0.06, wobble_rate: 0.4, attack: 2.2, gain: 0.12, width: 1.0 }
+    ])
+    s.send = 0.5
+    s
+}

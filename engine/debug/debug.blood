@@ -1,0 +1,474 @@
+/// The state of the debug menu. `nullblood.App` runs it before the pause and the World. While it is open, the World gets no input: it stands, or it
+/// runs with nobody at the keys, so the picture and the load are real. All of it comes from the inputs and the first text, so a
+/// recording of such a run plays again.
+namespace nullblood.debug
+
+@derive(Copy, Eq)
+enum Tab { Graphics, Speed, View, Time, Game, About }
+
+const TABS: [Tab; 6] = [.Graphics, .Speed, .View, .Time, .Game, .About]
+const RATES: [f32; 6] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0]
+const RATE_NAMES: [str; 6] = ["10 %", "25 %", "50 %", "100 %", "200 %", "400 %"]
+const LEVELS: [str; 4] = ["Low", "Medium", "High", "Ultra"]
+const RELOAD: str = "Reload now"
+
+/// What the host does now, as the bits of `nullblood_debug`.
+const SAVE: u32 = 1
+const RESTART: u32 = 2
+const COPY: u32 = 4
+const CAPTURE: u32 = 8
+
+struct Fact { name: str, value: str }
+/// A value of the game: now, and before the player moved it.
+struct Moved { name: str, value: f32, first: f32 }
+
+pub struct Debug {
+    pub open: bool = false
+    /// The pause menu asks for it.
+    pub asked: bool = false
+    tab: Tab = .Graphics
+    list: nullblood.ui.List = nullblood.ui.List {}
+    /// The rows of the last tick, and what the player did to them in this one.
+    lines: Vec<Line> = []
+    did: nullblood.ui.Did = .None
+    /// A menu that shut waits until all keys and fingers are up.
+    waits: bool = false
+    /// A finger can open the menu with a button in the right top corner: the game has no pause, or the camera is free.
+    button: bool = false
+    /// The level that the host asked for, and the values that this run started with.
+    host: u32
+    started: nullblood.gfx.Graphics
+    /// The values that the player wants. A value of a new start counts only after one.
+    mine: nullblood.gfx.Graphics
+    /// The picture shows the values of the level, while the player holds the row.
+    before: bool = false
+    /// The World runs while the menu is open.
+    run: bool = false
+    once: bool = false
+    rate: u32 = 3
+    debt: f32 = 0.0
+    /// The picture is between two ticks of the World by this part.
+    stands: bool = false
+    fly_speed: f32 = 8.0
+    /// The size of the 3D picture that the images have.
+    sized: f32 = 0.0
+    /// The speed shows on the screen while the menu is shut.
+    line: bool = false
+    /// 0: the seed of the host.
+    seed: u32 = 0
+    first_seed: u32 = 0
+    /// The World is not the one of the rules any more, so nothing of this run is saved.
+    pub dirty: bool = false
+    moved: Vec<Moved> = []
+    /// Where the player was before the page loaded again, as lines for `Sim.spot`.
+    spot: str = ""
+    times: Times = Times {}
+    facts: Vec<Fact> = []
+    orders: u32 = 0
+    kept: str = ""
+    shown: u32 = 0
+    /// Ticks without the menu on the screen, for a saved picture.
+    away: u32 = 0
+}
+
+/// `text` is what `nullblood_debug` gave at the last visit, or `on`.
+pub fn Debug.open(text: str, mut gpu: nullblood.gfx.Gpu) -> Debug {
+    let host = gpu.graphics.level
+    let d = Debug { host, started: gpu.graphics, mine: gpu.graphics }
+    let p = Panel { job: .Read, text: text.clone() }
+    let level = host
+    p.pick("level", "", mut level, host, [0, 1, 2, 3], [])
+    d.mine = nullblood.gfx.Graphics.of(level)
+    d.stay(mut p)
+    d.started = d.mine
+    d.first_seed = d.seed
+    d.sized = d.mine.live.size
+    d.dirty = d.seed > 0 || value_of(text, "@dirty") == .Some("1")
+    d.asked = value_of(text, "@open") == .Some("1")
+    d.spot = carried(text)
+    gpu.graphics = d.mine
+    gpu.lens.on = true
+    d.kept = d.text()
+    move d
+}
+
+/// The values that stay until the next visit, but not the level.
+priv fn Debug.stay(mut d: Debug, mut p: Panel) {
+    let usual = nullblood.gfx.Graphics.of(d.mine.level)
+    let _ = graphics_rows(mut d.mine, mut p, usual, 0xffff_ffff, false)
+    p.tick("line", "", mut d.line, false)
+    p.pick("seed", "", mut d.seed, 0, SEEDS, [])
+}
+
+const SEEDS: [u32; 17] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+pub fn Debug.text(mut d: Debug) -> str {
+    let p = Panel { job: .Write, text: "on=1" }
+    if d.mine.level != d.host { p.put("level", "${d.mine.level}") }
+    d.stay(mut p)
+    p.text.clone()
+}
+
+/// The values that count for one load only: `;@x=1;@y=2` as the lines of an `nullblood.Save`.
+priv fn carried(text: str) -> str {
+    let lines = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let end = until(text, ';', at)
+        if std.text.byte(text, at) == '@' { lines = "$lines${text[at + 1..end]}\n" }
+        at = end + 1
+    }
+    lines
+}
+
+/// The text for a page that loads now: the player comes back to this place and to this menu. `spot` has the lines of `Sim.spot`.
+pub fn Debug.carry(d: Debug, text: str, spot: str) -> str {
+    let all = "$text;@open=1"
+    if d.dirty { all.push(";@dirty=1") }
+    let at: u64 = 0
+    while at < spot.len() {
+        let end = until(spot, '\n', at)
+        all.push(";@")
+        all.push(spot[at..end])
+        at = end + 1
+    }
+    all
+}
+
+/// The seed of this run, or `seed`.
+pub fn Debug.seed_of(d: Debug, seed: u32) -> u32 { if d.first_seed > 0 { d.first_seed } else { seed } }
+
+/// The first part of a tick: the keys, the pages and the row that the player changes.
+pub fn Debug.tick(mut d: Debug, input: nullblood.Input, gpu: nullblood.gfx.Gpu, pauses: bool) {
+    let b = Board.of(gpu.width.to_f32() / gpu.dpr, gpu.height.to_f32() / gpu.dpr, gpu.safe)
+    // The free camera has the keys of the pause, so a gamepad comes back with them.
+    let key = input.pressed(.F1) || input.pressed(.Backquote) || (!d.open && gpu.lens.fly && (input.pressed(.PadStart) || input.pressed(.PadBack)))
+    d.did = .None
+    d.shown += 1
+    if d.away > 0 { d.away -= 1 }
+    d.button = !pauses || gpu.lens.fly
+    if !d.open {
+        if d.button && input.pointers.any({ p => p.pressed && b.corner().holds(p.at) }) { key = true }
+        if d.waits && !busy(input) { d.waits = false }
+        if !key && !d.asked { return }
+        d.asked = false
+        d.open = true
+        let tab = d.tab
+        d.go(tab, input)
+        return
+    }
+    let tab = d.tab
+    let at = tab.at()
+    if input.pressed(.Tab) || input.pressed(.PadR) { tab = TABS[(at + 1) % 6] }
+    if input.pressed(.PadL) { tab = TABS[(at + 5) % 6] }
+    for p in input.pointers {
+        if !p.pressed { continue }
+        if b.cross().holds(p.at) { key = true }
+        if b.play().holds(p.at) { d.run = !d.run }
+        for i in 0u64..6 { if b.tab(i).holds(p.at) { tab = TABS[i] } }
+    }
+    if key {
+        d.shut()
+        return
+    }
+    if tab != d.tab {
+        d.go(tab, input)
+        return
+    }
+    if d.lines.is_empty() { return }
+    let rows = d.rows()
+    d.did = d.list.tick(input, rows, b.page(rows.len(), d.list.roll))
+    if d.did == .Back { d.shut() }
+    d.before = d.holds(input, "before")
+}
+
+priv fn Debug.shut(mut d: Debug) {
+    d.open = false
+    d.waits = true
+    d.before = false
+    d.did = .None
+}
+
+priv fn Debug.go(mut d: Debug, tab: Tab, input: nullblood.Input) {
+    d.tab = tab
+    d.lines.clear()
+    d.list.open(input, [])
+}
+
+fn Debug.rows(d: Debug) -> Vec<nullblood.ui.Row> { d.lines.map({ l => l.row }) }
+
+/// A finger or a key is on the row with this name now.
+priv fn Debug.holds(d: Debug, input: nullblood.Input, key: str) -> bool {
+    if d.list.row >= d.lines.len() || d.lines[d.list.row].key != key { return false }
+    d.list.down || input.held(.Enter) || input.held(.Space) || input.held(.PadA)
+}
+
+priv fn busy(input: nullblood.Input) -> bool {
+    !input.pointers.is_empty() || [nullblood.Key.F1, .Backquote, .Escape, .Enter, .Space, .Backspace, .PadA, .PadB].any({ k => input.held(k) || input.released(k) })
+}
+
+/// The number of ticks that the World gets now, with no input. `.None`: the player has the game.
+pub fn Debug.ticks(mut d: Debug, fly: bool) -> Option<u32> {
+    if !d.open && !d.waits && !fly {
+        d.stands = false
+        d.debt = 0.0
+        return .None
+    }
+    let n: u32 = 0
+    if d.once { n = 1 } else if d.run {
+        d.debt += RATES[d.rate.to_u64()]
+        n = d.debt.to_u32()
+        d.debt -= n.to_f32()
+    }
+    d.stands = !d.run
+    d.once = false
+    .Some(n)
+}
+
+/// The speed of the clock while the player has the game.
+pub fn Debug.speed(d: Debug) -> f64 { if d.open { 1.0 } else { RATES[d.rate.to_u64()].to_f64() } }
+
+/// The part of the next tick of the World that has passed.
+pub fn Debug.alpha(d: Debug, alpha: f32) -> f32 {
+    if d.stands { return 1.0 }
+    if d.open { std.f32.min(d.debt + alpha * RATES[d.rate.to_u64()], 1.0) } else { alpha }
+}
+
+/// The rows of the page of now. `nullblood.App` adds those of the game, and then gives them back to `take`.
+pub fn Debug.page(mut d: Debug, mut gpu: nullblood.gfx.Gpu) -> Panel {
+    let p = Panel { job: .Show, did: d.did }
+    match d.tab {
+        .Graphics => d.picture(mut p, gpu)
+        .Speed => d.speeds(mut p, gpu)
+        .View => d.views(mut p, mut gpu)
+        .Time => {
+            p.tick("", "Run while the menu is open", mut d.run, false)
+            if p.press("", "Step one tick") { d.once = true; d.run = false }
+            p.pick("", "Time scale", mut d.rate, 3, [0, 1, 2, 3, 4, 5], RATE_NAMES)
+        }
+        .Game => {}
+        .About => d.about(mut p, mut gpu)
+    }
+    move p
+}
+
+pub fn Debug.take(mut d: Debug, move p: Panel, mut gpu: nullblood.gfx.Gpu) {
+    if d.tab == .Game { d.last_rows(mut p) }
+    if p.touched { d.dirty = true }
+    d.lines = std.mem.take(mut p.lines)
+    d.list.row = std.num.min(d.list.row, std.num.max(d.lines.len(), 1) - 1)
+    gpu.graphics.live = if d.before { nullblood.gfx.Live {} } else { d.mine.live }
+    gpu.pace.fixed = gpu.graphics.live.size
+}
+
+priv fn Debug.last_rows(mut d: Debug, mut p: Panel) {
+    if p.lines.is_empty() { p.note("", "This game names no values", "") }
+    p.title("Run")
+    p.pick("seed", "Seed (0: default)", mut d.seed, 0, SEEDS, [])
+    if d.needs_start() && p.press("reload", RELOAD) { d.orders |= RESTART }
+}
+
+priv fn Debug.picture(mut d: Debug, mut p: Panel, gpu: nullblood.gfx.Gpu) {
+    let level = d.mine.level
+    p.buttons("level", mut level, LEVELS, d.mine != nullblood.gfx.Graphics.of(level))
+    if level != d.mine.level { d.mine = nullblood.gfx.Graphics.of(level) }
+    let usual = nullblood.gfx.Graphics.of(d.mine.level)
+    let waits = d.needs_start()
+    if graphics_rows(mut d.mine, mut p, usual, gpu.lens.uses, waits) { d.orders |= RESTART }
+    // The last rows come and go, so that no other row moves.
+    if d.mine.live != usual.live { let _ = p.press("before", "Hold to compare with ${LEVELS[usual.level.to_u64()]}") }
+    if d.mine != usual && p.press("", "Reset") { d.mine = usual }
+}
+
+/// A value waits: it counts after the page loads again.
+fn Debug.needs_start(d: Debug) -> bool {
+    let now = d.started
+    now.live = d.mine.live
+    now != d.mine || d.seed != d.first_seed
+}
+
+priv fn Debug.speeds(mut d: Debug, mut p: Panel, gpu: nullblood.gfx.Gpu) {
+    // The numbers change 4 times in a second, so that a person can read them.
+    if d.shown % 15 == 0 || d.times.sorted.is_empty() { d.times.sort() }
+    let t = d.times
+    p.note("graph", "", "")
+    p.note("", "FPS", short(t.fps()))
+    p.note("", "p50 / p95 / p99", "${short(t.part(0.5))} / ${short(t.part(0.95))} / ${short(t.part(0.99))} ms")
+    p.note("", "Late (over 20 ms), last ${t.ms.len()}", "${t.late()}")
+    if gpu.pace.work > 0.0 { p.note("", "CPU", "${short(gpu.pace.work)} ms") }
+    if gpu.pace.width > 0 {
+        let part = gpu.pace.width.to_f32() / gpu.width.to_f32() * 100.0
+        p.note("", "Render size", "${gpu.pace.width} x ${gpu.pace.height} (${short(part.round())} %)")
+    }
+    p.note("", "Canvas", "${gpu.width} x ${gpu.height}")
+    p.note("", "Draw calls", "${t.draws}")
+    p.note("", if t.unknown > 0 { "Triangles (and ${t.unknown} indirect draws)" } else { "Triangles" }, thousands(t.triangles))
+    for f in d.facts {
+        if f.name == "memory" { p.note("", "Memory", "${short(nullblood.decimal(f.value) / 1048576.0)} MB") }
+        if f.name.starts_with("gpu:") { p.note("", if f.name == "gpu:wait" { "GPU wait (not work of the game)" } else { "GPU ${f.name[4..f.name.len()]}" }, "${f.value} ms") }
+    }
+    p.tick("line", "Show FPS in the game", mut d.line, false)
+}
+
+priv fn Debug.views(mut d: Debug, mut p: Panel, mut gpu: nullblood.gfx.Gpu) {
+    let l = gpu.lens
+    if l.uses & HUD != 0 { p.tick("", "HUD", mut l.hud, true) }
+    if l.uses & SCENE != 0 {
+        if l.uses & SCREEN != 0 { p.pick("", "Buffer", mut l.image, 0, [0, 1, 2, 3, 4, 5], IMAGES) } else { p.pick("", "Buffer", mut l.image, 0, [0, 3, 4], ["final", "cascade 1", "cascade 2"]) }
+        p.tune("", "Field of view", mut l.fov, 1.0, 0.25, 1.75)
+        p.tick("", "Free camera", mut l.fly, false)
+        if l.fly { p.note("", "Close the menu to fly", "WASD, drag, wheel") }
+    }
+    if (l.image > 0 || l.fov != 1.0 || l.fly || !l.hud) && p.press("", "Reset") { l = Lens { on: true, uses: l.uses } }
+    if p.press("", "Save a screenshot") { d.orders |= CAPTURE; d.away = AWAY }
+    gpu.lens = l
+}
+
+/// Half a second: the host takes the picture in it.
+const AWAY: u32 = 30
+const IMAGES: [str; 6] = ["final", "depth", "normals", "cascade 1", "cascade 2", "cascade 3"]
+
+priv fn Debug.about(mut d: Debug, mut p: Panel, mut gpu: nullblood.gfx.Gpu) {
+    for f in d.facts { if f.name != "memory" && !f.name.starts_with("gpu:") { p.note("", f.name, f.value) } }
+    p.note("", "Level", LEVELS[d.started.level.to_u64()])
+    if d.dirty { p.note("", "This run is not saved", "the game changed") }
+    if p.press("", "Copy settings") { d.orders |= COPY }
+    if p.press("", "Reset all") {
+        d.mine = nullblood.gfx.Graphics.of(d.host)
+        d.seed = 0
+        d.line = false
+        d.rate = 3
+        gpu.lens = Lens { on: true, uses: gpu.lens.uses }
+    }
+}
+
+/// `facts` from the host: `name=value;name=value`. Nothing: the old ones stay.
+pub fn Debug.hear(mut d: Debug, facts: str) {
+    if facts.is_empty() { return }
+    d.facts.clear()
+    let at: u64 = 0
+    while at < facts.len() {
+        let end = until(facts, ';', at)
+        let mid = until(facts, '=', at)
+        if mid < end { d.facts.push(Fact { name: facts[at..mid].clone(), value: facts[mid + 1..end].clone() }) }
+        at = end + 1
+    }
+}
+
+/// What the host does now, and the text for it.
+pub fn Debug.orders(mut d: Debug) -> (u32, str) {
+    if !d.open && d.orders == 0 && !d.waits { return (0, "") }
+    let text = d.text()
+    let bits = d.orders | (if text != d.kept { SAVE } else { 0 })
+    d.kept = text.clone()
+    d.orders = 0
+    if bits & COPY != 0 {
+        // The second line works after `?debug=`.
+        let head = ""
+        for f in d.facts { if !f.name.starts_with("gpu:") { head = "$head${f.name}: ${f.value}, " } }
+        head = "${head}level: ${LEVELS[d.started.level.to_u64()]}"
+        for m in d.moved { if m.value != m.first { head = "$head, ${m.name}: ${m.value}" } }
+        text = "$head\n$text"
+    }
+    (bits, text)
+}
+
+/// The game made a new World. Only a seed of the menu still makes it another one than that of the rules.
+pub fn Debug.renew(mut d: Debug) {
+    d.dirty = d.seed > 0
+    d.moved.clear()
+}
+
+/// The player moved a value that the game names in `Sim.knobs`.
+fn Debug.knob(mut d: Debug, name: str, value: f32, first: f32) {
+    d.dirty = true
+    for m in mut d.moved { if m.name == name { m.value = value; return } }
+    d.moved.push(Moved { name: name.clone(), value, first })
+}
+
+fn Tab.at(t: Tab) -> u64 {
+    for i in 0u64..6 { if TABS[i] == t { return i } }
+    0
+}
+
+fn Tab.word(t: Tab) -> str { match t { .Graphics => "Graphics", .Speed => "Speed", .View => "View", .Time => "Time", .Game => "Game", .About => "About" } }
+
+priv fn thousands(n: u64) -> str { if n < 10000 { "$n" } else if n < 1000000 { "${n / 1000} k" } else { "${short(n.to_f32() / 1000000.0)} M" } }
+
+pub fn Debug.state(d: Debug) -> str {
+    let row = if d.list.row < d.lines.len() { d.lines[d.list.row].label.clone() } else { "" }
+    "{\"open\":${d.open},\"tab\":\"${d.tab.word()}\",\"row\":\"$row\",\"dirty\":${d.dirty}}"
+}
+
+/// The page of the game shows: `nullblood.App` asks the game for its rows.
+pub fn Debug.of_game(d: Debug) -> bool { d.open && d.tab == .Game }
+
+/// The rows of `Sim.knobs`. The answer: the knobs that get a new value now.
+pub fn Debug.knobs(mut d: Debug, mut p: Panel, all: [nullblood.feel.Knob]) -> Vec<(str, f32)> {
+    let news: Vec<(str, f32)> = []
+    if all.is_empty() { return news }
+    let own = p.lines.len()
+    p.title("Tuning")
+    for k in all {
+        // The game has a better row for it.
+        if p.lines[0..own].any({ l => l.label == k.name }) { continue }
+        let x = k.value
+        let changed = d.moved.any({ m => m.name == k.name && m.value != m.first })
+        let hit = match k.kind {
+            .Number => p.slide("", k.name, mut x, k.low, k.high, 40, changed, false)
+            .Count => p.slide("", k.name, mut x, k.low, k.high, std.num.clamp((k.high - k.low).to_u32(), 1, 40), changed, false)
+            .Switch => {
+                let on = x != 0.0
+                p.tick("", k.name, mut on, on != changed)
+                let now: f32 = if on { 1.0 } else { 0.0 }
+                let hit = now != x
+                x = now
+                hit
+            }
+        }
+        if hit {
+            d.knob(k.name, x, k.value)
+            news.push((k.name.clone(), x))
+        }
+    }
+    if d.moved.any({ m => m.value != m.first }) && p.press("", "Reset the tuning") {
+        for m in d.moved { news.push((m.name.clone(), m.first)) }
+        d.moved.clear()
+    }
+    news
+}
+
+/// Moves the free camera while the menu is shut.
+pub fn Debug.steer(mut d: Debug, input: nullblood.Input, mut gpu: nullblood.gfx.Gpu) {
+    if !gpu.lens.fly { return }
+    let width = gpu.width.to_f32() / gpu.dpr
+    gpu.lens.steer(input, mut d.fly_speed, width)
+}
+
+/// A scene with screen passes makes its images again for a new size. It waits until the finger is up.
+pub fn Debug.resizes(mut d: Debug, gpu: nullblood.gfx.Gpu) -> bool {
+    let size = gpu.graphics.live.size
+    if gpu.lens.uses & SCREEN == 0 || d.list.down || size == d.sized { return false }
+    d.sized = size
+    true
+}
+
+/// The part of the canvas that the panel leaves free, in pixels: x, y, width and height. All 0: the panel is not there.
+pub fn Debug.free(d: Debug, gpu: nullblood.gfx.Gpu) -> [f32; 4] {
+    if !d.open || d.away > 0 { return [0.0; 4] }
+    let (width, height) = (gpu.width.to_f32(), gpu.height.to_f32())
+    let a = Board.of(width / gpu.dpr, height / gpu.dpr, gpu.safe).all
+    if a.y > 0.0 { [0.0, 0.0, width, a.y * gpu.dpr] } else { [a.w * gpu.dpr, 0.0, width - a.w * gpu.dpr, height] }
+}
+
+/// The draws and the triangles of this picture.
+pub fn Debug.count(mut d: Debug, words: [u32]) {
+    if !d.open || d.tab != .Speed { return }
+    let (draws, triangles, unknown) = nullblood.gfx.count(words)
+    d.times.draws = draws
+    d.times.triangles = triangles
+    d.times.unknown = unknown
+}
+
+/// One displayed frame of `ms`.
+pub fn Debug.frame(mut d: Debug, ms: f32) { d.times.push(ms) }

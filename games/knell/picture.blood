@@ -1,0 +1,354 @@
+/// The view. It reads the events of the world and owns each effect: hit stop, shake, sparks, light.
+///
+/// The rules never stop. A hit stop holds the picture of the stars for a moment, and then the
+/// picture catches up before the next star can arrive.
+namespace knell
+
+pub struct Picture {
+    canvas: nullblood.r2d.Canvas
+    time: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    events: nullblood.feel.Reader = nullblood.feel.Reader {}
+    sparks: Sparks
+    waves: [Wave; 4] = [Wave {}; 4]
+    wave: u64 = 0
+    contacts: [Contact; 4] = [Contact {}; 4]
+    contact: u64 = 0
+    shake: nullblood.feel.Shake = nullblood.feel.Shake { seed: 5 }
+    turn: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    tongue: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    squash: nullblood.feel.Squash = nullblood.feel.Squash {}
+    pull: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    gold: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// How much of the run is done, 0 to 1.
+    life: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    glow: f32 = 0.0
+    heat: f32 = 0.0
+    /// Seconds since the end of a verse, and its light: less after a verse with a lost star.
+    done: f32 = 9.0
+    cheer: f32 = 0.0
+    side: f32 = 1.0
+    dawn: f32 = 0.0
+    /// Ticks that the picture still holds, and ticks that it is behind the rules.
+    hold: f32 = 0.0
+    behind: f32 = 0.0
+    /// Seconds of slow motion that are left.
+    slow: f32 = 0.0
+    words: [Word; 4] = [Word {}; 4]
+    word: u64 = 0
+    score: nullblood.feel.RollUp = nullblood.feel.RollUp { seconds: 0.35 }
+    sky: Sky
+    /// Empty strikes that were early and late since the start of the verse, to tell why the bell broke.
+    early: u32 = 0
+    late: u32 = 0
+    broken: f32 = -1.0
+    /// The figures that the player made in this session.
+    found: [bool; 5] = [false; 5]
+    end: nullblood.r2d.Result = nullblood.r2d.Result { name: "", medal: .Gold, value: "" }
+    /// How much the camera leaves the place of the title, 0 to 1.
+    away: f32 = 0.0
+    /// How much the iris hides, 0 to 1.
+    shut: f32 = 0.0
+    seen: u64 = 0
+    shape: [f32; 124]
+    voice: Voice = Voice {}
+}
+
+/// The picture shows the stars this number of ticks early. A display and a touch layer need two
+/// frames or more, so a press on what the eye sees arrives near the exact tick.
+const LEAD: f32 = 2.0
+
+/// A short word at a place in the world: PERFECT, EARLY, LATE.
+@derive(Copy)
+pub struct Word { pub age: f32 = 9.0, pub x: f32 = 0.0, pub y: f32 = 0.0, pub kind: u32 = 0 }
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(64)
+        Picture { canvas: nullblood.r2d.Canvas.open(mut gpu, atlas), shape: outline(), sparks: Sparks.new(), sky: Sky.new() }
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.voice.hear(w, mut audio) }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.canvas.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let clock = (w.ticks.to_f64() + alpha.to_f64()) / 60.0
+        let dt = p.time.advance(clock)
+        while w.events.next(mut p.events) is .Some(e) { p.react(w, e) }
+        let slow = p.advance(w, dt)
+        p.paint(w, mut gpu, alpha, clock.to_f32(), slow)
+    }
+}
+
+/// The start of each effect, on the tick of its event.
+priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
+    let luck = nullblood.feel.Rand.at(w.seed, e.tick, e.index.to_u32())
+    match e.what {
+        .Begin => {
+            p.strike(0.0, 2)
+            p.struck(mut luck, 0.0, 1.0, LINE, true)
+            p.shake.add(0.35)
+            p.sky.clear()
+        }
+        .Verse(_) => {
+            if w.sky.len() == 0 { p.sky.clear() }
+            if p.broken >= 0.0 || p.dawn > 0.3 {
+                p.shut = 1.0
+                p.dawn = 0.0
+            }
+            p.early = 0
+            p.late = 0
+            p.broken = -1.0
+        }
+        .Beat(_) => {}
+        .Hit { note, perfect, last } => {
+            let (dx, dy) = p.where_is(w, note)
+            p.strike(dx, if perfect { 2 } else { 1 })
+            p.struck(mut luck, dx, dy, LINE, perfect)
+            p.shake.add(if last { 0.5 } else if perfect { 0.35 } else { 0.2 })
+            p.hold = if last { 9.0 } else if perfect { 5.0 } else { 3.0 }
+            p.touch(dx * LINE, dy * LINE, perfect)
+            if last { p.slow = 0.5 }
+            if perfect && w.tally.perfect < 4 { p.say(std.f32.clamp(dx * 104.0 + 56.0, -112.0, 112.0), dy * 104.0, 1) }
+        }
+        .Bounce(note) => {
+            let (dx, dy) = p.where_is(w, note)
+            p.strike(dx, 1)
+            p.struck(mut luck, dx, dy, LINE, false)
+            p.touch(dx * LINE, dy * LINE, false)
+            p.shake.add(0.3)
+        }
+        .Burst { note, last } => {
+            if note.to_u64() < w.notes.len() {
+                let n = w.notes[note]
+                let (dx, dy) = aim(n.spoke)
+                let r = n.radius(w)
+                p.sparks.burst(mut luck, 16, dx * r, dy * r, dx, dy, 3.1, 170.0, 0.5, 3.4, PALE, 60.0)
+                p.shake.add(if last { 0.4 } else { 0.12 })
+                if last { p.slow = 0.5 }
+            }
+        }
+        .Empty(off) => {
+            p.wave_out(0)
+            p.turn.v += 0.8
+            p.pull.x = 0.6
+            if off > 0 {
+                p.early += 1
+                p.say(0.0, 104.0, 2)
+            } else if off < 0 {
+                p.late += 1
+                p.say(0.0, 104.0, 3)
+            }
+        }
+        .Refused => {
+            p.pull.x = std.f32.max(p.pull.x, 0.25)
+            if w.dull > 0 { p.say(0.0, 104.0, 4) }
+        }
+        .Lost(_) => {}
+        .Crack { note, cracks: _ } => {
+            let (dx, dy) = p.where_is(w, note)
+            p.sparks.burst(mut luck, 18, dx * 44.0, dy * 44.0, dx, dy, 1.3, 190.0, 0.45, 3.0, EMBER, 160.0)
+            p.shake.add(0.5)
+            p.heat = 1.0
+            p.turn.v -= dx * 5.0
+            p.squash.set(-0.16)
+            p.hold = 4.0
+        }
+        .Mend(_) => {
+            p.glow = 1.0
+            p.sparks.burst(mut luck, 20, 0.0, 0.0, 0.0, 1.0, 3.1, 120.0, 0.6, 2.6, GOLD, 0.0)
+        }
+        // The light waits until the ring of the last strike is gone.
+        .VerseDone(clean) => {
+            p.done = -0.3
+            p.cheer = if clean { 1.0 } else { 0.5 }
+        }
+        .Break => {
+            p.shake.add(0.9)
+            p.broken = 0.0
+            p.slow = 0.6
+            p.sparks.burst(mut luck, 46, 0.0, 0.0, 0.0, 1.0, 3.1, 260.0, 0.9, 4.5, STONE.times(2.4), 420.0)
+            p.sparks.burst(mut luck, 24, 0.0, 0.0, 0.0, 1.0, 3.1, 210.0, 0.8, 3.0, EMBER, 200.0)
+        }
+        .Won => {
+            p.glow = 1.0
+            p.sky.gather(w)
+            p.found[w.seed % FIGURES] = true
+            p.end = ending(w, p.found)
+        }
+    }
+}
+
+priv fn Picture.where_is(p: Picture, w: World, note: u32) -> (f32, f32) {
+    if note.to_u64() < w.notes.len() { aim(w.notes[note].spoke) } else { (0.0, 1.0) }
+}
+
+priv fn Picture.wave_out(mut p: Picture, kind: u32) {
+    p.waves[p.wave] = Wave { age: 0.0, kind }
+    p.wave = (p.wave + 1) % 4
+}
+
+/// The struck star stays on the line for a moment as a white flash.
+priv fn Picture.touch(mut p: Picture, x: f32, y: f32, perfect: bool) {
+    p.contacts[p.contact] = Contact { age: 0.0, x, y, perfect }
+    p.contact = (p.contact + 1) % 4
+}
+
+priv fn Picture.say(mut p: Picture, x: f32, y: f32, kind: u32) {
+    // PERFECT waits until the ring and the lance are away from its place.
+    p.words[p.word] = Word { age: if kind == 1 { -0.12 } else { 0.0 }, x, y, kind }
+    p.word = (p.word + 1) % 4
+}
+
+/// The bell answers a strike: it swings away from the star and squashes.
+priv fn Picture.strike(mut p: Picture, dx: f32, kind: u32) {
+    p.wave_out(kind)
+    let away: f32 = if dx > 0.05 { 1.0 } else if dx < -0.05 { -1.0 } else { -p.side }
+    p.side = away
+    p.turn.x = away * 0.10
+    p.turn.v = away * 1.2
+    p.tongue.v -= away * 5.0
+    p.squash.set(-0.12)
+    p.pull.x = 1.0
+    p.glow = if kind == 2 { 1.0 } else { 0.6 }
+}
+
+/// Sparks go up the spoke of the star.
+priv fn Picture.struck(mut p: Picture, mut luck: nullblood.feel.Rand, dx: f32, dy: f32, r: f32, perfect: bool) {
+    let count: u32 = if perfect { 22 } else { 12 }
+    p.sparks.burst(mut luck, count, dx * r, dy * r, dx, dy, 0.85, if perfect { 430.0 } else { 300.0 }, 0.42, 4.2, PALE, 0.0)
+    p.sparks.burst(mut luck, count / 2, dx * r, dy * r, dx, dy, 1.6, 170.0, 0.5, 2.8, GOLD, 120.0)
+}
+
+/// Moves each effect. The answer is the speed of the slow layer, 0.3 to 1.
+priv fn Picture.advance(mut p: Picture, w: World, dt: f32) -> f32 {
+    p.slow = std.f32.max(p.slow - dt, 0.0)
+    let speed = if p.slow > 0.2 { 0.3 } else { 1.0 - 0.7 * p.slow / 0.2 }
+    let fx = dt * speed
+    p.sparks.step(fx)
+    for v in mut p.waves { v.age += fx }
+    for v in mut p.words { v.age += dt }
+    for v in mut p.contacts { v.age += dt }
+    p.shake.step(dt)
+    p.turn.step(nullblood.feel.Spring { hz: 1.7, damping: 0.22 }, fx)
+    p.tongue.step(nullblood.feel.Spring { hz: 1.3, damping: 0.16 }, fx)
+    p.squash.step(fx)
+    p.pull.step(nullblood.feel.SNAPPY, dt)
+    p.gold.to = match w.phase {
+        .Title => 0.12
+        .Won => 1.0
+        .Broken => 0.0
+        _ => 0.12 + 0.88 * std.f32.min(w.streak.to_f32() / 24.0, 1.0)
+    }
+    p.gold.step(nullblood.feel.SMOOTH, dt)
+    p.life.to = w.progress()
+    p.life.step(nullblood.feel.SMOOTH, dt)
+    p.glow *= std.f32.exp(-5.0 * dt)
+    p.heat *= std.f32.exp(-3.0 * dt)
+    p.done += dt
+    p.score.step(w.score.to_i64(), dt)
+    let goal: f32 = if w.phase == .Won { 1.0 } else { 0.0 }
+    p.away += ((if w.phase == .Title { 0.0 } else { 1.0 }) - p.away) * (1.0 - std.f32.exp(-3.5 * dt))
+    p.dawn += (goal - p.dawn) * (1.0 - std.f32.exp(-1.1 * dt))
+    let ticks = dt * 60.0
+    let held = std.f32.min(p.hold, ticks)
+    p.hold -= held
+    p.behind = std.f32.max(p.behind + held - (ticks - held) * 0.9, 0.0)
+    if p.broken >= 0.0 { p.broken += fx }
+    p.shut = std.f32.max(p.shut - dt * 4.5, 0.0)
+    p.sky.advance(w, fx)
+    speed
+}
+
+priv fn Picture.paint(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32, time: f32, slow: f32) {
+    let shake = p.shake.offset2(344.0, gpu.motion)
+    p.canvas.dpr = gpu.dpr
+    p.canvas.safe = gpu.safe
+    p.canvas.parallax[0] = 0.5
+    let won = if w.phase == .Won { (w.age.to_f32() + alpha) / 60.0 } else { -1.0 }
+    let cheer = if p.done < 0.0 { 0.0 } else { p.cheer * std.f32.exp(-2.2 * p.done) }
+    let warm = std.f32.min(p.life.x * 0.30 + p.dawn, 1.0)
+    p.canvas.ambient = nullblood.r2d.Color { r: 0.42, g: 0.41, b: 0.58 }.mix(nullblood.r2d.Color { r: 0.95, g: 0.78, b: 0.62 }, warm)
+    p.canvas.sun_dir = [p.side * 0.5 - p.turn.x * 5.0, 0.62, 0.45]
+    p.canvas.sun = MARBLE.times(0.55).mix(GOLD, warm)
+    p.canvas.air = 0.032
+    p.canvas.air_layer = 4
+    p.canvas.post = nullblood.post.Settings {
+        agx: false, bloom: 0.16, threshold: 1.0, vignette: 0.35, chromatic: p.heat * 3.0, frame: w.ticks.to_u32()
+    }
+    let view = frame(p.canvas, p.away, nullblood.feel.Ease.CubicInOut.at(won / 1.5))
+    p.canvas.begin(gpu, nullblood.r2d.Camera { shake_x: shake.x, shake_y: shake.y, shake_turn: shake.roll, ..view })
+    let now = w.now.to_f32() + (if w.phase == .Play { alpha + LEAD } else { 0.0 }) - p.behind
+    sky(mut p.canvas, time, warm)
+    sun(mut p.canvas, p.life.x, p.dawn, cheer)
+    hills(mut p.canvas, warm)
+    p.sky.draw(mut p.canvas, w, time, won, cheer)
+    lanterns(mut p.canvas, w, p.sky.ages, time, cheer)
+    if won < 0.0 { line(mut p.canvas, w, now, time) }
+    gate(mut p.canvas, std.f32.max(p.glow, p.dawn))
+    if w.phase == .Play {
+        for n in w.notes {
+            if (n.fate == .Falling || n.fate == .Lost) && n.seen(w.now) {
+                star(mut p.canvas, n, now, half_beat(w.verse), time)
+                if n.fate == .Falling && w.learns() { teach(mut p.canvas, n, now) }
+            }
+        }
+    }
+    if w.phase == .Title { drop(mut p.canvas, w, alpha, time) }
+    let size = p.squash.scale2()
+    let danger = std.f32.max(p.heat, if w.cracks == 2 { 0.25 + 0.15 * (time * 7.0).sin() } else { 0.0 })
+    bell(mut p.canvas, p.shape, Ring {
+        turn: p.turn.x, sx: size.x, sy: size.y, gold: std.f32.clamp(p.gold.x, 0.0, 1.0), glow: p.glow, heat: danger
+        cracks: if w.phase == .Won { 0 } else { w.cracks }, side: p.side, tongue: p.tongue.x, broken: std.f32.max(p.broken, 0.0), dawn: p.dawn
+    })
+    warden(mut p.canvas, time, std.f32.clamp(p.pull.x, 0.0, 1.0), if w.phase == .Won { 1.0 } else { 0.0 })
+    grass(mut p.canvas, time, p.waves, warm)
+    lances(mut p.canvas, w, alpha)
+    waves(mut p.canvas, p.waves)
+    contacts(mut p.canvas, p.contacts)
+    p.canvas.on(9)
+    p.sparks.draw(mut p.canvas)
+    words(mut p.canvas, p.words)
+    p.canvas.hud()
+    hud(mut p.canvas, w, p.score.value(), time, p.end, if p.early > p.late { 1 } else if p.late > p.early { 2 } else { 0 })
+    // A dark iris hides the jump to a new try or a new run.
+    let shut = if w.phase == .Broken { std.f32.clamp((w.age.to_f32() + alpha + 8.0 - BROKEN_END.to_f32()) / 8.0, 0.0, 1.0) } else { p.shut }
+    let (wide, high) = p.canvas.hud_size()
+    p.canvas.cover(nullblood.r2d.Cover { amount: shut * shut * (3.0 - 2.0 * shut), color: INK.times(0.5), edge: GOLD.times(1.4), x: wide * 0.5, y: high * 0.6 })
+    gpu.pause.draw(mut p.canvas, MENU, how())
+    p.canvas.end(mut gpu)
+    let _ = slow
+}
+
+/// The camera. The play is close to the bell. The title leaves space for the hint below the gate
+/// until `away` is 1. At the end (`end` is 1) the sun and the figure are in the part that the card leaves free.
+priv fn frame(c: nullblood.r2d.Canvas, away: f32, end: f32) -> nullblood.r2d.Camera {
+    let (wide, high) = c.hud_size()
+    let tall = std.f32.max(360.0, 344.0 * high / wide)
+    let play = std.f32.min(tall * 0.5 - 137.0, 86.0)
+    let title = std.f32.min(play, tall * 0.5 - 122.0 - (c.safe[2] + 56.0 * c.unit()) * tall / high)
+    let y = title + (play - title) * away
+    let card = c.card_area()
+    let side = card.y < high * 0.4
+    // From the feet of the gate to the top of the figure.
+    let (low, top) = (-122.0f32, 296.0f32)
+    let see: f32 = if side { 446.0 } else { (top - low) * high / (card.y - c.safe[0] - 16.0 - 18.0 * c.unit()) }
+    let (to_x, to_y): (f32, f32) = if side {
+        let free = (card.x + card.w + 50.0 * c.unit() + wide) * 0.5
+        ((wide * 0.5 - free) * see / high, 86.0)
+    } else { (0.0, top + (c.safe[0] + 16.0) * see / high - see * 0.5) }
+    nullblood.r2d.Camera { x: to_x * end, y: y + (to_y - y) * end, see_w: 344.0, see_h: tall + (see - tall) * end }
+}
+
+/// The first drop. It stops on the line and waits for the first strike.
+priv fn drop(mut c: nullblood.r2d.Canvas, w: World, alpha: f32, time: f32) {
+    let t = std.f32.clamp((w.age.to_f32() + alpha) / 70.0, 0.0, 1.0)
+    let y = LINE + 300.0 * (1.0 - nullblood.feel.Ease.CubicOut.at(t))
+    let beat = 0.5 + 0.5 * (time * 5.2).sin()
+    let ready = std.f32.clamp((t - 0.9) * 10.0, 0.0, 1.0)
+    c.on(5)
+    c.taper(0.0, y + 2.0, 0.0, y + 20.0 + 60.0 * (1.0 - t), 13.0, 0.4, nullblood.r2d.Style { fill: GOLD.times(1.8), to: GOLD.times(0.8).alpha(0.2), gradient: .Horizontal })
+    lamp(mut c, 0.0, y, 0.7 + 0.5 * beat, 280.0)
+    c.circle(0.0, y, 7.5, nullblood.r2d.Style { fill: PALE.times(2.4), edge: GOLD, glow: 22.0 + 10.0 * beat, glow_power: 0.8 })
+    if ready > 0.0 { c.ring(0.0, y, 14.0 + 12.0 * (1.0 - beat), 1.4, nullblood.r2d.Style.of(PALE.times(1.5).alpha(ready * (0.25 + 0.75 * beat)))) }
+}

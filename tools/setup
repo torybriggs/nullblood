@@ -1,0 +1,78 @@
+#!/bin/sh
+# Get this computer ready for Nullblood: tools/setup [--look]
+# It says what is missing and how large it is, then it installs that: LLVM from Homebrew, the version of Blood that `workspace.blood` names
+# (in ~/.blood), and one package for the tools. `--look` only says it. When all is there, it changes nothing.
+# On Linux it does not install LLVM: it prints the command for your package manager and stops.
+# It never uses sudo and changes no shell profile. If you have another version of Blood, that one stays your default.
+set -eu
+. "$(dirname "$0")/lib/help.sh"
+cd "$(dirname "$0")/.."
+. tools/lib/os.sh
+. tools/lib/blood.sh
+stop() { echo "setup: $*" >&2; exit 1; }
+has() { command -v "$1" > /dev/null; }
+case "${1:-}" in '' | --look) ;; *) stop "unknown option $1. Try tools/setup --help" ;; esac
+version=$(blood_version .)
+
+# What this script does not install.
+case "$(uname -sm)" in
+"Darwin arm64") linux= ;;
+"Linux x86_64" | "Linux aarch64") linux=1 ;;
+*) stop "Blood runs on a Mac with Apple silicon and on Linux, and this is $(uname -sm). It installs nothing here." ;;
+esac
+node=$(node -p 'parseInt(process.versions.node)' 2> /dev/null || echo 0)
+[ "$node" != 0 ] || stop "Node is missing. Install version 24 or later from https://nodejs.org, then run tools/setup again."
+[ "$node" -ge 24 ] || stop "Node $node is too old. Install version 24 or later from https://nodejs.org, then run tools/setup again."
+has npm || stop "npm is missing. It comes with Node from https://nodejs.org, and some kinds of Linux have it in a package of its own: npm."
+
+llvm() { [ -n "$(clang_path)" ]; }
+blood() { [ -x "$HOME/.blood/toolchains/v$version/blood" ]; }
+packages() { [ -e node_modules/.package-lock.json ] && [ ! package-lock.json -nt node_modules/.package-lock.json ]; } # The sh of a Mac compares full seconds.
+
+if [ -n "$linux" ]; then
+  absent=
+  for program in curl perl lsof ps flock; do has $program || absent="$absent $program"; done
+  if ! llvm || [ -n "$absent" ]; then
+    llvm || echo "setup: clang 16 or later with its wasm-ld is missing$(! has clang || echo " (your clang is $(clang -dumpversion))")." >&2
+    [ -z "$absent" ] || echo "setup: these programs are missing:$absent." >&2
+    if has apt-get; then echo "Run: sudo apt-get install clang lld curl perl lsof procps util-linux" >&2
+    elif has dnf; then echo "Run: sudo dnf install clang lld curl perl lsof procps-ng util-linux" >&2
+    elif has pacman; then echo "Run: sudo pacman -S --needed clang lld curl perl lsof procps-ng util-linux" >&2
+    else echo "Install clang, lld, curl, perl, lsof, procps and util-linux with your package manager." >&2; fi
+    ! has apt-get || llvm || echo "If that clang is older than 16, name a version: clang-19 lld-19." >&2
+    stop "install these, then run tools/setup again. Nothing is changed."
+  fi
+fi
+
+if ! { llvm && blood && packages; }; then
+  echo "This is missing:"
+  llvm || echo "  LLVM and lld from Homebrew: a download of about 450 MB, 2 GB on the disk, some minutes"
+  blood || echo "  Blood $version from blood-lang.org, in ~/.blood: 240 MB on the disk"
+  packages || echo "  playwright-core from npm, in node_modules: 9 MB"
+fi
+llvm || [ -x "$brew/bin/brew" ] || stop "Homebrew is missing. Install it from https://brew.sh, then run tools/setup again."
+[ "${1:-}" != --look ] || exit 0
+
+if ! llvm; then
+  echo "+ brew install llvm lld"
+  "$brew/bin/brew" install llvm lld || stop "Homebrew could not install LLVM. Its message is above. Repair that, then run tools/setup again."
+  llvm || stop "Homebrew ended, but $brew/opt/llvm/bin/clang or $brew/opt/lld/bin/wasm-ld is not there."
+fi
+
+if ! blood; then
+  echo "+ the installer of Blood, https://blood-lang.org/install.sh, for version $version"
+  script=$(mktemp)
+  trap 'rm -f "$script"' EXIT
+  curl -fsSL https://blood-lang.org/install.sh -o "$script" || stop "cannot get the installer of Blood. Is there a network?"
+  keep=
+  [ ! -e "$HOME/.blood/bin/blood" ] || keep=--no-default
+  sh "$script" --version "$version" $keep || stop "the installer of Blood stopped. Its message is above."
+fi
+
+if ! packages; then
+  echo "+ npm ci"
+  npm ci --no-audit --no-fund --no-update-notifier || stop "npm could not get the package. Its message is above."
+fi
+
+[ -n "$(chrome_path)" ] || echo "Google Chrome is not here. You can build, play and test the rules without it. The pictures and the browser tests need it."
+echo "ready: tools/start gilt plays a game, tools/new <name> makes one"

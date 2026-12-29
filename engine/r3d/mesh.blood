@@ -1,0 +1,582 @@
+/// Mesh builders. Sizes are in meters, Y is up, and a front face is counterclockwise.
+/// `edge` is 1 on an exposed edge and 0 on a flat part: materials put their wear there.
+namespace nullblood.r3d
+
+/// Words for each vertex: position (3 x f32), normal and edge (4 x snorm16), UV (2 x f32).
+const VERTEX_WORDS: u32 = 7
+const TAU: f32 = 6.2831853
+const PI: f32 = 3.14159265
+
+/// A mesh in CPU memory. Give it to `Scene.mesh`.
+pub struct Shape {
+    words: Vec<u32>
+    indices: Vec<u32>
+}
+
+pub fn Shape.new() -> Shape { Shape { words: [], indices: [] } }
+
+pub fn Shape.count(s: Shape) -> u32 { s.words.len().to_u32() / VERTEX_WORDS }
+
+pub fn Shape.triangles(s: Shape) -> u64 { s.indices.len() / 3 }
+
+/// Adds one vertex and gives its index.
+pub fn Shape.vertex(mut s: Shape, at: math.Vec3, normal: math.Vec3, u: f32 = 0.0, v: f32 = 0.0, edge: f32 = 0.0) -> u32 {
+    let index = s.count()
+    let n = normal.normalize_or_zero()
+    for x in [at.x, at.y, at.z] { s.words.push(x.to_bits()) }
+    s.words.push(snorm16(n.x) | (snorm16(n.y) << 16))
+    s.words.push(snorm16(n.z) | (snorm16(edge) << 16))
+    s.words.push(u.to_bits())
+    s.words.push(v.to_bits())
+    index
+}
+
+pub fn Shape.triangle(mut s: Shape, a: u32, b: u32, c: u32) {
+    for x in [a, b, c] { s.indices.push(x) }
+}
+
+/// `a b` is the lower side and `c d` is above it.
+pub fn Shape.quad(mut s: Shape, a: u32, b: u32, c: u32, d: u32) {
+    for x in [a, b, c, c, b, d] { s.indices.push(x) }
+}
+
+pub fn Shape.position(s: Shape, index: u32) -> math.Vec3 {
+    let i = (index * VERTEX_WORDS).to_u64()
+    math.Vec3.new(std.f32.from_bits(s.words[i]), std.f32.from_bits(s.words[i + 1]), std.f32.from_bits(s.words[i + 2]))
+}
+
+pub fn Shape.normal(s: Shape, index: u32) -> math.Vec3 {
+    let i = (index * VERTEX_WORDS + 3).to_u64()
+    let a = s.words[i]
+    math.Vec3.new(from_snorm16(a), from_snorm16(a >> 16), from_snorm16(s.words[i + 1]))
+}
+
+/// The place in a picture.
+pub fn Shape.uv(s: Shape, index: u32) -> (f32, f32) {
+    let i = (index * VERTEX_WORDS + 5).to_u64()
+    (std.f32.from_bits(s.words[i]), std.f32.from_bits(s.words[i + 1]))
+}
+
+/// Adds a moved copy of `other`. Use it to make one mesh from many parts.
+pub fn Shape.add(mut s: Shape, other: Shape, at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY, size: f32 = 1.0) {
+    let base = s.count()
+    for i in 0..other.count() {
+        let k = (i * VERTEX_WORDS).to_u64()
+        let p = turn.mul_vec3(other.position(i).scale(size)).add(at)
+        let _ = s.vertex(p, turn.mul_vec3(other.normal(i)), std.f32.from_bits(other.words[k + 5]), std.f32.from_bits(other.words[k + 6]), from_snorm16(other.words[k + 4] >> 16))
+    }
+    for x in other.indices { s.indices.push(base + x) }
+}
+
+/// Moves each vertex along its normal by `push(position)` and makes smooth normals again.
+pub fn Shape.displace(mut s: Shape, push: math.Vec3 -> f32) {
+    let n = s.count()
+    for i in 0..n {
+        let p = s.position(i)
+        let q = p.add(s.normal(i).scale(push(p)))
+        let k = (i * VERTEX_WORDS).to_u64()
+        s.words[k] = q.x.to_bits()
+        s.words[k + 1] = q.y.to_bits()
+        s.words[k + 2] = q.z.to_bits()
+    }
+    s.smooth()
+}
+
+/// Makes the normals from the triangles. Vertices at the same place share one normal.
+pub fn Shape.smooth(mut s: Shape) {
+    let n = s.count()
+    let first: Map<str, u32> = Map.new()
+    let owner: Vec<u32> = []
+    for i in 0..n {
+        let p = s.position(i)
+        let key = "${(p.x * 4096.0).round().to_i32()},${(p.y * 4096.0).round().to_i32()},${(p.z * 4096.0).round().to_i32()}"
+        let at = first.get_cloned(key) ?? i
+        if at == i { first.insert(move key, i) }
+        owner.push(at)
+    }
+    let sums: Vec<math.Vec3> = Vec.filled<math.Vec3>(n.to_u64(), math.Vec3.ZERO)
+    let t: u64 = 0
+    while t < s.indices.len() {
+        let (a, b, c) = (s.indices[t], s.indices[t + 1], s.indices[t + 2])
+        let p = s.position(a)
+        let face = s.position(b).sub(p).cross(s.position(c).sub(p))
+        for v in [a, b, c] {
+            let o = owner[v.to_u64()].to_u64()
+            sums[o] = sums[o].add(face)
+        }
+        t += 3
+    }
+    for i in 0..n {
+        let v = sums[owner[i.to_u64()].to_u64()].normalize_or_zero()
+        let k = (i * VERTEX_WORDS).to_u64()
+        s.words[k + 3] = snorm16(v.x) | (snorm16(v.y) << 16)
+        s.words[k + 4] = snorm16(v.z) | (s.words[k + 4] & 0xffff_0000)
+    }
+}
+
+/// Moves each vertex to `to(position)`: bend, twist, taper, stretch or mirror. Normals follow, and a sharp edge stays sharp.
+/// A mirror keeps its front faces to the outside. `to` must be smooth: a fold or a jump gives wrong normals. Keep `to` near the
+/// origin (less than 1 km): it is measured in steps of 2 mm.
+///
+///     s.warp { p => math.Vec3.new(0.0 - p.x, p.y, p.z) }                                     // the other half
+///     s.warp { p => math.Quat.from_rotation_y(p.y * 0.6).mul_vec3(p) }                       // a twist
+pub fn Shape.warp(mut s: Shape, to: math.Vec3 -> math.Vec3) {
+    let step: f32 = 0.002
+    let turned: f32 = 0.0
+    for i in 0..s.count() {
+        let (p, n) = (s.position(i), s.normal(i))
+        let a = across(n).scale(step)
+        let b = n.cross(a)
+        let q = to(p)
+        let (da, db) = (to(p.add(a)).sub(to(p.sub(a))), to(p.add(b)).sub(to(p.sub(b))))
+        let out = da.cross(db).normalize_or_zero()
+        // The movement of a point outside of the surface tells if the inside and the outside changed places.
+        let side = out.dot(to(p.add(n.scale(step))).sub(q))
+        turned += if side < 0.0 { -1.0 } else { 1.0 }
+        let v = if out == math.Vec3.ZERO { n } else if side < 0.0 { out.neg() } else { out }
+        let k = (i * VERTEX_WORDS).to_u64()
+        s.words[k] = q.x.to_bits()
+        s.words[k + 1] = q.y.to_bits()
+        s.words[k + 2] = q.z.to_bits()
+        s.words[k + 3] = snorm16(v.x) | (snorm16(v.y) << 16)
+        s.words[k + 4] = snorm16(v.z) | (s.words[k + 4] & 0xffff_0000)
+    }
+    if turned < 0.0 {
+        let t: u64 = 0
+        while t < s.indices.len() {
+            let b = s.indices[t + 1]
+            s.indices[t + 1] = s.indices[t + 2]
+            s.indices[t + 2] = b
+            t += 3
+        }
+    }
+}
+
+/// The lowest and the highest corner of the box around the mesh. Both are 0 for an empty mesh.
+pub fn Shape.bounds(s: Shape) -> (math.Vec3, math.Vec3) {
+    if s.words.is_empty() { return (math.Vec3.ZERO, math.Vec3.ZERO) }
+    let (low, high) = (s.position(0), s.position(0))
+    for i in 1..s.count() {
+        let p = s.position(i)
+        low = low.min(p)
+        high = high.max(p)
+    }
+    (low, high)
+}
+
+/// The radius of a sphere at the origin that holds the mesh.
+fn Shape.radius(s: Shape) -> f32 {
+    let r: f32 = 0.0
+    for i in 0..s.count() { r = std.f32.max(r, s.position(i).length_sq()) }
+    r.sqrt()
+}
+
+// Builders. A count that is too small becomes the smallest correct one: 3 sides, or 1 step.
+
+/// A box with round edges. Real edges catch light, so keep some `bevel`.
+pub fn box(width: f32, height: f32, depth: f32, bevel: f32 = 0.03, steps: u32 = 3) -> Shape {
+    let steps = std.num.max(steps, 1)
+    let h = math.Vec3.new(width * 0.5, height * 0.5, depth * 0.5)
+    let r = std.f32.min(bevel, std.f32.min(h.x, std.f32.min(h.y, h.z)) * 0.98)
+    let s = Shape.new()
+    // Each face has three axes: right, up and out.
+    let faces = [
+        (math.Vec3.X, math.Vec3.Y, math.Vec3.Z), (math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Z)
+        (math.Vec3.NEG_Z, math.Vec3.Y, math.Vec3.X), (math.Vec3.Z, math.Vec3.Y, math.Vec3.NEG_X)
+        (math.Vec3.X, math.Vec3.NEG_Z, math.Vec3.Y), (math.Vec3.X, math.Vec3.Z, math.Vec3.NEG_Y)
+    ]
+    for f in faces {
+        let (right, up, out) = f
+        let us = bevel_line(right.abs().dot(h), r, steps)
+        let vs = bevel_line(up.abs().dot(h), r, steps)
+        let far = out.abs().dot(h) - r
+        let base = s.count()
+        for v in vs {
+            for u in us {
+                let n = right.scale(u.over).add(up.scale(v.over)).add(out.scale(std.f32.max(r, 0.00001))).normalize_or_zero()
+                let at = right.scale(u.core).add(up.scale(v.core)).add(out.scale(far)).add(n.scale(r))
+                let _ = s.vertex(at, n, u.core, v.core, std.f32.max(u.edge, v.edge))
+            }
+        }
+        let w = us.len().to_u32()
+        for j in 0..(vs.len().to_u32() - 1) {
+            for i in 0..(w - 1) {
+                let a = base + j * w + i
+                s.quad(a, a + 1, a + w, a + w + 1)
+            }
+        }
+    }
+    s
+}
+
+@derive(Copy)
+struct BevelPoint { core: f32, over: f32, edge: f32 }
+
+/// The grid lines of one box side: a flat part, a band next to the edge, and the round part.
+priv fn bevel_line(half: f32, r: f32, steps: u32) -> Vec<BevelPoint> {
+    let core = half - r
+    let side: Vec<BevelPoint> = []
+    if core > r * 3.0 { side.push(BevelPoint { core: core - r * 2.0, over: 0.0, edge: 0.0 }) }
+    for k in 0..=steps {
+        let part = k.to_f32() / steps.to_f32()
+        side.push(BevelPoint { core, over: r * (part * PI * 0.25).tan(), edge: 0.5 + part * 0.5 })
+    }
+    let line: Vec<BevelPoint> = []
+    let i = side.len()
+    while i > 0 {
+        i -= 1
+        line.push(BevelPoint { core: 0.0 - side[i].core, over: 0.0 - side[i].over, edge: side[i].edge })
+    }
+    for p in side { line.push(p) }
+    line
+}
+
+/// One point of a lathe outline: radius, height, outward normal and edge.
+@derive(Copy)
+struct Outline { r: f32, y: f32, nr: f32, ny: f32, edge: f32 = 0.0 }
+
+/// Turns an outline (bottom to top) around the Y axis.
+priv fn spin(points: [Outline], sides: u32) -> Shape {
+    let s = Shape.new()
+    let sides = std.num.max(sides, 3)
+    let along: f32 = 0.0
+    for j in 0..points.len() {
+        let p = points[j]
+        if j > 0 { along += std.f32.hypot(p.r - points[j - 1].r, p.y - points[j - 1].y) }
+        for i in 0..=sides {
+            let part = i.to_f32() / sides.to_f32()
+            let (sin, cos) = (part * TAU).sin_cos()
+            let _ = s.vertex(math.Vec3.new(p.r * cos, p.y, 0.0 - p.r * sin), math.Vec3.new(p.nr * cos, p.ny, 0.0 - p.nr * sin), part, along, p.edge)
+        }
+    }
+    let w = sides + 1
+    for j in 0..(points.len().to_u32() - 1) {
+        let k = j.to_u64()
+        let same = points[k].r == points[k + 1].r && points[k].y == points[k + 1].y
+        if !same {
+            for i in 0..sides {
+                let a = j * w + i
+                s.quad(a, a + 1, a + w, a + w + 1)
+            }
+        }
+    }
+    s
+}
+
+priv fn arc(mut out: Vec<Outline>, r: f32, y: f32, radius: f32, from: f32, to: f32, steps: u32, edge: f32) {
+    for k in 0..=steps {
+        let (sin, cos) = std.f32.lerp(from, to, k.to_f32() / steps.to_f32()).sin_cos()
+        out.push(Outline { r: std.f32.max(r + radius * cos, 0.0), y: y + radius * sin, nr: cos, ny: sin, edge })
+    }
+}
+
+pub fn sphere(radius: f32, sides: u32 = 48) -> Shape { capsule(radius, 0.0, sides) }
+
+/// `length` is the straight part only.
+pub fn capsule(radius: f32, length: f32, sides: u32 = 32) -> Shape {
+    let line: Vec<Outline> = []
+    arc(mut line, 0.0, length * -0.5, radius, PI * -0.5, 0.0, std.num.max(sides / 4, 1), 0.0)
+    arc(mut line, 0.0, length * 0.5, radius, 0.0, PI * 0.5, std.num.max(sides / 4, 1), 0.0)
+    spin(line, sides)
+}
+
+/// A cylinder, or a cone if `top` is smaller than `radius`.
+pub fn cylinder(radius: f32, height: f32, top: f32 = -1.0, bevel: f32 = 0.03, sides: u32 = 48) -> Shape {
+    let end = if top < 0.0 { radius } else { top }
+    let half = height * 0.5
+    let b = std.f32.min(bevel, std.f32.min(half, std.f32.max(std.f32.min(radius, end), 0.001)) * 0.98)
+    let lean = (radius - end).atan2(height)
+    let line: Vec<Outline> = []
+    line.push(Outline { r: 0.0, y: 0.0 - half, nr: 0.0, ny: -1.0 })
+    line.push(Outline { r: std.f32.max(radius - b * 3.0, 0.0), y: 0.0 - half, nr: 0.0, ny: -1.0 })
+    arc(mut line, radius - b, b - half, b, PI * -0.5, lean, 4, 1.0)
+    line.push(Outline { r: std.f32.lerp(radius, end, std.f32.min(b * 3.0 / height, 0.5)), y: std.f32.min(b * 3.0 - half, 0.0), nr: lean.cos(), ny: lean.sin() })
+    line.push(Outline { r: std.f32.lerp(end, radius, std.f32.min(b * 3.0 / height, 0.5)), y: std.f32.max(half - b * 3.0, 0.0), nr: lean.cos(), ny: lean.sin() })
+    arc(mut line, end - b, half - b, b, lean, PI * 0.5, 4, 1.0)
+    line.push(Outline { r: std.f32.max(end - b * 3.0, 0.0), y: half, nr: 0.0, ny: 1.0 })
+    line.push(Outline { r: 0.0, y: half, nr: 0.0, ny: 1.0 })
+    spin(line, sides)
+}
+
+pub fn torus(radius: f32, tube: f32, sides: u32 = 64) -> Shape {
+    let line: Vec<Outline> = []
+    arc(mut line, radius, 0.0, tube, 0.0 - PI, PI, std.num.max(sides / 3, 3), 0.0)
+    spin(line, sides)
+}
+
+/// Turns points (x is the radius, y is the height, bottom to top) around the Y axis: a vase, a column.
+/// A corner sharper than about 40 degrees stays sharp. Fewer than two points give an empty shape.
+pub fn lathe(points: [math.Vec2], sides: u32 = 48) -> Shape {
+    let line: Vec<Outline> = []
+    if points.len() < 2 { return Shape.new() }
+    let last = points.len() - 1
+    for i in 0..points.len() {
+        let p = points[i]
+        let before = if i > 0 { lathe_normal(points[i - 1], p) } else { lathe_normal(p, points[1]) }
+        let after = if i < last { lathe_normal(p, points[i + 1]) } else { before }
+        if before.dot(after) > 0.76 {
+            let n = before.add(after).normalize_or_zero()
+            line.push(Outline { r: p.x, y: p.y, nr: n.x, ny: n.y })
+        } else {
+            line.push(Outline { r: p.x, y: p.y, nr: before.x, ny: before.y, edge: 1.0 })
+            line.push(Outline { r: p.x, y: p.y, nr: after.x, ny: after.y, edge: 1.0 })
+        }
+    }
+    spin(line, sides)
+}
+
+priv fn lathe_normal(a: math.Vec2, b: math.Vec2) -> math.Vec2 { math.Vec2.new(b.y - a.y, a.x - b.x).normalize_or_zero() }
+
+/// A grid on the XZ plane. `height(x, z)` gives the height in meters; for a flat plane use `{ _, _ => 0.0 }`.
+pub fn heightfield(width: f32, depth: f32, columns: u32, rows: u32, height: (f32, f32) -> f32) -> Shape {
+    let (columns, rows) = (std.num.max(columns, 1), std.num.max(rows, 1))
+    let s = Shape.new()
+    let dx = width / columns.to_f32()
+    let dz = depth / rows.to_f32()
+    for j in 0..=rows {
+        for i in 0..=columns {
+            let x = i.to_f32() * dx - width * 0.5
+            let z = j.to_f32() * dz - depth * 0.5
+            let slope_x = (height(x + dx * 0.5, z) - height(x - dx * 0.5, z)) / dx
+            let slope_z = (height(x, z + dz * 0.5) - height(x, z - dz * 0.5)) / dz
+            let _ = s.vertex(math.Vec3.new(x, height(x, z), z), math.Vec3.new(0.0 - slope_x, 1.0, 0.0 - slope_z), x, z)
+        }
+    }
+    let w = columns + 1
+    for j in 0..rows {
+        for i in 0..columns {
+            let a = j * w + i
+            s.quad(a + w, a + w + 1, a, a + 1)
+        }
+    }
+    s
+}
+
+/// A closed tube with its foot at y = 0. `radius(angle, y)` gives flutes, chips and trunks.
+pub fn tube(height: f32, rows: u32, sides: u32, radius: (f32, f32) -> f32) -> Shape {
+    let (rows, sides) = (std.num.max(rows, 1), std.num.max(sides, 3))
+    let s = Shape.new()
+    let step = TAU / sides.to_f32()
+    for j in 0..=rows {
+        let y = height * j.to_f32() / rows.to_f32()
+        let end = j == 0 || j == rows
+        for i in 0..=sides {
+            let a = i.to_f32() * step
+            let (sin, cos) = a.sin_cos()
+            let r = radius(a, y)
+            let ra = (radius(a + step * 0.5, y) - radius(a - step * 0.5, y)) / step
+            let ry = (radius(a, y + 0.02) - radius(a, y - 0.02)) / 0.04
+            let around = math.Vec3.new(ra * cos - r * sin, 0.0, 0.0 - ra * sin - r * cos)
+            let along = math.Vec3.new(ry * cos, 1.0, 0.0 - ry * sin)
+            let _ = s.vertex(math.Vec3.new(r * cos, y, 0.0 - r * sin), around.cross(along), i.to_f32() / sides.to_f32(), y, if end { 1.0 } else { 0.0 })
+        }
+    }
+    let w = sides + 1
+    for j in 0..rows {
+        for i in 0..sides { let a = j * w + i; s.quad(a, a + 1, a + w, a + w + 1) }
+    }
+    for top in [false, true] {
+        let y = if top { height } else { 0.0 }
+        let normal = if top { math.Vec3.Y } else { math.Vec3.NEG_Y }
+        let center = s.vertex(math.Vec3.new(0.0, y, 0.0), normal)
+        for i in 0..=sides {
+            let (sin, cos) = (i.to_f32() * step).sin_cos()
+            let r = radius(i.to_f32() * step, y)
+            let _ = s.vertex(math.Vec3.new(r * cos, y, 0.0 - r * sin), normal, r * cos, r * sin, 0.6)
+        }
+        for i in 1..=sides { if top { s.triangle(center, center + i, center + i + 1) } else { s.triangle(center, center + i + 1, center + i) } }
+    }
+    s
+}
+
+/// A point of a `sweep` and the radius there.
+@derive(Copy)
+pub struct Knot { pub at: math.Vec3, pub radius: f32 }
+
+/// A round bar along a soft curve through `knots`: a branch, a handle, a pipe. `steps` is the parts between two knots; 1 gives straight
+/// parts. The ends are flat; a radius of 0 gives a point. V of the UV is in meters. A knot at the place of the one before it does not count.
+pub fn sweep(knots: [Knot], sides: u32 = 10, steps: u32 = 4) -> Shape {
+    let s = Shape.new()
+    let knots = apart(knots)
+    if knots.len() < 2 { return s }
+    let (sides, steps) = (std.num.max(sides, 3), std.num.max(steps, 1))
+    let line: Vec<Knot> = []
+    for i in 1..knots.len() { for k in 0..steps { line.push(between(knots, i, k.to_f32() / steps.to_f32())) } }
+    line.push(knots[knots.len() - 1])
+    let last = line.len() - 1
+    let along: f32 = 0.0
+    // `side` turns as little as possible from ring to ring, so the bar has no twist.
+    let side = across(line[1].at.sub(line[0].at))
+    let ends: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+    for j in 0..line.len() {
+        let (before, k, after) = (line[if j > 0 { j - 1 } else { 0 }], line[j], line[std.num.min(j + 1, last)])
+        if j > 0 { along += k.at.distance(before.at) }
+        let way = after.at.sub(before.at)
+        let slope = (after.radius - before.radius) / std.f32.max(way.length(), 0.0001)
+        let front = way.normalize_or_zero()
+        side = side.sub(front.scale(side.dot(front))).normalize_or_zero()
+        if side == math.Vec3.ZERO { side = across(front) }
+        let up = front.cross(side)
+        if j == 0 { ends[0] = side }
+        if j == last { ends[1] = side }
+        for i in 0..=sides {
+            let part = i.to_f32() / sides.to_f32()
+            let (sin, cos) = (part * TAU).sin_cos()
+            let out = side.scale(cos).add(up.scale(sin))
+            let _ = s.vertex(k.at.add(out.scale(k.radius)), out.sub(front.scale(slope)), part, along)
+        }
+    }
+    let w = sides + 1
+    for j in 0..last.to_u32() { for i in 0..sides { let a = j * w + i; s.quad(a, a + 1, a + w, a + w + 1) } }
+    for end in 0..2 {
+        let k = line[if end == 0 { 0 } else { last }]
+        if k.radius <= 0.0 { continue }
+        let front = if end == 0 { line[1].at.sub(k.at) } else { k.at.sub(line[last - 1].at) }.normalize_or_zero()
+        let normal = if end == 0 { front.neg() } else { front }
+        let (side, up) = (ends[end], front.cross(ends[end]))
+        let center = s.vertex(k.at, normal)
+        for i in 0..=sides {
+            let (sin, cos) = (i.to_f32() / sides.to_f32() * TAU).sin_cos()
+            let _ = s.vertex(k.at.add(side.scale(cos).add(up.scale(sin)).scale(k.radius)), normal, cos * k.radius, sin * k.radius, 0.6)
+        }
+        for i in 1..=sides { if end == 1 { s.triangle(center, center + i, center + i + 1) } else { s.triangle(center, center + i + 1, center + i) } }
+    }
+    s
+}
+
+/// The knots without those at the place of the one before.
+priv fn apart(knots: [Knot]) -> Vec<Knot> {
+    let out: Vec<Knot> = []
+    for k in knots { if out.is_empty() || k.at.distance(out[out.len() - 1].at) > 0.00001 { out.push(k) } }
+    out
+}
+
+/// A unit vector at a right angle to `v`.
+priv fn across(v: math.Vec3) -> math.Vec3 { v.cross(if v.y.abs() > v.length() * 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero() }
+
+/// The curve from knot `i - 1` to knot `i` at `t` (0 to 1): Catmull-Rom.
+priv fn between(knots: [Knot], i: u64, t: f32) -> Knot {
+    let (b, c) = (knots[i - 1], knots[i])
+    let (a, d) = (if i > 1 { knots[i - 2] } else { b }, if i + 1 < knots.len() { knots[i + 1] } else { c })
+    let (t2, t3) = (t * t, t * t * t)
+    let (wa, wb, wc, wd) = (t2 - 0.5 * (t + t3), 1.0 - 2.5 * t2 + 1.5 * t3, 0.5 * t + 2.0 * t2 - 1.5 * t3, 0.5 * (t3 - t2))
+    Knot {
+        at: a.at.scale(wa).add(b.at.scale(wb)).add(c.at.scale(wc)).add(d.at.scale(wd))
+        radius: std.f32.max(a.radius * wa + b.radius * wb + c.radius * wc + d.radius * wd, 0.0)
+    }
+}
+
+/// Soft bumps for `displace`: -1 to 1, about one bump for each meter. Scale `p` for smaller ones.
+@overflow(wrap)
+pub fn bumps(p: math.Vec3) -> f32 {
+    let (x, y, z) = (p.x.floor(), p.y.floor(), p.z.floor())
+    let (u, v, w) = (soft(p.x - x), soft(p.y - y), soft(p.z - z))
+    let (i, j, k) = (x.to_i32(), y.to_i32(), z.to_i32())
+    let near = mix(mix(speck(i, j, k), speck(i + 1, j, k), u), mix(speck(i, j + 1, k), speck(i + 1, j + 1, k), u), v)
+    let far = mix(mix(speck(i, j, k + 1), speck(i + 1, j, k + 1), u), mix(speck(i, j + 1, k + 1), speck(i + 1, j + 1, k + 1), u), v)
+    mix(near, far, w)
+}
+
+/// `std.f32.lerp` to the last bit, for finite numbers and `t` from 0 to 1. It has no branches for the other cases, so a loop can hold it.
+@inline
+pub fn mix(a: f32, b: f32, t: f32) -> f32 {
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    if a.to_bits() == b.to_bits() { return a }
+    let (x, y, k) = (a.to_f64(), b.to_f64(), t.to_f64())
+    (if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) { k * y + (1.0 - k) * x } else { x + k * (y - x) }).to_f32()
+}
+
+priv fn soft(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+@overflow(wrap)
+priv fn speck(x: i32, y: i32, z: i32) -> f32 {
+    let h = (x.to_u32() * 0x8da6_b343) ^ (y.to_u32() * 0xd816_3841) ^ (z.to_u32() * 0xcb1a_b31f)
+    let m = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    ((m ^ (m >> 13)) & 0xffff).to_f32() / 32767.5 - 1.0
+}
+
+pub fn plane(width: f32, depth: f32) -> Shape { heightfield(width, depth, 1, 1) { _, _ => 0.0 } }
+
+/// Pulls a simple outline (counterclockwise, X and Y) along Z, with its center at z = 0.
+pub fn extrude(outline: [math.Vec2], depth: f32, bevel: f32 = 0.02) -> Shape {
+    let s = Shape.new()
+    let n = outline.len()
+    if n < 3 { return s }
+    let half = depth * 0.5
+    let b = std.f32.min(bevel, half * 0.98)
+    let inset: Vec<math.Vec2> = []
+    for i in 0..n {
+        let p = outline[i]
+        let one = side_normal(outline[(i + n - 1) % n], p)
+        let two = side_normal(p, outline[(i + 1) % n])
+        let mid = one.add(two).normalize_or_zero()
+        inset.push(p.sub(mid.scale(b / std.f32.max(mid.dot(two), 0.35))))
+    }
+    // The sides: flat, with a 45 degree cut at each end.
+    for i in 0..n {
+        let k = (i + 1) % n
+        let out = side_normal(outline[i], outline[k])
+        let flat = math.Vec3.new(out.x, out.y, 0.0)
+        let front = math.Vec3.new(out.x, out.y, 1.0)
+        let back = math.Vec3.new(out.x, out.y, -1.0)
+        strip(mut s, outline[i], outline[k], b - half, outline[i], outline[k], half - b, flat, 0.35)
+        strip(mut s, outline[i], outline[k], half - b, inset[i], inset[k], half, front, 1.0)
+        strip(mut s, inset[i], inset[k], 0.0 - half, outline[i], outline[k], b - half, back, 1.0)
+    }
+    for front in [true, false] {
+        let base = s.count()
+        let z = if front { half } else { 0.0 - half }
+        let normal = if front { math.Vec3.Z } else { math.Vec3.NEG_Z }
+        for p in inset { let _ = s.vertex(math.Vec3.new(p.x, p.y, z), normal, p.x, p.y, 0.3) }
+        for t in ears(inset) {
+            let (i, j, k) = t
+            if front { s.triangle(base + i, base + j, base + k) } else { s.triangle(base + i, base + k, base + j) }
+        }
+    }
+    s
+}
+
+priv fn strip(mut s: Shape, a: math.Vec2, b: math.Vec2, z0: f32, c: math.Vec2, d: math.Vec2, z1: f32, normal: math.Vec3, edge: f32) {
+    let p = s.vertex(math.Vec3.new(a.x, a.y, z0), normal, 0.0, z0, edge)
+    let q = s.vertex(math.Vec3.new(b.x, b.y, z0), normal, 1.0, z0, edge)
+    let r = s.vertex(math.Vec3.new(c.x, c.y, z1), normal, 0.0, z1, edge)
+    let t = s.vertex(math.Vec3.new(d.x, d.y, z1), normal, 1.0, z1, edge)
+    s.quad(p, q, r, t)
+}
+
+priv fn side_normal(a: math.Vec2, b: math.Vec2) -> math.Vec2 { math.Vec2.new(b.y - a.y, a.x - b.x).normalize_or_zero() }
+
+/// Cuts a simple polygon into triangles, one ear at a time.
+priv fn ears(points: [math.Vec2]) -> Vec<(u32, u32, u32)> {
+    let left: Vec<u32> = []
+    for i in 0..points.len() { left.push(i.to_u32()) }
+    let out: Vec<(u32, u32, u32)> = []
+    let misses: u64 = 0
+    let at: u64 = 0
+    while left.len() > 2 && misses < left.len() {
+        let n = left.len()
+        let (i, j, k) = (left[at % n], left[(at + 1) % n], left[(at + 2) % n])
+        let (a, b, c) = (points[i.to_u64()], points[j.to_u64()], points[k.to_u64()])
+        let clear = turn_of(a, b, c) > 0.0
+        for m in left {
+            let p = points[m.to_u64()]
+            if clear && m != i && m != j && m != k && turn_of(a, b, p) >= 0.0 && turn_of(b, c, p) >= 0.0 && turn_of(c, a, p) >= 0.0 { clear = false }
+        }
+        if clear {
+            out.push((i, j, k))
+            let cut = (at + 1) % n
+            let _ = left.remove(cut) catch { NotFound { .. } => break }
+            misses = 0
+        } else {
+            at += 1
+            misses += 1
+        }
+    }
+    out
+}
+
+priv fn turn_of(a: math.Vec2, b: math.Vec2, c: math.Vec2) -> f32 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn snorm16(x: f32) -> u32 { (std.f32.clamp(x, -1.0, 1.0) * 32767.0).round().to_i32().to_u32() & 0xffff }
+priv fn from_snorm16(x: u32) -> f32 { x.to_i16().to_f32() / 32767.0 }

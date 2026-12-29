@@ -1,0 +1,402 @@
+namespace nullblood.rigid
+
+// Narrow phase. A pair keeps its contact points while the two bodies keep their relative pose.
+priv const NEAR: f32 = 0.02
+/// Bodies this near have met.
+priv const TOUCH: f32 = 0.004
+
+@derive(Copy)
+pub struct Point {
+    // The place on each body, in the axes of that body.
+    a: math.Vec3 = math.Vec3.ZERO
+    b: math.Vec3 = math.Vec3.ZERO
+    // The same places in world space, from the centre of each body.
+    arm_a: math.Vec3 = math.Vec3.ZERO
+    arm_b: math.Vec3 = math.Vec3.ZERO
+    gap: f32 = 1.0
+    push: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Pair {
+    a: u32 = 0
+    b: u32 = 0
+    count: u32 = 0
+    /// False before the first test.
+    seen: bool = false
+    /// The start of this contact is over: it gave a hit, or it was slow.
+    told: bool = false
+    n: math.Vec3 = math.Vec3.Y
+    local_n: math.Vec3 = math.Vec3.Y
+    points: [Point; 4] = [Point {}; 4]
+    drag: math.Vec3 = math.Vec3.ZERO
+    twist: f32 = 0.0
+    // The relative pose of the last full test.
+    at: math.Vec3 = math.Vec3.ZERO
+    turn: math.Quat = math.Quat.IDENTITY
+}
+
+// Points of one test, in world space around the centre of body A. `gap` is below zero in an overlap.
+pub struct Patch {
+    n: math.Vec3 = math.Vec3.Y
+    count: u64 = 0
+    p: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    gap: [f32; 8] = [0.0; 8]
+}
+
+@derive(Copy)
+pub struct Frame { x: math.Vec3, y: math.Vec3, z: math.Vec3 }
+
+@inline
+priv fn frame(q: math.Quat) -> Frame {
+    let xx = 2.0*q.x*q.x
+    let yy = 2.0*q.y*q.y
+    let zz = 2.0*q.z*q.z
+    let xy = 2.0*q.x*q.y
+    let xz = 2.0*q.x*q.z
+    let yz = 2.0*q.y*q.z
+    let wx = 2.0*q.w*q.x
+    let wy = 2.0*q.w*q.y
+    let wz = 2.0*q.w*q.z
+    Frame { x: math.Vec3.new(1.0-yy-zz,xy+wz,xz-wy), y: math.Vec3.new(xy-wz,1.0-xx-zz,yz+wx), z: math.Vec3.new(xz+wy,yz-wx,1.0-xx-yy) }
+}
+
+@inline
+pub fn Frame.to(f: Frame, v: math.Vec3) -> math.Vec3 {
+    f.x.scale(v.x).add(f.y.scale(v.y)).add(f.z.scale(v.z))
+}
+
+@inline
+pub fn Frame.from(f: Frame, v: math.Vec3) -> math.Vec3 { math.Vec3.new(f.x.dot(v),f.y.dot(v),f.z.dot(v)) }
+
+@inline
+pub fn Frame.axis(f: Frame, i: u64) -> math.Vec3 { if i == 0 { f.x } else if i == 1 { f.y } else { f.z } }
+
+@inline
+priv fn part(v: math.Vec3, i: u64) -> f32 { if i == 0 { v.x } else if i == 1 { v.y } else { v.z } }
+
+// `r` is the box with the flat face, `s` the other one, and `d` goes from the centre of `r` to the centre of `s`.
+// `n` points out of the face. The points are around the centre of `r`.
+priv fn face(mut out: Patch, r: Frame, hr: math.Vec3, s: Frame, hs: math.Vec3, d: math.Vec3, i: u64, n: math.Vec3, near: f32) {
+    let u = r.axis((i+1)%3)
+    let v = r.axis((i+2)%3)
+    let hu = part(hr,(i+1)%3)
+    let hv = part(hr,(i+2)%3)
+    let hn = part(hr,i)
+    // The face of `s` that looks at `r`.
+    let dots = s.from(n)
+    let k: u64 = if dots.x.abs() >= dots.y.abs() && dots.x.abs() >= dots.z.abs() { 0 } else if dots.y.abs() >= dots.z.abs() { 1 } else { 2 }
+    let side: f32 = if part(dots,k) > 0.0 { -part(hs,k) } else { part(hs,k) }
+    let c = d.add(s.axis(k).scale(side))
+    let e = s.axis((k+1)%3).scale(part(hs,(k+1)%3))
+    let f = s.axis((k+2)%3).scale(part(hs,(k+2)%3))
+    let q0 = math.Vec3.new(c.dot(u),c.dot(v),c.dot(n)-hn)
+    let qe = math.Vec3.new(e.dot(u),e.dot(v),e.dot(n))
+    let qf = math.Vec3.new(f.dot(u),f.dot(v),f.dot(n))
+    let poly: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    poly[0] = q0.add(qe).add(qf)
+    poly[1] = q0.sub(qe).add(qf)
+    poly[2] = q0.sub(qe).sub(qf)
+    poly[3] = q0.add(qe).sub(qf)
+    let count: u64 = 4
+    for edge in 0u64..4 {
+        let next: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+        let m: u64 = 0
+        let inside = true
+        for j in 0..count {
+            let p = poly[j]
+            let q = poly[if j+1 == count { 0 } else { j+1 }]
+            let dp = outside(p,edge,hu,hv)
+            let dq = outside(q,edge,hu,hv)
+            if dp <= 0.0 && m < 8 {
+                next[m] = p
+                m += 1
+            } else { inside = false }
+            if (dp <= 0.0) != (dq <= 0.0) && m < 8 {
+                next[m] = p.add(q.sub(p).scale(dp/(dp-dq)))
+                m += 1
+            }
+        }
+        if !inside {
+            poly = next
+            count = m
+        }
+    }
+    out.count = 0
+    for j in 0..count {
+        let p = poly[j]
+        if p.z > near { continue }
+        out.p[out.count] = u.scale(p.x).add(v.scale(p.y)).add(n.scale(hn+0.5*p.z))
+        out.gap[out.count] = p.z
+        out.count += 1
+    }
+}
+
+@inline
+priv fn outside(p: math.Vec3, edge: u64, hu: f32, hv: f32) -> f32 {
+    if edge == 0 { p.x-hu } else if edge == 1 { p.y-hv } else if edge == 2 { -p.x-hu } else { -p.y-hv }
+}
+
+// Keep four points: the deepest one, the farthest one from it, and the largest areas on both sides of that line.
+priv fn reduce(mut out: Patch) {
+    if out.count <= 4 { return }
+    let i0: u64 = 0
+    for i in 1..out.count { if out.gap[i] < out.gap[i0]-0.0005 { i0 = i } }
+    let a = out.p[i0]
+    let i1: u64 = i0
+    let far: f32 = -1.0
+    for i in 0..out.count {
+        let s = out.p[i].distance_sq(a)
+        if s > far {
+            far = s
+            i1 = i
+        }
+    }
+    let line = out.p[i1].sub(a)
+    let i2 = i0
+    let i3 = i0
+    let most: f32 = 0.0
+    let least: f32 = 0.0
+    for i in 0..out.count {
+        let area = line.cross(out.p[i].sub(a)).dot(out.n)
+        if area > most {
+            most = area
+            i2 = i
+        }
+        if area < least {
+            least = area
+            i3 = i
+        }
+    }
+    let p = [out.p[i0],out.p[i1],out.p[i2],out.p[i3]]
+    let g = [out.gap[i0],out.gap[i1],out.gap[i2],out.gap[i3]]
+    let keep = [true,true,i2 != i0,i3 != i0]
+    out.count = 0
+    for i in 0u64..4 {
+        if !keep[i] { continue }
+        out.p[out.count] = p[i]
+        out.gap[out.count] = g[i]
+        out.count += 1
+    }
+}
+
+priv fn boxes(mut out: Patch, a: Frame, ha: math.Vec3, b: Frame, hb: math.Vec3, d: math.Vec3, near: f32) {
+    out.count = 0
+    let r = [a.from(b.x),a.from(b.y),a.from(b.z)]
+    let s = [r[0].abs().add(math.Vec3.splat(1.0e-6)),r[1].abs().add(math.Vec3.splat(1.0e-6)),r[2].abs().add(math.Vec3.splat(1.0e-6))]
+    let ta = a.from(d)
+    let tb = b.from(d)
+    let reach = s[0].scale(hb.x).add(s[1].scale(hb.y)).add(s[2].scale(hb.z)).add(ha)
+    let ga = ta.abs().sub(reach)
+    if ga.x > near || ga.y > near || ga.z > near { return }
+    let gb = tb.abs().sub(math.Vec3.new(s[0].dot(ha),s[1].dot(ha),s[2].dot(ha))).sub(hb)
+    if gb.x > near || gb.y > near || gb.z > near { return }
+    let ia: u64 = if ga.x >= ga.y && ga.x >= ga.z { 0 } else if ga.y >= ga.z { 1 } else { 2 }
+    let ib: u64 = if gb.x >= gb.y && gb.x >= gb.z { 0 } else if gb.y >= gb.z { 1 } else { 2 }
+    let best_a = part(ga,ia)
+    let best_b = part(gb,ib)
+    let best = std.f32.max(best_a,best_b)
+    // Nine axes from two edges. An edge wins only if it is clearly better, because a face gives more points.
+    let edge: f32 = -1.0e9
+    let ei: u64 = 0
+    let ej: u64 = 0
+    for i in 0u64..3 {
+        let i1 = (i+1)%3
+        let i2 = (i+2)%3
+        for j in 0u64..3 {
+            let j1 = (j+1)%3
+            let j2 = (j+2)%3
+            let c = part(r[j],i)
+            let size = 1.0-c*c
+            if size < 0.001 { continue }
+            let t = part(ta,i2)*part(r[j],i1)-part(ta,i1)*part(r[j],i2)
+            let span = part(ha,i1)*part(s[j],i2)+part(ha,i2)*part(s[j],i1)+part(hb,j1)*part(s[j2],i)+part(hb,j2)*part(s[j1],i)
+            let gap = (t.abs()-span)/size.sqrt()
+            if gap > near { return }
+            if gap > edge {
+                edge = gap
+                ei = i
+                ej = j
+            }
+        }
+    }
+    if edge > best+0.005 {
+        let x = a.axis(ei)
+        let y = b.axis(ej)
+        let n = x.cross(y).normalize_or_zero()
+        if n.dot(d) < 0.0 { n = n.neg() }
+        // The two edges that are nearest along the normal.
+        let pa = math.Vec3.ZERO
+        let pb = d
+        for k in 0u64..3 {
+            if k != ei { pa = pa.add(a.axis(k).scale(if a.axis(k).dot(n) > 0.0 { part(ha,k) } else { -part(ha,k) })) }
+            if k != ej { pb = pb.sub(b.axis(k).scale(if b.axis(k).dot(n) > 0.0 { part(hb,k) } else { -part(hb,k) })) }
+        }
+        let w = pb.sub(pa)
+        let c = x.dot(y)
+        let m = 1.0/(1.0-c*c)
+        let qa = pa.add(x.scale((x.dot(w)-c*y.dot(w))*m))
+        let qb = pb.add(y.scale((c*x.dot(w)-y.dot(w))*m))
+        out.n = n
+        out.count = 1
+        out.p[0] = qa.add(qb).scale(0.5)
+        out.gap[0] = edge
+        return
+    }
+    if best_a >= best_b-0.001 {
+        let n = if part(ta,ia) < 0.0 { a.axis(ia).neg() } else { a.axis(ia) }
+        out.n = n
+        face(mut out,a,ha,b,hb,d,ia,n,near)
+    } else {
+        let n = if part(tb,ib) < 0.0 { b.axis(ib) } else { b.axis(ib).neg() }
+        out.n = n.neg()
+        face(mut out,b,hb,a,ha,d.neg(),ib,n,near)
+        for i in 0..out.count { out.p[i] = out.p[i].add(d) }
+    }
+    reduce(mut out)
+}
+
+// A ball at `d` from the centre of a box. The normal points from the box to the ball.
+priv fn box_ball(mut out: Patch, a: Frame, ha: math.Vec3, radius: f32, d: math.Vec3, near: f32) {
+    out.count = 0
+    let c = a.from(d)
+    let q = c.max(ha.neg()).min(ha)
+    let away = c.sub(q)
+    let size = away.length_sq()
+    if size > (radius+near)*(radius+near) { return }
+    let n = math.Vec3.Y
+    let gap: f32 = 0.0
+    if size > 1.0e-10 {
+        let l = size.sqrt()
+        n = a.to(away.scale(1.0/l))
+        gap = l-radius
+    } else {
+        // The centre is in the box. Leave through the nearest face.
+        let room = ha.sub(c.abs())
+        let i: u64 = if room.x <= room.y && room.x <= room.z { 0 } else if room.y <= room.z { 1 } else { 2 }
+        n = if part(c,i) < 0.0 { a.axis(i).neg() } else { a.axis(i) }
+        gap = -part(room,i)-radius
+    }
+    out.count = 1
+    out.n = n
+    out.gap[0] = gap
+    out.p[0] = d.sub(n.scale(radius+0.5*gap))
+}
+
+priv fn collide(mut out: Patch, a: Body, b: Body, fa: Frame, fb: Frame, near: f32) {
+    let d = b.at.sub(a.at)
+    if a.radius > 0.0 && b.radius > 0.0 {
+        out.count = 0
+        let l = d.length_sq().sqrt()
+        let gap = l-a.radius-b.radius
+        if gap > near { return }
+        out.n = if l > 1.0e-6 { d.scale(1.0/l) } else { math.Vec3.Y }
+        out.count = 1
+        out.gap[0] = gap
+        out.p[0] = out.n.scale(a.radius+0.5*gap)
+    } else if b.radius > 0.0 {
+        box_ball(mut out,fa,a.half,b.radius,d,near)
+    } else if a.radius > 0.0 {
+        box_ball(mut out,fb,b.half,a.radius,d.neg(),near)
+        out.n = out.n.neg()
+        if out.count > 0 { out.p[0] = out.p[0].add(d) }
+    } else {
+        boxes(mut out,fa,a.half,fb,b.half,d,near)
+    }
+}
+
+// The bodies did not turn or move against each other since the last full test. Move the old points only.
+@inline
+priv fn follow(mut p: Pair, fa: Frame, fb: Frame, d: math.Vec3) {
+    p.n = fa.to(p.local_n)
+    for i in 0..p.count.to_u64() {
+        let ra = fa.to(p.points[i].a)
+        let rb = fb.to(p.points[i].b)
+        p.points[i].arm_a = ra
+        p.points[i].arm_b = rb
+        p.points[i].gap = d.add(rb).sub(ra).dot(p.n)
+    }
+}
+
+// Take the new points, and keep the push of each old point that is near a new one.
+@inline
+priv fn renew(mut p: Pair, fa: Frame, fb: Frame, d: math.Vec3, out: Patch) {
+    let old = p.points
+    let had = p.count.to_u64()
+    p.n = out.n
+    p.local_n = fa.from(out.n)
+    p.count = out.count.to_u32()
+    let used: u32 = 0
+    for i in 0..out.count {
+        let half = out.n.scale(0.5*out.gap[i])
+        let ra = out.p[i].sub(half)
+        let rb = out.p[i].add(half).sub(d)
+        let q = Point { a: fa.from(ra), b: fb.from(rb), arm_a: ra, arm_b: rb, gap: out.gap[i] }
+        let best: f32 = 0.01
+        let from: u64 = 4
+        for j in 0..had {
+            let s = old[j].a.distance_sq(q.a)
+            if s < best && used & (1u32 << j.to_u32()) == 0 {
+                best = s
+                from = j
+            }
+        }
+        if from < 4 {
+            q.push = old[from].push
+            used = used | (1u32 << from.to_u32())
+        }
+        p.points[i] = q
+    }
+    if out.count == 0 {
+        p.drag = math.Vec3.ZERO
+        p.twist = 0.0
+    }
+}
+
+pub fn World.touch(mut w: World, dt: f32) {
+    let out = Patch {}
+    for k in 1..w.pairs.len() {
+        let ia = w.pairs[k].a.to_u64()
+        let ib = w.pairs[k].b.to_u64()
+        if !w.bodies[ia].moves() && !w.bodies[ib].moves() { continue }
+        let a = w.bodies[ia]
+        let b = w.bodies[ib]
+        let fa = w.frames[ia]
+        let fb = w.frames[ib]
+        let d = b.at.sub(a.at)
+        let at = fa.from(d)
+        let turn = a.turn.conjugate().mul(b.turn)
+        let speed = b.velocity.sub(a.velocity)
+        let travel = speed.length_sq()*dt*dt
+        let quick = travel > std.f32.min(a.quick,b.quick)
+        if w.pairs[k].seen && !quick && at.distance_sq(w.pairs[k].at) < 0.000004 && turn.dot(w.pairs[k].turn).abs() > 0.999997 {
+            if w.pairs[k].count > 0 { follow(mut w.pairs[k],fa,fb,d) }
+        } else {
+            // A fast pair must see the wall before it reaches it.
+            let near = if quick { NEAR+travel.sqrt() } else { NEAR }
+            collide(mut out,a,b,fa,fb,near)
+            if out.count == 0 { w.pairs[k].told = false }
+            else if !w.pairs[k].told {
+                // The contact exists before the bodies meet. The hit is in the step in which they meet.
+                let closing = -speed.dot(out.n)
+                let first: u64 = 0
+                for i in 1..out.count { if out.gap[i] < out.gap[first] { first = i } }
+                if out.gap[first] < std.f32.max(closing,0.0)*dt+TOUCH {
+                    w.pairs[k].told = true
+                    if closing > w.hit_speed && w.hits.len() < w.bodies.len()*4 {
+                        w.hits.push(Hit { a: ia.to_u32(), b: ib.to_u32(), at: a.at.add(out.p[first]), normal: out.n, speed: closing })
+                    }
+                }
+            }
+            renew(mut w.pairs[k],fa,fb,d,out)
+            // Points of a fast pair lie far apart. Test it again in the next step.
+            w.pairs[k].seen = near == NEAR
+            w.pairs[k].at = at
+            w.pairs[k].turn = turn
+        }
+        if w.pairs[k].count > 0 && !(a.awake && b.awake) {
+            if !a.awake { w.wake(ia.to_u32()) }
+            if !b.awake { w.wake(ib.to_u32()) }
+        }
+    }
+}

@@ -1,0 +1,293 @@
+/// The pause and the settings that each game gets. `nullblood.App` runs it: while it is open, the World has no tick.
+///
+/// A game does three things. `Sim.asks` says when the player can pause, `Sim.again` starts a new run, and the picture calls
+/// `gpu.pause.draw` last in its HUD, with its own `Look`. All the rest is here: the keys, the rows, the settings and the sound.
+namespace nullblood.ui
+
+/// When a player can open the menu.
+@derive(Copy, Eq)
+pub enum Pause { Never, Title, Play }
+
+@derive(Copy, Eq)
+pub enum Sheet { Main, Settings, Help, Sure }
+
+/// A game with a long save: the player can lose it and begin at the start. The menu asks one time. The value selects the words.
+/// `Walk`: a journey from fire to fire. "New walk", and in place of "Start again": "Back to the last fire".
+@derive(Copy, Eq)
+pub enum Fresh { Never, Walk }
+
+/// What happened in this tick, for the sound of the menu.
+@derive(Copy, Eq)
+pub enum Said { None, Open, Shut, Move, Press, Back, Set { part: f32 } }
+
+/// What the app does after a tick of the menu.
+@derive(Copy, Eq)
+pub enum Turn { Go, Hold, Again, Fresh, Ease { on: bool } }
+
+@derive(Copy, Eq)
+enum Item { Resume, Again, Fresh, Settings, Help, Gallery, Music, Sound, Calm, Easier, Quality, Back, Debug }
+
+/// The size of the button in the left top corner. A score starts to the right of it.
+pub const CORNER: f32 = 48.0
+/// Ticks that the game waits at most for a finger or a key to go up.
+const LET_GO: u32 = 30
+/// Ticks that a question stands before "yes" counts, so a fast second press cannot lose a save.
+const ASK: u32 = 30
+/// Ticks that the button stays after the mouse stops.
+const SEEN: u32 = 150
+
+@derive(Copy)
+pub struct Menu {
+    pub open: bool = false
+    pub sheet: Sheet = .Main
+    pub list: List = List {}
+    /// 0 is shut and 1 is open. The picture can fade its own words with it.
+    pub show: f32 = 0.0
+    pub said: Said = .None
+    /// The player wants to go back to the gallery. The host does it.
+    pub leaves: bool = false
+    /// The menu has the row "Debug", and the player pressed it: `nullblood.App` opens that menu.
+    pub debug: bool = false
+    pub probe: bool = false
+    /// That menu is open, so the button of this one goes away.
+    pub hidden: bool = false
+    /// The menu opened at the title: there is no run to go back to.
+    title: bool = false
+    settings: nullblood.Settings = nullblood.Settings {}
+    /// The easier rules of the World are on. `.None`: the game has no such rules.
+    easy: Option<bool> = .None
+    fresh: Fresh = .Never
+    /// The page starts again for a new quality, so it counts when the player leaves the settings.
+    quality: u32 = 0
+    /// Ticks since the menu shut, and until the button goes away.
+    shut: u32 = LET_GO
+    seen: u32 = 0
+    /// Where the cursor was before the menu. A finger on the menu must not move the cursor of the game.
+    cursor: Option<nullblood.Point> = .None
+    /// The button is on the screen.
+    can: Pause = .Never
+}
+
+fn Menu.items(m: Menu) -> ([Item; 7], u64) {
+    let (easy, fresh) = (m.easy is .Some(_), m.fresh != .Never)
+    let (usual, n): ([Item; 6], u64) = match (m.sheet, m.title) {
+        (.Main, true) => if fresh { ([.Fresh, .Settings, .Help, .Gallery, .Back, .Back], 5) } else { ([.Settings, .Help, .Gallery, .Back, .Back, .Back], 4) }
+        (.Main, false) => if fresh { ([.Resume, .Again, .Fresh, .Settings, .Help, .Gallery], 6) } else { ([.Resume, .Again, .Settings, .Help, .Gallery, .Back], 5) }
+        (.Settings, true) => if easy { ([.Music, .Sound, .Calm, .Easier, .Quality, .Back], 6) } else { ([.Music, .Sound, .Calm, .Quality, .Back, .Back], 5) }
+        (.Settings, false) => if easy { ([.Music, .Sound, .Calm, .Easier, .Back, .Back], 5) } else { ([.Music, .Sound, .Calm, .Back, .Back, .Back], 4) }
+        (.Help, _) => ([.Back; 6], 1)
+        // The safe answer is first.
+        (.Sure, _) => ([.Back, .Fresh, .Back, .Back, .Back, .Back], 2)
+    }
+    let (all, at): ([Item; 7], u64) = ([.Back; 7], 0)
+    for i in 0..n {
+        if m.debug && usual[i] == .Gallery { all[at] = .Debug; at += 1 }
+        all[at] = usual[i]
+        at += 1
+    }
+    (all, at)
+}
+
+/// The rows of this moment. They have the values of the settings.
+fn Menu.rows(m: Menu) -> ([Row; 7], u64) {
+    let (items, n) = m.items()
+    let rows: [Row; 7] = [.Button; 7]
+    for i in 0..n {
+        rows[i] = match items[i] {
+            .Music => .Slider { at: m.settings.music, of: 10 }
+            .Sound => .Slider { at: m.settings.sound, of: 10 }
+            .Calm => .Switch { on: m.settings.calm }
+            .Easier => .Switch { on: m.easy == .Some(true) }
+            // Ultra is for a computer. A phone has it only in the debug menu.
+            .Quality => .Choice { at: m.quality, of: if m.list.touch && m.quality < 4 { 4 } else { 5 } }
+            _ => .Button
+        }
+    }
+    (rows, n)
+}
+
+fn Menu.page(m: Menu, width: f32, height: f32, safe: [f32; 4]) -> Page {
+    let (_, n) = m.items()
+    Page.of(width, height, safe, n, match m.sheet { .Help => std.f32.min(height * 0.5, 300.0), .Sure => 90.0, _ => 0.0 })
+}
+
+/// Runs one tick before the World has its tick. `Hold`: the menu has this tick.
+pub fn Menu.tick(mut m: Menu, input: nullblood.Input, can: Pause, width: f32, height: f32, safe: [f32; 4], mut settings: nullblood.Settings, easy: Option<bool> = .None, fresh: Fresh = .Never) -> Turn {
+    m.said = .None
+    if !m.open {
+        m.can = can
+        if m.holds() { return m.close(input, safe) }
+        if can == .Never { return .Go }
+        let moved = m.list.follow(input)
+        m.seen = if moved { SEEN } else if m.seen > 0 { m.seen - 1 } else { 0 }
+        let play = can == .Play
+        let key = any(input, [.Escape, .PadBack]) || (play && (any(input, [.KeyP, .PadStart]) || input.away()))
+        if !key && !corner(input, safe) {
+            m.cursor = input.cursor
+            return .Go
+        }
+        m.open = true
+        m.title = !play
+        m.settings = settings
+        m.quality = settings.quality
+        m.easy = easy
+        m.fresh = fresh
+        m.go(.Main, input)
+        m.said = .Open
+        return .Hold
+    }
+    m.show = std.f32.min(m.show + 0.1, 1.0)
+    // The key that opened the pause closes it too.
+    if corner(input, safe) || (m.sheet == .Main && any(input, [.Escape, .KeyP, .PadStart, .PadBack])) {
+        m.end(mut settings)
+        return .Hold
+    }
+    // The page went away with the question open: the light goes back to the safe answer.
+    if m.sheet == .Sure && input.lost() {
+        // The place of the lost finger is old news: it must not count as a mouse that moves.
+        let _ = m.list.follow(input)
+        m.go(.Sure, input)
+        return .Hold
+    }
+    let (items, _) = m.items()
+    let (rows, n) = m.rows()
+    let did = m.list.tick(input, rows[0..n], m.page(width, height, safe))
+    let turn: Turn = .Hold
+    match did {
+        .None => {}
+        .Move => m.said = .Move
+        .Set { row, to } => {
+            match items[row] {
+                .Music => m.settings.music = to
+                .Sound => m.settings.sound = to
+                .Calm => m.settings.calm = to == 1
+                .Easier => {
+                    m.easy = .Some(to == 1)
+                    turn = .Ease { on: to == 1 }
+                }
+                .Quality => m.quality = to
+                _ => {}
+            }
+            settings = m.settings
+            m.said = .Set { part: if items[row] == .Quality { 0.5 } else { m.rows().0[row].part() } }
+        }
+        .Press { row } => {
+            m.said = .Press
+            match items[row] {
+                .Again => {
+                    m.end(mut settings)
+                    turn = .Again
+                }
+                .Fresh => if m.sheet != .Sure { m.go(.Sure, input) } else if m.list.age > ASK {
+                    m.end(mut settings)
+                    turn = .Fresh
+                }
+                .Settings => m.go(.Settings, input)
+                .Help => m.go(.Help, input)
+                .Gallery => m.leaves = true
+                // It opens now, so this menu has no time to fade.
+                .Debug => {
+                    m.end(mut settings)
+                    m.show = 0.0
+                    m.shut = LET_GO
+                    m.probe = true
+                }
+                .Back => m.back(input, mut settings)
+                _ => m.end(mut settings)
+            }
+        }
+        .Back => m.back(input, mut settings)
+    }
+    turn
+}
+
+fn Menu.go(mut m: Menu, sheet: Sheet, input: nullblood.Input) {
+    // Back on the first sheet, the light is on the row that the player came from.
+    let from: Item = match m.sheet { .Main => .Resume, .Settings => .Settings, .Help => .Help, .Sure => .Fresh }
+    m.sheet = sheet
+    let row = 0u64
+    if sheet == .Main && m.show > 0.0 {
+        let (items, n) = m.items()
+        for i in 0..n { if items[i] == from { row = i } }
+    }
+    let (rows, n) = m.rows()
+    m.list.open(input, rows[0..n], row)
+}
+
+priv fn Menu.back(mut m: Menu, input: nullblood.Input, mut settings: nullblood.Settings) {
+    if m.sheet == .Main {
+        m.end(mut settings)
+        return
+    }
+    m.settings.quality = m.quality
+    settings = m.settings
+    m.go(.Main, input)
+    m.said = .Back
+}
+
+priv fn Menu.end(mut m: Menu, mut settings: nullblood.Settings) {
+    m.settings.quality = m.quality
+    settings = m.settings
+    m.open = false
+    m.shut = 0
+    m.said = .Shut
+}
+
+/// The menu goes away. The game goes on when the finger or the key of the menu is up, so it does not get a press that is not for it.
+priv fn Menu.close(mut m: Menu, input: nullblood.Input, safe: [f32; 4]) -> Turn {
+    m.show = std.f32.max(m.show - 0.125, 0.0)
+    m.shut += 1
+    // A finger can stay on the cross for as long as it wants.
+    if input.pointers.any({ p => p.held && at_corner(p, safe) }) { m.shut = 1 }
+    let held = !input.pointers.is_empty() || [nullblood.Key.Enter, .NumpadEnter, .Space, .Escape, .KeyP, .PadA, .PadB, .PadStart, .PadBack].any({ k => input.held(k) || input.released(k) })
+    if m.show == 0.0 && !held { m.shut = LET_GO }
+    .Hold
+}
+
+priv fn corner(input: nullblood.Input, safe: [f32; 4]) -> bool {
+    input.pointers.any({ p => p.pressed && at_corner(p, safe) })
+}
+
+priv fn at_corner(p: nullblood.Pointer, safe: [f32; 4]) -> bool {
+    holds(nullblood.r2d.Area { x: 0.0, y: 0.0, w: safe[3] + CORNER, h: safe[0] + CORNER }, p.start.px, p.start.py)
+}
+
+/// The World has no tick now.
+pub fn Menu.holds(m: Menu) -> bool { m.open || m.show > 0.0 || m.shut < LET_GO }
+
+/// The state of the World as JSON. An open menu is its first field.
+pub fn Menu.over(m: Menu, move state: str) -> str {
+    let menu = m.state()
+    if menu == "" || !state.starts_with("{") { return state }
+    let rest = state[1..state.len()]
+    if rest == "}" { "{\"menu\":$menu}" } else { "{\"menu\":$menu,$rest" }
+}
+
+priv fn Menu.state(m: Menu) -> str {
+    if !m.open { return "" }
+    let sheet = match m.sheet { .Main => "main", .Settings => "settings", .Help => "help", .Sure => "sure" }
+    let s = m.settings
+    "{\"sheet\":\"$sheet\",\"row\":${m.list.row},\"music\":${s.music},\"sound\":${s.sound},\"calm\":${s.calm},\"quality\":${m.quality}}"
+}
+
+/// The sound of a menu, made of one material. `View.menu` calls it, and a game can select another material or its own sounds.
+pub fn hear(said: Said, mut audio: nullblood.audio.Audio, material: nullblood.audio.Material = .Wood) {
+    let (freq, level, ring): (f32, f32, f32) = match said {
+        .None => return
+        .Move => (77.0, 0.35, 0.05)
+        // The value goes up a scale of five notes, so a slider plays a tune and each step sounds different.
+        .Set { part } => (65.0 + SCALE[(part * 10.0 + 0.5).to_u64()], 0.5, 0.14)
+        .Press => (77.0, 0.7, 0.18)
+        .Open => (65.0, 0.7, 0.3)
+        .Back | .Shut => (60.0, 0.6, 0.2)
+    }
+    audio.play(nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([
+            nullblood.audio.Layer { source: .Modal, material, freq: nullblood.audio.note(freq), contact: 0.0005, decay: ring, bright: 0.8, gain: 0.5, grit: 0.1 }
+            nullblood.audio.Layer { freq: nullblood.audio.note(freq - 12.0), decay: ring * 0.7, gain: 0.3 }
+        ])
+        gain: level, vary_pitch: 0.0, send: 0.08, tonal: true
+    })
+}
+
+const SCALE: [f32; 11] = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0, 14.0, 16.0, 19.0, 21.0, 24.0]

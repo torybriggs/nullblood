@@ -1,0 +1,214 @@
+/// The valley: a bed of stones, banks with grass, firs, and a small bridge.
+namespace labford
+
+const TAU: f32 = 6.2831853
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    water: nullblood.r3d.Water
+    second: nullblood.r3d.Eye
+    split: bool = false
+    planar: bool = false
+    hud: nullblood.r2d.Canvas
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Grass on the flat parts, stones on the steep ones, and wet sand below the edge of the water.
+const GROUND: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.world.xz;
+    let a = soft_fbm(p * 0.9, 5);
+    let b = soft_noise(p * 5.0);
+    var c = mix(vec3f(0.085, 0.13, 0.03), vec3f(0.20, 0.21, 0.06), smoothstep(0.35, 0.65, a));
+    c *= 0.75 + 0.5 * b;
+    let stone = mix(vec3f(0.13, 0.105, 0.075), vec3f(0.27, 0.235, 0.18), soft_noise(p * 3.1)) * (0.7 + 0.6 * soft_noise(p * 11.0));
+    let bare = 1 - smoothstep(0.10, 0.34, in.world.y + (a - 0.5) * 0.3);
+    let steep = 1 - smoothstep(0.72, 0.86, in.normal.y + (b - 0.5) * 0.1);
+    c = mix(c, stone, max(bare, steep));
+    // Stones on the bed, and a dark wet line at the water.
+    let wet = 1 - smoothstep(0.0, 0.09, in.world.y);
+    (*s).color = c * (1 - 0.45 * wet);
+    (*s).rough = mix(0.9, 0.35, wet * step(0.0, in.world.y + 0.02));
+}
+"
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        valley(mut s, mut gpu)
+        let water = nullblood.r3d.Water.open(mut gpu, mut s, RIVER, w.look)
+        let second = nullblood.r3d.Eye.open(mut gpu, mut s, map_part(gpu))
+        let p = Picture { scene: move s, water: move water, second: move second, hud: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64)) }
+        p.pose(w, 0.0)
+        p
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.hud.resize(mut gpu)
+    }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        p.scene.camera.fov = std.f32.clamp(0.8 * (1.5 * gpu.height.to_f32() / gpu.width.to_f32()).sqrt(), 0.75, 1.3)
+        p.pose(w, alpha * nullblood.DT)
+        panel(mut p.hud, gpu, w.views)
+        p.hud.upload(mut gpu)
+        if w.planar > 0 && !p.planar { p.planar = true; p.water.add_mirror(mut gpu, mut p.scene) }
+        p.look_twice(w, mut gpu)
+        let (water, second) = (p.water, p.second)
+        p.scene.draw_extra(mut gpu, { mut s, mut gpu, m =>
+            water.part(mut s, mut gpu, m)
+            second.part_with(mut s, mut gpu, m, { mut s, mut gpu, m => water.part(mut s, mut gpu, m) })
+        })
+        if second.on { second.show(mut gpu, p.scene) }
+        p.water = water
+        p.second = second
+        p.hud.draw_hud(mut gpu)
+    }
+}
+
+/// Almost a square, at each shape of the screen.
+priv fn map_part(gpu: nullblood.gfx.Gpu) -> nullblood.post.Part {
+    let shape = gpu.width.to_f32() / gpu.height.to_f32()
+    let high = std.f32.min(0.34, 0.3 * shape)
+    let wide = 1.1 * high / shape
+    nullblood.post.Part { x: 0.97 - wide, y: 0.05, wide, high }
+}
+
+/// The second camera: a map from above, or a view from the bridge in half of the canvas.
+priv fn Picture.look_twice(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu) {
+    let split = w.views == 2
+    let upright = gpu.height > gpu.width
+    let first = if !split { nullblood.post.Part {} } else if upright { nullblood.post.Part { high: 0.5 } } else { nullblood.post.Part { wide: 0.5 } }
+    if first.wide != p.scene.part.wide || first.high != p.scene.part.high {
+        p.scene.part = first
+        p.scene.resize(mut gpu)
+        p.scene.cut = true
+    }
+    p.second.on = w.views > 0
+    if split {
+        p.second.part = if upright { nullblood.post.Part { y: 0.5, high: 0.5 } } else { nullblood.post.Part { x: 0.5, wide: 0.5 } }
+        let turn = 0.5 * (w.seconds * 0.2).sin()
+        let eye = v(middle(3.4), 2.3, 3.4)
+        p.second.camera = nullblood.r3d.Camera { eye, target: eye.add(v(turn.sin(), -0.32, 0.0 - turn.cos())), fov: 0.95 }
+    } else {
+        p.second.part = map_part(gpu)
+        let at = p.scene.camera.target
+        p.second.camera = nullblood.r3d.Camera { eye: v(at.x, 42.0, at.z), target: v(at.x, 0.0, at.z), fov: 0.55 }
+    }
+}
+
+priv fn panel(mut c: nullblood.r2d.Canvas, gpu: nullblood.gfx.Gpu, views: u32) {
+    c.begin(gpu, nullblood.r2d.Camera { see_w: 640.0, see_h: 360.0 })
+    c.hud()
+    let (wide, high) = c.hud_size()
+    let u = c.unit()
+    let (x, y) = (wide * 0.5, high - c.safe[2] - 24.0 * u)
+    c.ink_band(x, y - 4.0 * u, 260.0 * u, 44.0 * u)
+    let _ = c.text("DRAG: LOOK    TAP: TIME OF DAY", x, y, nullblood.r2d.Type { size: 12.0 * u, weight: 0.09, track: 0.1, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD) })
+    let map = map_part(gpu)
+    // The place that changes the view: the frame of the map, or only the word.
+    let gold = nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD)
+    let (left, top, across, down) = (wide * map.x, high * map.y, wide * map.wide, high * map.high)
+    let label = nullblood.r2d.Type { size: 12.0 * u, weight: 0.09, track: 0.1, align: .Center, look: gold }
+    if views == 1 {
+        c.path([left, top, left + across, top, left + across, top + down, left, top + down, left, top], 1.5 * u, gold)
+        c.ink_band(left + across * 0.5, top + down + 11.0 * u, 64.0 * u, 26.0 * u)
+        let _ = c.text("MAP", left + across * 0.5, top + down + 15.0 * u, label)
+    } else {
+        let _ = c.text(if views == 2 { "TWO VIEWS" } else { "ONE VIEW" }, left + across * 0.5, c.safe[0] + 22.0 * u, label)
+    }
+}
+
+priv fn Picture.pose(mut p: Picture, w: World, ahead: f32) {
+    p.scene.time = w.seconds + ahead
+    p.water.look = w.look
+    let (to, haze, density): (math.Vec3, f32, f32) = match w.hour {
+        0 => (v(-0.62, 0.34, -0.55), 0.25, 0.006)
+        1 => (v(0.3, 0.9, 0.25), 0.15, 0.004)
+        _ => (v(0.75, 0.12, -0.55), 0.4, 0.009)
+    }
+    p.scene.sun = nullblood.r3d.Sun { to, reach: 46.0 }
+    p.scene.sky.haze = haze
+    p.scene.fog = nullblood.r3d.Fog { density, falloff: 0.14 }
+    p.scene.exposure = if w.hour == 2 { 2.2 } else if w.hour == 1 { 1.0 } else { 1.35 }
+    p.scene.reflections = 0.0
+    p.scene.grade = nullblood.post.Settings { contrast: 1.05, saturation: 1.08, vignette: 0.18 }
+    let yaw = w.yaw - w.turn.x * ahead / nullblood.DT
+    let pitch = std.f32.clamp(w.pitch, 0.08, 1.3)
+    let target = v(middle(-3.0), 0.3, -3.0)
+    let eye = target.add(v(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos()).scale(w.away))
+    // The camera stays above the ground and the water.
+    eye.y = std.f32.max(eye.y, std.f32.max(land(eye.x, eye.z), 0.0) + 0.45)
+    p.scene.camera.eye = eye
+    p.scene.camera.target = target
+}
+
+priv fn valley(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) {
+    let ground = s.look(mut gpu, GROUND)
+    let soil = s.material(nullblood.r3d.Material { color: math.Vec3.splat(0.2), rough: 0.9, finish: .Soil, size: 1.4, relief: 0.7 })
+    let _ = s.place(s.mesh(nullblood.r3d.heightfield(SIDE * 2.0, SIDE * 2.0, 330, 330) { x, z => land(x, z) }), nullblood.r3d.Instance { material: soil }, ground)
+    let rock = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x8C857A), second: nullblood.r3d.rgb(0x4C4A3C), mottle: 0.7, rough: 0.75, finish: .Stone, size: 1.1, relief: 0.8 })
+    let r = nullblood.feel.Rand.at(7, 0, 0)
+    let shapes: Vec<nullblood.r3d.Mesh> = []
+    for k in 0..3 { shapes.push(s.mesh(boulder(k.to_f32() * 7.3))) }
+    for k in 0..3 {
+        let list: Vec<nullblood.r3d.Instance> = []
+        for _ in 0..46 {
+            let z = r.spread() * 26.0 - 3.0
+            let x = middle(z) + r.spread() * (width(z) + 1.6)
+            let size = 0.12 + 0.5 * r.unit() * r.unit() * r.unit() + if r.unit() > 0.93 { 0.35 } else { 0.0 }
+            list.push(nullblood.r3d.Instance {
+                at: v(x, land(x, z) - size * 0.45, z), scale: v(size * (0.9 + 0.5 * r.unit()), size * (0.6 + 0.4 * r.unit()), size), turn: math.Quat.from_rotation_y(r.unit() * TAU), material: rock
+                tint: math.Vec3.splat(0.75 + 0.35 * r.unit())
+            })
+        }
+        let _ = s.group(shapes[k], list)
+    }
+    // Firs.
+    let needles = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x2E4A24), second: nullblood.r3d.rgb(0x1A3018), mottle: 0.8, rough: 0.9, finish: .Soil, size: 0.7, relief: 1.0 })
+    let bark = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5A4232), rough: 0.9, finish: .Wood, size: 0.6 })
+    let crown = nullblood.r3d.Shape.new()
+    for i in 0..7 {
+        let k = i.to_f32() / 7.0
+        crown.add(nullblood.r3d.cylinder(1.25 * (1.0 - k) + 0.12, 1.1, 0.12 * (1.0 - k), 0.02, 14), v(0.0, 1.5 + k * 4.6, 0.0))
+    }
+    let trunk = nullblood.r3d.cylinder(0.16, 2.4, 0.12)
+    let (crowns, trunks): (Vec<nullblood.r3d.Instance>, Vec<nullblood.r3d.Instance>) = ([], [])
+    for _ in 0..620 {
+        let (x, z) = (r.spread() * 60.0, r.spread() * 60.0)
+        // The camera turns around this place.
+        if math.Vec2.new(x - middle(-3.0), z + 3.0).length() < 13.0 { continue }
+        if (x - middle(z)).abs() - width(z) < 3.4 { continue }
+        let size = 0.7 + 0.8 * r.unit()
+        let at = v(x, land(x, z) - 0.1, z)
+        let turn = math.Quat.from_rotation_y(r.unit() * TAU)
+        crowns.push(nullblood.r3d.Instance { at, turn, scale: math.Vec3.splat(size), material: needles, tint: math.Vec3.splat(0.7 + 0.5 * r.unit()) })
+        trunks.push(nullblood.r3d.Instance { at: at.add(v(0.0, size, 0.0)), scale: math.Vec3.splat(size), material: bark })
+    }
+    let _ = s.group(s.mesh(crown), crowns)
+    let _ = s.group(s.mesh(trunk), trunks)
+    // A small bridge on posts.
+    let wood = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x8A6A4A), second: nullblood.r3d.rgb(0x4A382A), mottle: 0.6, rough: 0.8, finish: .Wood, size: 0.9 })
+    let z = 3.4f32
+    let (x, half) = (middle(z), width(z) + 1.6)
+    let bridge = nullblood.r3d.Shape.new()
+    let boards = (half * 2.0 / 0.3).to_i32()
+    for i in 0..boards {
+        let at = x - half + 0.15 + i.to_f32() * 0.3
+        bridge.add(nullblood.r3d.box(0.27, 0.06, 1.5, 0.01), v(at, 0.82 + 0.012 * (i.to_f32() * 2.4).sin(), z))
+    }
+    for side in [-0.62f32, 0.62] {
+        bridge.add(nullblood.r3d.box(half * 2.0, 0.12, 0.12, 0.01), v(x, 0.72, z + side))
+        bridge.add(nullblood.r3d.box(half * 2.0, 0.07, 0.07, 0.01), v(x, 1.55, z + side))
+        for i in 0..5 { bridge.add(nullblood.r3d.cylinder(0.075, 2.9, 0.07), v(x - half + 0.4 + i.to_f32() * (half - 0.4) * 0.5, 0.15, z + side)) }
+    }
+    let _ = s.place(s.mesh(bridge), nullblood.r3d.Instance { material: wood })
+}
+
+/// A ball with flat places.
+priv fn boulder(seed: f32) -> nullblood.r3d.Shape {
+    nullblood.r3d.tube(2.0, 26, 18) { a, y =>
+        let k = std.f32.max(1.0 - (y - 1.0) * (y - 1.0), 0.0).sqrt()
+        k * (0.9 + 0.12 * (a * 2.0 + seed).sin() + 0.09 * (a * 5.0 + y * 4.0 + seed * 1.7).sin() + 0.06 * (y * 7.0 + seed).sin())
+    }
+}

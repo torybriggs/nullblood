@@ -1,0 +1,98 @@
+/// A small lamp bearer climbs through a hollow hill, takes each seed of light and wakes the lamps on the way.
+namespace labtiles
+
+@derive(Copy)
+pub enum Fact {
+    Jumped { x: f32, y: f32 }
+    Landed { x: f32, y: f32, speed: f32 }
+    Seed { x: f32, y: f32, count: u32 }
+    Lamp { x: f32, y: f32 }
+    Done
+}
+
+/// The tick in which a lamp got its light, or 0.
+@derive(Copy)
+pub struct Lamp { pub at: math.Vec2, pub since: u64 = 0 }
+
+pub struct World {
+    pub tick: u64 = 0
+    /// The seeds that the bearer took are out of the map.
+    pub map: nullblood.data.Map
+    pub hero: nullblood.feel.Runner
+    pub from: math.Vec2
+    pub lamps: Vec<Lamp>
+    pub seeds: u32
+    pub taken: u32 = 0
+    /// The tick of the last seed, or 0.
+    pub ended: u64 = 0
+    pub config: nullblood.feel.RunnerConfig = nullblood.feel.RunnerConfig { width: 0.6, height: 0.95 }
+    pub events: nullblood.feel.Events<Fact>
+}
+
+/// The layer with the walls and the things to take.
+const PLAY: u64 = 1
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World {
+        let map = nullblood.data.Map.read(HOLLOW_TILES)
+        let start = map.places("start")[0]
+        let lamps: Vec<Lamp> = []
+        for at in map.places("lamp") { lamps.push(Lamp { at }) }
+        let from = math.Vec2.new(start.x, start.y - 0.5)
+        World {
+            hero: nullblood.feel.Runner { x: from.x, y: from.y, grounded: true }, from, lamps: move lamps
+            seeds: map.places("seed").len().to_u32(), map: move map, events: nullblood.feel.Events.new<Fact>()
+        }
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.from = math.Vec2.new(w.hero.x, w.hero.y)
+        let jump = input.action("jump", .Space, nullblood.Region { left: 0.5 })
+        let up = input.action("jump", .ArrowUp, nullblood.NO_TOUCH)
+        if w.ended > 0 && w.tick - w.ended > 90 && jump.pressed {
+            w = nullblood.Sim.open<World>(0)
+            return
+        }
+        let stick = input.stick(nullblood.Region { right: 0.5 }, 40.0).x
+        let x = input.axis("move", .ArrowLeft, .ArrowRight, if stick.abs() < 0.2 { 0.0 } else if stick > 0.0 { 1.0 } else { -1.0 })
+        let hero = w.hero
+        let out = hero.tick(w.config, nullblood.feel.RunnerInput { move_x: x, jump_pressed: jump.pressed || up.pressed, jump_held: jump.held || up.held }) { p => w.map.stops(p) }
+        w.hero = hero
+        if out.jumped { w.emit(.Jumped { x: w.hero.x, y: w.hero.y }) }
+        if out.landed > 0.0 { w.emit(.Landed { x: w.hero.x, y: w.hero.y, speed: out.landed }) }
+        w.take()
+        for i in 0..w.lamps.len() {
+            let at = w.lamps[i].at
+            if w.lamps[i].since > 0 || at.distance(math.Vec2.new(w.hero.x, w.hero.y + 0.5)) > 1.3 { continue }
+            w.lamps[i].since = w.tick
+            w.emit(.Lamp { x: at.x, y: at.y })
+        }
+    }
+
+    fn state(w: World) -> str {
+        let lit: u32 = 0
+        for l in w.lamps { if l.since > 0 { lit += 1 } }
+        "{\"tick\":${w.tick},\"x\":${w.hero.x},\"y\":${w.hero.y},\"taken\":${w.taken},\"lamps\":$lit,\"ended\":${w.ended}}"
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) { w.config.knobs(mut k) }
+}
+
+priv fn World.emit(mut w: World, what: Fact) { w.events.emit(w.tick, what) }
+
+/// Takes the seeds in the cells that the body touches.
+priv fn World.take(mut w: World) {
+    let seed = w.map.tile("seed")
+    for (dx, dy) in [(-0.4f32, 0.1f32), (0.4, 0.1), (-0.4, 1.0), (0.4, 1.0)] {
+        let (col, row) = ((w.hero.x + dx).floor().to_i32(), (w.hero.y + dy).floor().to_i32())
+        if w.map.at(PLAY, col, row) != seed { continue }
+        w.map.set(PLAY, col, row, 0)
+        w.taken += 1
+        w.emit(.Seed { x: col.to_f32() + 0.5, y: row.to_f32() + 0.5, count: w.taken })
+        if w.taken == w.seeds {
+            w.ended = w.tick
+            w.emit(.Done)
+        }
+    }
+}

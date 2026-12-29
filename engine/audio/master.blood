@@ -1,0 +1,73 @@
+/// The end of the mix: ducking, soft saturation and a limiter that looks ahead.
+namespace nullblood.audio
+
+/// The limiter sees a peak this many samples before it goes out (2 ms).
+priv const LOOK: u64 = 96
+priv const CEILING: f32 = 0.84
+
+pub struct Master {
+    level: f32 = 1.0
+    music: f32 = 1.0
+    duck: f32 = 1.0
+    duck_goal: f32 = 1.0
+    duck_hold: f32 = 0.0
+    dc_l: f32 = 0.0
+    dc_r: f32 = 0.0
+    line: Vec<f32>
+    head: u64 = 0
+    gain: f32 = 1.0
+    goal: f32 = 1.0
+    keep: u64 = 0
+}
+
+pub fn Master.new() -> Master { Master { line: Vec.filled<f32>(2 * LOOK, 0.0) } }
+
+/// Lowers the music and the loops by `amount` (0 to 1) for a short time.
+pub fn Master.push_down(mut m: Master, amount: f32) {
+    m.duck_goal = std.num.min(m.duck_goal, 1.0 - limit(amount, 0.0, 0.95))
+    m.duck_hold = 0.09
+}
+
+/// The gain of the ducked buses at the end of this block. The caller moves to it smoothly.
+pub fn Master.duck_step(mut m: Master) -> f32 {
+    let block = BLOCK.to_f32() / RATE
+    m.duck_hold -= block
+    if m.duck_hold <= 0.0 { m.duck_goal = 1.0 }
+    let time: f32 = if m.duck_goal < m.duck { 0.008 } else { 0.28 }
+    m.duck += (m.duck_goal - m.duck) * (1.0 - exp(-block / time))
+    m.duck
+}
+
+pub fn Master.finish(mut m: Master, mut left: [f32], mut right: [f32]) {
+    for i in 0..left.len() {
+        // The filter at 18 Hz removes any offset.
+        m.dc_l += (left[i] - m.dc_l) * 0.00236
+        m.dc_r += (right[i] - m.dc_r) * 0.00236
+        let l = warm((left[i] - m.dc_l) * m.level)
+        let r = warm((right[i] - m.dc_r) * m.level)
+        let peak = std.num.max(l.abs(), r.abs())
+        let need = if peak > CEILING { CEILING / peak } else { 1.0 }
+        if need <= m.goal {
+            m.goal = need
+            m.keep = LOOK + 48
+        } else if m.keep > 0 {
+            m.keep -= 1
+        } else {
+            m.goal += (need - m.goal) * 0.00016
+        }
+        m.gain += (m.goal - m.gain) * (if m.goal < m.gain { 0.052 } else { 0.01 })
+        let at = m.head * 2
+        left[i] = limit(m.line[at] * m.gain, -0.891, 0.891)
+        right[i] = limit(m.line[at + 1] * m.gain, -0.891, 0.891)
+        m.line[at] = l
+        m.line[at + 1] = r
+        m.head = (m.head + 1) % LOOK
+    }
+}
+
+/// Clean at a low level. It rounds loud peaks as tape does, so a loud mix gets dense, not harsh.
+@inline
+priv fn warm(x: f32) -> f32 {
+    let a = x.abs()
+    if a < 0.5 { x } else { (0.5 + 0.9 * tanh((a - 0.5) / 0.9)) * (if x < 0.0 { -1.0 } else { 1.0 }) }
+}

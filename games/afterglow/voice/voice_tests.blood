@@ -1,0 +1,143 @@
+namespace afterglow.voice
+
+priv fn facts() -> Vec<afterglow.ride.Fact> {
+    let at = afterglow.ride.v(0.0, 0.0)
+    [
+        .Land { at, impact: 9.0, clean: true, air: 1.0 }, .Flip { at, back: true, count: 3 }, .Hop { at, power: 1.0 }
+        .Reach { at, trick: .Kiss }, .Stretch { at, trick: .Tabletop, room: true }, .Close { at }
+        .Trick { at, trick: .Superman, seconds: 2.0, index: 0, of: 3 }, .Wheelie { seconds: 3.0 }, .Hit { at, impact: 8.0, stuff: .Metal }
+        .Smash { at, count: 9 }, .Crash { at, impact: 12.0, head: true }, .Relay { at, index: 1 }, .Cell { at, index: 2 }, .Surge { on: true }
+        .Launch { at, gadget: 0 }, .Fall { at, gadget: 0 }, .Zap { at, gadget: 0, hit: true }, .Respawn { at }, .Finish { at, time: 9.0 }
+    ]
+}
+
+priv fn riding() -> afterglow.ride.State {
+    let s = afterglow.ride.State { step: 10, phase: .Riding, speed: 20.0, surging: true, regen: 0.4, relay: 0 }
+    s.hands.throttle = 1.0
+    s.rear.w = -57.0
+    s.rear.slip = 5.0
+    s.rear.grounded = true
+    s
+}
+
+priv fn sounding(v: Voice) -> u32 {
+    let n: u32 = 0
+    for b in v.beds.all { if b.sound is .Some(_) { n += 1 } }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ticks(mut v: Voice, mut a: nullblood.audio.Audio, level: afterglow.ride.Level, ride: afterglow.ride.State, facts: [afterglow.ride.Fact]) {
+    v.hear(mut a, level, ride, facts, true)
+    v.hear(mut a, level, ride, [], true)
+}
+
+test "a tick with each fact makes no heap allocation" {
+    let v = Voice.new()
+    let a = nullblood.audio.Audio.new()
+    a.cues.reserve(262144)
+    a.state.reserve(65536)
+    let (level, ride) = (afterglow.levels.level(0), riding())
+    // The first tick makes the song.
+    v.hear(mut a, level, ride, [], true)
+    ticks(mut v, mut a, level, ride, facts())
+    assert a.cues.len() > 0
+}
+
+test "the bike is silent in a menu, and gives its strands back" {
+    let v = Voice.new()
+    let a = nullblood.audio.Audio.new()
+    let (level, ride) = (afterglow.levels.level(0), riding())
+    for _ in 0..30 { v.hear(mut a, level, ride, [], true) }
+    let loud = sounding(v)
+    for _ in 0..180 { v.hear(mut a, level, ride, [], false) }
+    assert loud >= 8 && sounding(v) <= 4
+    // The first parts are the motor.
+    for i in 0u64..7 { assert v.beds.all[i].sound is .None }
+}
+
+test "each level sounds with a state that has no gadgets" {
+    for i in 0u32..12 {
+        let v = Voice.new()
+        let a = nullblood.audio.Audio.new()
+        for _ in 0..4 { v.hear(mut a, afterglow.levels.level(i), afterglow.ride.State {}, facts(), true) }
+        assert a.state.len() > 0
+    }
+}
+
+test "no cue loses a layer" {
+    let d = Dice {}
+    for s in [finish(.Dusk), waking(.City), dawn(.Summit), breaker(), smash(9, mut d), crash(1.0, 1, mut d), landing(1.0, true, 62.0), flip(9, true, .Dusk), cell(2, .Quarry)] {
+        assert s.layers.view().len() < 32
+    }
+}
+
+test "a pause keeps a held trick, and a new run or another level starts clean" {
+    let v = Voice.new()
+    let a = nullblood.audio.Audio.new()
+    let ride = riding()
+    ride.step = 90
+    ride.phase = .Riding
+    ride.stunt = .Some(.Kiss)
+    ride.trick = 1.0
+    ride.surging = true
+    let one = afterglow.levels.level(0)
+    for _ in 0..30 { v.hear(mut a, one, ride, facts(), true) }
+    let (held, surge) = (v.held, v.motor.surge)
+    assert held > 0.4 && surge > 0.3 && v.glow > 0.9
+    for _ in 0..30 { v.hear(mut a, one, ride, [], false) }
+    assert v.held == held && v.motor.surge == surge
+    v.hear(mut a, afterglow.levels.level(1), ride, [], true)
+    assert v.held < 0.02 && v.motor.surge < 0.02 && v.glow == 0.0
+    v.hear(mut a, afterglow.levels.level(1), ride, facts(), true)
+    ride.step = 0
+    v.hear(mut a, afterglow.levels.level(1), ride, [], true)
+    assert v.held < 0.02 && v.glow == 0.0
+}
+
+test "a pause has only a quiet song, a volume gives a taste of the music, and the ride comes back" {
+    let v = Voice.new()
+    let a = nullblood.audio.Audio.new()
+    let (level, ride) = (afterglow.levels.level(6), riding())
+    let desk = Desk { screen: .Ride, music: 6 }
+    for _ in 0..60 {
+        v.look(mut a, level.theme, desk)
+        v.hear(mut a, level, ride, [], true)
+    }
+    assert v.music > 0.3 && sounding(v) > 8
+    desk.screen = .Pause
+    for _ in 0..90 {
+        v.look(mut a, level.theme, desk)
+        v.hear(mut a, level, ride, [], false)
+    }
+    assert v.music > 0.1 && v.music < 0.25 && sounding(v) == 0
+    desk.music = 7
+    for _ in 0..40 {
+        v.look(mut a, level.theme, desk)
+        v.hear(mut a, level, ride, [], false)
+    }
+    assert v.music > 0.3
+    desk.screen = .Ride
+    for _ in 0..60 {
+        v.look(mut a, level.theme, desk)
+        v.hear(mut a, level, ride, [], true)
+    }
+    assert v.music > 0.3 && sounding(v) > 8
+}
+
+test "each move in a menu has one sound, and a menu that stands still has none" {
+    let v = Voice.new()
+    let a = nullblood.audio.Audio.new()
+    let desk = Desk {}
+    v.look(mut a, .Dusk, desk)
+    assert a.cues.len() == 0
+    let last: u64 = 0
+    for i in 0..6 {
+        match i { 5 => desk.row = 2, 0 => desk.row = 1, 1 => desk.settings = true, 2 => desk.sound = 5, 3 => desk.screen = .Levels, _ => desk.level = 2 }
+        v.look(mut a, .Dusk, desk)
+        assert a.cues.len() > last
+        last = a.cues.len()
+        v.look(mut a, .Dusk, desk)
+        assert a.cues.len() == last
+    }
+}

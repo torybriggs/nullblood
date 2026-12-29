@@ -1,0 +1,461 @@
+/// The rules of Gilt: roll, wake six idols, go through the gate.
+namespace gilt
+
+/// All feel numbers. Metres, seconds and ticks.
+@derive(Copy)
+pub struct Tuning {
+    pub top_speed: f32 = 9.0
+    /// A hot drop is faster by this much.
+    pub hot_speed: f32 = 3.0
+    /// The heat of one lamp.
+    pub lamp_heat: f32 = 0.24
+    /// Seconds from full heat to cold for a drop that is fast, and for one that is slow.
+    pub cool_time: f32 = 9.0
+    pub slow_cool_time: f32 = 1.6
+    pub accel: f32 = 18.0
+    /// Against the motion, so that a turn-back is quick.
+    pub brake: f32 = 26.0
+    /// With no stick.
+    pub drag: f32 = 11.0
+    pub air_accel: f32 = 6.0
+    pub gravity: f32 = 25.0
+    /// Speed that a slope adds: 1.8 gives 34% more on a slope of 19%.
+    pub downhill: f32 = 1.8
+    /// Pull to the centre line, in m/s for each metre, while the stick is held.
+    pub assist: f32 = 0.45
+    /// The pull is stronger by this factor until the third idol wakes. A new thumb drags at an angle.
+    pub first_assist: f32 = 2.5
+    /// How quickly the view turns to the path.
+    pub turn_rate: f32 = 2.4
+    /// The view looks at the path this far ahead, in metres.
+    pub turn_ahead: f32 = 1.5
+    pub launch_ticks: u32 = 66
+    pub wake_stop: u32 = 6
+    /// Below the floor by this much is a fall.
+    pub fall_depth: f32 = 6.0
+}
+
+@derive(Copy)
+pub enum Event {
+    Begin
+    Wake { idol: u32 }
+    /// `chain` is the number of lamps in a row without a miss, from 1.
+    Lamp { lamp: u32, chain: u32 }
+    Launch
+    Land { speed: f32 }
+    Bump { speed: f32 }
+    Fall
+    Return
+    Win
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Phase { Title, Play, Won }
+
+/// A floor cell of the coverage map is 0.5 m wide. The map is `GRID` cells wide, centred on 0.
+pub const CELL: f32 = 0.5
+pub const GRID: u64 = 256
+
+const LAUNCH_REACH: f32 = 1.3
+const GATE_REACH: f32 = 2.4
+const TRAIL_REACH: f32 = 0.75
+/// A lamp lights in this distance along the path, and farther from the centre line than this part of the width.
+const LAMP_REACH: f32 = 1.3
+const LAMP_SIDE: f32 = 0.16
+pub const FLOOD_REACH: f32 = 8.0
+/// Ticks between a fall and the return.
+const FALL_TICKS: u32 = 16
+
+pub struct World {
+    pub level: Level
+    pub tuning: Tuning = Tuning {}
+    pub events: nullblood.feel.Events<Event>
+    pub phase: Phase = .Title
+    pub tick: u64 = 0
+    /// Ticks of play. The clock stops at the gate.
+    pub time: u32 = 0
+    pub drop: Drop
+    pub before: Drop
+    /// The heading of the view. The stick is relative to it.
+    pub yaw: f32 = 0.0
+    pub yaw_before: f32 = 0.0
+    /// The distance along the path.
+    pub along: f32 = 0.0
+    /// The tick at which each idol woke, or 0.
+    pub woke: [u64; 6] = [0; 6]
+    pub awake: u32 = 0
+    /// One bit for each lamp that burns.
+    pub lit: u32 = 0
+    /// The last lamp that lit, and the number of lamps in a row without a miss.
+    pub last_lamp: u32 = 0
+    pub chain: u32 = 0
+    /// The lamps before this one are lit or missed.
+    next_lamp: u32 = 0
+    /// The tick at which the last lamp lit.
+    pub lit_tick: u64 = 0
+    pub falls: u32 = 0
+    /// 0 is cold, 1 is hot. Each lamp makes it hotter. Time, a bump and a fall cool it.
+    pub heat: f32 = 0.0
+    /// The shortest time of a win in ticks, or 0. It stays for the next run.
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub won_tick: u64 = 0
+    /// The launch flies on a fixed arc. The stick has no effect until the landing.
+    pub flying: bool = false
+    freeze: u32 = 0
+    lost: u32 = 0
+    /// Ticks that a finger is down and does not drag. After the first drag of a touch it is `DRAGGED`.
+    touch: u32 = 0
+    /// Ticks of slow roll that are left from a tap.
+    nudge: u32 = 0
+    /// 0 no floor, 1 floor, 2 gilded floor.
+    cells: Vec<u8>
+    floor_cells: u32 = 0
+    gilded: u32 = 0
+}
+
+pub fn World.new() -> World {
+    let level = Level.island()
+    let start = level.marks[6].at
+    let drop = Drop { at: math.Vec3.new(start.x, start.y + DROP_RADIUS, start.z), grounded: true }
+    let (cells, floor_cells) = cover(level)
+    World {
+        level: move level, drop, before: drop, along: 6.0 * MARK_GAP
+        events: nullblood.feel.Events.new<Event>(), cells: move cells, floor_cells
+    }
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World.new() }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        let all = nullblood.Region {}
+        let push = stick_push(input.stick(all, STICK_RADIUS))
+        // A finger that only rests on the screen or taps it also rolls the drop, but slowly. A guest sees at once
+        // that it moves.
+        if input.pointers.len() == 0 {
+            if w.touch > 0 && w.touch < DRAGGED { w.nudge = NUDGE_TICKS }
+            w.touch = 0
+        } else { w.touch = if push.length() > 0.0 { DRAGGED } else { std.num.min(w.touch + 1, DRAGGED) } }
+        if w.nudge > 0 || (w.touch > REST_TICKS && w.touch < DRAGGED) {
+            if w.nudge > 0 { w.nudge -= 1 }
+            if w.touch < DRAGGED { push = math.Vec2.new(0.0, -REST_PUSH) }
+        }
+        let x = input.axis("x", .ArrowLeft, .ArrowRight, push.x)
+        let y = input.axis("y", .ArrowDown, .ArrowUp, -push.y)
+        if input.held(.KeyA) { x -= 1.0 }
+        if input.held(.KeyD) { x += 1.0 }
+        if input.held(.KeyW) { y += 1.0 }
+        if input.held(.KeyS) { y -= 1.0 }
+        let tap = input.action("go", .Space, all).pressed || input.pressed(.Enter)
+        if input.pressed(.KeyR) || (tap && w.phase == .Won && w.tick > w.won_tick + AGAIN_TICKS) {
+            w.restart()
+            return
+        }
+        w.advance(x, y, tap)
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.phase == .Play { .Play } else { .Title } } }
+    fn again(mut w: World) { w.restart() }
+
+    fn state(w: World) -> str {
+        let d = w.drop
+        "{\"phase\":\"${w.phase_name()}\",\"tick\":${w.tick},\"time\":${w.time},\"x\":${d.at.x},\"y\":${d.at.y},\"z\":${d.at.z},\"vx\":${d.v.x},\"vy\":${d.v.y},\"vz\":${d.v.z},\"speed\":${d.v.length()},\"grounded\":${d.grounded},\"along\":${w.along},\"yaw\":${w.yaw},\"awake\":${w.awake},\"lit\":${w.lit},\"last_lamp\":${w.last_lamp},\"chain\":${w.chain},\"next_lamp\":${w.next_lamp},\"lit_tick\":${w.lit_tick},\"falls\":${w.falls},\"heat\":${w.heat},\"best\":${w.best},\"gilt\":${w.gilt()},\"flying\":${w.flying},\"freeze\":${w.freeze},\"lost\":${w.lost},\"touch\":${w.touch},\"nudge\":${w.nudge},\"woke\":${w.woke_text()},\"gilded\":${w.gilded},\"events\":${w.events.total},\"won\":${w.phase == .Won}}"
+    }
+}
+
+priv fn World.woke_text(w: World) -> str {
+    let text: str = "["
+    for i in 0..IDOLS { text.push(if i == 0 { "${w.woke[i]}" } else { ",${w.woke[i]}" }) }
+    text.push("]")
+    text
+}
+
+/// The dead zone and the soft centre of the touch stick.
+pub fn stick_push(raw: math.Vec2) -> math.Vec2 {
+    let far = raw.length()
+    if far < 0.12 { math.Vec2.ZERO } else { raw.scale(std.f32.min((far - 0.12) / 0.7, 1.0) / far) }
+}
+
+/// A finger that rests this long is not the start of a drag.
+const REST_TICKS: u32 = 5
+const REST_PUSH: f32 = 0.45
+const NUDGE_TICKS: u32 = 24
+const DRAGGED: u32 = 100000
+/// Pixels from the touch point to full speed.
+pub const STICK_RADIUS: f32 = 48.0
+/// The win card stays for this long before a tap starts a new run.
+pub const AGAIN_TICKS: u64 = 150
+
+pub fn World.phase_name(w: World) -> str {
+    match w.phase {
+        .Title => "title"
+        .Play => "play"
+        .Won => "won"
+    }
+}
+
+/// The gilded part of the floor, 0 to 1.
+pub fn World.gilt(w: World) -> f32 { w.gilded.to_f32() / w.floor_cells.to_f32() }
+
+pub fn World.restart(mut w: World) {
+    let tick = w.tick
+    let tuning = w.tuning
+    let best = w.best
+    let World { events, .. } = move w
+    w = World.new()
+    // The readers keep their place in the events, so the events also stay.
+    w.events = move events
+    w.tuning = tuning
+    w.tick = tick + 1
+    w.best = best
+    w.phase = .Play
+    w.emit(.Begin)
+}
+
+priv fn World.emit(mut w: World, what: Event) { w.events.emit(w.tick, what) }
+
+/// One tick. (`x`, `y`) is the stick: right and forward, with a length of 1 or less.
+pub fn World.advance(mut w: World, x: f32, y: f32, tap: bool) {
+    w.tick += 1
+    w.before = w.drop
+    w.yaw_before = w.yaw
+    let stick = math.Vec2.new(step127(x), step127(y))
+    if stick.length() > 1.0 { stick = stick.normalize_or_zero() }
+    if w.phase == .Title {
+        if !tap && stick.length() == 0.0 { return }
+        w.phase = .Play
+        w.emit(.Begin)
+    }
+    if w.phase == .Play { w.time += 1 }
+    if w.freeze > 0 {
+        w.freeze -= 1
+        return
+    }
+    if w.lost > 0 {
+        w.lost -= 1
+        if w.lost == 0 { w.come_back() }
+        return
+    }
+    if w.phase == .Won { stick = math.Vec2.ZERO }
+    w.push(stick)
+    let speed = w.drop.v.length()
+    let touch = w.drop.move_on(w.level, nullblood.DT)
+    if touch.landed > 0.0 {
+        if touch.landed > 1.5 { w.emit(.Land(touch.landed)) }
+        w.flying = false
+    }
+    if touch.bumped > 2.0 && speed > 2.0 {
+        w.heat = std.f32.max(w.heat - touch.bumped * 0.12, 0.0)
+        w.emit(.Bump(touch.bumped))
+    }
+    w.warm(speed)
+    w.follow_path()
+    if w.drop.grounded { w.paint(w.drop.at, TRAIL_REACH) }
+    w.launch()
+    w.wake()
+    w.light_lamps()
+    if w.phase == .Play && w.awake.to_u64() == IDOLS && flat_distance(w.drop.at, w.level.gate) < GATE_REACH {
+        w.phase = .Won
+        w.won_tick = w.tick
+        w.record = nullblood.keep_least(mut w.best, w.time)
+        w.emit(.Win)
+    }
+    let floor = w.level.mark(w.along).at.y
+    if w.drop.at.y < floor - w.tuning.fall_depth {
+        w.lost = FALL_TICKS
+        w.falls += 1
+        w.heat = 0.0
+        w.emit(.Fall)
+    }
+}
+
+/// The input as the replay stores it, so a touch stick gives the same run on each machine.
+priv fn step127(x: f32) -> f32 { (std.f32.clamp(x, -1.0, 1.0) * 127.0).round() / 127.0 }
+
+priv fn World.push(mut w: World, stick: math.Vec2) {
+    let t = w.tuning
+    let d = w.drop
+    d.v.y -= t.gravity * nullblood.DT
+    if !w.flying {
+        let way = ahead(w.yaw).scale(stick.y).add(right_of(w.yaw).scale(stick.x))
+        let force = stick.length()
+        let goal = way.scale(t.top_speed + t.hot_speed * w.heat)
+        if d.grounded && force > 0.0 {
+            // The floor normal leans downhill, so this is more speed down and less speed up.
+            let lean = way.x * d.normal.x + way.z * d.normal.z
+            goal = goal.scale(1.0 + std.f32.clamp(lean * t.downhill, -0.4, 0.6))
+            let mark = w.level.mark(w.along)
+            let off = d.at.sub(mark.at).dot(right_of(mark.heading))
+            let safe = mark.width * 0.2
+            let over = off.abs() - safe
+            let pull = t.assist * (if w.awake < 3 { t.first_assist } else { 1.0 })
+            if over > 0.0 { goal = goal.sub(right_of(mark.heading).scale(over * std.f32.signum(off) * pull * force * 2.0)) }
+        }
+        let change = math.Vec3.new(goal.x - d.v.x, 0.0, goal.z - d.v.z)
+        let against = change.x * d.v.x + change.z * d.v.z < 0.0
+        let rate = if !d.grounded { t.air_accel * std.f32.min(force * 4.0, 1.0) } else if force == 0.0 { t.drag } else if against { t.brake } else { t.accel }
+        let most = rate * nullblood.DT
+        let size = change.length()
+        let gain = if size > most { change.scale(most / size) } else { change }
+        // On a slope the push goes along the floor.
+        d.v = d.v.add(gain.sub(d.normal.scale(gain.dot(d.normal))))
+    }
+    w.drop = d
+}
+
+/// Fast rolling makes the drop hot, and slow rolling cools it. A flight keeps the heat.
+priv fn World.warm(mut w: World, speed: f32) {
+    if !w.drop.grounded || w.phase != .Play { return }
+    let t = w.tuning
+    w.heat = std.f32.max(w.heat - nullblood.DT / (if speed > t.top_speed * 0.7 { t.cool_time } else { t.slow_cool_time }), 0.0)
+}
+
+/// A lamp lights when the drop is on its side of the path. So the fast line is near the edges.
+priv fn World.light_lamps(mut w: World) {
+    while w.next_lamp.to_u64() < w.level.lamps.len() {
+        let p = w.level.lamps[w.next_lamp.to_u64()]
+        if w.along < p.along - LAMP_REACH { return }
+        let mark = w.level.mark(p.along)
+        let off = w.drop.at.sub(mark.at).dot(right_of(mark.heading)) * p.side
+        if w.drop.grounded && w.along <= p.along + LAMP_REACH && off > mark.width * LAMP_SIDE {
+            w.lit |= 1u32 << w.next_lamp
+            w.last_lamp = w.next_lamp
+            w.lit_tick = w.tick
+            w.chain += 1
+            w.heat = std.f32.min(w.heat + w.tuning.lamp_heat, 1.0)
+            w.emit(.Lamp { lamp: w.next_lamp, chain: w.chain })
+        } else if w.along > p.along + LAMP_REACH { w.chain = 0 } else { return }
+        w.next_lamp += 1
+    }
+}
+
+/// Seconds for each medal.
+pub const GOLD_TIME: f32 = 31.0
+pub const SILVER_TIME: f32 = 36.0
+pub fn World.medal(w: World) -> nullblood.r2d.Medal {
+    let time = w.time.to_f32() * nullblood.DT
+    if time < GOLD_TIME && w.falls == 0 { .Gold } else if time < SILVER_TIME { .Silver } else { .Bronze }
+}
+
+/// The number of lamps that burn.
+pub fn World.lamps(w: World) -> u32 { w.lit.popcount() }
+pub fn World.burns(w: World, lamp: u64) -> bool { w.lit >> lamp.to_u32() & 1 == 1 }
+
+/// Finds the place on the path near the last place, and turns the view to the path ahead.
+priv fn World.follow_path(mut w: World) {
+    let best = w.along
+    let least: f32 = 1.0e9
+    for i in 0..29 {
+        let along = w.along + (i.to_f32() - 14.0) * MARK_GAP
+        if along < 0.0 || along >= w.level.length() { continue }
+        let away = w.level.mark(along).at.sub(w.drop.at)
+        let far = away.x * away.x + away.z * away.z + away.y * away.y * 0.25
+        if far < least {
+            least = far
+            best = along
+        }
+    }
+    w.along = best
+    let goal = w.level.mark(w.along + w.tuning.turn_ahead).heading
+    w.yaw = wrap(w.yaw + wrap(goal - w.yaw) * (1.0 - std.f32.exp(-w.tuning.turn_rate * nullblood.DT)))
+}
+
+priv fn World.launch(mut w: World) {
+    if w.flying || !w.drop.grounded || flat_distance(w.drop.at, w.level.launch) > LAUNCH_REACH { return }
+    // The arc ends on the landing point after a fixed time, for each speed of entry.
+    let time = w.tuning.launch_ticks.to_f32() * nullblood.DT
+    let from = w.drop.at
+    let to = w.level.landing.add(math.Vec3.new(0.0, DROP_RADIUS, 0.0))
+    let way = to.sub(from).scale(1.0 / time)
+    w.drop.v = math.Vec3.new(way.x, way.y + 0.5 * w.tuning.gravity * time, way.z)
+    w.drop.grounded = false
+    w.flying = true
+    w.emit(.Launch)
+}
+
+priv fn World.wake(mut w: World) {
+    for i in 0..IDOLS {
+        if w.woke[i] > 0 { continue }
+        let idol = w.level.idols[i]
+        // The floor of an idol is on the only way, so no idol stays asleep behind the player.
+        let near = w.drop.grounded && flat_distance(w.drop.at, idol.floor) < 3.0
+        if !near && w.along < idol.along + 1.0 { continue }
+        w.woke[i] = w.tick
+        w.awake += 1
+        w.freeze = w.tuning.wake_stop
+        w.paint(idol.at, FLOOD_REACH)
+        w.emit(.Wake(i.to_u32()))
+    }
+}
+
+priv fn World.come_back(mut w: World) {
+    let place = w.level.marks[6]
+    let heading: f32 = 0.0
+    for i in 0..IDOLS {
+        if w.woke[i] > 0 {
+            place = Mark { at: w.level.idols[i].floor, heading: w.level.idols[i].exit, width: 9.0 }
+            heading = place.heading
+            w.along = w.level.idols[i].along
+        }
+    }
+    if w.awake == 0 { w.along = 6.0 * MARK_GAP }
+    w.drop = Drop { at: place.at.add(math.Vec3.new(0.0, 2.2, 0.0)) }
+    w.before = w.drop
+    w.yaw = heading
+    w.yaw_before = heading
+    w.flying = false
+    w.emit(.Return)
+}
+
+priv fn flat_distance(a: math.Vec3, b: math.Vec3) -> f32 {
+    if (a.y - b.y).abs() > 2.0 { return 1000.0 }
+    std.f32.hypot(a.x - b.x, a.z - b.z)
+}
+
+/// Marks the floor cells in `reach` as gilded.
+priv fn World.paint(mut w: World, at: math.Vec3, reach: f32) {
+    let half = GRID.to_f32() * 0.5
+    let (cx, cz) = (at.x / CELL + half, at.z / CELL + half)
+    let r = reach / CELL
+    let last = GRID.to_f32() - 1.0
+    let x0 = std.f32.clamp((cx - r).ceil(), 0.0, last).to_u64()
+    let x1 = std.f32.clamp((cx + r).floor(), 0.0, last).to_u64()
+    let z0 = std.f32.clamp((cz - r).ceil(), 0.0, last).to_u64()
+    let z1 = std.f32.clamp((cz + r).floor(), 0.0, last).to_u64()
+    for z in z0..=z1 {
+        for x in x0..=x1 {
+            let i = z * GRID + x
+            if w.cells[i] == 1 && std.f32.hypot(x.to_f32() - cx, z.to_f32() - cz) <= r {
+                w.cells[i] = 2
+                w.gilded += 1
+            }
+        }
+    }
+}
+
+/// The cells that have a floor, and their number.
+priv fn cover(l: Level) -> (Vec<u8>, u32) {
+    let cells = Vec.filled<u8>(GRID * GRID, 0)
+    let count: u32 = 0
+    let half = GRID.to_f32() * 0.5
+    for z in 0..GRID {
+        for x in 0..GRID {
+            let (px, pz) = ((x.to_f32() - half) * CELL, (z.to_f32() - half) * CELL)
+            for p in l.strips {
+                // Most strips are far away: no angle for them.
+                let (dx, dz, reach) = (px - p.x, pz - p.z, p.reach())
+                if dx * dx + dz * dz > reach * reach { continue }
+                let (_, above) = p.clamp(p.spot(px, pz))
+                if above {
+                    cells[z * GRID + x] = 1
+                    count += 1
+                    break
+                }
+            }
+        }
+    }
+    (move cells, count)
+}

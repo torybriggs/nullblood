@@ -1,0 +1,240 @@
+/// The hall: columns, arches and vaults of old stone in dark water.
+namespace labcistern
+
+const TAU: f32 = 6.2831853
+/// The columns stand in this many rows on each side of the middle, and the hall is `TALL` high to the arches.
+const ROWS: i32 = 4
+const TALL: f32 = 3.0
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    water: nullblood.r3d.Water
+    boat: nullblood.r3d.Group
+    lamp: nullblood.r3d.Group
+    glass: nullblood.r3d.Group
+    bowls: nullblood.r3d.Group
+    flames: nullblood.r3d.Group
+    wood: nullblood.r3d.MaterialId
+    gold: nullblood.r3d.MaterialId
+    fire: nullblood.r3d.MaterialId
+    hud: nullblood.r2d.Canvas
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The floor is under the water. So the light of the lamps goes into it.
+const DEEP: f32 = 1.7
+const FLOOR: str = r"
+fn water_bed(p: vec2f) -> f32 { return -1.7; }
+// No sky in the hall: the vaults are dark.
+fn water_sky(way: vec3f) -> vec3f { return vec3f(0.012, 0.009, 0.006); }
+"
+const WATER: nullblood.r3d.WaterLook = nullblood.r3d.WaterLook {
+    clear: 1.5, deep: math.Vec3 { x: 0.004, y: 0.016, z: 0.015 }, waves: 0.012, length: 2.2, ripple: 0.16, flow: math.Vec2 { x: 0.05, y: 0.08 }
+    foam: 0.0, caustics: 0.4, from: math.Vec2 { x: -20.0, y: -20.0 }, to: math.Vec2 { x: 20.0, y: 20.0 }
+}
+
+const FLAME: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let rim = saturate(dot(in.normal, in.view));
+    return vec4f(vec3f(9.0, 4.2, 1.1) * in.data.x * (0.35 + rim), 0.4 + 0.6 * rim);
+}
+"
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        s.lamp_shadows(mut gpu)
+        hall(mut s)
+        let gold = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xE0A040), metal: 1.0, rough: 0.3, finish: .Metal, relief: 0.1 })
+        let wood = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5A3A22), second: nullblood.r3d.rgb(0x24160C), mottle: 0.6, rough: 0.55, finish: .Wood, size: 0.9 })
+        let fire = s.material(nullblood.r3d.Material { color: math.Vec3.ZERO })
+        let flame = s.look(mut gpu, FLAME, true)
+        let boat = s.group(s.mesh(hull()), [])
+        let lamp = s.group(s.mesh(lantern()), [])
+        let glass = s.group(s.mesh(nullblood.r3d.sphere(0.052, 20)), [], flame, false)
+        let bowl = s.mesh(nullblood.r3d.lathe([
+            math.Vec2.new(0.0, -0.04), math.Vec2.new(0.10, -0.03), math.Vec2.new(0.17, 0.05), math.Vec2.new(0.18, 0.09), math.Vec2.new(0.155, 0.085), math.Vec2.new(0.09, 0.01), math.Vec2.new(0.0, 0.0)
+        ], 40))
+        let bowls = s.group(bowl, [])
+        let flames = s.group(s.mesh(nullblood.r3d.capsule(0.022, 0.06, 16)), [], flame, false)
+        let water = nullblood.r3d.Water.open(mut gpu, mut s, FLOOR, WATER)
+        let p = Picture { scene: move s, water: move water, boat, lamp, glass, bowls, flames, wood, gold, fire, hud: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64)) }
+        p.pose(w, 0.0)
+        p
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.hud.resize(mut gpu)
+    }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        p.scene.camera.fov = std.f32.clamp(0.86 * (1.5 * gpu.height.to_f32() / gpu.width.to_f32()).sqrt(), 0.8, 1.35)
+        p.pose(w, alpha * nullblood.DT)
+        p.scene.lamp_shadows(mut gpu)
+        panel(mut p.hud, gpu)
+        p.hud.upload(mut gpu)
+        let water = p.water
+        p.scene.draw_extra(mut gpu, { mut s, mut gpu, m => water.part(mut s, mut gpu, m) })
+        p.water = water
+        p.hud.draw_hud(mut gpu)
+    }
+}
+
+priv fn panel(mut c: nullblood.r2d.Canvas, gpu: nullblood.gfx.Gpu) {
+    c.begin(gpu, nullblood.r2d.Camera { see_w: 640.0, see_h: 360.0 })
+    c.hud()
+    let (wide, high) = c.hud_size()
+    let u = c.unit()
+    let (x, y) = (wide * 0.5, high - c.safe[2] - 24.0 * u)
+    c.ink_band(x, y - 4.0 * u, 260.0 * u, 44.0 * u)
+    let _ = c.text("DRAG: BOAT    TAP: A LIGHT", x, y, nullblood.r2d.Type { size: 12.0 * u, weight: 0.09, track: 0.1, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD) })
+}
+
+/// A flame does not stand still.
+priv fn flicker(t: f32) -> f32 { 1.0 + 0.05 * (t * 11.0).sin() + 0.04 * (t * 17.3 + 1.0).sin() + 0.03 * (t * 29.0).sin() }
+
+priv fn Picture.pose(mut p: Picture, w: World, ahead: f32) {
+    let k = w.tune
+    let t = w.seconds + ahead
+    p.scene.time = t
+    // The moon comes through a hole in the roof.
+    p.scene.sun = nullblood.r3d.Sun { to: v(-0.28, 1.0, -0.42), color: nullblood.r3d.rgb(0x86A8FF), power: 5.0 * k.moon, width: 0.02, reach: 34.0 }
+    p.scene.sky = nullblood.r3d.Sky { gradient: true, top: v(0.030, 0.052, 0.11), horizon: v(0.026, 0.044, 0.08), ground: v(0.030, 0.026, 0.022) }
+    p.scene.fog = nullblood.r3d.Fog { density: 0.03, falloff: 0.05, color: v(0.004, 0.008, 0.016), from_sky: 0.0, glow: 0.0 }
+    p.scene.exposure = k.exposure
+    p.scene.bloom = 0.16
+    p.scene.grade = nullblood.post.Settings { contrast: 1.06, saturation: 1.1, vignette: 0.3 }
+    let sway = (t * 0.09).sin()
+    p.scene.camera.eye = v(0.7 * sway + 0.3 * w.at.x, 2.05 + 0.1 * (t * 0.23).sin(), 9.4)
+    p.scene.camera.target = v(-0.4 * sway + 0.4 * w.at.x, 1.35, 0.0)
+
+    let at = w.at.add(w.speed.scale(ahead))
+    let bob = 0.02 * (t * 1.3).sin()
+    let turn = math.Quat.from_rotation_y(w.yaw).mul(math.Quat.from_rotation_x(0.02 * (t * 1.1).sin())).mul(math.Quat.from_rotation_z(0.03 * (t * 0.9).sin()))
+    let place = v(at.x, bob, at.y)
+    p.scene.set(p.boat, [nullblood.r3d.Instance { at: place, turn, material: p.wood }])
+    // The lantern hangs from the pole at the bow and swings.
+    let hook = place.add(turn.mul_vec3(v(0.0, 1.42, 0.98)))
+    let swing = math.Quat.from_rotation_y(w.yaw).mul(math.Quat.from_rotation_x(0.09 * (t * 1.9).sin())).mul(math.Quat.from_rotation_z(0.07 * (t * 1.6).sin()))
+    let bulb = hook.add(swing.mul_vec3(v(0.0, -0.22, 0.0)))
+    p.scene.set(p.lamp, [nullblood.r3d.Instance { at: bulb, turn: swing, material: p.gold }])
+    let power = flicker(t)
+    p.scene.set(p.glass, [nullblood.r3d.Instance { at: bulb, material: p.fire, data: math.Vec4 { x: power, y: 0.0, z: 0.0, w: 0.0 } }])
+    let shadow = k.shadow > 0.5
+    p.scene.lights.clear()
+    p.scene.lights.push(nullblood.r3d.Light { at: bulb, color: v(1.0, 0.72, 0.42), power: k.lamp * power, range: 26.0, radius: 0.06, shadow })
+    let bowls: Vec<nullblood.r3d.Instance> = []
+    let flames: Vec<nullblood.r3d.Instance> = []
+    for i in 0..w.lights.len() {
+        let f = w.lights[i]
+        let n = i.to_f32()
+        let y = 0.025 * (t * 1.1 + n * 2.3).sin()
+        let born = std.f32.smoothstep(0.0, 0.8, t - f.born)
+        let power = flicker(t + n * 7.0) * born
+        bowls.push(nullblood.r3d.Instance { at: v(f.at.x, y, f.at.y), material: p.gold })
+        flames.push(nullblood.r3d.Instance { at: v(f.at.x, y + 0.115, f.at.y), material: p.fire, data: math.Vec4 { x: power, y: 0.0, z: 0.0, w: 0.0 } })
+        p.scene.lights.push(nullblood.r3d.Light { at: v(f.at.x, y + 0.2, f.at.y), color: v(1.0, 0.68, 0.36), power: k.float * power, range: 13.0, radius: 0.05, shadow })
+    }
+    p.scene.set(p.bowls, bowls)
+    p.scene.set(p.flames, flames)
+}
+
+/// A long narrow hull, its boards, and the pole for the lantern at the bow (+z).
+priv fn hull() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    let (rows, sides) = (28u32, 14u32)
+    for outer in [true, false] {
+        let first = out.count()
+        for r in 0..rows + 1 {
+            let z = r.to_f32() / rows.to_f32() * 2.0 - 1.0
+            let wide = (1.0 - z * z).sqrt() * 0.36 + 0.015
+            let lift = 0.17 * z * z * z * z
+            let part = if outer { 1.0 } else { 0.88 }
+            for i in 0..sides + 1 {
+                let a = (i.to_f32() / sides.to_f32() - 0.5) * TAU * 0.5
+                let (sx, sy) = (a.sin(), a.cos())
+                let at = v(sx * wide * part, 0.20 + lift - sy * 0.27 * part, z * 1.15 * (if outer { 1.0 } else { 0.96 }))
+                let n = v(sx, 0.0 - sy * 1.1, z * 0.35)
+                let _ = out.vertex(at, if outer { n } else { n.neg() }, i.to_f32() * 0.05, z, 0.0)
+            }
+        }
+        for r in 0..rows {
+            for i in 0..sides {
+                let a = first + r * (sides + 1) + i
+                let b = a + sides + 1
+                if outer { out.quad(a, a + 1, b + 1, b) } else { out.quad(a, b, b + 1, a + 1) }
+            }
+        }
+    }
+    for z in [-0.45f32, 0.2] { out.add(nullblood.r3d.box(0.6, 0.03, 0.2, 0.01), v(0.0, 0.17, z)) }
+    out.add(nullblood.r3d.cylinder(0.018, 1.35, 0.014), v(0.0, 0.82, 0.62))
+    out.add(nullblood.r3d.cylinder(0.010, 0.42), v(0.0, 1.45, 0.80), math.Quat.from_rotation_x(TAU * 0.25))
+    out
+}
+
+/// Four thin bars, two rings and a cap. The bars make the long shadows that turn with the boat.
+priv fn lantern() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    for i in 0..4 {
+        let a = i.to_f32() * TAU * 0.25 + TAU * 0.125
+        out.add(nullblood.r3d.cylinder(0.007, 0.24, 0.007, 0.002, 8), v(a.cos() * 0.095, 0.0, a.sin() * 0.095))
+    }
+    for y in [-0.12f32, 0.12] { out.add(nullblood.r3d.torus(0.095, 0.011, 24), v(0.0, y, 0.0)) }
+    out.add(nullblood.r3d.cylinder(0.10, 0.02), v(0.0, -0.125, 0.0))
+    out.add(nullblood.r3d.cylinder(0.11, 0.07, 0.03), v(0.0, 0.155, 0.0))
+    out.add(nullblood.r3d.torus(0.022, 0.006, 16), v(0.0, 0.20, 0.0), math.Quat.from_rotation_x(TAU * 0.25))
+    out
+}
+
+priv fn hall(mut s: nullblood.r3d.Scene) {
+    let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB49C80), second: nullblood.r3d.rgb(0x5E5140), mottle: 0.7, rough: 0.72, finish: .Stone, size: 1.8, relief: 0.6 })
+    let brick = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB09078), second: nullblood.r3d.rgb(0x5C4C40), mottle: 0.7, rough: 0.85, finish: .Tiles, size: 1.5, relief: 0.8 })
+    // Columns: a square foot, a round shaft with a little belly, and a head that opens to a square.
+    let column = nullblood.r3d.Shape.new()
+    column.add(nullblood.r3d.box(0.92, 0.25 + DEEP, 0.92, 0.04), v(0.0, 0.125 - DEEP * 0.5, 0.0))
+    column.add(nullblood.r3d.lathe([
+        math.Vec2.new(0.44, 0.24), math.Vec2.new(0.45, 0.30), math.Vec2.new(0.37, 0.38), math.Vec2.new(0.34, 0.44), math.Vec2.new(0.345, 1.2), math.Vec2.new(0.32, 2.2)
+        math.Vec2.new(0.30, 2.55), math.Vec2.new(0.34, 2.60), math.Vec2.new(0.31, 2.65), math.Vec2.new(0.38, 2.78), math.Vec2.new(0.50, 2.94)
+    ], 40), math.Vec3.ZERO)
+    column.add(nullblood.r3d.box(1.0, 0.16, 1.0, 0.03), v(0.0, TALL, 0.0))
+    let columns: Vec<nullblood.r3d.Instance> = []
+    let arches: Vec<nullblood.r3d.Instance> = []
+    let quarter = math.Quat.from_rotation_y(TAU * 0.25)
+    for i in -ROWS..ROWS {
+        for j in -ROWS..ROWS {
+            let (x, z) = (i.to_f32() * STEP + STEP * 0.5, j.to_f32() * STEP + STEP * 0.5)
+            columns.push(nullblood.r3d.Instance { at: v(x, 0.0, z), material: stone, tint: math.Vec3.splat(0.82 + 0.18 * (x * 3.1 + z * 1.7).sin()) })
+            arches.push(nullblood.r3d.Instance { at: v(x + STEP * 0.5, TALL + 0.08, z), material: brick })
+            arches.push(nullblood.r3d.Instance { at: v(x, TALL + 0.08, z + STEP * 0.5), turn: quarter, material: brick })
+        }
+    }
+    let _ = s.group(s.mesh(column), columns)
+    let _ = s.group(s.mesh(arch()), arches)
+    // The roof is a slab with one hole, above a lane.
+    let roof = TALL + 2.1
+    let half = ROWS.to_f32() * STEP
+    let hole = math.Vec2.new(-4.0, -4.0)
+    for part in [
+        (v(-half * 0.5 - 2.7, roof, 0.0), v(half - 2.6, 0.3, half * 2.0)), (v(half * 0.5 - 1.3, roof, 0.0), v(half + 2.6, 0.3, half * 2.0))
+        (v(hole.x, roof, half * 0.5 - 1.3), v(2.6, 0.3, half + 2.6)), (v(hole.x, roof, -half * 0.5 - 2.7), v(2.6, 0.3, half - 2.6))
+    ] {
+        let (at, size) = part
+        let _ = s.place(s.mesh(nullblood.r3d.box(size.x, size.y, size.z, 0.02)), nullblood.r3d.Instance { at, material: brick })
+    }
+    for side in [-1.0f32, 1.0] {
+        let _ = s.place(s.mesh(nullblood.r3d.box(0.6, roof + 1.0, half * 2.0)), nullblood.r3d.Instance { at: v(side * half, roof * 0.5, 0.0), material: brick })
+        let _ = s.place(s.mesh(nullblood.r3d.box(half * 2.0, roof + 1.0, 0.6)), nullblood.r3d.Instance { at: v(0.0, roof * 0.5, side * half), material: brick })
+    }
+    let _ = s.place(s.mesh(nullblood.r3d.plane(half * 2.0, half * 2.0)), nullblood.r3d.Instance { at: v(0.0, -DEEP, 0.0), material: stone })
+}
+
+/// A wall between two columns with a round opening below.
+priv fn arch() -> nullblood.r3d.Shape {
+    let (wide, top, open) = (STEP * 0.5, 2.0f32, STEP * 0.5 - 0.42)
+    let outline: Vec<math.Vec2> = [math.Vec2.new(open, 0.0), math.Vec2.new(wide, 0.0), math.Vec2.new(wide, top), math.Vec2.new(0.0 - wide, top), math.Vec2.new(0.0 - wide, 0.0), math.Vec2.new(0.0 - open, 0.0)]
+    for i in 1..20 {
+        let a = TAU * 0.5 * (1.0 - i.to_f32() / 20.0)
+        outline.push(math.Vec2.new(open * a.cos(), open * a.sin()))
+    }
+    nullblood.r3d.extrude(outline, 0.62, 0.025)
+}

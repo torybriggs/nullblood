@@ -1,0 +1,164 @@
+/// Rain, snow, lightning and the sunrise of the last chapter.
+namespace afterglow.land
+
+pub struct Weather {
+    look: nullblood.r3d.Look
+    group: Option<nullblood.r3d.Group> = .None
+    theme: f32 = 0.0
+    storm: bool = false
+    /// 0 to 1. How far the morning is.
+    pub dawn: f32 = 0.0
+    /// 0 to 1. Lightning.
+    pub flash: f32 = 0.0
+    peak: f32 = 1.0
+    next: f32 = 4.0
+    age: f32 = 9.0
+    r: Rng = Rng { state: 1 }
+    bolt: Bolt
+    drops: Vec<Drop> = []
+    line: Line = Line {}
+    time: f32 = 0.0
+}
+
+/// Drops or flakes fill the view at each depth. `BOX` is the size of the air at the road.
+const DROPS: u32 = 1100
+const BOX: math.Vec3 = math.Vec3 { x: 44.0, y: 25.0, z: 0.0 }
+/// Rain that hits the roofs, for one picture.
+const HITS: u32 = 90
+/// Seconds of one hit.
+const HIT: f32 = 0.32
+/// One drop: its place in the box, 0 to 1, its depth in meters, and a random number.
+@derive(Copy)
+struct Drop { x: f32, y: f32, z: f32, r: f32 }
+
+fn Weather.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Weather {
+    Weather { look: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${themes()}${ADDED}${DROPS_WGSL}", true), bolt: Bolt.open(mut s, mut gpu) }
+}
+
+fn Weather.load(mut w: Weather, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level) {
+    w.theme = number(level.theme)
+    w.storm = level.theme == .Summit
+    // Only the last level sees the whole sun.
+    w.peak = if level.id == "howling-ridge" { 0.4 } else if level.id == "thunderhead" { 0.55 } else { 1.0 }
+    w.dawn = 0.0
+    w.flash = 0.0
+    w.next = 4.0
+    w.age = 9.0
+    w.r = Rng.of(level, 5)
+    w.drops.clear()
+    let wet = level.theme == .City
+    w.group = .None
+    if !wet && !w.storm { return }
+    if w.storm { w.bolt.load(mut s, mut w.r) }
+    for i in 0..DROPS {
+        // Few drops are close to the camera, some are at the road, and most are far.
+        let r = w.r.next()
+        let z = if i % 14 == 0 { w.r.range(5.0, 9.5) } else if i % 3 == 0 { w.r.range(0.8, 4.0) } else { -1.6 - 34.0 * r * r }
+        w.drops.push(Drop { x: w.r.next(), y: w.r.next(), z, r: w.r.next() })
+    }
+    w.line = if wet { Line.open(level) } else { Line {} }
+    w.group = .Some(s.group(s.mesh(sheet()), [], w.look, false))
+}
+
+/// `power`: the strength of the lightning. Less for a player who does not want flashes.
+fn Weather.step(mut w: Weather, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, ride: afterglow.ride.State, dt: f32, power: f32) {
+    if w.storm {
+        let done: f32 = if ride.phase == .Finished { std.f32.min(1.0, ride.phase_time.to_f32() / 3.0) } else { 0.0 }
+        let k = ((ride.chassis.x - level.start.x) / (level.finish.x - level.start.x)).to_f32()
+        let want = (std.f32.smoothstep(0.25, 1.0, k) * 0.86 + done * 0.14) * w.peak
+        w.dawn += (want - w.dawn) * std.f32.min(1.0, dt * 1.5)
+        w.age += dt
+        w.next -= dt
+        if w.next < 0.0 && w.dawn < 0.55 {
+            w.next = w.r.range(3.5, 9.5)
+            w.age = 0.0
+            w.bolt.strike(mut s, mut w.r)
+        }
+        // Two flashes, then a slow end.
+        let a = w.age
+        w.flash = if a > 2.0 { 0.0 } else { 0.8 * power * (if a < 0.06 { 1.0 } else if a < 0.11 { 0.25 } else if a < 0.17 { 0.8 } else { (0.0 - (a - 0.17) * 5.0).exp() * 0.55 }) }
+        w.bolt.step(mut s, w.age, w.flash)
+    }
+    if !w.storm && !w.drops.is_empty() {
+        // Far lightning in the clouds over the city: no bolt, one soft flash.
+        w.age += dt
+        w.next -= dt
+        if w.next < 0.0 {
+            w.next = w.r.range(7.0, 15.0)
+            w.age = 0.0
+            s.params[3].y = w.r.range(-0.45, 0.5)
+        }
+        w.flash = 0.42 * power * std.f32.smoothstep(0.0, 0.05, w.age) * (0.0 - w.age * 3.6).exp() * (if w.age > 0.1 && w.age < 0.16 { 0.5 } else { 1.0 })
+    }
+    w.time += dt
+    let .Some(g) = w.group else { return }
+    let (c, eye) = (s.camera.target, s.camera.eye)
+    let (snow, theme, time) = (w.storm, w.theme, w.time)
+    let deep = std.f32.max(eye.z, 12.0)
+    // Rain leans with the wind. A flake is a small square that does not turn.
+    let turn = if snow { math.Quat.IDENTITY } else { math.Quat.from_rotation_z(0.13) }
+    s.fill(g, if snow { DROPS } else { DROPS + HITS }) { mut out =>
+        for i in 0..DROPS {
+            let d = w.drops[i.to_u64()]
+            // The view is wider far away, so the box is too. Each depth then slides at its own speed.
+            let k = (deep - d.z) / deep
+            let speed = if snow { 0.9 + 0.6 * d.r } else { 17.0 + 7.0 * d.r }
+            let fall = around(d.y * BOX.y - (time * speed + c.y) / k, BOX.y) * k
+            let side = if snow { time * -1.7 + 0.4 * (time * 0.8 + d.r * 40.0).sin() } else { time * speed * 0.13 }
+            let x = around(d.x * BOX.x + (side - c.x) / k, BOX.x) * k
+            // What is close is large and not in focus.
+            let close = std.f32.smoothstep(4.5, 9.0, d.z)
+            let size = if snow { (0.045 + 0.06 * d.r * d.r) * std.f32.max(k, 1.0) + 0.2 * close } else { 0.02 * std.f32.max(k, 1.0) + 0.035 * close }
+            let long = if snow { size } else { (0.55 + 0.5 * d.r) * (1.0 + 0.9 * close) }
+            let shine = (0.35 + 0.65 * d.r) * (1.0 - 0.72 * close) / std.f32.max(k * k, 1.0)
+            nullblood.r3d.Instance {
+                at: math.Vec3.new(c.x + x, c.y + fall, d.z), turn, scale: math.Vec3.new(size, long, 1.0)
+                data: math.Vec4.new(theme, shine, close, 0.0)
+            }.write(mut out, i)
+        }
+        if !snow {
+            for i in 0..HITS {
+                let d = w.drops[i.to_u64() * 7]
+                let t = time / HIT + d.r * 8.0
+                let turn = t.floor()
+                let k = ((turn * 0.618034 + d.x * 7.0) * 1.7).fract()
+                let x = c.x + (k - 0.5) * BOX.x * 0.9
+                let y = w.line.any(x)
+                let z = 1.0 - 3.6 * ((turn * 0.7548777 + d.y * 5.0) * 1.3).fract()
+                let show: f32 = if y > GAP { 1.0 } else { 0.0 }
+                nullblood.r3d.Instance {
+                    at: math.Vec3.new(x, y + 0.1, z), scale: math.Vec3.new(0.34 * show, 0.24 * show, 1.0), data: math.Vec4.new(theme, 0.5 + 0.5 * d.r, 2.0, t - turn)
+                }.write(mut out, DROPS + i)
+            }
+        }
+    }
+}
+
+/// `v` moved by whole boxes until it is in the box around 0.
+priv fn around(v: f32, size: f32) -> f32 { v - (v / size).round() * size }
+
+/// `data`: chapter, power, how close (0 to 1) or 2 for a hit on a roof, and the age of the hit (0 to 1).
+const DROPS_WGSL: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+  let t = theme();
+  let lit = relit(in.world.xz);
+  let r = length(in.uv);
+  if (t.snow > 0.5) {
+    let soft = mix(0.3, 0.75, in.data.z);
+    let flake = mix(vec3f(0.6, 0.68, 0.95), vec3f(1.0, 0.85, 0.65), lit * 0.6) + vec3f(0.5, 0.6, 1.0) * frame.params[2].y;
+    return added(flake * smoothstep(1.0, 1.0 - soft - 0.2, r) * 0.75 * in.data.y);
+  }
+  let tint = mix(t.sun * 0.42, t.lamp * 0.85, lit) * t.rain * in.data.y;
+  if (in.data.z > 1.5) {
+    // A ring that gets wide on the water, and one thin jet that jumps up in its middle.
+    let age = in.data.w;
+    let ring = abs(length((in.uv + vec2f(0.0, 0.5)) * vec2f(1.0, 2.6)) - 0.12 - 0.8 * age);
+    let high = 5.6 * age * (1.0 - age);
+    let up = in.uv.y + 0.5;
+    let jet = smoothstep(0.13, 0.02, abs(in.uv.x)) * step(0.0, up) * smoothstep(high, high * 0.4, up);
+    return added(tint * (smoothstep(0.13, 0.0, ring) * 0.8 + jet * 1.2) * (1.0 - age));
+  }
+  let streak = smoothstep(1.0, 0.1, abs(in.uv.x)) * smoothstep(-1.0, -0.75, in.uv.y) * smoothstep(1.0, -0.7, in.uv.y);
+  return added(tint * streak * 1.35);
+}
+"

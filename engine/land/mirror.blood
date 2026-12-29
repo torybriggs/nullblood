@@ -1,0 +1,139 @@
+/// Large things in the water of a `Vale`. The water mirrors the sky, the banks and the woods by itself. This is a small second picture, from
+/// below the water, with the things that the game selects. So they show in the water also when they are outside the picture of the camera:
+///
+///     s.seen_in = 1 | nullblood.land.MIRRORED                               // the groups that start now are also in the water
+///     let mirror = nullblood.land.Mirror.open(mut gpu, mut s)               // `.None` if the scene or the device cannot have it
+///     let terrain = nullblood.land.Terrain.open(mut s, mut gpu, vale, "", nullblood.land.NO_VILLAGE, mirror)
+///     terrain.reflect(mut mirror, mut s, mut gpu, moment)               // in the parts of `Scene.draw_post`, before `vale_part`
+///
+/// A few large things cost little. A phone or a tablet has no mirror, also when the player selects ultra there.
+namespace nullblood.land
+
+/// The bit of `Scene.seen_in` for the water.
+pub const MIRRORED: u32 = 2
+/// The textures that the water reads: 16, two for the probes of a scene, and two here. Each device permits only 16.
+const MIRROR_TEXTURES: u32 = 20
+
+pub struct Mirror {
+    eye: nullblood.r3d.Eye
+    pub layout: nullblood.gfx.BindLayout
+    size: f32
+    group: nullblood.gfx.BindGroup = nullblood.gfx.BindGroup { id: 0 }
+    /// The images that `group` has. A new size makes others.
+    seen: [u32; 2] = [0; 2]
+}
+
+/// `size`: the part of the width and the height of the scene that the picture has. It needs a scene with a prepass.
+pub fn Mirror.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, size: f32 = 0.33) -> Option<Mirror> {
+    if gpu.caps.handheld { return .None }
+    // This makes the prepass, if the scene can have one.
+    let _ = s.inputs(mut gpu)
+    if !s.format().equal_depth || gpu.caps.textures_per_stage < MIRROR_TEXTURES { return .None }
+    let eye = nullblood.r3d.Eye.open(mut gpu, mut s, part_of(s, size))
+    eye.views = MIRRORED
+    .Some(Mirror {
+        eye: move eye, size
+        layout: gpu.bind_layout("water things", [nullblood.gfx.Slot.texture(0, PIXEL, "float"), nullblood.gfx.Slot.texture(1, PIXEL, "depth")])
+    })
+}
+
+/// The shape of the scene, also with a split screen: the water uses the field of view of the scene for both.
+fn part_of(s: nullblood.r3d.Scene, size: f32) -> nullblood.post.Part { nullblood.post.Part { wide: s.part.wide * size, high: s.part.high * size } }
+
+/// Draws the picture for this frame, and gives it to the water.
+pub fn Terrain.reflect(mut t: Terrain, mut mirror: Option<Mirror>, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, moment: nullblood.r3d.Moment) {
+    if moment is .Cull || moment is .Views {
+        let taken = std.mem.take(mut mirror)
+        if taken is .Some(old) {
+            let m = move old
+            m.eye.reflect(s.camera, 0.0)
+            m.eye.part = part_of(s, m.size)
+            m.eye.part(mut s, mut gpu, moment)
+            let now = [m.eye.view().id, m.eye.depth().id]
+            if m.seen != now {
+                m.seen = now
+                m.group = gpu.bind_group("water things", m.layout, [nullblood.gfx.Bind.view(0, m.eye.view()), nullblood.gfx.Bind.view(1, m.eye.depth())])
+            }
+            t.things = .Some(m.group)
+            mirror = .Some(move m)
+        }
+    }
+}
+
+const NO_THINGS: str = r"
+const THINGS = false;
+struct Thing { color: vec4f, far: f32 }
+fn thing_at(p: vec3f, r: vec3f, away: f32, near: f32, pixel: vec2f) -> Thing { return Thing(vec4f(0), 1e9); }
+"
+/// The picture has the camera below the water, and its up side is down. So a place has the point that its own mirror image has in the
+/// picture of the scene, with y turned.
+const THINGS: str = r"
+const THINGS = true;
+/// `color`: its light, and how much of the ray it covers. `far`: meters from the water.
+struct Thing { color: vec4f, far: f32 }
+@group(3) @binding(0) var things: texture_2d<f32>;
+@group(3) @binding(1) var things_depth: texture_depth_2d;
+/// The picture has whole pixels, so its shape is not fully that of the scene.
+fn things_wide() -> f32 { let size = vec2f(textureDimensions(things_depth)); return frame.up.w * size.x / size.y; }
+fn things_uv(q: vec3f) -> vec2f {
+    let w = vec3f(q.x, -q.y, q.z) - frame.eye.xyz;
+    let z = max(dot(w, frame.ahead.xyz), 0.01);
+    return 0.5 + 0.5 * vec2f(dot(w, frame.right.xyz) / (z * things_wide()), dot(w, frame.up.xyz) / (z * frame.up.w));
+}
+/// Meters from the camera below the water to what is at this point. The near plane of that picture is the water, so its depth is a slope:
+/// how far the place is over the water for each meter ahead.
+fn things_far(uv: vec2f, depth: f32) -> f32 {
+    let q = uv * 2 - 1;
+    let most = max(0.001, -frame.ahead.y + abs(frame.right.y) * things_wide() + abs(frame.up.y) * frame.up.w);
+    let ray = vec3f(frame.ahead.xyz + frame.right.xyz * (q.x * things_wide()) + frame.up.xyz * (q.y * frame.up.w)) * vec3f(1, -1, 1);
+    let high = frame.eye.y - min(0.02, frame.eye.y * 0.5);
+    return high / max(ray.y - (1 - depth) * most / 0.999, 1e-5) * length(ray);
+}
+fn things_texel(uv: vec2f, size: vec2f) -> vec2i { return vec2i(clamp(uv * size, vec2f(0), size - 1)); }
+/// `near`: the part of the small waves. There each wave turns the ray quickly, and a hard edge would draw a line around it, as on oil.
+fn thing_at(p: vec3f, r: vec3f, away: f32, near: f32, pixel: vec2f) -> Thing {
+    let size = vec2f(textureDimensions(things_depth));
+    // A wave turns the ray, so its point in the picture depends on the way to the thing. The first read gives that way.
+    let first = things_uv(p + r * 150);
+    let there = things_texel(first, size);
+    let depth = textureLoad(things_depth, there, 0);
+    let guess = select(150.0, max(things_far((vec2f(there) + 0.5) / size, depth) - away, 1.0), depth > 0);
+    let middle = things_uv(p + r * guess);
+    let wide = vec2f(0.4, 1) * (0.003 + 0.045 * near);
+    let turn = dither(pixel) * 6.2831853;
+    var light = vec3f(0); var cover = 0.0; var way = 0.0;
+    for (var i = 0; i < READS; i++) {
+        let a = turn + f32(i) * 2.39996;
+        let uv = middle + vec2f(cos(a), sin(a)) * wide * sqrt((f32(i) + 0.5) / f32(READS));
+        let texel = things_texel(uv, size);
+        let d = textureLoad(things_depth, texel, 0);
+        if (d <= 0) { continue; }
+        // A wave at the border can ask for a point outside. There the last column goes on, and then nothing.
+        let edge = smoothstep(vec2f(0.58), vec2f(0.5), abs(uv - 0.5));
+        let w = edge.x * edge.y;
+        light += w * textureLoad(things, texel, 0).rgb;
+        cover += w; way += w * things_far((vec2f(texel) + 0.5) / size, d);
+    }
+    if (cover < 0.002) { return Thing(vec4f(0), 1e9); }
+    let long = max(way / cover - away, 1.0);
+    let mist = mist_over(p, r, long);
+    let clear = haze_clear(0.0, r, long) * (1 - mist.a);
+    return Thing(vec4f(light * clear + (mist.rgb + haze_color(r) * (1 - mist.a - clear)) * cover, cover) / f32(READS), long);
+}
+/// The mist between the water and the thing: its light, and what it hides. `VALE_AIR` has the full form, from the camera.
+fn mist_over(p: vec3f, r: vec3f, long: f32) -> vec4f {
+    let q = p + r * long * 0.45;
+    let drift = vale.drift.xy * 0.35;
+    let sheet = smoothstep(0.36, 0.72, textureSampleLevel(air_noise, around_it, vec3f((q.x + drift.x) / 420, q.y / 160 + vale.drift.w * 0.0012, (q.z + drift.y) / 420), 0).a);
+    let rise = max(r.y * long, 0.1);
+    let full = (mist_sum(p.y + rise) - mist_sum(p.y)) / rise;
+    let gone = 1 - exp(-vale.mist.w * full * (0.05 + 2 * sheet * sheet) * long);
+    return vec4f((vale.mist.rgb + vale.sunlight.rgb * 0.04) * gone, gone);
+}
+/// Meters of full mist below a height.
+fn mist_sum(y: f32) -> f32 {
+    let up = y - vale.mist_shape.x;
+    return select(up, (1 - exp(-max(up, 0) * vale.mist_shape.y)) / vale.mist_shape.y, up > 0);
+}
+const READS = 8;
+"

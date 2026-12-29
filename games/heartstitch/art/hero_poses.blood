@@ -1,0 +1,235 @@
+/// How the Mender moves: the body at each moment of each act. `hero.blood` draws it.
+/// The numbers come from photographs of real people: docs/showcase/heartstitch-motion.md.
+namespace heartstitch
+
+const TAU: f32 = 6.2831853
+
+/// One leg in the twelve keys of the run. The other leg is six keys later. On the ground (keys 2 to 5) the foot goes back
+/// 6.46 units for each key: the true speed.
+const LEG: [Foot; 12] = [
+    Foot { x: 10.0, y: 6.8, turn: 0.02 }, Foot { x: 12.0, y: 2.8, turn: 0.28 }, Foot { x: 8.2, turn: 0.12 }
+    Foot { x: 1.7 }, Foot { x: -4.8, y: 1.5, turn: -0.40 }, Foot { x: -11.2, y: 3.1, turn: -1.05 }
+    Foot { x: -15.5, y: 7.0, turn: -1.35 }, Foot { x: -14.2, y: 11.8, turn: -1.65 }, Foot { x: -9.6, y: 13.6, turn: -1.75 }
+    Foot { x: -3.6, y: 13.2, turn: -1.40 }, Foot { x: 1.8, y: 12.2, turn: -0.95 }, Foot { x: 6.4, y: 10.2, turn: -0.42 }
+]
+/// The body in a step: the hip is high in the air and low after the contact.
+const STEP_HIP: [f32; 6] = [18.4, 17.8, 16.8, 15.2, 15.9, 17.5]
+const STEP_LEAN: [f32; 6] = [0.52, 0.55, 0.58, 0.60, 0.56, 0.52]
+const STEP_SQUASH: [f32; 6] = [-0.04, -0.01, 0.03, 0.06, 0.02, -0.05]
+
+/// The run at a part of its cycle of two steps.
+priv fn run_pose(cycle: f32) -> Pose {
+    let at = cycle.fract() * 12.0
+    let (i, k) = (at.to_u64() % 12, at.fract())
+    let (a, b) = (i % 6, (i + 1) % 6)
+    // An arm goes with the leg of the other side.
+    let swing = ((at - 0.5) / 12.0 * TAU).cos()
+    let lean = std.f32.lerp(STEP_LEAN[a], STEP_LEAN[b], k)
+    Pose { hip: std.f32.lerp(STEP_HIP[a], STEP_HIP[b], k), shift: 0.6, lean, squash: std.f32.lerp(STEP_SQUASH[a], STEP_SQUASH[b], k)
+        near: LEG[i].mix(LEG[(i + 1) % 12], k), far: LEG[(i + 6) % 12].mix(LEG[(i + 7) % 12], k)
+        hand_x: -1.0 - swing * 6.4, hand_y: 2.6 + swing * swing * 2.2, needle: std.f32.PI + 0.36 - swing * 0.12
+        brace_x: 1.0 + swing * 9.6, brace_y: 3.6 + swing * 2.2 + swing * swing * 3.0, nod: 0.13 - lean }
+}
+
+/// A key of a stroke: the body, the tick at which it starts to come, and how many ticks it needs.
+@derive(Copy)
+struct Key { from: f32 = 0.0, ticks: f32 = 1.0, pose: Pose }
+
+/// The body at a tick. Each key comes fast and arrives softly.
+priv fn at_key(keys: [Key], tick: f32) -> Pose
+    requires keys.len() > 0
+{
+    let pose = keys[0].pose
+    for i in 1..keys.len() {
+        let k = std.f32.clamp((tick - keys[i].from) / keys[i].ticks, 0.0, 1.0)
+        if k > 0.0 { pose = pose.mix(keys[i].pose, k * (2.0 - k)) }
+    }
+    pose
+}
+
+/// The first stroke falls from above the head to the ground in front, and the body goes down with it into a lunge.
+/// The rules hit in the first tick, so the first key is the full reach.
+const LUNGE: [Key; 5] = [
+    Key { pose: Pose { hip: 15.0, shift: 5.0, lean: 0.56, squash: -0.12, near: Foot { x: 19.0, y: 2.2, turn: 0.36 }, far: Foot { x: -15.0, y: 2.6, turn: -0.85 }
+        hand_x: 10.8, hand_y: 17.0, needle: 0.16, brace_x: -8.0, brace_y: 9.0, nod: -0.50 } }
+    Key { from: 1.0, ticks: 2.5, pose: Pose { hip: 9.8, shift: 5.6, lean: 0.86, squash: 0.05, near: Foot { x: 18.0 }, far: Foot { x: -16.0, y: 2.3, turn: -0.80 }
+        hand_x: 11.6, hand_y: 14.6, needle: -0.26, brace_x: -9.5, brace_y: 9.0, nod: -0.66 } }
+    Key { from: 8.0, ticks: 3.0, pose: Pose { hip: 10.4, shift: 5.0, lean: 0.70, squash: 0.03, near: Foot { x: 17.8 }, far: Foot { x: -15.5, y: 2.3, turn: -0.75 }
+        hand_x: 8.6, hand_y: 8.4, needle: -0.44, brace_x: -7.0, brace_y: 5.0, nod: -0.54 } }
+    Key { from: 11.0, ticks: 3.0, pose: Pose { hip: 14.3, shift: 2.4, lean: 0.36, near: Foot { x: 12.0, y: 1.2, turn: 0.25 }, far: Foot { x: -9.0, y: 1.2, turn: -0.35 }
+        hand_x: 8.5, hand_y: 3.6, needle: -0.46, brace_x: -3.5, brace_y: 2.6, nod: -0.28 } }
+    Key { from: 13.5, ticks: 3.0, pose: Pose { hip: 16.5, shift: 0.8, lean: 0.16, near: Foot { x: 5.6 }, far: Foot { x: -4.4 }, nod: -0.10 } }
+]
+/// The second one is a cut that rises: the other leg is in front, and the body is tall and open.
+const RISE: [Key; 5] = [
+    Key { pose: Pose { hip: 16.0, shift: 3.0, lean: 0.24, squash: -0.10, near: Foot { x: -10.0, y: 2.6, turn: -0.8 }, far: Foot { x: 12.5, y: 1.0, turn: 0.2 }
+        hand_x: 12.0, hand_y: 11.6, needle: 0.02, brace_x: -8.0, brace_y: 1.0, nod: -0.10 } }
+    Key { from: 1.0, ticks: 3.0, pose: Pose { hip: 16.4, shift: 2.6, lean: -0.06, squash: -0.08, near: Foot { x: -9.5, y: 2.4, turn: -0.7 }, far: Foot { x: 11.6 }
+        hand_x: 8.0, hand_y: 18.6, needle: 0.98, brace_x: -9.0, brace_y: 2.6, nod: 0.02 } }
+    Key { from: 8.0, ticks: 3.0, pose: Pose { hip: 14.3, shift: 2.4, lean: 0.06, near: Foot { x: -9.5, y: 1.6, turn: -0.5 }, far: Foot { x: 12.6 }
+        hand_x: 9.4, hand_y: 14.0, needle: 0.80, brace_x: -7.0, brace_y: 3.0, nod: 0.06 } }
+    Key { from: 11.0, ticks: 3.0, pose: Pose { hip: 15.7, shift: 1.2, lean: 0.12, near: Foot { x: -3.0, y: 3.0, turn: -0.5 }, far: Foot { x: 6.5 }
+        hand_x: 9.0, hand_y: 8.0, needle: 0.25, brace_x: -3.0, brace_y: 2.4 } }
+    Key { from: 13.5, ticks: 3.0, pose: Pose { hip: 16.5, shift: 0.5, lean: 0.10, near: Foot { x: 5.0, y: 0.6, turn: 0.1 }, far: Foot { x: -2.4 }
+        hand_x: 7.4, hand_y: 3.8, needle: -0.30 } }
+]
+/// A stroke to the roof: one line from the rear foot to the tip of the needle, which goes over the head from the front to the back.
+/// The arm is behind the hood, so the face looks up and stays clear.
+const UPWARD: [Key; 4] = [
+    Key { pose: Pose { hip: 18.6, lean: -0.06, squash: -0.15, near: Foot { x: 5.6, turn: -0.15 }, far: Foot { x: -5.6, y: 1.6, turn: -0.6 }
+        hand_x: 9.4, hand_y: 18.8, needle: 1.50, brace_x: -6.0, brace_y: 0.6, nod: -0.46 } }
+    Key { from: 1.0, ticks: 3.0, pose: Pose { hip: 17.4, shift: -0.6, lean: -0.24, squash: -0.08, near: Foot { x: 6.4 }, far: Foot { x: -5.6, y: 0.6, turn: -0.3 }
+        hand_x: -4.2, hand_y: 20.6, needle: 2.06, brace_x: 6.0, brace_y: 1.6, nod: -0.36 } }
+    Key { from: 7.0, ticks: 4.0, pose: Pose { hip: 15.8, lean: -0.08, near: Foot { x: 5.6 }, far: Foot { x: -5.0 }, hand_x: -5.0, hand_y: 15.0, needle: 2.30, brace_x: 5.0, brace_y: 2.0, nod: -0.14 } }
+    Key { from: 10.0, ticks: 6.0, pose: Pose { hip: 16.4, lean: 0.08, near: Foot { x: 4.6 }, far: Foot { x: -4.4 }, hand_x: 7.4, hand_y: 6.0, needle: 0.2 } }
+]
+
+/// The legs of a stroke in the air: the knees are up, and no foot looks for the ground. `k` is 1 in the air.
+priv fn Pose.lifted(p: Pose, act: Act, odd: bool, k: f32) -> Pose {
+    let legs = match act {
+        .Up => Pose { hip: 18.6, near: Foot { x: 6.5, y: 6.0, turn: -0.5 }, far: Foot { x: -5.0, y: 0.5, turn: -1.1 } }
+        _ => if odd { Pose { hip: 17.6, shift: 1.5, near: Foot { x: -11.0, y: 5.5, turn: -1.25 }, far: Foot { x: 8.0, y: 7.5, turn: -0.3 } } }
+            else { Pose { hip: 17.4, shift: 1.0, near: Foot { x: 9.0, y: 8.5, turn: -0.25 }, far: Foot { x: -13.0, y: 3.6, turn: -1.10 } } }
+    }
+    let q = p.mix(legs, k)
+    Pose { hip: q.hip, shift: q.shift, near: q.near, far: q.far, ..p }
+}
+
+/// A jump. The rear leg pushes and is straight, the front shin swings out, both knees come to the chest, and then the feet look
+/// for the ground. The speed chooses between them, so a short jump has the same shapes.
+const LAUNCH: Pose = Pose { hip: 19.6, shift: 0.5, lean: 0.20, squash: -0.14, near: Foot { x: 9.0, y: 10.4, turn: -0.10 }, far: Foot { x: -6.5, y: -1.5, turn: -1.25 }
+    hand_x: -7.0, hand_y: 4.0, needle: 3.75, brace_x: 7.0, brace_y: 15.5, nod: -0.26 }
+const STRIDE: Pose = Pose { hip: 18.8, shift: 0.4, lean: 0.14, squash: -0.06, near: Foot { x: 13.4, y: 12.8, turn: 0.20 }, far: Foot { x: -8.0, y: 5.0, turn: -1.35 }
+    hand_x: -8.0, hand_y: 5.4, needle: 3.60, brace_x: 8.6, brace_y: 14.6, nod: -0.14 }
+const APEX: Pose = Pose { hip: 17.4, shift: -0.8, lean: 0.42, squash: 0.06, near: Foot { x: 9.8, y: 12.6, turn: 0.05 }, far: Foot { x: 5.6, y: 9.6, turn: -0.35 }
+    hand_x: -8.5, hand_y: 7.0, needle: 3.45, brace_x: 10.0, brace_y: 7.6, nod: -0.34 }
+/// The rear leg goes down first, and the front knee stays high for a moment.
+const DROP: Pose = Pose { hip: 18.0, shift: -0.8, lean: 0.24, squash: -0.04, near: Foot { x: 11.0, y: 9.0, turn: 0.10 }, far: Foot { x: 1.0, y: 3.6, turn: -0.60 }
+    hand_x: -9.6, hand_y: 9.6, needle: 3.70, brace_x: 10.4, brace_y: 9.0, nod: -0.10 }
+const FALLING: Pose = Pose { hip: 18.4, shift: -1.0, lean: 0.12, squash: -0.11, near: Foot { x: 8.6, y: 2.2, turn: 0.32 }, far: Foot { x: 0.2, y: 2.0, turn: -0.25 }
+    hand_x: -10.0, hand_y: 11.0, needle: 3.85, brace_x: 10.4, brace_y: 11.0, nod: 0.12 }
+
+/// The first contact, the low point after a small height, and the one after a large height: a hand goes to the ground.
+const TOUCH: Pose = Pose { hip: 14.6, shift: -1.8, lean: 0.26, squash: -0.02, near: Foot { x: 8.6, y: 0.4, turn: 0.26 }, far: Foot { x: -3.0, y: 0.4, turn: -0.15 }
+    hand_x: -9.0, hand_y: 7.0, needle: 3.55, brace_x: 9.5, brace_y: 7.0, nod: 0.02 }
+const SOFT: Pose = Pose { hip: 10.8, lean: 0.46, squash: 0.12, near: Foot { x: 7.0 }, far: Foot { x: -6.0, y: 0.8, turn: -0.35 }
+    hand_x: -4.0, hand_y: 1.0, needle: 3.40, brace_x: 8.5, brace_y: 2.8, nod: -0.10 }
+const DEEP: Pose = Pose { hip: 7.6, shift: -1.0, lean: 0.95, squash: 0.12, near: Foot { x: 9.5 }, far: Foot { x: -10.0, y: 1.0, turn: -0.5 }
+    hand_x: -6.4, hand_y: -0.4, needle: 3.36, brace_x: 9.7, brace_y: 2.0, nod: -0.50 }
+
+/// A dash: the body folds over its knees, then it is one long flat line, and at the end the knees come below it again.
+const DASH: [Key; 4] = [
+    Key { pose: Pose { hip: 12.4, shift: -1.5, lean: 0.98, squash: 0.10, near: Foot { x: 7.5, y: 6.0, turn: -0.2 }, far: Foot { x: -9.0, y: 0.6, turn: -0.8 }
+        hand_x: -3.0, hand_y: 6.0, needle: 0.10, brace_x: 5.0, brace_y: 2.0, nod: -0.78 } }
+    Key { from: 1.0, ticks: 2.5, pose: Pose { hip: 15.6, shift: -7.0, lean: 1.38, squash: -0.20, near: Foot { x: -21.5, y: 9.4, turn: -1.42 }, far: Foot { x: -24.5, y: 13.0, turn: -1.55 }
+        hand_x: 5.0, hand_y: 20.0, needle: 0.0, brace_x: -4.0, brace_y: 1.0, nod: -1.24 } }
+    Key { from: 4.0, ticks: 3.0, pose: Pose { hip: 15.6, shift: -6.0, lean: 1.30, squash: -0.13, near: Foot { x: -19.0, y: 9.4, turn: -1.35 }, far: Foot { x: -23.0, y: 12.6, turn: -1.50 }
+        hand_x: 5.6, hand_y: 19.4, needle: 0.02, brace_x: -3.4, brace_y: 1.0, nod: -1.16 } }
+    Key { from: 7.0, ticks: 3.0, pose: Pose { hip: 14.6, shift: -4.0, lean: 0.70, near: Foot { x: 6.0, y: 5.4, turn: 0.10 }, far: Foot { x: -9.0, y: 8.0, turn: -1.10 }
+        hand_x: 3.0, hand_y: 14.0, needle: 0.20, brace_x: -7.0, brace_y: 6.0, nod: -0.56 } }
+]
+/// A wound: the body folds around the blow while the head stays, then it flies back as one line, the head last, and the feet look for the ground.
+const WOUND: [Key; 4] = [
+    Key { pose: Pose { hip: 18.6, shift: -10.0, lean: 0.58, squash: 0.06, near: Foot { x: 8.0, y: 9.0, turn: 0.55 }, far: Foot { x: 3.5, y: 4.0, turn: 0.25 }
+        hand_x: 14.0, hand_y: 7.0, needle: 0.62, brace_x: 13.0, brace_y: 11.0, nod: 0.40, eyes: 0.1 } }
+    Key { from: 4.0, ticks: 8.0, pose: Pose { hip: 16.4, shift: -7.0, lean: -0.62, squash: -0.10, near: Foot { x: 12.5, y: 10.0, turn: 0.75 }, far: Foot { x: 9.5, y: 5.0, turn: 0.45 }
+        hand_x: 10.0, hand_y: 10.0, needle: 0.90, brace_x: 9.0, brace_y: 14.5, nod: 0.72, eyes: 0.1 } }
+    Key { from: 13.0, ticks: 5.0, pose: Pose { hip: 14.4, shift: -3.0, lean: -0.80, squash: -0.08, near: Foot { x: 13.0, y: 10.5, turn: 0.80 }, far: Foot { x: 8.0, y: 5.6, turn: 0.50 }
+        hand_x: 7.0, hand_y: 13.0, needle: 1.30, brace_x: 6.0, brace_y: 16.0, nod: -0.16, eyes: 0.1 } }
+    Key { from: 21.0, ticks: 8.0, pose: Pose { hip: 14.0, shift: -1.0, lean: 0.24, near: Foot { x: 7.0, y: 2.0, turn: 0.15 }, far: Foot { x: -6.0, y: 1.0, turn: -0.35 }
+        hand_x: 7.0, hand_y: 5.0, needle: 0.20, brace_x: 4.0, brace_y: 5.0, nod: 0.06, eyes: 0.6 } }
+]
+
+/// The last blow, or thorns: the body gets stiff, and then all of it goes down.
+const CAUGHT: [Key; 3] = [
+    Key { pose: Pose { hip: 18.0, lean: -0.42, squash: -0.14, near: Foot { x: 6.5, y: 3.0, turn: 0.30 }, far: Foot { x: -4.0, y: 1.5, turn: -0.60 }
+        hand_x: 10.0, hand_y: 15.0, needle: 1.05, brace_x: -8.0, brace_y: 15.0, nod: -0.46, eyes: 0.1 } }
+    Key { from: 6.0, ticks: 9.0, pose: Pose { hip: 14.0, lean: 0.34, near: Foot { x: 6.0 }, far: Foot { x: -6.0, turn: -0.30 }
+        hand_x: 6.0, hand_y: 0.0, needle: -0.90, brace_x: 4.0, brace_y: -1.0, nod: 0.44, eyes: 0.1 } }
+    Key { from: 14.0, ticks: 12.0, pose: Pose { hip: 8.6, shift: -1.0, lean: 0.62, squash: 0.06, near: Foot { x: 7.0 }, far: Foot { x: -9.0, y: 0.3, turn: -1.10 }
+        hand_x: 7.0, hand_y: 0.5, needle: -0.50, brace_x: 6.0, brace_y: -1.0, nod: 0.60, eyes: 0.1 } }
+]
+/// Back on safe ground: the hero kneels, holds the needle in the ground, and pulls up on it.
+const RETURN: [Key; 3] = [
+    Key { pose: Pose { hip: 8.3, shift: -3.0, lean: 0.36, squash: 0.06, near: Foot { x: 7.0 }, far: Foot { x: -9.0, y: 0.3, turn: -1.10 }
+        hand_x: 9.0, hand_y: 6.0, needle: -1.42, brace_x: 9.5, brace_y: 3.0, nod: 0.40, eyes: 0.2 } }
+    Key { from: 3.0, ticks: 6.0, pose: Pose { hip: 17.4, lean: -0.02, squash: -0.05, near: Foot { x: 5.0 }, far: Foot { x: -4.4 }, hand_x: 8.6, hand_y: 5.0, needle: -1.10, brace_x: -2.0, nod: -0.10 } }
+    Key { from: 8.0, ticks: 5.0, pose: Pose {} }
+]
+
+/// The feet hold the ground after a dash, and the weight of the body is behind them.
+const BRAKE: Pose = Pose { hip: 9.6, shift: -4.6, lean: -0.34, squash: 0.10, near: Foot { x: 12.0, y: 0.5, turn: 0.30 }, far: Foot { x: -4.0, y: 0.2, turn: -0.10 }
+    hand_x: 9.0, hand_y: 5.0, needle: -0.12, brace_x: -9.0, brace_y: 11.0, nod: 0.40 }
+
+/// A turn in a run: the hero looks to the new side, and the foot behind takes the old speed.
+const SKID: Pose = Pose { hip: 11.6, shift: 1.0, lean: 0.56, squash: 0.05, near: Foot { x: 7.0, y: 3.0, turn: 0.2 }, far: Foot { x: -15.0, y: 1.2, turn: -0.35 }
+    hand_x: -8.0, hand_y: 5.0, needle: 3.3, brace_x: 9.0, brace_y: 3.0, nod: -0.40 }
+
+/// A slide down a wall: the back is to the stone, the needle in it holds the weight, and the eyes look for the next wall.
+const CLING: Pose = Pose { hip: 13.6, shift: 2.0, lean: 0.24, squash: 0.02, near: Foot { x: -5.8, y: 9.0, turn: -1.25 }, far: Foot { x: -6.0, y: -3.0, turn: -1.42 }
+    hand_x: -4.6, hand_y: 13.6, needle: 2.55, brace_x: 5.5, brace_y: 4.0, nod: -0.22 }
+
+/// The push from a wall: two long legs point back to the stone.
+const VAULT: Pose = Pose { hip: 18.0, shift: 4.0, lean: 0.74, squash: -0.08, near: Foot { x: -11.0, y: 5.0, turn: -1.05 }, far: Foot { x: -14.0, y: 9.5, turn: -1.25 }
+    hand_x: -8.0, hand_y: 6.0, needle: 3.35, brace_x: 8.0, brace_y: 13.0, nod: -0.44 }
+
+/// The body for what the game shows. `time` runs always, and it moves what is at rest.
+fn pose_of(h: HeroShow, m: Memory, time: f32) -> Pose {
+    let tick = h.t * 60.0
+    match h.act {
+        .Idle => {
+            let (breath, late) = ((time * 2.2).sin(), (time * 2.2 - 0.9).sin())
+            // The weight goes slowly from one foot to the other.
+            let weight = std.f32.smoothstep(-0.7, 0.7, (time * 0.62).sin()) * 2.0 - 1.0
+            Pose { hip: 16.7 + breath * 0.42, shift: weight * 0.9, lean: 0.07 + weight * 0.03, squash: -breath * 0.026
+                hand_y: 2.7 + late * 0.6, needle: -0.40 + late * 0.03 + weight * 0.04, brace_y: 1.4 + late * 0.5
+                nod: -late * 0.035 - weight * 0.05, eyes: if (time * 0.31).fract() > 0.96 { 0.1 } else { 1.0 } }.mix(BRAKE, m.brake)
+        }
+        .Run => {
+            let p = run_pose(h.t)
+            Pose { hip: p.hip - m.sink * 3.4, squash: p.squash + m.sink * 0.10, needle: std.f32.lerp(p.needle, BRAKE.needle, m.brake), ..p }.mix(BRAKE, m.brake * 0.35).mix(SKID, std.f32.smoothstep(0.0, 0.7, m.turn))
+        }
+        .Skid => SKID
+        .Jump => LAUNCH.mix(STRIDE, std.f32.smoothstep(20.0, 15.0, h.vy)).mix(APEX, std.f32.smoothstep(14.0, 4.0, h.vy)).mix(VAULT, std.f32.smoothstep(0.0, 0.7, m.kick))
+        .Fall => {
+            let p = APEX.mix(DROP, std.f32.smoothstep(2.0, 8.0, -h.vy)).mix(FALLING, std.f32.smoothstep(8.0, 16.0, -h.vy)).mix(DASH[3].pose, m.brake * 0.8)
+            // In a jump to the front the feet reach ahead.
+            let reach = std.f32.min(h.vx.abs() / 8.0, 1.0) * std.f32.smoothstep(6.0, 15.0, -h.vy) * 3.0
+            Pose { near: Foot { x: p.near.x + reach, ..p.near }, far: Foot { x: p.far.x + reach, ..p.far }
+                brace_y: p.brace_y + (time * 23.0).sin() * 0.5, hand_y: p.hand_y + (time * 21.0).sin() * 0.4, ..p }
+        }
+        .Land => TOUCH.mix(SOFT.mix(DEEP, m.drop), std.f32.smoothstep(0.0, 3.0, tick)).mix(Pose { hip: 17.4 }, std.f32.smoothstep(4.0 + m.drop * 2.0, 12.0, tick))
+        .Side => if h.odd { at_key(RISE, tick) } else { at_key(LUNGE, tick) }.lifted(h.act, h.odd, m.air)
+        .Up => at_key(UPWARD, tick).lifted(h.act, h.odd, m.air)
+        // Both hands press the needle down, and the knees are above it.
+        .Down => Pose { hip: 17.0, shift: -0.5, lean: 0.34, squash: 0.04, near: Foot { x: 6.5, y: 9.0, turn: -0.7 }, far: Foot { x: -2.0, y: 7.0, turn: -1.0 }
+            hand_x: 3.2, hand_y: -1.6, needle: -1.57, brace_x: 2.4, brace_y: 0.4, nod: 0.10 }
+        .Dash => at_key(DASH, tick)
+        .Wall => CLING.mix(Pose { hip: CLING.hip - 1.0, lean: CLING.lean + 0.05, ..CLING }, 0.5 + 0.5 * (time * 26.0).sin())
+        .Hurt => at_key(WOUND, tick)
+        .Caught => at_key(CAUGHT, tick)
+        .Return => at_key(RETURN, tick)
+        .Heal => {
+            let pull = 0.5 - 0.5 * (h.t / 0.75 * TAU).cos()
+            Pose { hip: 8.3, shift: -3.0, lean: 0.30, squash: 0.05, near: Foot { x: 7.0 }, far: Foot { x: -9.0, y: 0.3, turn: -1.1 }
+                hand_x: 9.0, hand_y: 6.0 + pull * 4.0, needle: -1.42, brace_x: 9.5, brace_y: 3.0, nod: 0.24 }
+        }
+        .Rest => {
+            let breath = (time * 2.6).sin()
+            Pose { hip: 5.0, lean: -0.06, squash: 0.03 - breath * 0.015, near: Foot { x: 11.0, turn: 0.2 }, far: Foot { x: 8.5, turn: 0.2 }
+                hand_x: 5.5, hand_y: 5.5, needle: 1.28, brace_x: 6.0, brace_y: 3.0, nod: 0.30 + breath * 0.02, eyes: 0.1 }
+        }
+    }
+}
+
+/// Seconds from the last act to this one. A blow, a dash and a wound start at once: the player must see them in the first tick.
+fn blend_of(act: Act) -> f32 {
+    match act {
+        .Side | .Up | .Down | .Dash | .Hurt | .Caught | .Return => 0.0
+        .Land => 0.02
+        .Jump | .Skid | .Wall => 0.04
+        .Run | .Idle => 0.07
+        .Fall => 0.09
+        .Heal | .Rest => 0.14
+    }
+}

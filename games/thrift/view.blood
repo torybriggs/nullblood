@@ -1,0 +1,299 @@
+/// The picture: a marble pig in the moonlight, full of gold. It reads the world and changes nothing in it.
+namespace thrift
+
+const COLUMNS: u32 = 14
+const LAMPS: u64 = 4
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    c: nullblood.r2d.Canvas
+    marble: nullblood.r3d.Group
+    gold: nullblood.r3d.Group
+    /// The drop and the parts of the piglet: large, so they are rounder than the small gold.
+    hero: nullblood.r3d.Group
+    eyes: nullblood.r3d.Group
+    dust: nullblood.r3d.Group
+    skin: nullblood.r3d.MaterialId
+    metal: nullblood.r3d.MaterialId
+    black: nullblood.r3d.MaterialId
+    shake: nullblood.feel.Shake = nullblood.feel.Shake {}
+    clock: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    shaken: u32 = 0
+    struck: u32 = 0
+    voice: Voice = Voice {}
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn hex(c: u32) -> math.Vec3 { nullblood.r3d.rgb(c) }
+
+/// A number from 0 to 1 that is always the same for `n`.
+priv fn noise(n: u32) -> f32 {
+    let r = nullblood.feel.Rand.at(11, n.to_u64(), 0)
+    r.unit()
+}
+
+/// A ball of dust with a soft edge. `data` is its light, and how much of it is there.
+const DUST_CODE: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let front = saturate(dot(in.normal, in.view));
+    if (in.data.w <= 0.003 || front < 0.05) { return vec4f(0); }
+    let mass = fbm(in.world.xy * 0.8 + in.world.z * 0.5, 3);
+    let alpha = smoothstep(0.05, 0.9, front - (1 - mass) * 0.45) * in.data.w;
+    return vec4f(in.data.rgb * (0.6 + 0.6 * mass), alpha);
+}
+"
+
+priv fn lay_scenery(mut s: nullblood.r3d.Scene) {
+    let soil = s.material(nullblood.r3d.Material { color: hex(0x35304e), second: hex(0x1f1c33), mottle: 0.5, rough: 0.42, finish: .Tiles, size: 7.0, relief: 0.5, coat: 0.5 })
+    let _ = s.place(s.mesh(nullblood.r3d.cylinder(120.0, 0.4, 120.0, 0.0, 64)), nullblood.r3d.Instance { at: v(0.0, -0.2, 0.0), material: soil })
+    let rock = s.material(nullblood.r3d.Material { color: hex(0x8f8aa0), second: hex(0x6a6580), mottle: 0.4, rough: 0.7, finish: .Stone, size: 5.0, relief: 0.4 })
+    let trim = s.material(nullblood.r3d.Material { color: hex(0xffa81e), metal: 1.0, rough: 0.25, glow: v(0.35, 0.15, 0.01), finish: .Brushed, size: 1.2 })
+    let _ = s.place(s.mesh(nullblood.r3d.box(PLINTH_X * 2.0, STAND, PLINTH_Z * 2.0, 0.08)), nullblood.r3d.Instance { at: v(0.0, STAND * 0.5, 0.0), material: rock })
+    let _ = s.place(s.mesh(nullblood.r3d.box(PLINTH_X * 2.0 + 0.1, 0.16, PLINTH_Z * 2.0 + 0.1, 0.04)), nullblood.r3d.Instance { at: v(0.0, STAND - 0.30, 0.0), material: trim })
+    // Old columns far behind the pig give depth and scale.
+    let pillar = s.mesh(nullblood.r3d.cylinder(1.7, 1.0, 1.5, 0.02, 20))
+    let far: Vec<nullblood.r3d.Instance> = []
+    for i in 0..COLUMNS {
+        let a = 2.35 + i.to_f32() * 0.21
+        let r = 40.0 + noise(i) * 14.0
+        let tall = if i % 3 == 1 { 6.0 + noise(i + 30) * 6.0 } else { 19.0 + noise(i + 60) * 5.0 }
+        far.push(nullblood.r3d.Instance { at: v(a.cos() * r, tall * 0.5, a.sin() * r), scale: v(1.0, tall, 1.0), material: rock })
+    }
+    let _ = s.group(pillar, far)
+}
+
+priv fn light_night(mut s: nullblood.r3d.Scene) {
+    s.sky = nullblood.r3d.Sky { gradient: true, top: hex(0x0a0d2c), horizon: hex(0x7a55a6), ground: hex(0x1b1a3a), stars: 1.0, clouds: 0.3, haze: 0.5, ambient: 1.05 }
+    s.sun.to = v(0.74, 0.56, 0.30)
+    s.sun.color = v(1.0, 0.80, 0.66)
+    s.sun.power = 5.5
+    s.sun.width = 0.03
+    s.sun.reach = 60.0
+    s.fog = nullblood.r3d.Fog { density: 0.007, falloff: 0.05, color: v(0.95, 0.85, 1.25) }
+    s.bloom = 0.16
+    s.exposure = 1.0
+    for _ in 0..LAMPS { s.lights.push(nullblood.r3d.Light { at: v(0.0, 6.0, 0.0), color: v(1.0, 0.62, 0.22), power: 0.0, range: 14.0, radius: 0.6 }) }
+}
+
+/// The place of a body between two ticks.
+priv fn between(w: World, id: u64, back: f32) -> math.Vec3 {
+    let b = w.solid.bodies[id]
+    if b.fixed { b.at } else { b.at.sub(b.velocity.scale(back)) }
+}
+
+priv fn fill_marble(mut p: Picture, w: World, back: f32) {
+    let skin = p.skin
+    let glow = math.Vec4.new(0.0, 0.0, 0.0, 0.0)
+    p.s.fill(p.marble, w.gold - w.marble) { mut out =>
+        for i in 0..w.gold - w.marble {
+            let id = (w.marble + i).to_u64()
+            let shade = 0.84 + 0.16 * noise(i)
+            // A block that is dust now waits below the ground.
+            let part = w.parts[i.to_u64()]
+            let tint = if part == .Dark { v(0.05, 0.02, 0.03) } else if part == .Pink { v(0.95 * shade, 0.50 * shade, 0.55 * shade) } else { v(shade, shade, shade) }
+            nullblood.r3d.Instance { at: between(w, id, back), turn: w.solid.bodies[id].turn, scale: math.Vec3.splat(CELL * w.whole(i)), material: skin, tint, data: glow }.write(mut out, i)
+        }
+    }
+}
+
+/// The gold, the drop, and the pieces of the gold piglet.
+priv fn fill_gold(mut p: Picture, w: World, alpha: f32, back: f32) {
+    let metal = p.metal
+    let n = w.of_gold()
+    let eye = p.s.camera
+    let time = (w.t.to_f32() + alpha) * nullblood.DT
+    p.s.fill(p.gold, n) { mut out =>
+        for i in 0..n {
+            let id = (w.gold + i).to_u64()
+            let size = GOLD * (0.92 + 0.12 * noise(i + 70))
+            nullblood.r3d.Instance { at: between(w, id, back), scale: math.Vec3.splat(size), material: metal }.write(mut out, i)
+        }
+    }
+    p.s.fill(p.hero, 1 + PIGLET) { mut out =>
+        let at = if w.phase == .Ready { rest_place(eye, time) } else { between(w, w.drop.to_u64(), back) }
+        let near: f32 = if w.phase == .Ready { DROP * 0.55 } else { DROP }
+        nullblood.r3d.Instance { at, scale: math.Vec3.splat(near), material: metal, data: math.Vec4.new(0.9, 0.0, 0.0, 0.0) }.write(mut out, 0)
+        let pose = piglet_pose(w, back, alpha)
+        for i in 0..PIGLET { piglet_part(pose, i, metal).write(mut out, 1 + i) }
+    }
+}
+
+/// Body, head, snout, two ears and four feet.
+const PIGLET: u32 = 9
+
+@derive(Copy)
+struct Pose { at: math.Vec3, turn: math.Quat, big: f32 }
+
+/// The gold piglet. At the end it jumps to the top of the gold, looks at the player, and hops for joy.
+priv fn piglet_pose(w: World, back: f32, alpha: f32) -> Pose {
+    let at = between(w, w.piglet.to_u64(), back)
+    let turn = w.solid.bodies[w.piglet.to_u64()].turn
+    if w.phase != .Done { return Pose { at, turn, big: 1.0 } }
+    let age = ((w.t - w.end_t).to_f32() + alpha) * nullblood.DT
+    let k = std.f32.smoothstep(0.1, 0.9, age)
+    let big = 1.0 + 1.3 * k
+    let hop = (age * 4.2).sin().abs() * std.f32.smoothstep(0.9, 1.2, age) * 0.9
+    let sway = 0.12 * (age * 4.2).sin() * k
+    let goal = w.perch.add(v(0.0, 0.62 * big, 0.0))
+    at = at.lerp(goal, k)
+    at.y += 14.0 * k * (1.0 - k) + hop
+    Pose { at, turn: turn.slerp(math.Quat.from_rotation_y(-0.30 + sway), k), big }
+}
+
+priv fn Pose.part(o: Pose, place: math.Vec3, size: math.Vec3, material: nullblood.r3d.MaterialId, glow: f32) -> nullblood.r3d.Instance {
+    nullblood.r3d.Instance { at: o.at.add(o.turn.mul_vec3(place.scale(o.big))), turn: o.turn, scale: size.scale(o.big), material, data: math.Vec4.new(glow, 0.0, 0.0, 0.0) }
+}
+
+priv fn piglet_part(o: Pose, i: u32, metal: nullblood.r3d.MaterialId) -> nullblood.r3d.Instance {
+    let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+    let (place, size) = if i == 0 { (v(-0.14, 0.0, 0.0), v(0.74, 0.56, 0.54)) }
+        else if i == 1 { (v(0.52, 0.22, 0.0), v(0.44, 0.44, 0.44)) }
+        else if i == 2 { (v(0.96, 0.13, 0.0), v(0.13, 0.17, 0.21)) }
+        else if i < 5 { (v(0.44, 0.68, 0.25 * side), v(0.10, 0.22, 0.15)) }
+        else { (v(if i < 7 { 0.28 } else { -0.48 }, -0.48, 0.28 * side), v(0.16, 0.20, 0.16)) }
+    o.part(place, size, metal, 1.0)
+}
+
+/// Two black eyes on the face, with a light in each. They blink, and go wide when the drop comes.
+priv fn fill_eyes(mut p: Picture, w: World, alpha: f32, back: f32) {
+    let list: [nullblood.r3d.Instance; 10] = [nullblood.r3d.Instance { scale: math.Vec3.ZERO }; 10]
+    let pose = piglet_pose(w, back, alpha)
+    let time = (w.t.to_f32() + alpha) * nullblood.DT
+    let blink = time % 3.4
+    let open: f32 = if w.phase != .Ready { 1.25 } else if blink > 3.26 { 0.12 } else { 1.0 }
+    for i in 0..2 {
+        let b = w.solid.bodies[w.eyes[i].to_u64()]
+        let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let at = between(w, w.eyes[i].to_u64(), back)
+        let face = v(0.30, 0.10, 0.14 * side)
+        list[i * 2] = nullblood.r3d.Instance { at: at.add(b.turn.mul_vec3(face)), turn: b.turn, scale: v(0.36, 0.66 * open, 0.52), material: p.black }
+        list[i * 2 + 1] = nullblood.r3d.Instance { at: at.add(b.turn.mul_vec3(face.add(v(0.30, 0.26 * open, 0.12)))), turn: b.turn, scale: math.Vec3.splat(0.13 * std.f32.min(open, 1.0)), material: p.black, data: math.Vec4.new(60.0, 0.0, 0.0, 0.0) }
+    }
+    // The piglet has eyes and two nostrils.
+    for i in 0..2 {
+        let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+        list[4 + i] = pose.part(v(0.86, 0.36, 0.19 * side), v(0.07, 0.11 * std.f32.min(open, 1.0), 0.08), p.black, 1.0)
+        list[6 + i] = pose.part(v(0.92, 0.41, 0.17 * side), v(0.025, 0.025, 0.025), p.black, 60.0)
+        list[8 + i] = pose.part(v(1.08, 0.13, 0.08 * side), v(0.02, 0.05, 0.035), p.black, 0.0)
+    }
+    p.s.set(p.eyes, list)
+}
+
+priv fn fill_dust(mut p: Picture, w: World) {
+    let list: [nullblood.r3d.Instance; 56] = [nullblood.r3d.Instance { scale: math.Vec3.ZERO }; 56]
+    for i in 0..PUFFS {
+        let d = w.puffs[i]
+        let age = (w.time - d.born) / 1.9
+        if age >= 1.0 || age < 0.0 { continue }
+        let grow = d.size * (0.6 + 2.0 * (1.0 - (1.0 - age) * (1.0 - age)))
+        let thick = 0.24 * (1.0 - age) * std.f32.min(age * 12.0, 1.0)
+        list[i] = nullblood.r3d.Instance { at: d.at.add(v(0.0, age * 1.2, 0.0)), scale: math.Vec3.splat(grow), data: math.Vec4.new(0.80, 0.56, 0.62, thick) }
+    }
+    p.s.set(p.dust, list)
+}
+
+/// Warm lamps go with the gold: the light runs out of the pig with it.
+priv fn move_lamps(mut p: Picture, w: World) {
+    let n = w.of_gold().to_u64()
+    let open = std.f32.clamp(w.crack / 9.0, 0.0, 1.0)
+    for i in 0..LAMPS {
+        let sum = math.Vec3.ZERO
+        let count: f32 = 0.0
+        let k = n * i / LAMPS
+        while k < n * (i + 1) / LAMPS {
+            sum = sum.add(w.solid.bodies[w.gold.to_u64() + k].at)
+            count += 1.0
+            k += 3
+        }
+        let l = p.s.lights[i]
+        l.at = sum.scale(1.0 / std.f32.max(count, 1.0)).add(v(0.0, 1.6, 0.0))
+        l.power = 14.0 + 40.0 * open
+        p.s.lights[i] = l
+    }
+}
+
+const MENU: nullblood.ui.Look = nullblood.ui.Look { light: nullblood.r2d.Color.hex(0xffb3bb), dark: nullblood.r2d.Color.hex(0x3a1420), mark: .Plate, weight: 0.12, track: 0.02 }
+
+fn how() -> nullblood.ui.Help {
+    nullblood.ui.Help {
+        goal: "Break the pig, then push as much gold as you can off the plinth."
+        touch: "Tap the pig to throw a drop of gold.\nThen tap the gold to push it off."
+        keys: "Click the pig to throw a drop of gold.\nThen click the gold to push it off."
+    }
+}
+
+priv fn hud(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+    p.c.begin(g, nullblood.r2d.Camera {})
+    p.c.hud()
+    let (width, _) = p.c.hud_size()
+    let unit = p.c.unit()
+    let seconds = (w.t.to_f32() + alpha) * nullblood.DT
+    if w.phase == .Ready {
+        p.c.wordmark("THRIFT", 1.0)
+        p.c.hint("TAP THE PIG", seconds, 1.0)
+    } else if w.phase == .Break {
+        let big = nullblood.r2d.Type { size: 46.0 * unit, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD) }
+        if w.shots < 2 && w.time - w.hit_time > 1.2 { p.c.hint("TAP THE GOLD TO PUSH IT OFF", seconds, 1.0) }
+        if w.free > 0 { let _ = p.c.number(w.free.to_i64(), width * 0.5, p.c.safe[0] + 66.0 * unit, big) }
+    } else if w.phase == .Done {
+        let since = ((w.t - w.end_t).to_f32() + alpha) * nullblood.DT - 0.7
+        let card = nullblood.r2d.Result { name: "SAVINGS ACCOUNT CLOSED", medal: w.medal(), value: nullblood.r2d.points(w.free), best: nullblood.r2d.points(w.best), record: w.record, note: "OF ${w.of_gold()} GOLD SET FREE" }
+        if since > 0.0 { p.c.result(card, since) }
+    }
+    g.pause.draw(mut p.c, MENU, how())
+    p.c.end_over(mut g)
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        let skin = s.material(nullblood.r3d.Material { color: hex(0xffb3bb), second: hex(0xe88a9a), mottle: 0.35, rough: 0.34, finish: .Stone, size: 2.4, relief: 0.10, coat: 0.5 })
+        let metal = s.material(nullblood.r3d.Material { color: hex(0xffa81e), metal: 1.0, rough: 0.16, glow: v(0.50, 0.22, 0.015) })
+        let black = s.material(nullblood.r3d.Material { color: hex(0x07060a), rough: 0.08, coat: 1.0, glow: v(0.05, 0.05, 0.055) })
+        lay_scenery(mut s)
+        light_night(mut s)
+        let none: [nullblood.r3d.Instance; 1] = [nullblood.r3d.Instance { scale: math.Vec3.ZERO }]
+        let marble = s.group(s.mesh(nullblood.r3d.box(1.0, 1.0, 1.0, 0.07, 2)), none)
+        let orb = s.mesh(nullblood.r3d.sphere(1.0, 14))
+        let round = s.mesh(nullblood.r3d.sphere(1.0, 24))
+        let gold = s.group(orb, none)
+        let hero = s.group(s.mesh(nullblood.r3d.sphere(1.0, 40)), none)
+        let eyes = s.group(round, none, nullblood.r3d.STANDARD, false)
+        let dust = s.group(round, none, s.look(mut g, DUST_CODE, true), false)
+        let _ = w
+        Picture { s: move s, c: nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64)), marble, gold, hero, eyes, dust, skin, metal, black }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        p.s.resize(mut g)
+        p.c.resize(mut g)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let dt = p.clock.advance((w.t.to_f64() + alpha.to_f64()) * nullblood.DT.to_f64())
+        if w.hit_t != p.shaken {
+            p.shaken = w.hit_t
+            if w.phase == .Break { p.shake.add(0.75) }
+        }
+        if w.struck_t != p.struck {
+            p.struck = w.struck_t
+            if w.phase == .Break { p.shake.add(0.4) }
+        }
+        p.shake.step(dt)
+        let c = w.camera(g.width.to_f32() / g.height.to_f32(), alpha)
+        let jolt = p.shake.turn3(g.motion).scale((c.target.sub(c.eye)).length() * 0.35)
+        c.target = c.target.add(jolt)
+        p.s.camera = c
+        p.s.time = (w.t.to_f32() + alpha) * nullblood.DT
+        let back = (1.0 - alpha) * w.last
+        fill_marble(mut p, w, back)
+        fill_gold(mut p, w, alpha, back)
+        fill_eyes(mut p, w, alpha, back)
+        fill_dust(mut p, w)
+        move_lamps(mut p, w)
+        p.s.draw(mut g)
+        hud(mut p, w, mut g, alpha)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.voice.hear(w, mut audio) }
+}

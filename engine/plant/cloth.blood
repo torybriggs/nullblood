@@ -1,0 +1,118 @@
+/// Flags, sails and cloth that hangs, and a wooden fence.
+namespace nullblood.plant
+
+/// Which side does not move.
+@derive(Copy, Eq)
+pub enum Hold { Left, Top }
+
+/// A cloth in the XY plane. The held side is at 0: a flag goes to +X from its pole, and a hanging cloth goes down from `at`, with its middle at 0.
+@derive(Copy)
+pub struct Cloth {
+    pub wide: f32 = 1.8
+    pub high: f32 = 1.2
+    pub hold: Hold = .Left
+    /// Its own answer to the wind: 1 is a flag, 0.3 is a heavy rug.
+    pub loose: f32 = 1.0
+    pub material: nullblood.r3d.MaterialId
+}
+
+/// A cloth with the material of the scene.
+pub fn Plants.cloth(mut p: Plants, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, cloth: Cloth, spots: [Spot]) -> nullblood.r3d.Group {
+    let look = if p.plain_cloth is .Some(old) { old } else { s.leaf_look(mut gpu, "$WIND$CLOTH_BEND${CLOTH_SURFACE.replace("PICTURE", "")}", 1.0) }
+    p.plain_cloth = .Some(look)
+    p.hang(mut s, cloth, spots, look)
+}
+
+/// A cloth with a picture from a file: `cloth.material` comes from `art.add`, with `wrap: true` for one picture on the full cloth.
+pub fn Plants.printed(mut p: Plants, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, art: nullblood.r3d.Pictures, cloth: Cloth, spots: [Spot]) -> nullblood.r3d.Group {
+    for (pictures, look) in p.printed_cloth { if pictures == art.look { return p.hang(mut s, cloth, spots, look) } }
+    let look = art.look_with(mut gpu, mut s, "$WIND$CLOTH_BEND${CLOTH_SURFACE.replace("PICTURE", "photo_surface(q, s);")}", 1.0)
+    p.printed_cloth.push((art.look, look))
+    p.hang(mut s, cloth, spots, look)
+}
+
+priv fn Plants.hang(mut p: Plants, mut s: nullblood.r3d.Scene, cloth: Cloth, spots: [Spot], look: nullblood.r3d.Look) -> nullblood.r3d.Group {
+    let shape = nullblood.r3d.Shape.new()
+    let (n, m) = (std.num.clamp((cloth.wide * 14.0).to_u32(), 6, 40), std.num.clamp((cloth.high * 14.0).to_u32(), 6, 40))
+    let (left, low): (f32, f32) = match cloth.hold { .Left => (0.0f32, -0.5f32), .Top => (-0.5f32, -1.0f32) }
+    for j in 0..=m {
+        for i in 0..=n {
+            let (u, v) = (i.to_f32() / n.to_f32(), j.to_f32() / m.to_f32())
+            let _ = shape.vertex(math.Vec3.new((u + left) * cloth.wide, (v + low) * cloth.high, 0.0), math.Vec3.Z, u, v)
+        }
+    }
+    for j in 0..m { for i in 0..n { let a = j * (n + 1) + i; shape.quad(a, a + 1, a + n + 1, a + n + 2) } }
+    let list = Vec.with_capacity<nullblood.r3d.Instance>(spots.len())
+    for spot in spots {
+        list.push(nullblood.r3d.Instance {
+            at: spot.at, turn: math.Quat.from_rotation_y(spot.turn), scale: math.Vec3.splat(spot.size), material: cloth.material, tint: spot.tint
+            data: math.Vec4 { x: cloth.loose, y: 0.0, z: 0.0, w: if cloth.hold == .Left { cloth.wide * spot.size } else { 0.0 - cloth.high * spot.size } }
+        })
+    }
+    let mesh = s.mesh(shape)
+    p.keep(mut s, mesh, look, move list)
+}
+
+/// A wooden fence through `points` on the ground: posts, two rails and pointed boards. It is one shape for any material.
+pub fn fence(points: [math.Vec3], high: f32 = 1.0, gap: f32 = 0.17) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let board = nullblood.r3d.extrude([
+        math.Vec2.new(-0.045, 0.0), math.Vec2.new(0.045, 0.0), math.Vec2.new(0.045, high * 0.9), math.Vec2.new(0.0, high), math.Vec2.new(-0.045, high * 0.9)
+    ], 0.022, 0.005)
+    let post = nullblood.r3d.box(0.09, high * 1.06, 0.09, 0.01, 1)
+    let rand = nullblood.feel.Rand.stream(7, 74)
+    for i in 0..points.len() {
+        s.add(post, points[i].add(math.Vec3.Y.scale(high * 0.53)))
+        if i + 1 == points.len() { break }
+        let (a, b) = (points[i], points[i + 1])
+        let way = b.sub(a)
+        let flat = math.Vec3.new(way.x, 0.0, way.z)
+        let long = flat.length()
+        let turn = math.Quat.from_rotation_y(std.f32.atan2(0.0 - way.z, way.x))
+        let rail = nullblood.r3d.box(way.length(), 0.07, 0.03, 0.006, 1)
+        let tilt = turn.mul(math.Quat.from_rotation_z(std.f32.atan2(way.y, long)))
+        for k in [0.28f32, 0.72f32] { s.add(rail, a.lerp(b, 0.5).add(math.Vec3.Y.scale(high * k)), tilt) }
+        let count = std.num.max((long / std.f32.max(gap, 0.05)).to_u32(), 1)
+        let out = turn.mul_vec3(math.Vec3.Z).scale(0.028)
+        for j in 0..count {
+            let at = a.lerp(b, (j.to_f32() + 0.5) / count.to_f32()).add(out).add(math.Vec3.Y.scale(0.03 + rand.spread() * 0.015))
+            s.add(board, at, turn.mul(math.Quat.from_rotation_z(rand.spread() * 0.035)))
+        }
+    }
+    s
+}
+
+/// `data.x`: how loose it is. `data.w`: the width of a flag, or minus the height of a cloth that hangs. A wave goes away from the held
+/// side and gets larger. A flag in a light wind goes down.
+const CLOTH_BEND: str = r"
+fn bend(in: BendIn) -> vec3f {
+    let wind = in.data.yz;
+    let force = min(length(wind), 2.0) * in.data.x;
+    let blow = 0.55 + 0.6 * gust(in.root.xz, wind, in.time);
+    let n = in.normal;
+    if (in.data.w > 0) {
+        let far = in.uv.x * in.data.w;
+        let wave = far * 6.2 - in.time * (5.5 + 2.5 * force) + in.uv.y * 1.6 + in.seed * 6;
+        let push = (sin(wave) * 0.6 + sin(wave * 1.73 + 1.3) * 0.25) * min(far * 0.35, 0.2) * min(0.4 + force * 1.4, 1.5) * blow;
+        let drop = saturate(1 - force * 1.7) * far * far * 0.35 / max(in.data.w, 0.1);
+        return in.world + n * push - vec3f(0, drop, 0);
+    }
+    let far = (1 - in.uv.y) * -in.data.w;
+    let push = dot(vec3f(wind.x, 0, wind.y), n) * in.data.x * blow * far * far * 0.16 / max(-in.data.w, 0.1);
+    let wave = sin(far * 3.2 - in.time * 2.6 + in.uv.x * 5 + in.seed * 6) * 0.05 + sin(in.uv.x * 15 + 1) * 0.035;
+    return in.world + n * (push + wave * min(far, 1.0) * (0.35 + force));
+}
+"
+
+/// The wave turns the surface, so its normal comes from the next pixels.
+const CLOTH_SURFACE: str = r"
+fn through() -> f32 { return 0.4; }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    var n = normalize(cross(in.world_dy, in.world_dx));
+    if (dot(n, in.view) < 0) { n = -n; }
+    (*s).normal = n;
+    var q = in;
+    q.normal = n;
+    PICTURE
+}
+"

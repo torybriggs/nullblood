@@ -1,0 +1,110 @@
+namespace kernels;
+
+// Benchmark only. The host must supply live, disjoint, aligned arrays of the
+// same size as the SoA versions. n counts items. There are no slice limits on
+// raw pointers. Keep the small plane table and local bins checked.
+@export("k_transform_ptr")
+pub fn transform_ptr(a: std.ffi.Ptr<f32>, dst: std.ffi.MutPtr<f32>, count: u32) {
+    provide { std.Unsafe } {
+        let n = count.to_u64()
+        for i in 0..n {
+            let m = matrix(a.read_at(i), a.read_at(n+i), a.read_at(2*n+i),
+                a.read_at(3*n+i), a.read_at(4*n+i), a.read_at(5*n+i), a.read_at(6*n+i),
+                a.read_at(7*n+i), a.read_at(8*n+i), a.read_at(9*n+i))
+            for j in 0..12 { dst.write_at(j*n+i, m.rows[j]) }
+        }
+    }
+}
+
+@export("k_cull_ptr")
+pub fn cull_ptr(a: std.ffi.Ptr<f32>, planes: [Plane], dst: std.ffi.MutPtr<u32>, count: u32) {
+    provide { std.Unsafe } {
+        let n = count.to_u64()
+        for i in 0..n {
+            dst.write_at(i, visible(a.read_at(i), a.read_at(n+i), a.read_at(2*n+i), a.read_at(3*n+i), planes))
+        }
+    }
+}
+
+@export("k_particle_ptr")
+pub fn particle_ptr(ps: std.ffi.MutPtr<f32>, dt: f32, count: u32) {
+    provide { std.Unsafe } {
+        let n = count.to_u64()
+        for i in 0..n {
+            let vy = ps.read_at(4*n+i) - 9.81 * dt
+            ps.write_at(4*n+i, vy)
+            ps.write_at(i, ps.read_at(i) + ps.read_at(3*n+i) * dt)
+            ps.write_at(n+i, ps.read_at(n+i) + vy * dt)
+            ps.write_at(2*n+i, ps.read_at(2*n+i) + ps.read_at(5*n+i) * dt)
+        }
+    }
+}
+
+@export("k_grid_ptr")
+pub fn grid_ptr(a: std.ffi.Ptr<f32>, dt: f32, pos: std.ffi.MutPtr<f32>, heads: std.ffi.MutPtr<u32>,
+                links: std.ffi.MutPtr<u32>, counts: std.ffi.MutPtr<u32>, count: u32) {
+    provide { std.Unsafe } {
+        let n = count.to_u64()
+        for i in 0..n {
+            pos.write_at(i, a.read_at(i) + a.read_at(2*n+i)*dt)
+            pos.write_at(n+i, a.read_at(n+i) + a.read_at(3*n+i)*dt)
+            pos.write_at(2*n+i, a.read_at(4*n+i))
+        }
+        for h in 0..16384 { heads.write_at(h, 0) }
+        for i in 0..n {
+            let x = pos.read_at(i)
+            let y = pos.read_at(n+i)
+            let r = pos.read_at(2*n+i)
+            let cell = x.to_u64() + 128*y.to_u64()
+            let hits: u32 = 0
+            for row in 0..3 {
+                let start = cell - 129 + row*128
+                for col in 0..3 {
+                    let link = heads.read_at(start+col)
+                    while link != 0 {
+                        let j = link.to_u64() - 1
+                        let limit = r + pos.read_at(2*n+j)
+                        if (x-pos.read_at(j)).abs() <= limit && (y-pos.read_at(n+j)).abs() <= limit {
+                            hits += 1
+                        }
+                        link = links.read_at(j)
+                    }
+                }
+            }
+            counts.write_at(i, hits)
+            links.write_at(i, heads.read_at(cell))
+            heads.write_at(cell, i.to_u32()+1)
+        }
+    }
+}
+
+priv fn pass_ptr(src: std.ffi.Ptr<u32>, dst: std.ffi.MutPtr<u32>, n: u64, shift: u32) needs { std.Unsafe } {
+    let bins: [u32; 256] = [0; 256]
+    for i in 0..n {
+        let d = ((src.read_at(i) >> shift) & 255).to_u64()
+        bins[d] += 1
+    }
+    let total: u32 = 0
+    for b in mut bins {
+        let size = b
+        b = total
+        total += size
+    }
+    for i in 0..n {
+        let key = src.read_at(i)
+        let d = ((key >> shift) & 255).to_u64()
+        dst.write_at(bins[d].to_u64(), key)
+        bins[d] += 1
+    }
+}
+
+@export("k_radix_ptr")
+pub fn radix_ptr(src: std.ffi.Ptr<u32>, tmp: std.ffi.MutPtr<u32>, dst: std.ffi.MutPtr<u32>, count: u32) {
+    provide { std.Unsafe } {
+        let n = count.to_u64()
+        pass_ptr(src, tmp, n, 0)
+        pass_ptr(std.ffi.Ptr.as_const(tmp), dst, n, 8)
+        pass_ptr(std.ffi.Ptr.as_const(dst), tmp, n, 16)
+        pass_ptr(std.ffi.Ptr.as_const(tmp), dst, n, 24)
+    }
+}

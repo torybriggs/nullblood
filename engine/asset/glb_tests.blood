@@ -1,0 +1,125 @@
+namespace nullblood.asset
+
+/// A file with one triangle on two bones. The second bone turns a quarter circle in one second.
+/// `more`: another part of the mesh.
+priv fn sample(more: str = "") -> Vec<u8> {
+    // Each ' becomes " in the file.
+    let json: Vec<u8> = []
+    for line in [
+        "{'asset':{'version':'2.0'},'scene':0,'scenes':[{'nodes':[0,1]}],"
+        "'nodes':[{'mesh':0,'skin':0},{'translation':[0,1,0],'children':[2]},{'translation':[0,2,0],'scale':[2,2,2]}],"
+        "'meshes':[{'primitives':[{'attributes':{'POSITION':0,'JOINTS_0':1,'WEIGHTS_0':2,'TEXCOORD_0':3},'indices':4,'material':0}", more.clone(), "]}],"
+        "'materials':[{'pbrMetallicRoughness':{'baseColorFactor':[1,0.5,0.25,1],'metallicFactor':0,'baseColorTexture':{'index':0}},'emissiveFactor':[0,0,1]}],"
+        "'textures':[{'source':0}],'images':[{'bufferView':6,'mimeType':'image/png'}],"
+        "'skins':[{'joints':[1,2]}],"
+        "'animations':[{'name':'Turn','channels':[{'sampler':0,'target':{'node':2,'path':'rotation'}}],'samplers':[{'input':5,'output':6}]}],"
+        "'accessors':[{'bufferView':0,'componentType':5126,'count':3,'type':'VEC3'},{'bufferView':1,'componentType':5121,'count':3,'type':'VEC4'},"
+        "{'bufferView':2,'componentType':5121,'normalized':true,'count':3,'type':'VEC4'},{'bufferView':3,'componentType':5126,'count':3,'type':'VEC2'},"
+        "{'bufferView':4,'componentType':5123,'count':3,'type':'SCALAR'},{'bufferView':5,'componentType':5126,'count':2,'type':'SCALAR'},"
+        "{'bufferView':6,'componentType':5126,'count':2,'type':'VEC4'}],"
+        "'bufferViews':[{'buffer':0,'byteLength':36},{'buffer':0,'byteOffset':36,'byteLength':12},{'buffer':0,'byteOffset':48,'byteLength':12},"
+        "{'buffer':0,'byteOffset':60,'byteLength':24},{'buffer':0,'byteOffset':84,'byteLength':6},{'buffer':0,'byteOffset':92,'byteLength':8},"
+        "{'buffer':0,'byteOffset':100,'byteLength':32}],'buffers':[{'byteLength':132}]}"
+    ] { for i in 0..line.len() { json.push(if line.byte(i) == 39 { 34 } else { line.byte(i) }) } }
+    let out: Vec<u8> = []
+    let pad = (4 - json.len() % 4) % 4
+    let size = json.len() + pad
+    for w in [MAGIC, 2, (12 + 8 + size + 8 + 132).to_u32(), size.to_u32(), JSON_CHUNK] { word(mut out, w) }
+    for b in json { out.push(b) }
+    for _ in 0..pad { out.push(32) }
+    word(mut out, 132)
+    word(mut out, BINARY_CHUNK)
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] { word(mut out, f.to_bits()) }
+    for b in [0u8, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0] { out.push(b) }
+    for b in [255u8, 0, 0, 0, 255, 0, 0, 0, 51, 204, 0, 0] { out.push(b) }
+    for f in [0.0f32, 0.0, 1.0, 0.0, 0.0, 1.0] { word(mut out, f.to_bits()) }
+    for b in [0u8, 0, 1, 0, 2, 0, 0, 0] { out.push(b) }
+    for f in [0.0f32, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.70710678, 0.70710678] { word(mut out, f.to_bits()) }
+    out
+}
+
+priv fn word(mut out: Vec<u8>, x: u32) { for k in 0..4 { out.push(((x >> (8 * k.to_u32())) & 255).to_u8()) } }
+
+priv fn close(a: math.Vec3, x: f32, y: f32, z: f32) -> bool { a.sub(math.Vec3.new(x, y, z)).length() < 0.0001 }
+
+/// Reads the bytes and uses all of the result. It gives false for a bad file.
+priv fn works(bytes: [u8]) -> bool {
+    let g = Glb.read(bytes) catch { BadGlb.Bad { .. } => return false }
+    for c in 0..g.clips.len() {
+        for s in [-1.0f32, 0.0, 0.3, 1.0, 7.5] {
+            let places = g.pose(.Some(c.to_u32()), s)
+            for r in g.skins { let _ = r.bones(places) }
+        }
+    }
+    true
+}
+
+test "a file gives its shape, material, picture, skin and clip" {
+    let bytes = sample()
+    let g = Glb.read(bytes) catch { BadGlb.Bad { why } => { assert why == ""; return } }
+    assert g.meshes.len() == 1 && g.meshes[0].len() == 1 && g.materials.len() == 2
+    let p = g.meshes[0][0]
+    assert p.material == 0 && p.holds.len() == 3
+    assert p.holds[2].parts[0] > 0.199 && p.holds[2].parts[0] < 0.201 && p.holds[2].bones[1] == 1
+    let m = g.materials[0]
+    assert m.material.color.y == 0.5 && m.material.metal == 0.0 && m.material.rough == 1.0 && m.material.glow.z == 1.0
+    assert m.color == .Some(0) && m.normal is .None
+    assert g.images[0].size == 32 && g.images[0].from.to_u64() + 32 == bytes.len()
+    assert g.clip("Turn") == .Some(0) && g.clip("Run") is .None
+    assert g.notes.is_empty()
+}
+
+test "a clip moves the bones, and the children move with their parent" {
+    let g = Glb.read(sample()) catch { _ => { assert false; return } }
+    let rest = g.pose(.None, 0.0)
+    assert close(rest[2].transform_point3(math.Vec3.X), 2.0, 3.0, 0.0)
+    // After half of the quarter turn, X points to 45 degrees.
+    let half = g.pose(.Some(0), 0.5)
+    assert close(half[2].transform_point3(math.Vec3.X), 1.41421, 4.41421, 0.0)
+    assert g.skins[0].bones(half).len() == 2
+}
+
+test "a cut file fails with a reason" {
+    let bytes = sample()
+    assert works(bytes)
+    for n in 0..bytes.len() { assert !works(bytes[0..n]) }
+}
+
+test "a file with changed bytes gives an error or a model, and never a trap" (seed: u64) {
+    let bytes = sample()
+    let text = 20 + std.bytes.load_u32_le(bytes, 12).to_u64()
+    let swaps = "0123456789-.,eE[]{}\" "
+    let (state, good) = (seed * 7919 + 1, 0u32)
+    for i in 0..bytes.len() {
+        let old = bytes[i]
+        state = (state * 48271) % 2147483647
+        // In the text, a changed digit or sign gets deeper into the reader than a random byte.
+        bytes[i] = if i > 20 && i < text { swaps.byte(state % swaps.len()) } else { (state % 256).to_u8() }
+        if works(bytes) { good += 1 }
+        bytes[i] = old
+    }
+    assert good > 0
+}
+
+test "a mesh can have a part with bones and then a part with none" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = nullblood.r3d.Scene.open(mut gpu)
+    let m = Models.open(mut gpu, mut s)
+    for _ in 0..2 { let _ = m.body(mut gpu, "mixed.glb") }
+    let bytes = sample(",{'attributes':{'POSITION':0},'indices':4,'material':0}")
+    let words: Vec<u32> = []
+    for i in 0..bytes.len() / 4 {
+        let w: u32 = 0
+        for k in 0..4u64 { w = w | (bytes[i * 4 + k].to_u32() << (8 * k.to_u32())) }
+        words.push(w)
+    }
+    gpu.deliver(m.files[0].answer.id, words)
+    m.update(mut gpu, mut s)
+    for w in m.files[0].waits { gpu.deliver(w.answer.id, [1]) }
+    m.update(mut gpu, mut s)
+    assert m.problem == "" && m.bodies[0].made && m.bodies[1].made
+    // The bodies share the part with no bones, and each has its own skin.
+    assert m.bodies[0].draws.len() == 2 && m.bodies[1].draws.len() == 2
+    assert m.bodies[0].draws[0].rig is .Some(_) && m.bodies[0].draws[1].rig is .None
+    assert m.bodies[0].draws[1].mesh == m.bodies[1].draws[1].mesh && m.bodies[0].draws[0].mesh != m.bodies[1].draws[0].mesh
+}

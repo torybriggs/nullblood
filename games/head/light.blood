@@ -1,0 +1,98 @@
+/// The shader: stone, the gold in its cracks, and the lines.
+/// `hash` is hash13 of "Hash without Sine" by David Hoskins (MIT), with other numbers: THIRD-PARTY-NOTICES.md.
+namespace head
+
+const CODE: str = r"
+struct Frame { eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f, turn: mat3x3f, cut: f32, drawn: f32, scale: f32, breath: f32 }
+@group(0) @binding(0) var<uniform> frame: Frame;
+struct Varying { @builtin(position) clip: vec4f, @location(0) @interpolate(perspective, centroid) world: vec3f, @location(1) @interpolate(perspective, centroid) normal: vec3f, @location(2) @interpolate(perspective, centroid) object: vec4f }
+fn place(p: vec3f, n: vec4f) -> Varying {
+    let world = frame.turn * p;
+    let q = world - frame.eye.xyz;
+    return Varying(vec4f(dot(frame.right.xyz, q) * frame.right.w, dot(frame.up.xyz, q) * frame.up.w, frame.eye.w, dot(frame.ahead.xyz, q)), world, frame.turn * n.xyz, vec4f(p, n.w));
+}
+/// Pixels from a line of 45 degrees: below 0 is the upper left.
+fn off(at: vec2f, line: f32) -> f32 { return (at.x + at.y - line) * 0.7071; }
+fn hash(p: vec3f) -> f32 { var q = fract(p * vec3f(0.1031, 0.1030, 0.0973)); q += dot(q, q.yxz + 33.33); return fract((q.x + q.y) * q.z); }
+/// Soft noise from 0 to 1, and its slope.
+fn noise(p: vec3f) -> vec4f {
+    let i = floor(p); let f = fract(p);
+    let u = f * f * (3 - 2 * f); let d = 6 * f * (1 - f);
+    let a = hash(i); let b = hash(i + vec3f(1, 0, 0)); let c = hash(i + vec3f(0, 1, 0)); let e = hash(i + vec3f(1, 1, 0));
+    let g = hash(i + vec3f(0, 0, 1)); let h = hash(i + vec3f(1, 0, 1)); let j = hash(i + vec3f(0, 1, 1)); let k = hash(i + vec3f(1, 1, 1));
+    let x0 = mix(a, b, u.x); let x1 = mix(c, e, u.x); let x2 = mix(g, h, u.x); let x3 = mix(j, k, u.x);
+    let y0 = mix(x0, x1, u.y); let y1 = mix(x2, x3, u.y);
+    return vec4f(d.x * mix(mix(b - a, e - c, u.y), mix(h - g, k - j, u.y), u.z), d.y * mix(x1 - x0, x3 - x2, u.z), d.z * (y1 - y0), mix(y0, y1, u.z));
+}
+/// The stone is in pieces: each place belongs to the nearest center. A triangle is small, so the four centers that are nearest to a corner
+/// are enough for all its pixels.
+struct Stone { @builtin(position) clip: vec4f, @location(0) @interpolate(perspective, centroid) world: vec3f, @location(1) @interpolate(perspective, centroid) normal: vec3f, @location(2) @interpolate(perspective, centroid) object: vec4f, @location(3) @interpolate(flat) a: vec3f, @location(4) @interpolate(flat) b: vec3f, @location(5) @interpolate(flat) c: vec3f, @location(6) @interpolate(flat) d: vec3f }
+fn piece_place(p: vec3f) -> vec3f { return p * 3.1 + 7.3; }
+@vertex fn vs_stone(@location(0) at: vec3f, @location(1) n: vec4f) -> Stone {
+    let p = piece_place(at); let i = floor(p);
+    var near = array<vec4f, 4>(vec4f(9), vec4f(9), vec4f(9), vec4f(9)); // A center and its distance. The nearest is first.
+    for (var k = 0; k < 27; k++) {
+        let c = i + vec3f(f32(k % 3), f32(k / 3 % 3), f32(k / 9)) - 1;
+        let center = c + vec3f(hash(c), hash(c + 17.3), hash(c + 41.7));
+        var next = vec4f(center, distance(center, p));
+        for (var j = 0; j < 4; j++) { if (next.w < near[j].w) { let old = near[j]; near[j] = next; next = old; } }
+    }
+    let v = place(at, n);
+    return Stone(v.clip, v.world, v.normal, v.object, near[0].xyz, near[1].xyz, near[2].xyz, near[3].xyz);
+}
+/// How far a place is from the next piece: 0 on the line between two pieces.
+fn crack_at(v: Stone, p: vec3f) -> f32 {
+    let far = vec4f(distance(p, v.a), distance(p, v.b), distance(p, v.c), distance(p, v.d));
+    let low = min(far.xy, far.zw); let high = max(far.xy, far.zw);
+    return min(max(low.x, low.y), min(high.x, high.y)) - min(low.x, low.y);
+}
+@fragment fn fs_stone(v: Stone) -> @location(0) vec4f {
+    let off = off(v.clip.xy, frame.cut);
+    // The side of the mesh is empty. It has a depth, so the lines behind the face do not show.
+    if (off < 0) { return vec4f(0); }
+    let p = v.object.xyz;
+    let wide = noise(p * 5.0 + 3.0); let mid = noise(p * 17.0); let fine = noise(p * 61.0); let grain = noise(p * 170.0);
+    let bump = frame.turn * (wide.xyz * 0.05 + mid.xyz * 0.10 + fine.xyz * 0.16 + grain.xyz * 0.12);
+    let n = normalize(normalize(v.normal) - bump * 0.55);
+    let e = normalize(frame.eye.xyz - v.world);
+    let open = saturate(v.object.w);
+    // The stone broke one time, and gold holds its pieces together.
+    let warp = p + (vec3f(mid.w, fine.w, wide.w) - 0.5) * vec3f(0.07, 0.07, 0.12);
+    let crack = crack_at(v, piece_place(warp));
+    let near = exp(-off / (120.0 * frame.scale)) * (1 + 0.5 * frame.breath);
+    let full = 0.010 + 0.022 * near + 0.016 * (mid.w - 0.5);
+    let vein = smoothstep(full + 0.012 / frame.scale, full, crack);
+    let dark = smoothstep(0.09, 0.0, crack) * 0.4;
+
+    var stone = mix(vec3f(0.54, 0.49, 0.42), vec3f(0.76, 0.71, 0.63), mid.w * 0.6 + fine.w * 0.4);
+    stone = mix(stone, vec3f(0.33, 0.30, 0.25), saturate((0.62 - open) * 1.5) * 0.7);
+    stone *= 1 - dark;
+    let sun = normalize(vec3f(-0.78, 0.60, 0.34));
+    let lit = saturate(dot(n, sun)) * smoothstep(0.1, 0.75, open);
+    let sky = 0.5 + 0.5 * n.y;
+    var c = stone * (vec3f(1.72, 1.36, 1.00) * lit + mix(vec3f(0.09, 0.05, 0.055), vec3f(0.24, 0.20, 0.22), sky) * open);
+    c += stone * vec3f(0.62, 0.26, 0.20) * pow(saturate(dot(n, normalize(vec3f(0.85, 0.25, -0.5)))), 2.2) * open;
+    // The gold stands a little out of the stone. Near the cut it is still liquid and bright.
+    let way = reflect(-e, normalize(n + bump * 0.6));
+    let room = 0.16 + 0.75 * smoothstep(-0.2, 0.9, way.y) + 2.6 * pow(saturate(dot(way, sun)), 10.0) + 0.5 * pow(saturate(dot(way, vec3f(0.8, 0.1, 0.6))), 6.0);
+    let gold = vec3f(1.0, 0.56, 0.13) * room * (0.45 + 0.55 * open) + vec3f(1.0, 0.50, 0.08) * near * 0.7;
+    c = mix(c, gold, vein);
+    c += stone * vec3f(1.0, 0.46, 0.10) * near * exp(-crack * 16.0) * 0.6;
+    // The line of the cut.
+    let line = smoothstep(2.6, 1.4, off / frame.scale);
+    c = mix(c, vec3f(1.0, 0.56, 0.10) * 1.4, line);
+    return vec4f(c / (1 + max(c - 0.75, vec3f(0)) * 0.6), 1);
+}
+@vertex fn vs_wire(@location(0) p: vec3f, @location(1) n: vec4f) -> Varying { var v = place(p, n); v.clip.z *= 1.0016; return v; }
+@fragment fn fs_wire(v: Varying) -> @location(0) vec4f {
+    // The mesh ends at the cut. In the opening it ends at the line that draws it.
+    let off = off(v.clip.xy, min(frame.cut, frame.drawn));
+    if (off > 0) { discard; }
+    let e = normalize(frame.eye.xyz - v.world);
+    let n = normalize(v.normal);
+    let light = 0.16 + 0.62 * saturate(dot(n, normalize(vec3f(-0.62, 0.62, 0.60)))) + 0.35 * pow(1 - abs(dot(n, e)), 2.0);
+    let hot = exp(off / (26.0 * frame.scale));
+    let a = saturate(light * (0.35 + 0.65 * v.object.w) + hot * 0.5);
+    return vec4f(mix(vec3f(1.0, 0.86, 0.78), vec3f(1.0, 0.62, 0.16), hot) * a, a);
+}
+"

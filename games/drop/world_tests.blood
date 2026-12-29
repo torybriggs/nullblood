@@ -1,0 +1,120 @@
+namespace drop
+
+/// The canvas on a wide page, in CSS pixels.
+const W: f32 = 736.0
+const H: f32 = 900.0
+
+priv fn wait(mut w: World, ticks: u32) { for _ in 0..ticks { w.tick(nullblood.Input.new()) } }
+
+/// A drop at the end of its opening.
+priv fn ready() -> World {
+    let w = World.open(1)
+    wait(mut w, REST + 1)
+    w
+}
+
+/// A finger that goes from the middle by `x` pixels in `ticks` ticks. Then it leaves.
+priv fn finger(mut w: World, x: f32, ticks: u32, lost: bool = false) {
+    let i = nullblood.Input.new()
+    for k in 0..ticks {
+        i.pointer(1, 0.5 + x * k.to_f32() / ticks.to_f32() / W, 0.5, W, H, true)
+        w.tick(i)
+        i.end_tick()
+    }
+    if lost {
+        i.set(":lost", true)
+        i.set(":lost", false)
+    }
+    i.pointer(1, 0.5 + x / W, 0.5, W, H, false)
+    w.tick(i)
+}
+
+priv fn near(a: f32, b: f32, by: f32 = 0.00001) -> bool { (a - b).abs() < by }
+
+/// The still is `Pose {}`. A live drop that starts late starts at this tick, so it must have the same pose.
+test "the opening ends in the pose of the still" {
+    let p = ready().before
+    let rest = Pose {}
+    assert near(p.grow, rest.grow) && near(p.cut, rest.cut) && near(p.fill, rest.fill) && near(p.gap, rest.gap)
+    assert near(p.yaw, 0.0) && near(p.pitch, 0.0) && near(p.light, 0.0) && near(p.spark, 0.0) && p.ripple == 0.0
+}
+
+test "the opening starts with nothing, and no part jumps" {
+    let w = World.open(1)
+    w.tick(nullblood.Input.new())
+    assert w.before.grow == 0.0 && w.before.spark == 0.0 && w.before.fill == 0.0
+    for _ in 0..REST + 60 {
+        w.tick(nullblood.Input.new())
+        let (a, b) = (w.before, w.now)
+        assert (b.grow - a.grow).abs() < 0.06 && (b.cut - a.cut).abs() < 0.12 && (b.fill - a.fill).abs() < 0.06
+        assert (b.gap - a.gap).abs() < 0.08 && (b.yaw - a.yaw).abs() < 0.03 && (b.spark - a.spark).abs() < 0.2
+    }
+}
+
+test "seed 1 is the sign, and seed 2 is full of gold with the same motion" {
+    let (sign, full) = (World.open(1), World.open(2))
+    for _ in 0..REST + 60 {
+        sign.tick(nullblood.Input.new())
+        full.tick(nullblood.Input.new())
+        assert sign.now.gold == 0.0 && full.now.gold == 1.0
+        assert sign.now.fill == full.now.fill && sign.now.gap == full.now.gap && sign.now.yaw == full.now.yaw
+    }
+}
+
+test "a tap closes the halves, starts the ripple and opens them again" {
+    let w = ready()
+    finger(mut w, 0.0, 4)
+    let (closed, wave) = (1.0f32, 0.0f32)
+    for _ in 0..40 {
+        w.tick(nullblood.Input.new())
+        closed = std.f32.min(closed, w.now.gap)
+        wave = std.f32.max(wave, w.now.ripple)
+    }
+    assert closed < 0.05 && wave > 0.9
+    wait(mut w, 400)
+    assert near(w.now.gap, 1.0, 0.01) && w.now.ripple == 0.0
+}
+
+test "a drag turns the drop, and it comes back" {
+    let w = ready()
+    finger(mut w, 160.0, 30)
+    assert w.now.yaw > 0.8 && w.now.gap == 1.0
+    wait(mut w, 600)
+    assert w.yaw.x.abs() < 0.01 && w.now.yaw.abs() < 0.12
+}
+
+test "a flick that fits in one tick turns the drop and is not a tap" {
+    let w = ready()
+    let i = nullblood.Input.new()
+    i.pointer(1, 0.5, 0.5, W, H, true)
+    i.pointer(1, 0.5 + 40.0 / W, 0.5, W, H, true)
+    i.pointer(1, 0.5 + 40.0 / W, 0.5, W, H, false)
+    w.tick(i)
+    wait(mut w, 12)
+    assert w.now.yaw > 0.1 && w.now.gap == 1.0
+}
+
+test "more than one turn comes back the short way with no jump" {
+    let w = ready()
+    finger(mut w, 1000.0, 120)
+    assert w.yaw.x.abs() < 3.2
+    for _ in 0..300 {
+        w.tick(nullblood.Input.new())
+        assert (w.now.yaw - w.before.yaw).abs() < 0.2
+    }
+    assert w.yaw.x.abs() < 0.05
+}
+
+test "a finger that the page takes for a scroll is not a tap" {
+    let w = ready()
+    finger(mut w, 0.0, 4, true)
+    wait(mut w, 30)
+    assert w.now.gap == 1.0 && w.ripple == 0.0
+}
+
+test "a tick makes no garbage" {
+    let w = ready()
+    let i = nullblood.Input.new()
+    nullblood.no_alloc(mut w, mut i, 300)
+    assert w.tick == REST + 301
+}

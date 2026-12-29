@@ -1,0 +1,361 @@
+/// The rules. They read the cells: a heart is full when enough gold is in it.
+namespace smelt
+
+/// Gold cells that start a heart.
+pub const NEED: u32 = 480
+/// Gold that a spring gives fast. After that it gives less, but it never stops, so that no run is lost.
+const STORE: u32 = 2200
+/// The radius of the ember, and how far above a finger it burns, in CSS pixels.
+const EMBER: i32 = 7
+const LIFT: f32 = 44.0
+/// Steps at half speed when a heart starts.
+const SLOW: u32 = 36
+/// Steps without more gold in the heart until a clue comes: 10 seconds.
+const CLUE: u32 = 600
+/// How far the powder breaks the rock.
+const BLAST: i32 = 27
+
+@derive(Copy, Eq)
+pub enum Phase { Wait, Play, Won }
+
+/// What happened, for the picture and the sound.
+@derive(Copy)
+pub enum Fact { Lit { heart: u32 }, Opened { heart: u32 }, Started, Blast { at: Spot } }
+
+@derive(Copy)
+pub struct Heart {
+    pub at: Spot
+    pub gold: u32 = 0
+    pub lit: bool = false
+    open: bool = false
+    /// Steps since it started.
+    pub since: u32 = 0
+}
+
+pub struct World {
+    pub seed: u32
+    pub tick: u32 = 0
+    pub time: u32 = 0
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub phase: Phase = .Wait
+    pub since: u32 = 0
+    pub land: Land
+    /// 0 is the spring.
+    pub hearts: [Heart; 6]
+    /// How many hearts beat, without the spring.
+    pub stage: u32 = 0
+    store: u32 = STORE
+    pub burning: bool = false
+    pub ember: Spot = Spot { x: 512, y: 860 }
+    /// The middle of the view.
+    pub x: f32
+    pub y: f32
+    /// 1 behind the title, and then it goes to 0.
+    intro: f32 = 1.0
+    /// Steps in which the land stands still at first, and then moves at half speed.
+    hold: u32 = 0
+    /// The keg of powder, until it burns.
+    keg: Spot
+    armed: bool = true
+    pub facts: nullblood.feel.Events<Fact>
+    pilot: Pilot = Pilot {}
+    /// Steps without enough new gold in the next heart, and the way that the picture then shows.
+    idle: u32 = 0
+    clue: Vec<Spot> = []
+    /// 0 is the game. 1 is the storm on 1024 × 1024 cells, and 2 on 4096 × 1024.
+    pub bench: u32 = 0
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World {
+        let land = Land.new(SIDE, SIDE)
+        land.grow(seed)
+        let hearts: [Heart; 6] = [Heart { at: place(seed, 0) }; 6]
+        for i in 1..hearts.len() { hearts[i].at = place(seed, i) }
+        hearts[0].lit = true
+        let w = World { seed, land: move land, hearts, keg: keg_at(seed), x: 0.0, y: 0.0, facts: nullblood.feel.Events.new<Fact>() }
+        let (x, y) = w.goal()
+        w.x = x
+        w.y = y
+        w
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.since += 1
+        if w.bench > 0 {
+            w.land.step()
+            w.land.lift()
+            return
+        }
+        if w.phase == .Won && w.since > 100 && input.action("again", .Space, nullblood.Region {}).pressed {
+            w.restart()
+            return
+        }
+        if w.phase == .Play { w.time += 1 }
+        if w.phase == .Won { w.rekindle() }
+        w.burn(input)
+        for h in mut w.hearts { if h.lit { h.since += 1 } }
+        if w.hold > 0 { w.hold -= 1 }
+        if w.hold < SLOW && w.hold % 2 == 0 {
+            w.beat()
+            w.land.step()
+        }
+        let (x, y) = w.goal()
+        w.x += (x - w.x) * 0.035
+        w.y += (y - w.y) * 0.035
+        if w.phase != .Wait { w.intro *= 0.95 }
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.bench > 0 { .Never } else if w.phase == .Play { .Play } else { .Title } } }
+    fn again(mut w: World) { 
+        w.restart()
+        w.phase = .Play
+     }
+
+    fn state(w: World) -> str {
+        let gold: Vec<str> = []
+        for h in w.hearts { gold.push("${h.gold}") }
+        let (a, b) = (w.hearts[w.stage.to_u64()].at, w.hearts[std.num.min(w.stage + 1, HEARTS).to_u64()].at)
+        let phase = match w.phase { .Wait => "wait", .Play => "play", .Won => "won" }
+        let main = "\"tick\":${w.tick},\"time\":${w.time},\"phase\":\"$phase\",\"won\":${w.phase == .Won},\"since\":${w.since},\"stage\":${w.stage},\"store\":${w.store},\"idle\":${w.idle},\"clue\":${w.clue.len()},\"hold\":${w.hold},\"gold\":[${std.text.join(gold, ",")}]"
+        let view = "\"from\":[${a.x},${a.y}],\"to\":[${b.x},${b.y}],\"x\":${w.x},\"y\":${w.y},\"burning\":${w.burning},\"ember_x\":${w.ember.x},\"ember_y\":${w.ember.y}"
+        "{$main,$view,\"bench\":${w.bench > 0},\"cells\":${w.land.w * w.land.h},\"moved\":${w.land.moved},\"awake\":${w.land.awake()},\"digest\":\"${w.land.digest()}\"}"
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        let was = w.bench
+        k.count("bench", mut w.bench, 0, 2)
+        if w.bench != was && w.bench > 0 {
+            w.land = Land.new(if w.bench == 2 { 4096 } else { 1024 }, 1024)
+            w.land.storm(w.seed)
+        }
+    }
+}
+
+/// CSS pixels for each cell. The next heart is always in view.
+pub fn cell_size(width: f32, height: f32) -> f32 {
+    std.f32.max(std.f32.min(height / 240.0, width / 150.0), std.f32.max(width / 1000.0, height / 1000.0))
+}
+
+/// The middle of the view and CSS pixels for each cell. The picture and the finger use the same view.
+/// Behind the title the view is wider, so that the name, the spring, the heart and the hint do not touch.
+pub fn World.view(w: World, width: f32, height: f32) -> (f32, f32, f32) {
+    let cell = cell_size(width, height)
+    let wide = std.f32.min(1.0, height / cell / 304.0)
+    (w.x, w.y + 20.0 * w.intro, cell * (1.0 + (wide - 1.0) * w.intro))
+}
+
+/// Where the camera goes: between the spring that flows and the heart that waits.
+priv fn World.goal(w: World) -> (f32, f32) {
+    let a = w.hearts[w.stage.to_u64()].at
+    if w.stage == HEARTS { return (a.x.to_f32(), a.y.to_f32() + 60.0) }
+    let b = w.hearts[w.stage.to_u64() + 1].at
+    ((a.x + b.x).to_f32() * 0.5, (a.y + b.y).to_f32() * 0.5)
+}
+
+/// After the win, heat runs up the full way of gold again and again, from the last heart to the spring.
+priv fn World.rekindle(mut w: World) {
+    let rows: u32 = 5
+    let y0 = w.hearts[HEARTS.to_u64()].at.y.to_u64() - 24 + ((w.since % 240) * rows).to_u64()
+    if y0 + rows.to_u64() > 930 { return }
+    for y in y0..y0 + rows.to_u64() {
+        for x in 380..644 {
+            let kind = w.land.kind(x, y)
+            if kind == GOLD || kind == ICHOR { w.land.heated(x, y, 255) }
+        }
+    }
+    for x in 6..10 { w.land.stir(x * SEG, y0) }
+}
+
+/// A new run. The best time stays.
+priv fn World.restart(mut w: World) {
+    let (best, tick, epoch) = (w.best, w.tick, w.land.epoch)
+    w = nullblood.Sim.open<World>(std.u32.wrapping_add(w.seed, 1))
+    w.land.epoch = epoch + 1
+    w.best = best
+    w.tick = tick
+}
+
+/// The ember is a little above the finger. It burns what is soft and heats what is gold.
+priv fn World.burn(mut w: World, input: nullblood.Input) {
+    w.burning = false
+    if w.phase == .Won { return }
+    for p in input.pointers {
+        if !p.held || w.burning { continue }
+        let (vx, vy, s) = w.view(input.width, input.height)
+        let x = vx + (p.at.px - input.width * 0.5) / s
+        let y = vy - (p.at.py - LIFT - input.height * 0.5) / s
+        w.ember = Spot { x: std.f32.clamp(x, 20.0, 1003.0).to_i32(), y: std.f32.clamp(y, 20.0, 1003.0).to_i32() }
+        w.burning = true
+    }
+    let dx = input.axis("x", .ArrowLeft, .ArrowRight, input.axis("wasd_x", .KeyA, .KeyD, 0.0))
+    let dy = input.axis("y", .ArrowDown, .ArrowUp, input.axis("wasd_y", .KeyS, .KeyW, 0.0))
+    if dx != 0.0 || dy != 0.0 || input.held(.Space) {
+        w.ember.x = std.num.clamp(w.ember.x + (dx * 1.6).round().to_i32(), 20, 1003)
+        w.ember.y = std.num.clamp(w.ember.y + (dy * 1.6).round().to_i32(), 20, 1003)
+        w.burning = true
+    }
+    if input.action("auto", .Unbound, nullblood.NO_TOUCH).held {
+        let to = w.steer()
+        w.burning = to is .Some(_)
+        w.ember = to ?? w.ember
+    }
+    if !w.burning { return }
+    if w.phase == .Wait {
+        w.phase = .Play
+        w.facts.emit(w.tick.to_u64(), .Started)
+    }
+    w.land.scorch(w.ember, EMBER, w.tick)
+    w.pierce()
+}
+
+/// The gold burns through the last earth below its mouth when a way comes near. So a way that starts a
+/// little too low also works.
+priv fn World.melt(mut w: World, mouth: Spot) {
+    let r = nullblood.feel.Rand.at(79, w.tick.to_u64(), 1)
+    for dy in 0..RIM + 18 {
+        let y = (mouth.y + 3 - dy).to_u64()
+        for x in (mouth.x - 18).to_u64()..(mouth.x + 19).to_u64() {
+            if w.land.kind(x, y) != EARTH || r.below(4) != 0 { continue }
+            if w.land.kind(x, y - 1) == AIR || w.land.kind(x - 1, y) == AIR || w.land.kind(x + 1, y) == AIR {
+                if r.below(6) == 0 { w.land.set(x, y, FIRE, 190) } else { w.land.set(x, y, AIR, 160) }
+                w.land.stir(x, y)
+            }
+        }
+    }
+}
+
+/// The ember opens the lower half of the rim that holds the gold, at each place. So no way is wrong.
+/// When no gold comes for a long time, it also melts rock, slowly at first. So a player who only pushes gets through.
+priv fn World.pierce(mut w: World) {
+    let from = w.hearts[w.stage.to_u64()]
+    let r = nullblood.feel.Rand.at(78, w.tick.to_u64(), 1)
+    let rock = std.num.min((std.num.max(w.idle, CLUE) - CLUE) / 50, 9)
+    disc_at(w.ember, EMBER) { x, y =>
+        let kind = w.land.kind(x.to_u64(), y.to_u64())
+        let odds = if kind == STONE { rock } else if kind == MARBLE && y < from.at.y { 16 } else { 0 }
+        if odds > 0 && r.below(100) < odds { w.land.set(x.to_u64(), y.to_u64(), AIR, 200) }
+    }
+}
+
+/// Great heat in a disc. Earth and sand burn away in some steps, and the rest of the disc becomes hot.
+@overflow(wrap)
+fn Land.scorch(mut l: Land, s: Spot, radius: i32, tick: u32) {
+    let r = nullblood.feel.Rand.at(77, tick.to_u64(), 1)
+    // The ground around the ember glows, and cools when the ember goes.
+    disc_at(s, radius + 5) { x, y =>
+        let (ux, uy) = (x.to_u64(), y.to_u64())
+        let (kind, heat) = (l.kind(ux, uy), l.warmth(ux, uy))
+        if kind != AIR && kind != WATER && heat < 180 { l.heated(ux, uy, heat + 9) }
+    }
+    disc_at(s, radius) { x, y =>
+        let (ux, uy) = (x.to_u64(), y.to_u64())
+        let kind = l.kind(ux, uy)
+        let dice = r.below(100)
+        if kind == EARTH && dice < 14 {
+            if dice < 5 { l.set(ux, uy, FIRE, 190) } else { l.set(ux, uy, AIR, 120) }
+        } else if (kind == SAND || kind == ASH) && dice < 7 {
+            l.set(ux, uy, AIR, 90)
+        } else if kind == ICHOR || kind == GOLD || kind == WATER || kind == OIL {
+            l.heated(ux, uy, std.num.max(l.warmth(ux, uy), if kind == WATER { 130 } else { 250 }))
+        }
+    }
+    for i in 0..4 {
+        let (dx, dy) = (if i % 2 == 0 { -radius } else { radius }, if i < 2 { -radius } else { radius })
+        l.stir((s.x + dx).to_u64(), (s.y + dy).to_u64())
+    }
+}
+
+/// The keg burns. The rock near it goes away, and the rock around that becomes loose.
+priv fn World.blast(mut w: World) {
+    w.armed = false
+    let (r, k) = (nullblood.feel.Rand.at(w.seed, 1, 7), w.keg)
+    disc_at(k, BLAST) { x, y =>
+        let (ux, uy) = (x.to_u64(), y.to_u64())
+        let kind = w.land.kind(ux, uy)
+        let (dx, dy) = (x - k.x, y - k.y)
+        if kind != MARBLE && kind != ICHOR && kind != GOLD {
+            if dx * dx + dy * dy < 19 * 19 {
+                if r.below(10) < 6 { w.land.set(ux, uy, FIRE, 255) } else { w.land.set(ux, uy, AIR, 200) }
+            } else if r.below(10) < 6 { w.land.set(ux, uy, if r.below(3) == 0 { ASH } else { SAND }, 200) }
+        }
+    }
+    w.hold = 9
+    w.facts.emit(w.tick.to_u64(), .Blast { at: k })
+}
+
+/// The spring gives gold, and the next heart counts what it has.
+priv fn World.beat(mut w: World) {
+    let i = w.stage.to_u64()
+    let from = w.hearts[i]
+    let radius = if i == 0 { SPRING } else { HEART }
+    if w.armed && w.land.kind(w.keg.x.to_u64(), w.keg.y.to_u64()) != POWDER { w.blast() }
+    // The gold in a live heart never sets.
+    if w.tick % 4 == 0 {
+        disc_at(from.at, radius) { x, y =>
+            let (ux, uy) = (x.to_u64(), y.to_u64())
+            let kind = w.land.kind(ux, uy)
+            if kind == ICHOR || kind == GOLD { w.land.heated(ux, uy, 255) }
+        }
+        w.land.stir(from.at.x.to_u64(), from.at.y.to_u64())
+    }
+    if i > 0 && !from.open && from.since >= 60 && w.stage < HEARTS {
+        w.hearts[i].open = true
+        // The heart opens below.
+        w.land.slab(from.at.x - 8, from.at.y - radius - RIM - 1, from.at.x + 8, from.at.y - radius + 3, EARTH)
+        w.facts.emit(w.tick.to_u64(), .Opened { heart: w.stage })
+    }
+    if w.phase != .Wait {
+        let most: u32 = if w.store > 0 { std.num.min(w.store, 9) } else { 3 }
+        let given = if most > 0 { w.land.pour(from.at, radius - 1, most) } else { 0 }
+        w.store -= std.num.min(given, w.store)
+    }
+    if w.stage == HEARTS { return }
+    if w.phase == .Play { w.melt(Spot { x: from.at.x, y: from.at.y - radius }) }
+    let to = w.hearts[i + 1].at
+    let r = nullblood.feel.Rand.at(5, w.tick.to_u64(), 2)
+    let n: u32 = 0
+    disc_at(to, HEART) { x, y =>
+        let kind = w.land.kind(x.to_u64(), y.to_u64())
+        if kind == ICHOR || kind == GOLD { n += 1 }
+        // Gold that falls on gold throws sparks.
+        if kind == ICHOR && w.land.kind(x.to_u64(), (y + 1).to_u64()) == AIR && w.land.kind(x.to_u64(), (y + 3).to_u64()) == ICHOR && r.below(9) == 0 {
+            w.land.set((x + r.below(9).to_i32() - 4).to_u64(), (y + 1).to_u64(), FIRE, 140)
+        }
+    }
+    // A heart is warm. Gold in it and in its mouth stays liquid, and it pushes the water out.
+    if n > 40 && w.tick % 8 == 0 {
+        disc_at(to, HEART + RIM + 6) { x, y =>
+            let (ux, uy) = (x.to_u64(), y.to_u64())
+            let kind = w.land.kind(ux, uy)
+            if kind == ICHOR || kind == GOLD { w.land.heated(ux, uy, std.num.max(w.land.warmth(ux, uy), 200)) }
+        }
+        w.land.stir(to.x.to_u64(), to.y.to_u64())
+    }
+    // Each new cell pays for 8 steps. A thin trickle does not pay for the time that it needs, so help still comes.
+    if n > w.hearts[i + 1].gold {
+        w.idle -= std.num.min(w.idle, (n - w.hearts[i + 1].gold) * 8)
+        if w.idle < CLUE { w.clue.clear() }
+    } else if w.phase == .Play {
+        w.idle += 1
+        if w.idle % CLUE == 0 { w.clue = w.path() }
+    }
+    w.hearts[i + 1].gold = n
+    if n < NEED { return }
+    w.hearts[i + 1].lit = true
+    w.stage += 1
+    w.idle = 0
+    w.clue.clear()
+    w.store = STORE
+    w.hold = SLOW + 5
+    w.facts.emit(w.tick.to_u64(), .Lit { heart: w.stage })
+    if w.stage == HEARTS {
+        w.phase = .Won
+        w.since = 0
+        w.record = nullblood.keep_least(mut w.best, w.time)
+    }
+}

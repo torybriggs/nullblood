@@ -1,0 +1,225 @@
+/// The sound. The gold is a choir that opens with its speed. Each heart that beats adds a drum.
+/// All notes are from D F G A C.
+namespace myriad
+
+/// Ticks from one beat of a heart to the next. The five hearts beat one after the other.
+const BEAT: u32 = 50
+
+struct Sounds {
+    facts: nullblood.feel.Reader = nullblood.feel.Reader {}
+    choir: Option<nullblood.audio.Loop> = .None
+    bright: Option<nullblood.audio.Loop> = .None
+    sand: Option<nullblood.audio.Loop> = .None
+    /// The mean speed of the gold, 0 to 1, without jumps.
+    rush: f32 = 0.0
+    calls: u32 = 0
+    /// The end is quiet before the eyes open.
+    hush: bool = false
+}
+
+/// 0 to 1: where heart `i` is in its beat. The picture and the drum use it.
+fn World.pulse(w: World, i: u32) -> f32 { ((w.tick + i * 10) % BEAT).to_f32() / BEAT.to_f32() }
+
+fn Sounds.hear(mut s: Sounds, w: World, mut audio: nullblood.audio.Audio) {
+    if s.choir is .None {
+        audio.room(nullblood.audio.Room { decay: 2.4, size: 1.4, damp: 0.55, level: 1.0 })
+        audio.levels(1.0, 0.4)
+        audio.music(nullblood.audio.Song {
+            id: 21, tempo: 72.0, scale: .Minor, chords: [1, 6, 3, 7, 1, 4, 6, 7], drums: 0.0, arp: 0.35, bass: 0.6, pad: 0.7, lead: 0.7
+        })
+        s.choir = .Some(audio.start(choir(420.0, 0.42), 0.0))
+        s.bright = .Some(audio.start(choir(2300.0, 0.2), 0.0))
+        s.sand = .Some(audio.start(sand(), 0.0))
+    }
+    let end = w.phase == .Won
+    if s.hush != end {
+        s.hush = end
+        audio.levels(1.0, if end { 0.0 } else { 0.4 })
+    }
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    while i < w.swarm.alive {
+        sum += w.swarm.vx[i].abs() + w.swarm.vy[i].abs()
+        i += 64
+    }
+    let speed = std.f32.min(sum * 64.0 / (w.swarm.alive.to_f32() + 1.0) / 130.0, 1.0)
+    s.rush += (speed - s.rush) * 0.12
+    let size = 0.45 + 0.55 * w.swarm.alive.to_f32() / MOTES.to_f32()
+    let life: f32 = match w.phase { .Dark => 0.15, .Won => if w.since < SILENCE - 50 { 0.5 } else { 0.0 }, _ => 1.0 }
+    let pan = std.f32.clamp((w.focus.x - w.cam.x) / 120.0, -0.5, 0.5)
+    if w.tick % 3 == 0 {
+        if s.choir is .Some(l) { audio.tune(l, (0.22 + 0.34 * s.rush) * size * life, 1.0, pan * 0.5) }
+        if s.bright is .Some(l) { audio.tune(l, 0.75 * s.rush * s.rush * size * life, 1.0, pan) }
+        if s.sand is .Some(l) { audio.tune(l, 0.9 * s.rush * size * life, 0.8 + 0.5 * s.rush, pan) }
+    }
+    if w.tick % 30 == 0 { audio.intensity(0.12 + 0.13 * w.lit().to_f32()) }
+
+    for i in 0..5 {
+        let h = w.hearts[i]
+        let place = std.f32.clamp((h.at.x - w.cam.x) / 160.0, -0.7, 0.7)
+        if h.lit {
+            let quiet = end && w.since > SILENCE - 40 && w.since < EYES_OPEN + 60
+            if !quiet && (w.tick + i.to_u32() * 10) % BEAT == 3 {
+                let (dx, dy) = (h.at.x - w.cam.x, h.at.y - w.cam.y)
+                let near = if end { 1.0 } else { 1.0 / (1.0 + (dx * dx + dy * dy) / 26000.0) }
+                audio.play(drum(i), 0.35 + 0.5 * near, 1.0, place)
+            }
+        } else if h.charge > 0 && h.charge % 36 == 0 && h.inside >= w.need() * 4 / 5 {
+            audio.play(bell(LADDER[(h.charge / 36).to_u64() + 1], 0.5), 0.55, 1.0, place)
+        }
+    }
+
+    if end && w.since == EYES_OPEN {
+        audio.play(drum(0), 1.0)
+        audio.play(wake())
+    }
+    if end && w.since == EYES_OPEN + 30 { audio.play(nullblood.audio.explosion(0.6), 0.5, 0.7)
+    }
+
+    while w.events.next(mut s.facts) is .Some(e) {
+        match e.what {
+            .Called => {
+                s.calls += 1
+                audio.play(answer(LADDER[(s.calls % 4).to_u64()]))
+            }
+            .HeartStarted { heart, x: _, y: _ } => {
+                audio.play(nullblood.audio.impact(.Body, 1.0), 1.0, 0.7)
+                audio.play(drum(0), 1.0)
+                audio.play(chord([LADDER[2], LADDER[4], LADDER[(4 + heart % 3).to_u64()]]), 0.9)
+            }
+            .ShadeHurt { x: _, y: _ } => audio.play(cut(), 0.55)
+            .ShadeAte { x: _, y: _ } => audio.play(crackle(), 0.75)
+            .ShadeBurst { x: _, y: _, last } => {
+                audio.play(nullblood.audio.impact(.Glass, 0.75), 0.8)
+                audio.play(nullblood.audio.explosion(0.12), 0.5)
+                audio.play(chord(if last { [LADDER[4], LADDER[6], LADDER[7]] } else { [LADDER[3], LADDER[5], LADDER[6]] }), 0.8)
+            }
+            .Lost => audio.play(nullblood.audio.lose())
+            .Returned => audio.play(nullblood.audio.whoosh(0.5), 0.8, 0.7)
+            .Won => audio.play(chord([LADDER[0], LADDER[3], LADDER[5]]), 1.0)
+        }
+    }
+}
+
+/// D3 F3 G3 A3 C4 D4 F4 G4 A4, one octave up for a bell.
+const LADDER: [f32; 9] = [62.0, 65.0, 67.0, 69.0, 72.0, 74.0, 77.0, 79.0, 81.0]
+
+/// Four saw voices behind a low-pass filter: D, A, D and F.
+priv fn choir(cutoff: f32, gain: f32) -> nullblood.audio.Sound {
+    let layers = nullblood.audio.Layers.of([])
+    let notes: [f32; 4] = [50.0, 57.0, 62.0, 65.0]
+    for i in 0..4 {
+        layers.push(nullblood.audio.Layer {
+            source: .Saw, freq: nullblood.audio.note(notes[i]), detune: 14.0, filter: .Low, cutoff, q: 0.9, wander: 0.35
+            wobble: 0.12, wobble_rate: 4.1 + 0.5 * i.to_f32(), attack: 0.8, decay: 1.2, gain, width: 0.9, pan: -0.45 + 0.3 * i.to_f32()
+        })
+    }
+    nullblood.audio.Sound { layers, gain: 0.55, vary_pitch: 0.0, vary_gain: 0.0, send: 0.4, tonal: true }
+}
+
+/// The dry hiss of many small drops that touch.
+priv fn sand() -> nullblood.audio.Sound {
+    nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([
+            nullblood.audio.Layer { source: .Grains, freq: 2100.0, freq_end: 2600.0, density: 240.0, density_end: 240.0, contact: 0.0012, attack: 0.4, decay: 0.6, gain: 0.14, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1500.0, q: 0.8, wander: 0.7, attack: 0.4, decay: 0.6, gain: 0.16, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 260.0, wander: 0.6, attack: 0.4, decay: 0.6, gain: 0.7, width: 0.8 }
+        ])
+        gain: 0.5, vary_pitch: 0.0, vary_gain: 0.0, send: 0.15
+    }
+}
+
+/// A deep drum. The later hearts have higher and drier drums.
+priv fn drum(i: u64) -> nullblood.audio.Sound {
+    let tune: [f32; 5] = [33.0, 38.0, 45.0, 50.0, 57.0]
+    let f = nullblood.audio.note(tune[i])
+    let dry = 1.0 - 0.13 * i.to_f32()
+    nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([
+            nullblood.audio.Layer { freq: f * 2.1, freq_end: f, freq_time: 0.025, bright: 0.12, attack: 0.002, decay: 0.55 * dry, gain: 0.95 * dry, drive: 0.25, width: 0.0 }
+            nullblood.audio.Layer { source: .Modal, material: .Body, freq: f * 2.0, contact: 0.006, decay: 0.26 * dry, gain: 0.5, grit: 0.4, width: 0.3 }
+            nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 700.0, cutoff_end: 160.0, cutoff_time: 0.03, decay: 0.07, gain: 0.3, width: 0.4 }
+            nullblood.audio.Layer { freq: f * 1.9, freq_end: f, freq_time: 0.02, delay: 0.19, decay: 0.32 * dry, gain: 0.42 * dry, width: 0.0 }
+        ])
+        gain: 0.6, vary_pitch: 0.01, vary_gain: 0.08, send: 0.22, duck: 0.12
+    }
+}
+
+priv fn ring(midi: f32, delay: f32, long: f32, gain: f32, pan: f32) -> nullblood.audio.Layer {
+    nullblood.audio.Layer { source: .Modal, material: .Bell, freq: nullblood.audio.note(midi), contact: 0.0012, decay: long, bright: 0.4, gain, grit: 0.06, delay, pan, width: 0.5 }
+}
+
+priv fn under(midi: f32, delay: f32, long: f32, gain: f32) -> nullblood.audio.Layer {
+    nullblood.audio.Layer { freq: nullblood.audio.note(midi - 12.0), fm: 1.1, fm_ratio: 2.0, fm_time: 0.1, attack: 0.004, decay: long, delay, gain, width: 0.4 }
+}
+
+priv fn bell(midi: f32, long: f32) -> nullblood.audio.Sound {
+    nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([ring(midi, 0.0, long, 0.42, -0.1), ring(midi + 12.0, 0.004, long * 0.6, 0.14, 0.2), under(midi, 0.0, long * 0.7, 0.34)])
+        gain: 0.42, vary_pitch: 0.0, vary_gain: 0.05, send: 0.4, tonal: true
+    }
+}
+
+/// The gold answers: a soft note with a breath of air.
+priv fn answer(midi: f32) -> nullblood.audio.Sound {
+    nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([
+            under(midi, 0.0, 0.3, 0.4), ring(midi, 0.0, 0.45, 0.16, 0.0)
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 500.0, cutoff_end: 1900.0, cutoff_time: 0.1, q: 1.0, attack: 0.05, decay: 0.25, gain: 0.32, width: 0.9 }
+            nullblood.audio.Layer { source: .Grains, freq: 1800.0, freq_end: 4200.0, density: 180.0, density_end: 20.0, freq_time: 0.15, contact: 0.002, decay: 0.35, gain: 0.08, width: 1.0 }
+        ])
+        gain: 0.5, vary_pitch: 0.0, vary_gain: 0.08, send: 0.3, tonal: true
+    }
+}
+
+priv fn chord(notes: [f32; 3]) -> nullblood.audio.Sound {
+    let layers = nullblood.audio.Layers.of([])
+    for i in 0..3 {
+        let at = i.to_f32() * 0.045
+        layers.push(ring(notes[i], at, 1.5, 0.34, -0.4 + 0.4 * i.to_f32()))
+        layers.push(under(notes[i], at, 0.9, 0.3))
+    }
+    nullblood.audio.Sound { layers, gain: 0.5, vary_pitch: 0.0, vary_gain: 0.0, send: 0.5, duck: 0.2, tonal: true }
+}
+
+/// Fast gold on the edge of a shade.
+priv fn cut() -> nullblood.audio.Sound {
+    nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([
+            nullblood.audio.Layer { source: .Modal, material: .Metal, freq: 940.0, contact: 0.0006, decay: 0.16, bright: 0.8, gain: 0.3, grit: 0.6, width: 0.6 }
+            nullblood.audio.Layer { source: .Grains, freq: 1500.0, freq_end: 5200.0, density: 320.0, density_end: 60.0, freq_time: 0.06, contact: 0.0005, decay: 0.16, gain: 0.26, width: 1.0 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 2600.0, cutoff_end: 900.0, cutoff_time: 0.05, q: 1.1, decay: 0.09, gain: 0.3, width: 0.6 }
+            nullblood.audio.Layer { freq: 210.0, freq_end: 92.0, freq_time: 0.03, decay: 0.1, gain: 0.4, drive: 0.3, width: 0.0 }
+        ])
+        gain: 0.5, vary_pitch: 0.12, vary_gain: 0.2, send: 0.15
+    }
+}
+
+/// A shade eats: dry and low.
+priv fn crackle() -> nullblood.audio.Sound {
+    nullblood.audio.Sound {
+        layers: nullblood.audio.Layers.of([
+            nullblood.audio.Layer { source: .Grains, freq: 520.0, freq_end: 260.0, density: 90.0, density_end: 30.0, freq_time: 0.2, contact: 0.0009, decay: 0.34, gain: 0.4, width: 0.8 }
+            nullblood.audio.Layer { source: .Saw, freq: 73.4, freq_end: 58.0, freq_time: 0.15, detune: 25.0, filter: .Low, cutoff: 480.0, q: 2.0, wobble: 1.2, wobble_rate: 23.0, attack: 0.01, decay: 0.3, gain: 0.36, drive: 0.5, width: 0.5 }
+            nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 700.0, q: 2.4, decay: 0.12, gain: 0.3, width: 0.5 }
+        ])
+        gain: 0.5, vary_pitch: 0.14, vary_gain: 0.2, send: 0.1
+    }
+}
+
+/// The three notes of each demo, D A D, and a choir that opens with the eyes.
+priv fn wake() -> nullblood.audio.Sound {
+    let layers = nullblood.audio.Layers.of([])
+    let notes: [f32; 3] = [62.0, 69.0, 74.0]
+    for i in 0..3 {
+        let at = 0.25 + 0.42 * i.to_f32()
+        layers.push(ring(notes[i], at, 3.2, 0.42, -0.25 + 0.25 * i.to_f32()))
+        layers.push(ring(notes[i] + 12.0, at, 1.8, 0.14, 0.25 - 0.25 * i.to_f32()))
+        layers.push(under(notes[i], at, 2.4, 0.42))
+    }
+    for m in [38.0f32, 50.0, 57.0, 65.0] {
+        layers.push(nullblood.audio.Layer { source: .Saw, freq: nullblood.audio.note(m), detune: 12.0, filter: .Low, cutoff: 260.0, cutoff_end: 2600.0, cutoff_time: 1.6, attack: 0.9, hold: 2.2, decay: 3.6, gain: 0.2, width: 0.9 })
+    }
+    layers.push(nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 240.0, cutoff_end: 3200.0, cutoff_time: 1.4, q: 0.9, attack: 0.9, hold: 1.0, decay: 2.4, gain: 0.3, width: 1.0 })
+    nullblood.audio.Sound { layers, gain: 0.55, vary_pitch: 0.0, vary_gain: 0.0, send: 0.5, duck: 0.5, tonal: true }
+}

@@ -1,0 +1,275 @@
+/// Draws figures from `Actor`. Each part of a body is an instance of a small mesh, so a crowd needs no bones on the GPU, and
+/// 300 walkers with 300 poses take the draw calls of one. The parts are round and go into each other, so the joints have no gap.
+///
+///     let cast = nullblood.act.Cast.open(mut s, 40)                    // in `View.open`: the most figures at one time
+///     p.cast.begin()
+///     p.cast.add(actor, actor.at(alpha), costume, seconds)          // for each figure
+///     p.cast.end(mut p.s)                                           // before `s.draw`
+namespace nullblood.act
+
+/// What grows on the head.
+@derive(Copy, Eq)
+pub enum Cap { Acorn, Mushroom, Poppy, Bud }
+
+/// The colors of one figure. Linear light: `nullblood.r3d.rgb(0xc4452b)`.
+@derive(Copy)
+pub struct Costume {
+    pub skin: math.Vec3 = math.Vec3 { x: 0.74, y: 0.38, z: 0.19 }
+    pub coat: math.Vec3 = math.Vec3 { x: 0.60, y: 0.09, z: 0.04 }
+    pub trim: math.Vec3 = math.Vec3 { x: 0.85, y: 0.55, z: 0.12 }
+    pub boots: math.Vec3 = math.Vec3 { x: 0.10, y: 0.05, z: 0.03 }
+    pub cap: Cap = .Acorn
+    pub hat: math.Vec3 = math.Vec3 { x: 0.24, y: 0.11, z: 0.045 }
+    pub leaf: math.Vec3 = math.Vec3 { x: 0.16, y: 0.42, z: 0.06 }
+}
+
+/// One mesh and its instances of this frame.
+priv struct Parts { group: nullblood.r3d.Group, list: Vec<nullblood.r3d.Instance> }
+
+pub struct Cast {
+    parts: Vec<Parts>
+    cloth: nullblood.r3d.MaterialId
+    skin: nullblood.r3d.MaterialId
+    dark: nullblood.r3d.MaterialId
+    light: nullblood.r3d.MaterialId
+}
+
+// The order of `parts`.
+const LIMB: u64 = 0
+const HAND: u64 = 1
+const BOOT: u64 = 2
+const COAT: u64 = 3
+const COLLAR: u64 = 4
+const HEAD: u64 = 5
+const LEAF: u64 = 6
+const EYE: u64 = 7
+const GLINT: u64 = 8
+const BROW: u64 = 9
+const SMILE: u64 = 10
+const MOUTH: u64 = 11
+const BLUSH: u64 = 12
+const CAPS: u64 = 13
+
+/// The capsule of an arm or a leg, before its scale.
+const LIMB_LONG: f32 = 0.2
+const LIMB_WIDE: f32 = 0.05
+
+pub fn Cast.open(mut s: nullblood.r3d.Scene, most: u64) -> Cast {
+    let white = math.Vec3.ONE
+    let cloth = s.material(nullblood.r3d.Material { color: white, second: math.Vec3.splat(0.72), mottle: 0.35, rough: 0.86, finish: .Brushed, size: 0.35, relief: 0.5 })
+    let skin = s.material(nullblood.r3d.Material { color: white, rough: 0.62 })
+    let dark = s.material(nullblood.r3d.Material { color: math.Vec3.new(0.018, 0.010, 0.008), rough: 0.18, coat: 1.0 })
+    let light = s.material(nullblood.r3d.Material { color: white, glow: math.Vec3.splat(1.6), rough: 0.5 })
+    let c = Cast { parts: [], cloth, skin, dark, light }
+    let limb = nullblood.r3d.capsule(LIMB_WIDE, LIMB_LONG, 16)
+    c.part(mut s, [limb, nullblood.r3d.capsule(LIMB_WIDE, LIMB_LONG, 6)], most * 8, true)
+    c.part(mut s, [nullblood.r3d.sphere(0.058, 18), nullblood.r3d.sphere(0.058, 12)], most * 2, true)
+    c.part(mut s, [boot(16), boot(8)], most * 2, true)
+    c.part(mut s, [coat(36), coat(12)], most, true)
+    c.part(mut s, [nullblood.r3d.torus(0.095, 0.038, 24), nullblood.r3d.torus(0.095, 0.038, 8)], most, true)
+    c.part(mut s, [nullblood.r3d.sphere(1.0, 40), nullblood.r3d.sphere(1.0, 14)], most, true)
+    c.part(mut s, [leaf(10), leaf(4)], most * 2, true)
+    c.part(mut s, [nullblood.r3d.sphere(1.0, 20), nullblood.r3d.sphere(1.0, 14)], most * 2, false)
+    c.part(mut s, [nullblood.r3d.sphere(1.0, 12), nullblood.r3d.sphere(1.0, 8)], most * 4, false)
+    c.part(mut s, [nullblood.r3d.capsule(0.011, 0.055, 8), nullblood.r3d.capsule(0.011, 0.055, 4)], most * 2, false)
+    c.part(mut s, [smile(14), smile(10)], most, false)
+    c.part(mut s, [nullblood.r3d.sphere(1.0, 18), nullblood.r3d.sphere(1.0, 14)], most, false)
+    c.part(mut s, [nullblood.r3d.sphere(1.0, 14), nullblood.r3d.sphere(1.0, 6)], most * 2, false)
+    for kind in [Cap.Acorn, .Mushroom, .Poppy, .Bud] { c.part(mut s, [cap(kind, 40), cap(kind, 14)], most, true) }
+    c
+}
+
+priv fn Cast.part(mut c: Cast, mut s: nullblood.r3d.Scene, move levels: [nullblood.r3d.Shape; 2], most: u64, shadow: bool) {
+    let list = Vec.with_capacity<nullblood.r3d.Instance>(most)
+    // The group gets its largest size now, so no frame waits for it later.
+    for _ in 0..most { list.push(nullblood.r3d.Instance { scale: math.Vec3.ZERO }) }
+    let group = s.group(s.mesh_levels(levels), list, nullblood.r3d.STANDARD, shadow)
+    list.clear()
+    c.parts.push(Parts { group, list: move list })
+}
+
+pub fn Cast.begin(mut c: Cast) { for p in mut c.parts { p.list.clear() } }
+
+pub fn Cast.end(c: Cast, mut s: nullblood.r3d.Scene) { for p in c.parts { s.set(p.group, p.list) } }
+
+priv fn Cast.put(mut c: Cast, part: u64, at: math.Vec3, turn: math.Quat, scale: math.Vec3, material: nullblood.r3d.MaterialId, tint: math.Vec3) {
+    c.parts[part].list.push(nullblood.r3d.Instance { at, turn, scale, material, tint })
+}
+
+/// A capsule from `a` to `b`.
+priv fn Cast.bone(mut c: Cast, a: math.Vec3, b: math.Vec3, wide: f32, tint: math.Vec3) {
+    let way = b.sub(a)
+    let long = way.length()
+    let turn = math.Quat.from_rotation_arc(math.Vec3.Y, if long > 0.0001 { way.scale(1.0 / long) } else { math.Vec3.Y })
+    c.put(LIMB, a.add(b).scale(0.5), turn, math.Vec3.new(wide / LIMB_WIDE, long / LIMB_LONG, wide / LIMB_WIDE), c.cloth, tint)
+}
+
+/// Adds one figure. The answer has its bones: for a lamp in the hand, or a name over the head.
+pub fn Cast.add(mut c: Cast, a: Actor, s: Sway, look: Costume, time: f32, face: bool = true) -> Figure {
+    let f = a.figure(s, time)
+    let k = a.build.scale()
+    let one = math.Vec3.splat(k)
+    for i in 0..2 {
+        let (leg, arm) = (f.legs[i], f.arms[i])
+        c.bone(leg.root, leg.joint, 0.058 * k, look.boots.scale(1.5))
+        c.bone(leg.joint, leg.end, 0.050 * k, look.boots.scale(1.5))
+        c.bone(arm.root, arm.joint, 0.052 * k, look.coat)
+        c.bone(arm.joint, arm.end, 0.050 * k, look.coat)
+        c.put(HAND, f.hands[i].at.lerp(arm.joint, -0.12), f.hands[i].turn, one, c.skin, look.skin)
+        c.put(BOOT, f.feet[i].at, f.feet[i].turn, one, c.skin, look.boots)
+    }
+    let b = f.body
+    // The hem opens with the legs.
+    let open = 1.0 + 0.10 * s.pace * s.run + 0.10 * s.air
+    c.put(COAT, b.at, b.turn, math.Vec3.new(k * open, k, k * open), c.cloth, look.coat)
+    c.put(COLLAR, b.point(math.Vec3.new(0.0, 0.365 * k, 0.0)), b.turn, math.Vec3.new(k, k * 1.1, k), c.cloth, look.trim)
+    let h = f.head
+    let r = a.build.head
+    c.put(HEAD, h.at, h.turn, math.Vec3.new(r * 1.04, r * 0.97, r), c.skin, look.skin)
+    c.put(CAPS + cap_number(look.cap), h.at, h.turn, math.Vec3.splat(r), c.cloth, look.hat)
+    // The two leaves bend back with the speed.
+    let flap = std.f32.sin(time * 9.0 + a.seed.to_f32()) * 0.12 * s.pace + std.f32.sin(time * 1.7 + a.seed.to_f32()) * 0.06
+    for i in 0..2 {
+        let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let turn = h.turn.mul(math.Quat.from_rotation_x(-0.45 * s.pace * (0.5 + s.run) - 0.35 * s.rise * s.air + flap))
+            .mul(math.Quat.from_rotation_y(side * 1.25 + 0.3)).mul(math.Quat.from_rotation_x(0.75 + flap * side))
+        c.put(LEAF, h.point(math.Vec3.new(0.0, r * 1.28, -0.02 * k)), turn, one, c.cloth, look.leaf)
+    }
+    if face { c.face(f, look, r, k) }
+    f
+}
+
+priv fn cap_number(c: Cap) -> u64 { match c { .Acorn => 0u64, .Mushroom => 1, .Poppy => 2, .Bud => 3 } }
+
+/// A place on the front of the head, `x` to the left and `y` up in radians, and the turn that looks out of it.
+priv fn on_head(h: Place, r: f32, x: f32, y: f32, out: f32) -> Place {
+    let turn = h.turn.mul(math.Quat.from_rotation_y(x)).mul(math.Quat.from_rotation_x(-y))
+    Place { at: h.at.add(turn.mul_vec3(math.Vec3.new(0.0, 0.0, r * out))), turn }
+}
+
+priv fn Cast.face(mut c: Cast, f: Figure, look: Costume, r: f32, k: f32) {
+    let e = f.face
+    let wide = 1.0 + 0.12 * std.f32.max(e.brow, 0.0)
+    let lid = std.f32.max(e.eyes, 0.08) * (1.0 - 0.22 * std.f32.max(e.smile - 0.5, 0.0) * 2.0)
+    for i in 0..2 {
+        let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let eye = on_head(f.head, r, side * 0.40 + e.gaze.x, -0.10 + e.gaze.y, 0.965)
+        c.put(EYE, eye.at, eye.turn, math.Vec3.new(0.036 * wide, 0.052 * wide * lid, 0.016).scale(k), c.dark, math.Vec3.ONE)
+        if lid > 0.5 {
+            // The lights in the eyes stay at the upper left, as from one sun.
+            c.put(GLINT, eye.point(math.Vec3.new(0.012, 0.019 * lid, 0.0145).scale(k)), eye.turn, math.Vec3.new(0.0105, 0.0125, 0.004).scale(k), c.light, math.Vec3.ONE)
+            c.put(GLINT, eye.point(math.Vec3.new(-0.012, -0.020 * lid, 0.0135).scale(k)), eye.turn, math.Vec3.new(0.005, 0.006, 0.003).scale(k), c.light, math.Vec3.ONE)
+        }
+        let brow = on_head(f.head, r, side * 0.42 + e.gaze.x * 0.5, 0.17 + 0.10 * e.brow + e.gaze.y * 0.4, 0.985)
+        // Down at the nose is angry, up at the nose is worried.
+        let tilt = brow.turn.mul(math.Quat.from_rotation_z(TAU * 0.25 - side * (0.12 + 0.42 * e.brow)))
+        c.put(BROW, brow.at, tilt, math.Vec3.splat(k), c.skin, look.hat.scale(0.8))
+        let cheek = on_head(f.head, r, side * 0.68, -0.38, 0.955)
+        c.put(BLUSH, cheek.at, cheek.turn, math.Vec3.new(0.036, 0.024, 0.012).scale(k), c.skin, math.Vec3.new(look.skin.x, look.skin.y * 0.52, look.skin.z * 0.5))
+    }
+    let mouth = on_head(f.head, r, e.gaze.x * 0.5, -0.43 + e.gaze.y * 0.4, 0.97)
+    if e.mouth > 0.12 {
+        c.put(MOUTH, mouth.at, mouth.turn, math.Vec3.new(0.036 + 0.012 * e.smile, 0.010 + 0.040 * e.mouth, 0.012).scale(k), c.dark, math.Vec3.ONE)
+    } else {
+        // The bow opens up for a smile. For a sad mouth it turns around.
+        let turn = if e.smile >= 0.0 { mouth.turn } else { mouth.turn.mul(math.Quat.from_rotation_z(TAU * 0.5)) }
+        c.put(SMILE, mouth.at, turn, math.Vec3.new(1.0, 0.15 + 0.85 * e.smile.abs(), 1.0).scale(k), c.dark, math.Vec3.ONE)
+    }
+}
+
+// The meshes. Each looks along +z.
+
+/// From the hips (0) up to the neck, and down to the hem.
+priv fn coat(sides: u32) -> nullblood.r3d.Shape {
+    nullblood.r3d.lathe([
+        math.Vec2.new(0.0, -0.05), math.Vec2.new(0.17, -0.09), math.Vec2.new(0.232, -0.125), math.Vec2.new(0.245, -0.115)
+        math.Vec2.new(0.236, -0.06), math.Vec2.new(0.212, 0.03), math.Vec2.new(0.186, 0.13), math.Vec2.new(0.165, 0.22)
+        math.Vec2.new(0.145, 0.29), math.Vec2.new(0.112, 0.345), math.Vec2.new(0.06, 0.375), math.Vec2.new(0.0, 0.385)
+    ], sides)
+}
+
+/// The ankle is at 0. The sole is 0.06 lower and the toes are in front.
+priv fn boot(sides: u32) -> nullblood.r3d.Shape {
+    let toe = nullblood.r3d.Shape.new()
+    toe.add(squashed(sides, 0.066, 0.050, 0.108), math.Vec3.new(0.0, -0.012, 0.045))
+    toe.add(squashed(sides, 0.060, 0.066, 0.066), math.Vec3.new(0.0, 0.012, 0.0))
+    toe
+}
+
+/// A ball with three radii.
+priv fn squashed(sides: u32, x: f32, y: f32, z: f32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.sphere(1.0, sides)
+    s.displace { p => 1.0 / math.Vec3.new(p.x / x, p.y / y, p.z / z).length() - 1.0 }
+    s
+}
+
+/// A leaf that goes along +z and bends up.
+priv fn leaf(steps: u32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for back in [false, true] {
+        let base = s.count()
+        let face: f32 = if back { -1.0 } else { 1.0 }
+        for j in 0..=steps {
+            let t = j.to_f32() / steps.to_f32()
+            let wide = 0.052 * std.f32.sin(std.f32.PI * t.pow(0.75)) + 0.004
+            let at = math.Vec3.new(0.0, 0.055 * std.f32.sin(t * 2.2), 0.17 * t)
+            for i in 0u32..3 {
+                let x = i.to_f32() - 1.0
+                let _ = s.vertex(at.add(math.Vec3.new(x * wide, x.abs() * wide * 0.35 + 0.002 * face, 0.0)), math.Vec3.new(-x * 0.35 * face, face, -0.3 * face))
+            }
+        }
+        for j in 0..steps { for i in 0u32..2 {
+            let a = base + j * 3 + i
+            if back { s.quad(a, a + 1, a + 3, a + 4) } else { s.quad(a + 3, a + 4, a, a + 1) }
+        } }
+    }
+    s
+}
+
+/// A bow of small balls that opens up.
+priv fn smile(balls: u32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for i in 0..=balls {
+        let x = i.to_f32() / balls.to_f32() * 2.0 - 1.0
+        s.add(nullblood.r3d.sphere(0.0085, 6), math.Vec3.new(x * 0.050, x * x * 0.032 - 0.012, -0.006 * x * x))
+    }
+    s
+}
+
+/// The head has the radius 1 and its center at 0. The stem ends at 1.3, where the leaves are.
+priv fn cap(kind: Cap, sides: u32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    match kind {
+        .Acorn => {
+            // A bowl over the head with rows of scales.
+            let line: Vec<math.Vec2> = [math.Vec2.new(1.0, 0.26), math.Vec2.new(1.13, 0.20), math.Vec2.new(1.19, 0.29)]
+            for i in 0u32..9 {
+                let t = i.to_f32() / 9.0
+                let (sin, cos) = (0.30 + t * 1.22).sin_cos()
+                line.push(math.Vec2.new(1.17 * cos, 1.12 * sin))
+                line.push(math.Vec2.new(1.12 * (0.30 + (t + 0.075) * 1.22).cos(), 1.09 * (0.30 + (t + 0.075) * 1.22).sin()))
+            }
+            line.push(math.Vec2.new(0.0, 1.12))
+            s.add(nullblood.r3d.lathe(line, sides))
+        }
+        .Mushroom => {
+            let line: Vec<math.Vec2> = [math.Vec2.new(0.80, 0.42), math.Vec2.new(1.38, 0.33), math.Vec2.new(1.50, 0.40), math.Vec2.new(1.46, 0.52), math.Vec2.new(1.26, 0.74), math.Vec2.new(0.92, 0.98), math.Vec2.new(0.48, 1.13), math.Vec2.new(0.0, 1.18)]
+            s.add(nullblood.r3d.lathe(line, sides))
+        }
+        .Poppy => {
+            // A pod with a crown.
+            let line: Vec<math.Vec2> = [math.Vec2.new(1.0, 0.22), math.Vec2.new(1.09, 0.20), math.Vec2.new(1.10, 0.40), math.Vec2.new(0.98, 0.70), math.Vec2.new(0.70, 0.98), math.Vec2.new(0.42, 1.12), math.Vec2.new(0.62, 1.22), math.Vec2.new(0.60, 1.28), math.Vec2.new(0.0, 1.22)]
+            s.add(nullblood.r3d.lathe(line, sides))
+        }
+        .Bud => {
+            // Petals that close around the head.
+            for i in 0u32..6 {
+                let turn = math.Quat.from_rotation_y(i.to_f32() / 6.0 * TAU)
+                s.add(squashed(sides / 2, 0.60, 0.86, 0.34), turn.mul_vec3(math.Vec3.new(0.0, 0.55, 0.66)), turn.mul(math.Quat.from_rotation_x(-0.55)))
+            }
+            s.add(squashed(sides, 0.9, 0.42, 0.9), math.Vec3.new(0.0, 0.80, 0.0))
+        }
+    }
+    s.add(nullblood.r3d.cylinder(0.075, 0.26, 0.05, 0.01, std.num.max(sides / 4, 5)), math.Vec3.new(0.0, 1.20, 0.0))
+    s
+}

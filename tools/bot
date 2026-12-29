@@ -1,0 +1,69 @@
+#!/usr/bin/env node
+// Turn a test bot into a stored play: tools/bot <game> <bot> [--seed 1] [--limit 3600] [--out games/<game>/plays/<name>.play]
+// <bot> is a value in Blood: 'Pilot {}' or 'Pilot { open: 0.5 }'. The type is an `nullblood.Bot<World>` in a test file of the game.
+// It plays until the bot is done and prints the script for tools/play. The last lines hold the final state, so that you
+// can write the `expect` lines. The bot can use keys and named actions, not pointers.
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { args } from './lib/args.mjs'
+import { workspace } from './lib/blood.mjs'
+import { root } from './lib/files.mjs'
+import { save } from './harness/run.mjs'
+
+const { values: o, positionals: [game, bot] } = args(import.meta.url, { allowPositionals: true, options: {
+  seed: { type: 'string', default: '1' }, limit: { type: 'string', default: '3600' }, out: { type: 'string' },
+} })
+if (!bot || !/^\w+$/.test(game) || !/^\d+$/.test(o.seed + o.limit)) {
+  console.error("Usage: tools/bot <game> 'Pilot {}' [--seed 1] [--limit 3600] [--out FILE]")
+  process.exit(2)
+}
+
+const type = /^[\w.]+/.exec(bot)[0]
+const scratch = mkdtempSync(join(tmpdir(), 'nullblood-bot-'))
+try {
+  for (const dir of ['engine', 'games/' + game, 'package.lock']) cpSync(join(root, dir), join(scratch, dir), { recursive: true, filter: p => !p.endsWith('.png') })
+  writeFileSync(join(scratch, 'workspace.blood'), workspace('engine', 'games/*'))
+  const file = `games/${game}/nullblood_bot_tests.blood`
+  writeFileSync(join(scratch, file), `namespace ${game}
+
+test "write the play of a bot" {
+    let world = World.open(${o.seed})
+    let bot = ${bot}
+    let controls = nullblood.Input.new()
+    let now = ""
+    let since: u32 = 0
+    let tick: u32 = 0
+    while tick < ${o.limit} && !nullblood.Bot.done<${type}>(bot, world) {
+        nullblood.Bot.input<${type}>(mut bot, world, tick, mut controls)
+        let next = controls.script()
+        if next != now {
+            if tick > since { let _ = dbg("PLAY \${tick - since} $now") }
+            now = next
+            since = tick
+        }
+        nullblood.Sim.tick<World>(mut world, controls)
+        controls.end_tick()
+        tick += 1
+    }
+    if tick > since { let _ = dbg("PLAY \${tick - since} $now") }
+    let _ = dbg("DONE \${nullblood.Bot.done<${type}>(bot, world)}")
+    let _ = dbg("STATE \${nullblood.Sim.state<World>(world)}")
+}
+`)
+  const env = { ...process.env, PATH: homedir() + '/.blood/bin:' + process.env.PATH }
+  const r = spawnSync('blood', ['test', '--engine', 'native', '--show-output', '--timeout', '200', file], { cwd: scratch, env, encoding: 'utf8', maxBuffer: 64 << 20 })
+  const text = r.stdout + r.stderr
+  const pick = word => [...new Set(text.split('\n').filter(l => l.includes(`: ${word} `)).map(l => l.slice(l.indexOf(`: ${word} `) + word.length + 3)))]
+  // The report shows the output of a test one or two times: the first copy is enough.
+  const all = text.split('\n').filter(l => l.includes(': PLAY ')).map(l => l.slice(l.indexOf(': PLAY ') + 7))
+  const half = all.length / 2
+  const lines = Number.isInteger(half) && all.slice(0, half).join() === all.slice(half).join() ? all.slice(0, half) : all
+  if (r.status !== 0 || !lines.length) throw Error(text)
+  const play = `# ${bot}, seed ${o.seed}: tools/bot\n${lines.join('\n')}\n`
+  if (o.out) save(o.out, play)
+  else process.stdout.write(play)
+  console.error(`${pick('DONE')[0] === 'true' ? 'done' : 'NOT DONE at the limit'}: ${lines.length} lines${o.out ? ' in ' + o.out : ''}\nfinal state ${pick('STATE')[0]}`)
+  if (pick('DONE')[0] !== 'true') process.exitCode = 1
+} catch (e) { console.error('bot: ' + e.message); process.exitCode = 1 } finally { rmSync(scratch, { recursive: true, force: true }) }

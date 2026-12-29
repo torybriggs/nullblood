@@ -1,0 +1,114 @@
+namespace nullblood.r2d
+
+/// The sum of the areas, and the longest side.
+priv fn Shape.measure(s: Shape) -> (f32, f32) {
+    let sum: f32 = 0.0
+    let most: f32 = 0.0
+    for k in 0..s.indices.len() {
+        let (x, y) = s.point(s.indices[k])
+        let (u, v) = s.point(s.next(k))
+        most = std.num.max(most, ((x - u).pow(2.0) + (y - v).pow(2.0)).sqrt())
+        if k % 3 == 0 { sum += area(s.at, s.indices[k], s.indices[k + 1], s.indices[k + 2]).abs() * 0.5 }
+    }
+    (sum, most)
+}
+
+/// The number of indices in the band around the form.
+priv fn Shape.band(s: Shape) -> u64 {
+    let words: Vec<u32> = []
+    let indices: Vec<u32> = []
+    s.border(mut words, mut indices)
+    indices.len()
+}
+
+test "an outline becomes triangles with the same area, in both directions" {
+    // A comb with three deep gaps.
+    let comb: [f32; 28] = [0.0, 0.0, 70.0, 0.0, 70.0, 50.0, 60.0, 50.0, 60.0, 10.0, 50.0, 10.0, 50.0, 50.0, 40.0, 50.0, 40.0, 10.0, 30.0, 10.0, 30.0, 50.0, 20.0, 50.0, 20.0, 10.0, 0.0, 10.0]
+    let back: Vec<f32> = []
+    for i in 0..14 {
+        back.push(comb[26 - i * 2])
+        back.push(comb[27 - i * 2])
+    }
+    for points in [comb.to_vec(), back] {
+        let s = Shape.new()
+        s.fill(points, 1000.0) { _, _ => WHITE }
+        let (sum, _) = s.measure()
+        assert (sum - 1900.0).abs() < 0.01
+        assert s.triangles() == 12
+        assert s.band() == 14 * 6
+    }
+}
+
+test "a fill with small triangles has no gap between them" {
+    let s = Shape.new()
+    s.fill([0.0f32, 0.0, 100.0, 10.0, 90.0, 80.0, 40.0, 30.0, 5.0, 70.0], 9.0) { _, y => WHITE.times(y) }
+    let (sum, most) = s.measure()
+    let whole = Shape.new()
+    whole.fill([0.0f32, 0.0, 100.0, 10.0, 90.0, 80.0, 40.0, 30.0, 5.0, 70.0], 1000.0) { _, _ => WHITE }
+    assert (sum - whole.measure().0).abs() < 0.1 && most <= 9.0
+    // A gap would add sides with one triangle, and then the band is longer than the outline.
+    let around: f32 = 0.0
+    let words: Vec<u32> = []
+    let indices: Vec<u32> = []
+    s.border(mut words, mut indices)
+    for k in 0..indices.len() / 6 {
+        let (x, y) = s.point(indices[k * 6])
+        let (u, v) = s.point(indices[k * 6 + 1])
+        around += ((x - u).pow(2.0) + (y - v).pow(2.0)).sqrt()
+    }
+    assert (around - (100.499 + 70.711 + 70.711 + 53.151 + 70.178)).abs() < 0.1
+    // The color comes from the place.
+    assert s.colors[2].r == 80.0
+}
+
+test "triangles with their own corners have no band between them" {
+    let s = Shape.new()
+    for (x, tone) in [(0.0f32, 0.5f32), (10.0, 0.7)] {
+        let (a, b, c, d) = (s.vertex(x, 0.0, WHITE.times(tone)), s.vertex(x + 10.0, 0.0, WHITE), s.vertex(x + 10.0, 10.0, WHITE), s.vertex(x, 10.0, WHITE))
+        s.triangle(a, b, c)
+        s.triangle(a, c, d)
+    }
+    assert s.band() == 6 * 6
+}
+
+test "a mesh keeps its place between the shapes, and a hidden mesh draws nothing" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64))
+    let s = Shape.new()
+    s.fill([-10.0f32, -10.0, 10.0, -10.0, 10.0, 10.0, -10.0, 10.0], 100.0) { _, _ => WHITE }
+    let m = c.bake(mut gpu, s)
+    assert m.opaque && m.inside == 6 && m.border == 24
+    let words: [u64; 3] = [0; 3]
+    let places: [f32; 3] = [5000.0, 0.0, 329.0]
+    for i in 0..3 {
+        gpu.clear()
+        c.begin(gpu, Camera {})
+        c.circle(0.0, 0.0, 5.0, Style {})
+        c.push(places[i], 0.0)
+        c.mesh(m, Style { lit: true })
+        c.pop()
+        c.circle(0.0, 0.0, 5.0, Style {})
+        c.end(mut gpu)
+        words[i] = gpu.words.len()
+        assert c.buckets[0].len() == 3 * STRIDE && c.runs.len() == 2 && c.runs[1].first == 2 && c.runs[1].way == WAY_ANY
+    }
+    // The view is 320 wide to each side, so a part of the third mesh is visible.
+    assert words[1] > words[0] && words[2] == words[1]
+}
+
+test "an outline far from the origin keeps its hollow" {
+    let s = Shape.new()
+    s.fill([16384.0f32, 16384.0, 16388.0, 16384.0, 16385.0, 16385.0, 16384.0, 16388.0], 100.0) { _, _ => WHITE }
+    let sum: f32 = 0.0
+    for k in 0..s.indices.len() / 3 { sum += area(s.at, s.indices[k * 3], s.indices[k * 3 + 1], s.indices[k * 3 + 2]).abs() * 0.5 }
+    assert (sum - 4.0).abs() < 0.01
+}
+
+test "each part of a shape has its own border" {
+    let s = Shape.new()
+    s.fill([0.0f32, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0], 100.0) { _, _ => WHITE }
+    s.over()
+    // It shares two corners with the first part, and it still has all of its sides.
+    s.fill([0.0f32, 0.0, 10.0, 0.0, 5.0, 5.0], 100.0) { _, _ => WHITE }
+    assert s.band() == (4 + 3) * 6
+}

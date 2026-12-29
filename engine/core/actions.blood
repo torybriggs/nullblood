@@ -1,0 +1,120 @@
+namespace nullblood
+
+/// A rectangle in viewport fractions. Use the start point to keep a drag in its first region.
+@derive(Copy)
+pub struct Region {
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    pub right: f32 = 1.0
+    pub bottom: f32 = 1.0
+}
+
+pub const NO_TOUCH: Region = Region { right: 0.0 }
+
+pub fn Region.contains(r: Region, p: Point) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+@derive(Copy)
+pub struct Button {
+    pub held: bool = false
+    pub pressed: bool = false
+    pub released: bool = false
+}
+
+@derive(std.Json)
+priv struct Signal {
+    name: str
+    value: f32
+    pressed: bool = true
+    released: bool = false
+}
+
+/// These add up until the tick and are 0 after it. They have no limit.
+fn adds(name: str) -> bool { name == "mouseX" || name == "mouseY" || name == "wheel" }
+
+/// Scripts and bots use the same names as the game's actions and axes. Zero releases a signal.
+/// `mouseX`, `mouseY` and `wheel` are motions: each call adds to the motion of this tick.
+pub fn Input.signal(mut i: Input, name: str, value: f32) {
+    let sum = adds(name)
+    let v = if sum { value } else { std.num.clamp(value, -1.0, 1.0) }
+    for s in mut i.named {
+        if s.name == name {
+            if sum { s.value += v; return }
+            if s.value == 0.0 && v != 0.0 { s.pressed = true }
+            if s.value != 0.0 && v == 0.0 { s.released = true }
+            s.value = v
+            return
+        }
+    }
+    if v != 0.0 { i.named.push(Signal { name: name.clone(), value: v }) }
+}
+
+/// Combine a named action, a key and a touch region. A press lasts for one tick.
+pub fn Input.action(i: Input, name: str, key: Key, area: Region) -> Button {
+    let b = Button { held: i.held(key), pressed: i.pressed(key), released: i.released(key) }
+    for s in i.named {
+        if s.name == name {
+            b.held = b.held || s.value != 0.0
+            b.pressed = b.pressed || s.pressed
+            b.released = b.released || s.released
+        }
+    }
+    for p in i.pointers {
+        if area.contains(p.start) {
+            b.held = b.held || p.held
+            b.pressed = b.pressed || p.pressed
+            b.released = b.released || !p.held
+        }
+    }
+    b.released = b.released && !b.held
+    b
+}
+
+/// Add keys to one stick or drag component. A named signal overrides the result.
+pub fn Input.axis(i: Input, name: str, negative: Key, positive: Key, analog: f32) -> f32 {
+    for s in i.named {
+        if s.name == name { return s.value }
+    }
+    let v = analog
+    if i.held(negative) { v -= 1.0 }
+    if i.held(positive) { v += 1.0 }
+    std.num.clamp(v, -1.0, 1.0)
+}
+
+/// Virtual stick. Its center is the first contact. Its radius is in CSS px.
+pub fn Input.stick(i: Input, area: Region, radius: f32) -> math.Vec2 {
+    for p in i.pointers {
+        if p.held && area.contains(p.start) && radius > 0.0 {
+            let delta = math.Vec2.new(p.at.px - p.start.px, p.at.py - p.start.py)
+            return delta.scale(1.0 / std.num.max(radius, delta.length()))
+        }
+    }
+    math.Vec2.ZERO
+}
+
+/// Motion since the previous tick in CSS px. Include motion on the release tick.
+pub fn Input.drag(i: Input, area: Region) -> math.Vec2 {
+    for p in i.pointers {
+        if area.contains(p.start) {
+            return math.Vec2.new(p.at.px - p.previous.px, p.at.py - p.previous.py)
+        }
+    }
+    math.Vec2.ZERO
+}
+
+/// What is held now, in the words of `tools/play`: "Space+:move=-0.5", or "idle". For tools and tests: it allocates.
+pub fn Input.script(i: Input) -> str {
+    let text = ""
+    for key in i.down {
+        let name = std.json.encode(key)
+        if text != "" { text.push("+") }
+        text.push(name[1..name.len() - 1])
+    }
+    for s in i.named {
+        if s.value == 0.0 { continue }
+        if text != "" { text.push("+") }
+        text.push(if s.value == 1.0 { ":${s.name}" } else { ":${s.name}=${s.value}" })
+    }
+    if text == "" { "idle" } else { text }
+}

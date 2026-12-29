@@ -1,0 +1,58 @@
+#!/usr/bin/env node
+// Find a name in the engine or in the math package: tools/api <word> [word...]. Example: tools/api Button, tools/api audio play
+// It prints each public function, type and constant with all words in its name or its signature, its comment, and the
+// fields of a type with their defaults. It reads the source, so it also works while your game does not compile.
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, relative } from 'node:path'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+
+const { positionals } = args(import.meta.url, { allowPositionals: true, options: {} })
+if (!positionals.length) { console.error('Usage: tools/api <word> [word...]'); process.exit(2) }
+const words = positionals.map(w => w.toLowerCase())
+
+function* files(dir) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, e.name)
+    if (e.isDirectory()) yield* files(path)
+    else if (e.name.endsWith('.blood') && !/_tests\.blood$|^package\.blood$/.test(e.name)) yield path
+  }
+}
+
+// `blood` keeps the source of a package under the hash of the lock file. The first `tools/check` fetches it.
+const math = join(homedir(), '.cache/blood/v1/pkgs', /name: "math"[^]*?blake3:(\w+)/.exec(readFileSync(join(root, 'package.lock'), 'utf8'))[1])
+if (!existsSync(math)) console.error('tools/api: no source of `math` yet. Run tools/check one time.')
+
+const found = []
+for (const path of [...files(join(root, 'engine')), ...(existsSync(math) ? files(math) : [])]) {
+  const lines = readFileSync(path, 'utf8').split('\n')
+  const space = lines.find(l => l.startsWith('namespace '))?.slice(10).trim() ?? ''
+  for (const [i, first] of lines.entries()) {
+    const m = /^pub (?:linear )?(fn|struct|enum|trait|const|service|type) ([\w.]+)/.exec(first)
+    if (!m) continue
+    const name = `${space}.${m[2]}`
+    // A long signature goes on in the next lines, up to the line with its closing bracket.
+    let line = first
+    if (m[1] === 'fn' && /\($/.test(first.trimEnd())) for (let j = i + 1; j < lines.length; j++) { line += ' ' + lines[j].trim(); if (lines[j].startsWith(')')) break }
+    // Only the part before the body. A short body on the same line is not a part of the signature.
+    const text = m[1] === 'fn' ? line.replace(/\s*\{(?!.*->).*$/, '').replace(/ \{ .*$/, '') : line
+    const all = `${name} ${text}`.toLowerCase()
+    if (!words.every(w => all.includes(w))) continue
+    let from = i
+    while (/^(\/\/\/|@)/.test(lines[from - 1] ?? '')) from--
+    const about = lines.slice(from, i).filter(l => l.startsWith('///')).map(l => l.slice(4)).join(' ')
+    const body = []
+    if (/^(struct|enum|trait)$/.test(m[1]) && line.trimEnd().endsWith('{')) {
+      for (let j = i + 1; j < lines.length && lines[j] !== '}'; j++) if (m[1] !== 'struct' || /^\s*(\/\/\/.*\n\s*)*pub /.test(lines.slice(j, j + 6).join('\n'))) body.push(lines[j])
+    }
+    const last = m[2].split('.').pop().toLowerCase()
+    found.push({ rank: words.includes(last) ? 0 : m[2].toLowerCase().split('.').some(part => words.includes(part)) ? 0.5 : words.some(w => m[2].toLowerCase().includes(w)) ? 1 : 2, name, text, about, body, at: `${path.startsWith(root) ? relative(root, path) : path}:${i + 1}` })
+  }
+}
+found.sort((a, b) => a.rank - b.rank)
+if (!found.length) { console.error(`nothing public has ${words.join(' and ')}${words.length > 1 ? '. One name must have all the words: search for one word at a time' : ''}`); process.exit(1) }
+for (const f of found.slice(0, 30)) {
+  console.log(`${f.name}  (${f.at})${f.about ? '\n  // ' + f.about : ''}\n  ${f.text}${f.body.length ? '\n' + f.body.join('\n') + '\n  }' : ''}`)
+}
+if (found.length > 30) console.log(`... and ${found.length - 30} more. Add a word.`)

@@ -1,0 +1,210 @@
+/// The picture: it reads the world and changes nothing in it.
+namespace gilt
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    canvas: nullblood.r2d.Canvas
+    map: GiltMap
+    temple: Temple
+    sparks: Sparks
+    ball: nullblood.r3d.Group
+    liquid: nullblood.r3d.MaterialId
+    rig: Rig = Rig {}
+    ears: Ears = Ears {}
+    squash: nullblood.feel.Squash = nullblood.feel.Squash {}
+    clock: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    heard: nullblood.feel.Reader = nullblood.feel.Reader {}
+    /// The last tick that is on the gilt map, and its place.
+    painted: u64 = 0
+    last: math.Vec3 = math.Vec3.ZERO
+    /// The tick of the start of the run. The gilt map counts seconds from it.
+    began: u64 = 0
+    /// The last picture had the light of the win.
+    risen: bool = false
+    /// The part of the world that is warm: each idol gives a sixth.
+    warm: f32 = 0.0
+    /// 1 is a black picture. It hides the way back after a fall.
+    dark: f32 = 0.0
+    words: Words = Words {}
+    /// The words after a win.
+    card: Option<nullblood.r2d.Result> = .None
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let map = GiltMap.open(mut gpu)
+        let pixel = nullblood.gfx.STAGE_FRAGMENT
+        let layout = gpu.bind_layout("gilt look", [
+            nullblood.gfx.Slot.texture(0, pixel, "float"), nullblood.gfx.Slot.sampler(1, pixel, "filtering")
+            nullblood.gfx.Slot.texture(2, pixel, "float"), nullblood.gfx.Slot.sampler(3, pixel, "filtering")
+        ])
+        let group = gpu.bind_group("gilt look", layout, [
+            nullblood.gfx.Bind.view(0, map.view), nullblood.gfx.Bind.sampler(1, map.sampler)
+            nullblood.gfx.Bind.view(2, noise_view(mut gpu)), nullblood.gfx.Bind.sampler(3, gpu.sampler(nullblood.gfx.SamplerDesc { label: "gilt noise" }))
+        ])
+        let look = s.look(mut gpu, surface_code(w.level), false, .Some(layout), .Some(group))
+        let temple = Temple.build(mut s, w.level, look)
+        let liquid = s.material(nullblood.r3d.Material { finish: .Smooth, relief: 0.0, grain: 0.0 })
+        let ball = s.place(s.mesh(nullblood.r3d.sphere(DROP_RADIUS, 64)), nullblood.r3d.Instance { material: liquid }, look, false)
+        let sparks = Sparks.open(mut gpu, mut s)
+        light(mut s, w, 0.0, 0.0, 0.0)
+        Picture { scene: move s, canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64)), map: move map, temple: move temple, sparks: move sparks, ball, liquid }
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.ears.hear(w, mut audio, p.scene.camera.eye) }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.canvas.resize(mut gpu)
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let now = w.tick.to_f64() * nullblood.DT.to_f64() + (alpha * nullblood.DT).to_f64()
+        let dt = p.clock.advance(now)
+        let time = now.to_f32()
+        p.react(w)
+        p.squash.step(dt)
+        p.paint(w)
+        p.map.run(mut gpu)
+
+        let at = w.before.at.lerp(w.drop.at, alpha)
+        let yaw = w.yaw_before + wrap(w.yaw - w.yaw_before) * alpha
+        let (width, height) = (gpu.width.to_f32(), gpu.height.to_f32())
+        p.scene.camera = p.rig.step(Shot { drop: at, path: path_behind(w, at), speed: w.drop.v.length(), yaw, phase: w.phase, aspect: width / height, time }, dt, gpu.motion)
+
+        let heat: [f32; 6] = [0.0; 6]
+        let flood: [f32; 6] = [0.0; 6]
+        for i in 0..IDOLS {
+            if w.woke[i] == 0 { continue }
+            let age = ((w.tick - w.woke[i]).to_f32() + alpha) * nullblood.DT
+            heat[i] = std.f32.min(age / 0.7, 1.0)
+            let u = 1.0 - std.f32.min(age / 1.1, 1.0)
+            flood[i] = 0.3 + 8.4 * (1.0 - u * u * u)
+        }
+        let after = if w.phase == .Won { ((w.tick - w.won_tick).to_f32() + alpha) * nullblood.DT } else { 0.0 }
+        let dawn = ease(std.f32.clamp((after - 0.3) / 4.5, 0.0, 1.0))
+        let warm = w.awake.to_f32() / IDOLS.to_f32()
+        if after > 0.0 || p.risen || p.warm != warm {
+            // It stops in the end, so the sky light is not made again in each picture.
+            p.warm = if (warm - p.warm).abs() < 0.004 || warm < p.warm { warm } else { p.warm + (warm - p.warm) * (1.0 - std.f32.exp(-1.6 * dt)) }
+            light(mut p.scene, w, p.warm, dawn, ease(std.f32.clamp((p.rig.finish - 0.35) / 0.65, 0.0, 1.0)))
+        }
+        p.risen = after > 0.0
+        let hidden = if w.phase != .Won && w.falls > 0 && w.drop.at.y < SEA { 0.0f32 } else { 1.0 }
+        let light = (0.90 + 0.35 * w.heat + 0.08 * nullblood.feel.wave(3, time * 3.0)) * hidden
+        p.words.still = if w.phase == .Play && w.drop.v.length() < 0.3 && w.freeze == 0 { p.words.still + dt } else { 0.0 }
+        let run = (w.tick - p.began).to_f32() * nullblood.DT
+
+        p.dark = std.f32.clamp(p.dark + (if w.lost > 0 { 5.0 } else { -3.0 }) * dt, 0.0, 1.0)
+        p.scene.grade.fade = ease(p.dark)
+        p.scene.time = time
+        p.scene.params[0] = math.Vec4.new(at.x, at.y, at.z, light)
+        p.scene.params[1] = math.Vec4.new(run, if after > 0.0 { after * 14.0 + after * after * 5.0 } else { 0.0 }, dawn, 0.0)
+        p.scene.params[2] = math.Vec4.new(flood[0], flood[1], flood[2], flood[3])
+        p.scene.params[3] = math.Vec4.new(flood[4], flood[5], 0.0, 0.0)
+        p.scene.lights.clear()
+        p.scene.lights.push(nullblood.r3d.Light { at: at.add(math.Vec3.new(0.0, 0.35, 0.0)), color: math.Vec3.new(1.0, 0.40, 0.08), power: 9.5 * light * (1.0 - dawn * 0.7), range: 11.0, radius: 0.5 })
+        p.temple.update(mut p.scene, w, heat, dawn, time)
+        p.scene.set(p.ball, [nullblood.r3d.Instance {
+            at: at.sub(math.Vec3.new(0.0, DROP_RADIUS * (1.0 - p.squash.scale3().y), 0.0))
+            turn: w.before.spin.slerp(w.drop.spin, alpha), scale: p.squash.scale3(), material: p.liquid, data: math.Vec4.new(light, 0.0, KIND_DROP, 0.0)
+        }])
+        if w.drop.grounded && w.phase == .Play { p.sparks.trail(at, w.drop.v.length() * (0.6 + 1.8 * w.heat), dt) }
+        p.sparks.step(dt)
+        p.sparks.glow(at, 1.7 + 0.8 * w.heat, 0.20 * light * (1.0 - 0.7 * dawn))
+        p.temple.glow(mut p.sparks, w, heat, dawn, time)
+        p.sparks.show(mut p.scene)
+        p.scene.draw(mut gpu)
+        p.canvas.begin(gpu, nullblood.r2d.Camera { see_w: 640.0, see_h: 360.0 })
+        draw_hud(mut p.canvas, mut p.words, w, p.card, ease(p.rig.start), after, time)
+        gpu.pause.draw(mut p.canvas, MENU, how())
+        p.canvas.end_over(mut gpu)
+    }
+}
+
+/// The light of the world. `warm` grows with each idol: the fog and the horizon get warmer, and with the
+/// last one the first light of the day is in the sky. `dawn` is 0 at night and 1 when the sun is up. The moon goes down first, and
+/// then the sun comes up behind the gate, on the line that the drop rolls.
+priv fn light(mut s: nullblood.r3d.Scene, w: World, warm: f32, dawn: f32, shown: f32) {
+    let night = std.f32.clamp(1.0 - dawn * 4.0, 0.0, 1.0)
+    let day = std.f32.clamp((dawn - 0.22) / 0.78, 0.0, 1.0)
+    let way = ahead(w.level.gate_heading)
+    let near_day = warm * warm * warm
+    s.sun = if day == 0.0 {
+        nullblood.r3d.Sun { to: math.Vec3.new(0.25, 0.275, -0.92), color: math.Vec3.new(0.60, 0.72, 1.0), power: 2.2 * night, width: 0.026, reach: 70.0 }
+    } else {
+        nullblood.r3d.Sun { to: math.Vec3.new(way.x, -0.03 + 0.20 * day, way.z), color: math.Vec3.new(1.0, 0.56, 0.24), power: 10.0 * day, width: 0.034, reach: 70.0 + 110.0 * shown }
+    }
+    s.sky = nullblood.r3d.Sky {
+        gradient: true
+        top: math.Vec3.new(0.005, 0.008, 0.028).lerp(math.Vec3.new(0.10, 0.17, 0.40), dawn)
+        horizon: math.Vec3.new(0.026, 0.038, 0.105).lerp(math.Vec3.new(0.23, 0.095, 0.09), near_day).lerp(math.Vec3.new(1.25, 0.56, 0.22), dawn)
+        ground: math.Vec3.new(0.03, 0.03, 0.06).lerp(math.Vec3.new(0.12, 0.07, 0.05), dawn)
+        clouds: 0.42, stars: 0.7 * night, ambient: 3.0 - 2.0 * dawn
+    }
+    s.fog = nullblood.r3d.Fog {
+        density: 0.012 * (1.0 - 0.82 * shown), falloff: 0.16, base: -6.0
+        color: math.Vec3.new(0.010, 0.015, 0.046).lerp(math.Vec3.new(0.046, 0.026, 0.040), warm * warm).lerp(math.Vec3.new(0.46, 0.235, 0.135), dawn), from_sky: 0.0, glow: 0.55 + 0.7 * dawn
+    }
+    s.exposure = 1.5 - 0.3 * dawn
+    s.bloom = 0.10
+    s.contact = 1.0
+    s.shafts = 0.15 + 0.45 * day
+    s.reflections = 1.0
+    s.grade = nullblood.post.Settings { contrast: 1.10, saturation: 1.18, vignette: 0.28, grain: 0.02 }
+}
+
+/// The events of the world start effects.
+priv fn Picture.react(mut p: Picture, w: World) {
+    while w.events.next(mut p.heard) is .Some(e) {
+        match e.what {
+            .Begin => {
+                // From the title the camera flies. A new try starts with a cut.
+                if p.rig.start > 0.0 { p.rig.cut() }
+                p.scene.cut = true
+                p.map.wipe()
+                p.card = .None
+                p.sparks.clear()
+                p.began = e.tick
+                p.painted = e.tick
+            }
+            .Wake(i) => {
+                p.rig.shake.add(0.35)
+                let d = w.level.idols[i.to_u64()]
+                p.sparks.burst(d.at.add(facing(d.heading).mul_vec3(BOWL.scale(IDOL_SIZE))), 90, 5.0, 12.0, 3.4)
+                p.sparks.burst(d.floor, 30, 4.0, 6.0)
+            }
+            .Lamp { lamp: i, .. } => p.sparks.burst(w.level.lamps[i.to_u64()].at.add(math.Vec3.new(0.0, 0.9, 0.0)), 10, 1.8, 5.0)
+            .Land(speed) => {
+                p.squash.land(speed * 1.6)
+                p.rig.shake.add(std.f32.min(speed * 0.03, 0.35))
+                p.sparks.dust(w.drop.at, 16, 1.5 + speed * 0.25)
+                p.sparks.burst(w.drop.at.sub(math.Vec3.new(0.0, 0.4, 0.0)), 18, 3.0, 5.0)
+            }
+            .Launch => p.squash.set(0.24)
+            .Bump(speed) => p.rig.shake.add(std.f32.min(speed * 0.03, 0.2))
+            .Win => {
+                p.card = .Some(end_card(w))
+                p.rig.shake.add(0.4)
+                p.sparks.burst(w.level.gate, 110, 9.0, 10.0)
+            }
+            .Return => {
+                p.dark = 1.0
+                p.rig.cut()
+                p.scene.cut = true
+            }
+            .Fall => {}
+        }
+    }
+}
+
+/// One stamp for each frame from the last place to the new place.
+priv fn Picture.paint(mut p: Picture, w: World) {
+    if w.tick == p.painted || w.phase == .Title { return }
+    let to = w.drop.at
+    let near = p.last.distance(to) < 2.5
+    if w.drop.grounded { p.map.stamp(if near { p.last } else { to }, to, (w.tick - p.began).to_f32() * nullblood.DT) }
+    p.last = to
+    p.painted = w.tick
+}

@@ -1,0 +1,119 @@
+namespace nullblood.model
+
+priv fn two_parts() -> Model {
+    let m = Model.new()
+    let red = m.paint("red", nullblood.r3d.Material { color: math.Vec3.X })
+    let blue = m.paint("blue", nullblood.r3d.Material { color: math.Vec3.Z })
+    m.add(red, nullblood.r3d.box(1.0, 1.0, 1.0), math.Vec3.new(0.0, 0.5, 0.0))
+    m.add(red, nullblood.r3d.box(0.5, 0.5, 0.5), math.Vec3.new(0.0, 1.25, 0.0))
+    m.add(blue, nullblood.r3d.sphere(0.2, 12), math.Vec3.new(0.0, 1.7, 0.0))
+    m.part("lid", math.Vec3.new(1.0, 1.0, 0.0))
+    m.add(red, nullblood.r3d.box(1.0, 0.1, 1.0), math.Vec3.new(1.5, 1.0, 0.0))
+    m.mark("flame", math.Vec3.new(0.0, 2.0, 0.0))
+    m
+}
+
+test "shapes with one paint in one part are one draw" {
+    let m = two_parts()
+    assert m.draws() == 3
+    assert m.triangles() > 100
+    let (low, high) = m.bounds()
+    assert (low.x + 0.5).abs() < 0.001 && (high.x - 2.0).abs() < 0.001 && low.y.abs() < 0.001
+}
+
+/// Where the first copy of a draw puts a point of its shape.
+priv fn placed(s: nullblood.r3d.Scene, d: Draw, p: math.Vec3) -> math.Vec3 {
+    let k = (s.batches[d.group.index.to_u64()].first * 20).to_u64()
+    let m = s.instances.items
+    math.Vec3.new(m[k] * p.x + m[k + 1] * p.y + m[k + 2] * p.z + m[k + 3], m[k + 4] * p.x + m[k + 5] * p.y + m[k + 6] * p.z + m[k + 7], m[k + 8] * p.x + m[k + 9] * p.y + m[k + 10] * p.z + m[k + 11])
+}
+
+test "a part turns around its pivot, and `put` moves the pivot itself" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = nullblood.r3d.Scene.open(mut gpu)
+    let p = two_parts().open(mut s)
+    let copy = nullblood.r3d.Instance { at: math.Vec3.new(10.0, 0.0, 0.0), scale: math.Vec3.splat(2.0) }
+    p.show(mut s, [copy])
+    assert p.marks("flame", copy)[0].distance(math.Vec3.new(10.0, 4.0, 0.0)) < 0.001
+    let turn = math.Quat.from_rotation_z(1.5707963)
+    // The middle of the lid is 0.5 to the right of the pivot (1, 1, 0). A quarter turn puts it above.
+    p.turn(mut s, "lid", [copy], [turn])
+    let lid = p.draws[2]
+    let middle = placed(s, lid, math.Vec3.new(1.5, 1.0, 0.0))
+    assert middle.distance(math.Vec3.new(12.0, 3.0, 0.0)) < 0.001
+    p.put(mut s, "lid", [nullblood.r3d.Instance { at: math.Vec3.new(5.0, 5.0, 5.0), turn }])
+    assert placed(s, lid, math.Vec3.new(1.5, 1.0, 0.0)).distance(math.Vec3.new(5.0, 5.5, 5.0)) < 0.001
+    assert p.pivot("lid").distance(math.Vec3.new(1.0, 1.0, 0.0)) < 0.001
+}
+
+test "a solid is closed, turns out and has the size of its field" {
+    let s = solid(math.Vec3.splat(-1.3), math.Vec3.splat(1.3), 0.1) { p => cut(ball(p, math.Vec3.ZERO, 1.0), ball(p, math.Vec3.new(0.0, 1.2, 0.0), 0.6), 0.05) }
+    let (low, high) = s.bounds()
+    assert (low.y + 1.0).abs() < 0.05 && (high.x - 1.0).abs() < 0.05 && high.y < 0.92
+    let size: f32 = 0.0
+    let t: u64 = 0
+    while t < s.indices.len() {
+        let (a, b, c) = (s.position(s.indices[t]), s.position(s.indices[t + 1]), s.position(s.indices[t + 2]))
+        size += a.dot(b.cross(c)) / 6.0
+        t += 3
+    }
+    // Less than a full ball of 4.19, and above 0: the triangles turn out.
+    assert size > 3.0 && size < 4.1
+}
+
+test "a form in small parts is the same as in one go" {
+    let g = Grid { low: math.Vec3.splat(-1.3), step: 0.1, blocks: [7, 7, 7], focus: math.Vec3.ZERO, near: 1.0, lens: 0.0001 }
+    let (one, c, steps) = (carve(g) { p, _ => ball(p, math.Vec3.ZERO, 1.0) }, Carving.new(g), 1u64)
+    while !(c.step(300) { p, _ => ball(p, math.Vec3.ZERO, 1.0) }) { steps += 1 }
+    assert steps > 20 && one.at.len() > 1000
+    assert c.net.at == one.at && c.net.normal == one.normal && c.net.indices == one.indices
+}
+
+test "fields with no size and no seam give numbers" {
+    let (p, o) = (math.Vec3.new(0.3, 0.4, 0.0), math.Vec3.ZERO)
+    assert (join(0.2, 0.2, 0.0) - 0.2).abs() < 0.0001 && (cut(0.2, 0.2, 0.0) - 0.2).abs() < 0.0001
+    assert (rod(p, o, o, 0.1, 0.2) - 0.3).abs() < 0.0001
+    assert egg(p, o, math.Vec3.new(1.0, 1.0, 0.0)).abs() < 10.0
+    assert solid(o, math.Vec3.ONE, 0.0) { q => ball(q, o, 1.0) }.count() == 0
+}
+
+test "an empty shape does not change the box of a model" {
+    let m = Model.new()
+    let red = m.paint("red", nullblood.r3d.Material { color: math.Vec3.X })
+    let blue = m.paint("blue", nullblood.r3d.Material { color: math.Vec3.Z })
+    m.add(blue, nullblood.r3d.Shape.new())
+    m.add(red, nullblood.r3d.box(1.0, 1.0, 1.0), math.Vec3.new(5.0, 5.0, 5.0))
+    let (low, high) = m.bounds()
+    assert (low.x - 4.5).abs() < 0.001 && (high.y - 5.5).abs() < 0.001
+}
+
+test "a model goes to a .glb file and comes back with the same box, triangles, parts and colors" {
+    let m = two_parts()
+    let bytes = m.glb()
+    let g = nullblood.asset.Glb.read(bytes)?
+    assert g.notes.is_empty() && g.images.is_empty()
+    // The body, the lid and the mark.
+    assert g.nodes.len() == 3 && g.meshes.len() == 2
+    assert g.materials.len() == 3 && g.materials[0].material.color == math.Vec3.X
+    let (low, high) = m.bounds()
+    let (a, b) = (math.Vec3.splat(9.0), math.Vec3.splat(-9.0))
+    let triangles: u64 = 0
+    let places = g.pose(.None, 0.0)
+    for i in 0..g.nodes.len() {
+        let .Some(mesh) = g.nodes[i].mesh else { continue }
+        for p in g.meshes[mesh.to_u64()] {
+            triangles += p.shape.triangles()
+            for v in 0..p.shape.count() { let at = places[i].transform_point3(p.shape.position(v)); a = a.min(at); b = b.max(at) }
+        }
+    }
+    assert triangles == m.triangles()
+    assert a.distance(low) < 0.0001 && b.distance(high) < 0.0001
+    let words = report(bytes)
+    assert words.starts_with("{\"low\":[-0.5,")
+    // Light above 1 stays, and a name can have each character.
+    let lamp = Model.new()
+    let light = lamp.paint("12\" light \\", nullblood.r3d.Material { glow: math.Vec3.new(6.0, 3.0, 0.0) })
+    lamp.add(light, nullblood.r3d.box(1.0, 1.0, 1.0))
+    assert nullblood.asset.Glb.read(lamp.glb())?.materials[0].material.glow.distance(math.Vec3.new(6.0, 3.0, 0.0)) < 0.001
+    assert report([1u8, 2, 3]).starts_with("{\"error\":")
+}

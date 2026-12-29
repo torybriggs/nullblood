@@ -1,0 +1,204 @@
+/// A small marble room at the end of the day. The door is the only way in for the sun, so all other light
+/// in the room is light that bounced: gold from the floor, red and green from the cloth.
+namespace labglow
+
+const TAU: f32 = 6.2831853
+/// Half of the width and of the depth of the room, and its height. A wall is `WALL` thick.
+const WIDE: f32 = 4.2
+const DEEP: f32 = 4.6
+const HIGH: f32 = 4.6
+const WALL: f32 = 0.34
+/// Half of the width of the opening, and its height.
+const GATE: f32 = 1.25
+const GATE_HIGH: f32 = 3.3
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    leaves: nullblood.r3d.Group
+    leaf: nullblood.r3d.MaterialId
+    lamp: nullblood.r3d.Group
+    flame: nullblood.r3d.MaterialId
+    hud: nullblood.r2d.Canvas
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let gold = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xF0B44A), metal: 1.0, rough: 0.28, finish: .Metal, relief: 0.1, grain: 0.3 })
+        room(mut s, gold)
+        cloth(mut s, gold)
+        things(mut s, gold)
+        // Two leaves. The hinge is the left side of the mesh.
+        let leaf = nullblood.r3d.Shape.new()
+        leaf.add(nullblood.r3d.box(GATE, GATE_HIGH, 0.16, 0.02), v(GATE * 0.5, GATE_HIGH * 0.5, 0.0))
+        for y in [0.75f32, 2.35] { leaf.add(nullblood.r3d.box(GATE - 0.3, 1.15, 0.22, 0.03), v(GATE * 0.5, y, 0.0)) }
+        let wood = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x6B3E22), second: nullblood.r3d.rgb(0x2E1A10), mottle: 0.5, rough: 0.45, finish: .Wood, size: 1.4 })
+        let leaves = s.group(s.mesh(leaf), [])
+        let flame = s.material(nullblood.r3d.Material { color: math.Vec3.ZERO, glow: v(1.5, 4.2, 9.0) })
+        let lamp = s.place(s.mesh(nullblood.r3d.sphere(0.075, 24)), nullblood.r3d.Instance { material: flame }, nullblood.r3d.STANDARD, false)
+        let p = Picture { scene: move s, leaves, leaf: wood, lamp, flame, hud: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64)) }
+        p.pose(mut gpu, w, 0.0)
+        p
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.hud.resize(mut gpu)
+    }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        // A tall screen needs a wider view up and down to show both walls.
+        p.scene.camera.fov = std.f32.clamp(1.12 * (1.6 * gpu.height.to_f32() / gpu.width.to_f32()).sqrt(), 0.95, 1.5)
+        p.pose(mut gpu, w, alpha * nullblood.DT)
+        panel(mut p.hud, w, gpu)
+        p.hud.upload(mut gpu)
+        p.scene.draw_extra(mut gpu, nullblood.r3d.probe_part)
+        p.hud.draw_hud(mut gpu)
+    }
+}
+
+/// The state of the light, and a line with a knob for the door.
+priv fn panel(mut c: nullblood.r2d.Canvas, w: World, gpu: nullblood.gfx.Gpu) {
+    c.begin(gpu, nullblood.r2d.Camera { see_w: 640.0, see_h: 360.0 })
+    c.hud()
+    let (wide, high) = c.hud_size()
+    let u = c.unit()
+    let (x, y) = (wide * 0.5, high - c.safe[2] - 36.0 * u)
+    let gold = nullblood.r2d.GOLD
+    let pale = nullblood.r2d.WHITE_GOLD
+    for _ in 0..2 { c.ink_band(x, y - 2.0 * u, 250.0 * u, 120.0 * u) }
+    let on = w.bounce && w.tune.gain > 0.0
+    let words = if on { "BOUNCED LIGHT ON" } else { "BOUNCED LIGHT OFF" }
+    let _ = c.text(words, x, y - 22.0 * u, nullblood.r2d.Type { size: 15.0 * u, weight: 0.1, track: 0.14, align: .Center, look: nullblood.r2d.Style.of(if on { gold } else { pale }) })
+    let half = 84.0 * u
+    c.line(x - half, y, x + half, y, 2.0 * u, nullblood.r2d.Style.of(pale.alpha(0.35)))
+    c.line(x - half, y, x - half + half * 2.0 * w.door, y, 2.0 * u, nullblood.r2d.Style.of(gold))
+    c.circle(x - half + half * 2.0 * w.door, y, 5.5 * u, nullblood.r2d.Style.of(gold))
+    let small = nullblood.r2d.Type { size: 12.0 * u, weight: 0.09, track: 0.1, align: .Center, look: nullblood.r2d.Style.of(pale) }
+    let _ = c.text("TAP: LIGHT    DRAG: DOOR", x, y + 21.0 * u, small)
+}
+
+priv fn Picture.pose(mut p: Picture, mut gpu: nullblood.gfx.Gpu, w: World, ahead: f32) {
+    let k = w.tune
+    let t = w.seconds + ahead
+    p.scene.time = t
+    p.scene.sun = nullblood.r3d.Sun { to: v(0.95, 0.38, -1.0), color: nullblood.r3d.rgb(0xFFEBD0), power: k.sun, width: 0.014, reach: 22.0 }
+    p.scene.sky = nullblood.r3d.Sky { haze: 0.5, clouds: 0.35, ground: nullblood.r3d.rgb(0xB08A5C), bright: k.sky }
+    // The haze gets its light through the door.
+    let haze = std.f32.lerp(0.02, 1.0, w.door)
+    p.scene.fog = nullblood.r3d.Fog { density: 0.02, falloff: 0.02, color: v(0.24, 0.16, 0.10).scale(haze), from_sky: 0.0, glow: 0.0 }
+    p.scene.exposure = k.exposure
+    p.scene.bloom = 0.14
+    p.scene.contact = 0.7
+    p.scene.shafts = k.beam / std.f32.max(haze, 0.1)
+    p.scene.reflections = 0.8
+    p.scene.grade = nullblood.post.Settings { contrast: 1.08, saturation: 1.08, vignette: 0.22 }
+    p.scene.set_probes(mut gpu, nullblood.r3d.Probes { power: w.power * k.gain, at: v(0.0, 2.35, 0.0), size: v(9.4, 5.0, 10.4), glow: 0.0 })
+
+    let c = if k.camera >= 0.0 { k.camera } else { t }
+    p.scene.camera = nullblood.r3d.Camera {
+        eye: v(1.5 * (c * 0.13).sin(), 1.75 + 0.15 * (c * 0.21).sin(), DEEP - 0.35), target: v(0.25 * (c * 0.13).sin(), 1.85, -2.0), fov: p.scene.camera.fov
+    }
+    let swing = w.door * 1.75
+    p.scene.set(p.leaves, [
+        nullblood.r3d.Instance { at: v(-GATE, 0.0, -DEEP - WALL * 0.5), turn: math.Quat.from_rotation_y(swing), material: p.leaf }
+        nullblood.r3d.Instance { at: v(GATE, 0.0, -DEEP - WALL * 0.5), turn: math.Quat.from_rotation_y(TAU * 0.5 - swing), material: p.leaf }
+    ])
+    let at = v(2.5 * (t * 0.42).sin(), 1.55 + 0.75 * (t * 0.61).sin(), -0.6 + 2.0 * (t * 0.42).cos())
+    p.scene.set(p.lamp, [nullblood.r3d.Instance { at, material: p.flame }])
+    p.scene.lights.clear()
+    p.scene.lights.push(nullblood.r3d.Light { at, color: v(0.22, 0.55, 1.0), power: k.lamp, range: 7.0, radius: 0.08 })
+}
+
+priv fn put(mut s: nullblood.r3d.Scene, material: nullblood.r3d.MaterialId, w: f32, h: f32, d: f32, at: math.Vec3, bevel: f32 = 0.02) {
+    let _ = s.place(s.mesh(nullblood.r3d.box(w, h, d, bevel)), nullblood.r3d.Instance { at, material })
+}
+
+priv fn room(mut s: nullblood.r3d.Scene, gold: nullblood.r3d.MaterialId) {
+    let marble = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xEDE6DA), second: nullblood.r3d.rgb(0xB9AC9C), mottle: 0.45, rough: 0.5, finish: .Stone, size: 2.4, relief: 0.15 })
+    let floor = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xE6DCCB), second: nullblood.r3d.rgb(0xA8967E), mottle: 0.5, rough: 0.24, finish: .Tiles, size: 3.2, relief: 0.35 })
+    let court = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xC9A77C), second: nullblood.r3d.rgb(0x9C7B55), mottle: 0.5, rough: 0.85, finish: .Tiles, size: 4.0 })
+    let (w, d) = (WIDE * 2.0 + WALL * 2.0, DEEP * 2.0 + WALL * 2.0)
+    put(mut s, floor, w, WALL, d, v(0.0, WALL * -0.5, 0.0))
+    put(mut s, marble, w, WALL, d, v(0.0, HIGH + WALL * 0.5, 0.0))
+    for side in [-1.0f32, 1.0] {
+        put(mut s, marble, WALL, HIGH, d, v(side * (WIDE + WALL * 0.5), HIGH * 0.5, 0.0))
+        let part = WIDE - GATE
+        put(mut s, marble, part, HIGH, WALL, v(side * (GATE + part * 0.5), HIGH * 0.5, -DEEP - WALL * 0.5))
+        put(mut s, gold, 0.12, GATE_HIGH + 0.12, WALL + 0.12, v(side * (GATE + 0.06), GATE_HIGH * 0.5, -DEEP - WALL * 0.5))
+        // Columns, half in the wall.
+        for z in [-3.1f32, 0.2, 3.5] {
+            let pole = s.mesh(nullblood.r3d.cylinder(0.24, HIGH - 0.5, 0.21))
+            let _ = s.place(pole, nullblood.r3d.Instance { at: v(side * (WIDE - 0.2), HIGH * 0.5, z), material: marble })
+            put(mut s, marble, 0.66, 0.25, 0.66, v(side * (WIDE - 0.2), 0.095, z), 0.03)
+            put(mut s, gold, 0.6, 0.1, 0.6, v(side * (WIDE - 0.2), 0.26, z), 0.03)
+            put(mut s, marble, 0.66, 0.25, 0.66, v(side * (WIDE - 0.2), HIGH - 0.125, z), 0.03)
+        }
+    }
+    put(mut s, marble, w, HIGH, WALL, v(0.0, HIGH * 0.5, DEEP + WALL * 0.5))
+    put(mut s, marble, GATE * 2.0, HIGH - GATE_HIGH, WALL, v(0.0, (HIGH + GATE_HIGH) * 0.5, -DEEP - WALL * 0.5))
+    put(mut s, gold, GATE * 2.0 + 0.24, 0.12, WALL + 0.12, v(0.0, GATE_HIGH + 0.06, -DEEP - WALL * 0.5))
+    // Beams of the ceiling.
+    for z in [-3.1f32, 0.2, 3.5] { put(mut s, marble, WIDE * 2.0, 0.3, 0.5, v(0.0, HIGH - 0.15, z)) }
+    // The court in front of the door, and low walls far away.
+    put(mut s, court, 60.0, 0.4, 60.0, v(0.0, -0.22 - WALL * 0.5, -30.0 - DEEP - WALL))
+    for i in 0..7 {
+        let x = (i.to_f32() - 3.0) * 4.0
+        let pole = s.mesh(nullblood.r3d.cylinder(0.4, 5.0, 0.34))
+        let _ = s.place(pole, nullblood.r3d.Instance { at: v(x + 1.6, 2.3, -20.0), material: court })
+    }
+}
+
+/// A smooth line through all points (Catmull-Rom), five steps for each part.
+priv fn curve(points: [math.Vec2]) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = []
+    let last = points.len() - 1
+    for i in 0..last {
+        let (a, b, c, d) = (points[if i == 0 { 0 } else { i - 1 }], points[i], points[i + 1], points[std.num.min(i + 2, last)])
+        for k in 0..5 {
+            let t = k.to_f32() / 5.0
+            let at = b.scale(2.0).add(c.sub(a).scale(t)).add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t * t)).add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t * t * t)).scale(0.5)
+            out.push(math.Vec2.new(std.f32.max(at.x, 0.0), at.y))
+        }
+    }
+    out.push(points[last])
+    out
+}
+
+/// A cloth with folds that hangs on a wall. `turn` points its front into the room.
+priv fn drape(wide: f32, high: f32, folds: f32) -> nullblood.r3d.Shape {
+    nullblood.r3d.heightfield(wide, high, 90, 24) { x, z =>
+        let fall = 0.35 + 0.65 * (z / high + 0.5)
+        0.13 + fall * (0.075 * (x / wide * folds * TAU).sin() + 0.03 * (x / wide * folds * 2.3 * TAU + 1.0).sin())
+    }
+}
+
+priv fn cloth(mut s: nullblood.r3d.Scene, gold: nullblood.r3d.MaterialId) {
+    let shape = s.mesh(drape(2.5, 3.5, 7.0))
+    let bar = s.mesh(nullblood.r3d.capsule(0.035, 2.7))
+    for side in [-1.0f32, 1.0] {
+        let color = if side < 0.0 { nullblood.r3d.rgb(0xC80D1E) } else { nullblood.r3d.rgb(0x12964A) }
+        let silk = s.material(nullblood.r3d.Material { color, second: color.scale(0.6), mottle: 0.3, rough: 0.7, relief: 0.1 })
+        for z in [-1.45f32, 1.85] {
+            // First the cloth stands up, then it turns to the middle of the room.
+            let turn = math.Quat.from_rotation_y(side * -0.25 * TAU).mul(math.Quat.from_rotation_x(0.25 * TAU))
+            let _ = s.place(shape, nullblood.r3d.Instance { at: v(side * WIDE, 2.15, z), turn, material: silk })
+            let _ = s.place(bar, nullblood.r3d.Instance { at: v(side * (WIDE - 0.14), 3.95, z), turn: math.Quat.from_rotation_x(0.25 * TAU), material: gold })
+        }
+    }
+}
+
+priv fn things(mut s: nullblood.r3d.Scene, gold: nullblood.r3d.MaterialId) {
+    let white = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xF2EEE6), rough: 0.55, relief: 0.05 })
+    let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xDDD3C4), second: nullblood.r3d.rgb(0xA99C8A), mottle: 0.4, rough: 0.5, finish: .Stone, relief: 0.2 })
+    // A white ball and a white urn show the color of the light. A gold ball shows its direction.
+    put(mut s, stone, 0.9, 0.9, 0.9, v(-1.75, 0.42, -1.2), 0.04)
+    let _ = s.place(s.mesh(nullblood.r3d.sphere(0.52)), nullblood.r3d.Instance { at: v(-1.75, 1.42, -1.2), material: white })
+    put(mut s, stone, 0.9, 0.55, 0.9, v(1.85, 0.245, -0.6), 0.04)
+    let urn = nullblood.r3d.lathe(curve([
+        math.Vec2.new(0.0, 0.0), math.Vec2.new(0.24, 0.0), math.Vec2.new(0.26, 0.05), math.Vec2.new(0.13, 0.14), math.Vec2.new(0.16, 0.22), math.Vec2.new(0.36, 0.5)
+        math.Vec2.new(0.42, 0.75), math.Vec2.new(0.36, 0.98), math.Vec2.new(0.17, 1.14), math.Vec2.new(0.15, 1.26), math.Vec2.new(0.24, 1.36), math.Vec2.new(0.2, 1.37), math.Vec2.new(0.0, 1.3)
+    ]), 64)
+    let _ = s.place(s.mesh(urn), nullblood.r3d.Instance { at: v(1.85, 0.55, -0.6), material: white })
+    let _ = s.place(s.mesh(nullblood.r3d.sphere(0.34)), nullblood.r3d.Instance { at: v(0.5, 0.32, -0.9), material: gold })
+}

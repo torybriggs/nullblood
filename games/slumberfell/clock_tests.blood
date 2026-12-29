@@ -1,0 +1,175 @@
+namespace slumberfell
+
+/// The hero goes from `from` to `to` meters south of the shrine in `ticks`. It gives the largest step of the hour in one tick.
+priv fn World.stroll(mut w: World, from: f32, to: f32, ticks: u32) -> f32 {
+    let most: f32 = 0.0
+    for t in 0..ticks {
+        w.hero.walk.at = math.Vec3.new(SHRINE.x, 1.2, SHRINE.z + from + (to - from) * t.to_f32() / ticks.to_f32())
+        w.hero.walk.velocity = math.Vec3.new(0.0, 0.0, (to - from) / ticks.to_f32() / nullblood.DT)
+        let next = w.next_hour()
+        // The time never goes back.
+        let step = (next - w.hour + 24.0) % 24.0
+        assert step < 1.0
+        most = std.f32.max(most, step)
+        w.hour = next
+    }
+    most
+}
+
+test "the evening comes with the steps of the hero to the shrine, and it is night at the ring" {
+    for hour in [5.7f32, 12.0, 17.0, 21.5] {
+        let w = start(SHRINE.x, SHRINE.z + 150.0, 0.0)
+        w.hour = hour
+        // 125 m in 25 s. The hour is slow and even: nothing in the light jumps.
+        assert w.stroll(150.0, 25.0, 1500) < 0.03
+        assert (w.hour - 22.5).abs() < 0.05
+        // It waits there, and the night does not end before the well wakes.
+        assert w.stroll(20.0, 21.0, 18000) < 0.001 && (w.hour - 22.5).abs() < 0.05
+    }
+    let late = start(SHRINE.x, SHRINE.z + 150.0, 0.0)
+    late.hour = 1.0
+    let _ = late.stroll(150.0, 25.0, 1500)
+    let _ = late.stroll(20.0, 21.0, 40000)
+    assert late.hour > 1.0 && late.hour < 2.0
+}
+
+test "a hero that goes away and comes back does not turn the light back and forth" {
+    let w = start(SHRINE.x, SHRINE.z + 150.0, 0.0)
+    w.hour = 9.0
+    let _ = w.stroll(150.0, 80.0, 840)
+    let there = w.hour
+    assert there > 16.0 && there < 20.0
+    let _ = w.stroll(80.0, 140.0, 720)
+    // Only the usual time went by: 12 s.
+    assert w.hour - there < 0.2 && w.hour >= there
+    let _ = w.stroll(140.0, 25.0, 1380)
+    assert (w.hour - 22.5).abs() < 0.05
+}
+
+test "the time runs on from the night when the well of the shrine is awake" {
+    let w = start(SHRINE.x, SHRINE.z + 20.0, 0.0)
+    w.hour = 22.5
+    w.wells[1] = true
+    // 4 hours.
+    let _ = w.stroll(20.0, 60.0, (HOUR_SECONDS * 240.0).to_u32())
+    assert (w.hour - 2.5).abs() < 0.05
+}
+
+test "a save at the ring keeps the hour" {
+    let w = start(SHRINE.x, SHRINE.z + 20.0, 0.0)
+    for hour in [22.5f32, 2.75] {
+        w.hour = hour
+        let n = World.open(1)
+        nullblood.restore(mut n, nullblood.saved(mut w))
+        assert (n.hour - hour).abs() < 0.001
+        let _ = n.stroll(20.0, 20.5, 600)
+        assert (n.hour - hour).abs() < 0.001
+    }
+}
+
+test "the quick evening is no jump for the sky, also with late pictures, and a new hour is one" {
+    for hour in [5.7f32, 7.0, 17.0] {
+        // A glide, and a way that is two times as quick.
+        for speed in [10.5f32, 21.0] {
+            let w = start(SHRINE.x, SHRINE.z + 150.0, 0.0)
+            w.hour = hour
+            // A late picture has 15 ticks.
+            let step = 15.0 * speed * nullblood.DT
+            for part in 0..(130.0 / step).to_u32() {
+                let (last, from) = (w.hour, 150.0 - part.to_f32() * step)
+                let _ = w.stroll(from, from - step, 15)
+                assert !jumped(w.hour, last)
+            }
+            // The glide comes to the hall in the dark.
+            if speed < 11.0 { assert (w.hour - 22.5).abs() < 0.05 }
+        }
+    }
+    assert jumped(5.6, 22.5) && jumped(12.0, 5.6) && !jumped(0.01, 23.99)
+}
+
+test "after the film of the first well there is one slow evening to the shrine" {
+    let w = start(SHRINE.x, SHRINE.z + 170.0, 0.0)
+    w.hour = 6.1
+    w.wells[0] = true
+    w.film = .Some(Film { scene: .Vein { well: 0 } })
+    for _ in 0..VEIN_TICKS[0] {
+        assert w.hour < 6.2 && w.hour_after() == .Some(LATE_DAY)
+        // The game saves in the film too. This does not take the day away, and a load comes back after the film.
+        let save = nullblood.saved(mut w)
+        if w.film is .Some(f) && f.since % 200 == 0 {
+            let n = World.open(1)
+            nullblood.restore(mut n, save)
+            assert n.hour == LATE_DAY
+        }
+        if w.film is .Some(f) { w.show(f, false) }
+    }
+    assert w.film is .None && w.hour == LATE_DAY && w.hour_after() is .None
+    // A minute and a half later the hero glides to the shrine. A second has less than half an hour.
+    w.hour += 90.0 / HOUR_SECONDS
+    assert w.stroll(170.0, 20.0, (150.0 / 10.5 / nullblood.DT).to_u32()) < 0.5 * nullblood.DT
+    assert (w.hour - 22.5).abs() < 0.05
+    // The time never goes back.
+    w.hour = 20.0
+    w.pass_day()
+    assert w.hour == 20.0
+    w.hour = 2.0
+    w.pass_day()
+    assert w.hour == 2.0
+    // On a later day the hour of the save stays, also before the second well.
+    for second in [false, true] {
+        w.hour = 12.0
+        w.wells[1] = second
+        let n = World.open(1)
+        nullblood.restore(mut n, nullblood.saved(mut w))
+        assert (n.hour - 12.0).abs() < 0.001
+    }
+}
+
+/// The groups of all compute passes in the picture of the sky at this hour.
+priv fn sky_work(mut vale: nullblood.land.Vale, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, hour: f32, seconds: f32) -> u32 {
+    let none = math.Vec4.new(0.0, 0.0, 0.0, 0.0)
+    gpu.clear()
+    vale.prepare(mut s, mut gpu, hour_look(hour), seconds, none, none)
+    let (at, sum): (u64, u32) = (0, 0)
+    while at < gpu.words.len() {
+        let head = gpu.words[at]
+        // 16 is a dispatch: x, y and z.
+        if (head & 255) == 16 { sum += gpu.words[at + 1] * gpu.words[at + 2] * gpu.words[at + 3] }
+        at += (head >> 8).to_u64()
+    }
+    sum
+}
+
+/// `tools/budget` draws one still moment and takes the median, so it cannot see single slow pictures. This counts the work of each one.
+test "each picture of a quick day makes a small part of the sky, and only a jump makes all of it" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    gpu.graphics = nullblood.gfx.Graphics.of(1)
+    let s = nullblood.r3d.Scene.open(mut gpu)
+    let flat = Vec.filled<f32>(16, 0.0)
+    let vale = nullblood.land.Vale.open(mut gpu, nullblood.land.Chart { heights: Vec.filled<f32>(4096, 0.0), cells: 64, shore: flat.clone(), road: flat.clone(), coarse: 4, canopy: Vec.filled<u32>(16, 0), canopy_cells: 4 })
+    let _ = sky_work(mut vale, mut s, mut gpu, 5.0, 0.0)
+    let most: u32 = 0
+    // On a phone a picture of 190 ms made the next picture late too (2026-12-29). So each fifth picture is late here.
+    let (hour, seconds): (f32, f32) = (5.0, 0.0)
+    for i in 0..900 {
+        let dt: f32 = if i % 5 == 0 { 0.19 } else { 1.0 / 60.0 }
+        hour = (hour + RUSH * dt) % 24.0
+        seconds += dt
+        most = std.num.max(most, sky_work(mut vale, mut s, mut gpu, hour, seconds))
+    }
+    assert most > 0 && most <= 192
+    vale.jump()
+    assert sky_work(mut vale, mut s, mut gpu, 12.0, seconds) > 20000
+    // A film makes the sky of the hour after its cut in parts. Then the cut makes only the far shadows. A person who skips the film gets all of it.
+    for (pictures, work) in [(200u32, 4096u32), (60, 20480)] {
+        for _ in 0..pictures {
+            seconds += 1.0 / 30.0
+            vale.expect(hour_look(18.0))
+            assert sky_work(mut vale, mut s, mut gpu, 6.0, seconds) <= 192
+        }
+        vale.jump()
+        let cut = sky_work(mut vale, mut s, mut gpu, 18.0, seconds)
+        assert cut >= work && cut <= work + 192
+        assert sky_work(mut vale, mut s, mut gpu, 18.0, seconds) <= 192
+    }
+}

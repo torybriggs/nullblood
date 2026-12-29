@@ -1,0 +1,143 @@
+/// Keys, pad and thumbs become one set of controls. Left thumb: a stick that starts where it lands and follows the thumb. Right
+/// thumb: jump at the edge, strike beside it, dash above both. It can slide from one to the next, and the jump stays held.
+namespace heartstitch
+
+@derive(Copy)
+struct Controls {
+    x: f32 = 0.0
+    up: bool = false
+    down: bool = false
+    kneel: bool = false
+    jump: nullblood.Button = nullblood.Button {}
+    strike: nullblood.Button = nullblood.Button {}
+    dash: nullblood.Button = nullblood.Button {}
+    map: bool = false
+}
+
+/// CSS px. The column of the jump button, and the row of the jump and strike buttons.
+const JUMP_WIDE: f32 = 104.0
+const ROW_HIGH: f32 = 168.0
+const STICK: f32 = 38.0
+
+/// The three zones of the right thumb, in parts of the screen: jump, strike, dash.
+fn zones(width: f32, height: f32) -> [nullblood.Region; 3] {
+    if width <= 0.0 || height <= 0.0 { return [nullblood.NO_TOUCH; 3] }
+    let edge = 1.0 - JUMP_WIDE / width
+    let row = 1.0 - ROW_HIGH / height
+    [
+        nullblood.Region { left: edge, top: row }
+        nullblood.Region { left: 0.5, right: edge, top: row }
+        nullblood.Region { left: 0.5, top: 0.16, bottom: row }
+    ]
+}
+
+/// The row below the name on the title: a new giant. A finger and the picture use the same numbers.
+const TITLE_WIDE: f32 = 260.0
+const TITLE_ROW: f32 = 46.0
+
+/// The top of a row in CSS px. The name of the game stands at 0.2 of the height.
+fn title_row(height: f32) -> f32 { height * 0.2 + 10.0 }
+
+fn title_zone(width: f32, height: f32) -> nullblood.Region {
+    if width <= 0.0 || height <= 0.0 { return nullblood.NO_TOUCH }
+    let side = TITLE_WIDE * 0.5 / width
+    nullblood.Region { left: 0.5 - side, right: 0.5 + side, top: title_row(height) / height, bottom: (title_row(height) + TITLE_ROW) / height }
+}
+
+fn stick_zone() -> nullblood.Region { nullblood.Region { top: 0.16, right: 0.5 } }
+
+/// How far a thumb slides into a zone before it is a press, so that a thumb at the edge of a zone does not press two buttons.
+const SLIDE: f32 = 12.0
+
+/// A thumb is in this zone, and it came from another button. It is in when it is well inside, and out when it leaves the zone.
+priv fn guest(i: nullblood.Input, zone: nullblood.Region, was: bool) -> bool {
+    let edge = if was { 0.0f32 } else { SLIDE }
+    let inner = nullblood.Region { right: zone.right - edge / std.f32.max(i.width, 1.0), bottom: zone.bottom - edge / std.f32.max(i.height, 1.0), ..zone }
+    i.pointers.any({ p => p.held && p.start.x >= 0.5 && !zone.contains(p.start) && inner.contains(p.at) })
+}
+
+fn read(i: nullblood.Input, thumb: Thumb) -> Controls {
+    let zones = zones(i.width, i.height)
+    let stick = math.Vec2.new(thumb.dx, thumb.dy).scale(1.0 / STICK)
+    let (px, py) = (i.range("padX"), i.range("padY"))
+    // A run is full or nothing, so that the same press gives the same run.
+    let side = snap(stick.x, 0.3) + snap(px, 0.35) + pair(i, .KeyA, .KeyD) + pair(i, .PadLeft, .PadRight)
+    let x = i.axis("move", .ArrowLeft, .ArrowRight, std.f32.clamp(side, -1.0, 1.0))
+    let look = i.axis("look", .ArrowDown, .ArrowUp, std.f32.clamp(snap(-stick.y, 0.55) + snap(-py, 0.5) + pair(i, .KeyS, .KeyW) + pair(i, .PadDown, .PadUp), -1.0, 1.0))
+    Controls {
+        x, up: look > 0.5, down: look < -0.5
+        kneel: look < -0.5 && (stick.y <= 0.55 || thumb.low >= KNEEL)
+        jump: any(i, i.action("jump", .Space, zones[0]), false, [.KeyZ, .KeyK, .PadA])
+        strike: any(i, i.action("strike", .KeyX, zones[1]), thumb.slid[1], [.KeyJ, .PadX, .PadR])
+        dash: any(i, i.action("dash", .KeyC, zones[2]), thumb.slid[2], [.KeyL, .ShiftLeft, .ShiftRight, .PadB, .PadRT])
+        map: i.pressed(.KeyE) || i.pressed(.Tab) || i.pressed(.PadY)
+    }
+}
+
+priv fn snap(v: f32, dead: f32) -> f32 { if v > dead { 1.0 } else if v < -dead { -1.0 } else { 0.0 } }
+
+priv fn pair(i: nullblood.Input, less: nullblood.Key, more: nullblood.Key) -> f32 {
+    (if i.held(more) { 1.0 } else { 0.0 }) - (if i.held(less) { 1.0 } else { 0.0 })
+}
+
+/// More ways to press one button.
+priv fn any(i: nullblood.Input, first: nullblood.Button, slid: bool, keys: [nullblood.Key]) -> nullblood.Button {
+    let b = first
+    b.pressed = b.pressed || slid
+    for k in keys {
+        b.held = b.held || i.held(k)
+        b.pressed = b.pressed || i.pressed(k)
+    }
+    b
+}
+
+/// The thumbs. The left one: the centre of its stick, and the push from there. The centre follows a thumb that goes farther than the stick,
+/// so that a turn is always a short way.
+@derive(Copy)
+struct Thumb {
+    shown: bool = false
+    /// The player holds a gamepad.
+    pad: bool = false
+    held: bool = false
+    x: f32 = 0.0
+    y: f32 = 0.0
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    /// Ticks far down. A thumb that only rests low does not make the hero kneel.
+    low: u32 = 0
+    /// The finger of the stick.
+    id: u32 = 0
+    /// The right thumb is in this zone and came from another one, and it came in this tick.
+    guest: [bool; 3] = [false; 3]
+    slid: [bool; 3] = [false; 3]
+}
+const KNEEL: u32 = 8
+
+/// Call it before `read`.
+fn Thumb.watch(mut t: Thumb, i: nullblood.Input) {
+    if !i.pointers.is_empty() { t.shown = true } else if i.any_pressed() { t.shown = false }
+    t.pad = i.on_pad(t.pad)
+    let zones = zones(i.width, i.height)
+    for n in 0..3u64 {
+        let now = guest(i, zones[n], t.guest[n])
+        t.slid[n] = now && !t.guest[n]
+        t.guest[n] = now
+    }
+    let (was, was_low) = (t.held, t.low)
+    t = Thumb { shown: t.shown, pad: t.pad, x: t.x, y: t.y, id: t.id, guest: t.guest, slid: t.slid }
+    for p in i.pointers {
+        if !p.held || !stick_zone().contains(p.start) { continue }
+        if !was || p.pressed || p.id != t.id { t.x = p.start.px; t.y = p.start.py }
+        let push = math.Vec2.new(p.at.px - t.x, p.at.py - t.y)
+        let far = push.length()
+        if far > STICK { push = push.scale(STICK / far) }
+        t = Thumb { shown: true, held: true, id: p.id, guest: t.guest, slid: t.slid, x: p.at.px - push.x, y: p.at.py - push.y, dx: push.x, dy: push.y, low: if push.y > STICK * 0.8 { was_low + 1 } else { 0 } }
+        return
+    }
+}
+
+/// The player uses the glass. On the title the game does not know it before the first touch, and a tall screen is a phone.
+fn Thumb.glass(t: Thumb, width: f32, height: f32, title: bool) -> bool { !t.pad && (t.shown || title && height > width) }
+
+/// The middle of the stick. It waits in the corner until a thumb comes down.
+fn Thumb.home(t: Thumb, safe: [f32; 4], height: f32) -> (f32, f32) { if t.held { (t.x, t.y) } else { (76.0 + safe[3], height - safe[2] - 98.0) } }

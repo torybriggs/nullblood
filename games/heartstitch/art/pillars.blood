@@ -1,0 +1,188 @@
+/// What carries the rocks in the air. Each family of rooms has its own form: a rib that holds the rock, roots below it, a column of
+/// old bones, or cords from the roof. A rock near a wall has an arm from this wall, and a long slab lies on an arch. It stands in the mist behind the play, so it has little contrast and no light top: nobody can
+/// stand on it.
+namespace heartstitch
+
+/// Tiles that a form goes down before the mist hides it.
+const LEG_LONG: f32 = 9.0
+
+enum Hold { Rib, Roots, Bones, Cords }
+
+/// The first form of a room, and the one that comes now and then.
+priv fn holds_of(room: str) -> (Hold, Hold) {
+    match room {
+        "eye" => (.Rib, .Roots)
+        "ribs" => (.Rib, .Bones)
+        "sternum" => (.Bones, .Rib)
+        "barb" => (.Rib, .Cords)
+        "spine" => (.Bones, .Roots)
+        "lung" => (.Cords, .Roots)
+        "valve" => (.Cords, .Bones)
+        "heart" => (.Cords, .Rib)
+        _ => (.Roots, .Cords)
+    }
+}
+
+/// The mist gets thick on the way from the rock, and the end is only mist. `t` is 0 at the rock and 1 at the end. `k` is the side:
+/// 1 is the lit one, and -1 is in the shade.
+priv fn leg_tone(t: f32, mist: nullblood.r2d.Color, k: f32) -> nullblood.r2d.Color {
+    let face = rgb(0x19232f).mix(rgb(0x6d7674), std.f32.smoothstep(0.15, 1.0, k) * std.f32.smoothstep(0.0, 0.14, t))
+    face.mix(mist, 0.05 + 0.65 * std.f32.clamp(t, 0.0, 1.0)).alpha(1.0 - std.f32.smoothstep(0.45, 0.96, t))
+}
+
+/// Does nothing for a rock that touches other stone.
+fn paint_leg(mut s: nullblood.r2d.Shape, g: Giant, rock: Rock, n: u64) {
+    let b = rock.box
+    let (x, y, wide) = ((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5, b.x1 - b.x0)
+    if g.deep(b.x0 - 0.2, y) || g.deep(b.x1 + 0.2, y) || g.deep(x, b.y0 - 0.2) || g.deep(x, b.y1 + 0.2) { return }
+    let .Some(room) = g.room_at(x, y) else { return }
+    let mist = look_of(g.rooms[room].name).mist
+    let r = nullblood.feel.Rand.at(41, n, 0)
+    // It bends to the nearer wall.
+    let side: f32 = if x - g.rooms[room].box.x0 < (g.rooms[room].box.x1 - g.rooms[room].box.x0) * 0.5 { -1.0 } else { 1.0 }
+    // The search starts below the lowest corner, not in the rock itself.
+    let foot = b.y0 - 0.2
+    while foot > b.y0 - LEG_LONG && !g.deep(x + side * wide * 0.3, foot) { foot -= 0.25 }
+    let high = b.y0 - foot
+    if high < 0.8 { return }
+    if wide > 8.0 { arch(mut s, x, b.y0, wide, high, mist, mut r); return }
+    let (left, right) = (gap(g, b.x0, y, b.y0, -1.0), gap(g, b.x1, y, b.y0, 1.0))
+    let near = std.f32.min(left, right)
+    if near < ARM_LONG && r.chance(0.75) {
+        wall_arm(mut s, x, y, b.y0, wide, if left < right { -1.0 } else { 1.0 }, near, mist, mut r)
+        return
+    }
+    let (first, other) = holds_of(g.rooms[room].name)
+    match if r.chance(0.7) { first } else { other } {
+        .Rib => rib(mut s, x, y, b.y0, wide, side, high, mist, mut r)
+        .Roots => root_ball(mut s, x, b.y0, wide, high, mist, mut r)
+        .Bones => column(mut s, x, b.y0, wide, side, high, mist, mut r)
+        .Cords => cords(mut s, g, x, y, b.y1, wide, mist, mut r)
+    }
+}
+
+/// The longest way from a rock to a wall that an arm goes.
+const ARM_LONG: f32 = 3.2
+
+/// Tiles of air from x to the next wall on this side. A wall that leans back below `low` cannot hold an arm, so it is too far.
+priv fn gap(g: Giant, x: f32, y: f32, low: f32, side: f32) -> f32 {
+    let far = 0.25f32
+    while far < ARM_LONG && !g.deep(x + side * far, y) { far += 0.25 }
+    if g.deep(x + side * (far + 0.8), low - 2.3) && g.deep(x + side * (far + 1.4), low - 3.4) { far } else { ARM_LONG }
+}
+
+/// A thick root comes out of the wall and holds the rock from below. Thin roots hang from it.
+priv fn wall_arm(mut s: nullblood.r2d.Shape, x: f32, y: f32, low: f32, wide: f32, side: f32, near: f32, mist: nullblood.r2d.Color, mut r: nullblood.feel.Rand) {
+    let wall = x + side * (wide * 0.5 + near)
+    let size = r.range(0.75, 1.0)
+    for _ in 0..3 + r.below(3) {
+        let (t, long) = (r.range(0.1, 0.9), r.range(0.7, 2.4))
+        let (u, v) = (wall + (x - wall) * t, low - 1.5 + 1.2 * t)
+        tube(mut s, [u, v, 0.18, u + r.range(-0.2, 0.2), v - long * 0.5, 0.10, u + r.range(-0.3, 0.3), v - long, 0.01], 4) { _, b, k => leg_tone(0.25 + (v - b) / long * 0.35, mist, -k) }
+    }
+    let line: Vec<f32> = [
+        wall + side * 1.4, low - 3.4, size * 2.2, wall + side * 0.2, low - 2.1, size * 1.6, wall - side * near * 0.6, low - 1.15, size * 1.15
+        x + side * wide * 0.22, low - 0.18, size, x - side * wide * 0.12, y - 0.1, size * 0.6
+    ]
+    tube(mut s, line, 7) { _, _, k => leg_tone(0.24, mist, -k * side) }
+    gold_line(mut s, [wall + side * 0.4, low - 2.3, 0.03, wall - side * 0.1, low - 1.75, 0.07, wall - side * near * 0.5, low - 1.35, 0.06, x + side * wide * 0.32, low - 0.55, 0.05, x + side * wide * 0.2, low - 0.2, 0.01], 0.55)
+}
+
+/// A real arch below a long slab: two feet, one curve, and stone in the corners.
+priv fn arch(mut s: nullblood.r2d.Shape, x: f32, low: f32, wide: f32, high: f32, mist: nullblood.r2d.Color, mut r: nullblood.feel.Rand) {
+    let half = wide * 0.5 - 0.5
+    let foot = low - high - 0.6
+    let whole = std.f32.max(high * 2.2, 5.0)
+    for side in [-1.0f32, 1.0] {
+        let corner: Vec<f32> = [x + side * (half + 0.4), low + 0.4, x + side * half * 0.2, low + 0.4, x + side * half * 0.62, low - high * 0.16, x + side * half * 0.86, low - high * 0.42, x + side * (half + 0.35), low - high * 0.7]
+        s.over()
+        s.fill(corner, 0.5) { _, v => leg_tone((low - v) / whole, mist, -0.2) }
+        let line: Vec<f32> = [
+            x + side * (half + 0.2), foot, 1.7, x + side * half, low - high * 0.7, 1.15, x + side * half * 0.88, low - high * 0.34, 0.95
+            x + side * half * 0.58, low - high * 0.10, 0.85, x, low + 0.02, 0.75
+        ]
+        tube(mut s, line, 7) { _, v, k => leg_tone((low - v) / whole, mist, k * side) }
+        // The lines between the stones of the arch.
+        for i in 0u32..4 {
+            let t = 0.35 + i.to_f32() * 0.16 + r.range(-0.03, 0.03)
+            let (u, v) = (x + side * half * (1.0 - t * t * 0.8), low - high * (0.75 - t * 0.85))
+            s.over()
+            band(mut s, [u - side * 0.32, v - 0.30, 0.02, u, v, 0.06, u + side * 0.34, v + 0.32, 0.02]) { _, _, _ => rgb(0x0d151c).alpha(0.7) }
+        }
+    }
+}
+
+/// One large rib: it comes up from the mist at the side, and its thin end holds the rock from below.
+priv fn rib(mut s: nullblood.r2d.Shape, x: f32, y: f32, low: f32, wide: f32, side: f32, high: f32, mist: nullblood.r2d.Color, mut r: nullblood.feel.Rand) {
+    let out = std.f32.min(high * 0.42, 3.0) * r.range(0.8, 1.15)
+    let size = std.f32.min(wide * 0.24, 1.1)
+    let line: Vec<f32> = [
+        x - side * wide * 0.36, y, size * 0.4, x - side * wide * 0.12, y - 0.25, size * 0.8, x + side * wide * 0.24, y - 0.5, size
+        x + side * (wide * 0.40 + out * 0.45), low - high * 0.24, size * 1.15, x + side * (wide * 0.42 + out * 0.82), low - high * 0.55, size * 1.05
+        x + side * (wide * 0.40 + out * 0.72), foot_of(low, high), size * 1.3
+    ]
+    let high = std.f32.max(high, 5.0)
+    tube(mut s, line, 7) { _, v, k => leg_tone((low - v) / high, mist, k * side) }
+}
+
+@inline
+priv fn foot_of(low: f32, high: f32) -> f32 { low - high - 0.6 }
+
+/// Roots that hang below the rock and end in the air.
+priv fn root_ball(mut s: nullblood.r2d.Shape, x: f32, low: f32, wide: f32, high: f32, mist: nullblood.r2d.Color, mut r: nullblood.feel.Rand) {
+    let count = 4 + (wide * 1.1).to_u32()
+    for i in 0u32..count {
+        let t = (i.to_f32() + 0.5) / count.to_f32() * 2.0 - 1.0
+        // The roots in the middle are long and thick.
+        let long = std.f32.min(high * 0.85, 6.5) * (1.0 - 0.62 * t.abs()) * r.range(0.6, 1.0)
+        let (size, bend) = (0.42 * (1.0 - 0.5 * t.abs()) * r.range(0.7, 1.1), r.range(-0.35, 0.35))
+        let u = x + t * wide * 0.40
+        let line: Vec<f32> = [
+            u, low + 0.45, size * 1.5, u - t * 0.10, low - long * 0.12, size, u - t * wide * 0.10 + bend, low - long * 0.42, size * 0.6
+            u - t * wide * 0.14 - bend * 0.8, low - long * 0.74, size * 0.34, u - t * wide * 0.10 + bend * 0.6, low - long, 0.02
+        ]
+        tube(mut s, line, 5) { _, v, k => leg_tone((low - v) / std.f32.max(long * 1.9, 3.0), mist, -k) }
+    }
+    gold_line(mut s, [x - 0.1, low + 0.3, 0.03, x + 0.08, low - 0.5, 0.07, x - 0.12, low - 1.2, 0.05, x + 0.05, low - 2.0, 0.01], 0.5)
+}
+
+/// A column of bones of the back. Each one has a body and a thorn to the side.
+priv fn column(mut s: nullblood.r2d.Shape, x: f32, low: f32, wide: f32, side: f32, high: f32, mist: nullblood.r2d.Color, mut r: nullblood.feel.Rand) {
+    let size = std.f32.clamp(wide * 0.20, 0.42, 0.75)
+    let step = size * 1.12
+    let bend = r.range(0.4, 1.1) * side
+    let count = std.num.min((high / step + 1.0).to_u32(), 13)
+    let whole = std.f32.max(high, 5.0)
+    for i in 0u32..count {
+        let v = low + 0.12 - i.to_f32() * step
+        let t = (low - v) / whole
+        let u = x + bend * (t * 3.0).sin()
+        let own = size * (1.0 - 0.02 * i.to_f32())
+        // The thorn goes behind the body.
+        for (way, long) in [(side, 1.75f32), (-side, 1.15)] {
+            tube(mut s, [u, v + 0.05, own * 0.75, u + way * own * long * 0.6, v - own * 0.12, own * 0.42, u + way * own * long, v - own * 0.55, 0.03], 4) { _, _, k => leg_tone(t + 0.05, mist, k * way * 0.7) }
+        }
+        let body: Vec<f32> = [
+            u - own * 0.86, v + own * 0.62, u, v + own * 0.50, u + own * 0.86, v + own * 0.62, u + own * 0.60, v, u + own * 0.86, v - own * 0.60
+            u, v - own * 0.50, u - own * 0.86, v - own * 0.60, u - own * 0.60, v
+        ]
+        blob(mut s, body, 0.3) { a, b => leg_tone(t, mist, std.f32.clamp((v - b + u - a) / own * -0.5 * SUN_X + (b - v) / own + 0.1, -1.0, 1.0)) }
+    }
+}
+
+/// The rock hangs from the roof on two or three cords.
+priv fn cords(mut s: nullblood.r2d.Shape, g: Giant, x: f32, y: f32, top: f32, wide: f32, mist: nullblood.r2d.Color, mut r: nullblood.feel.Rand) {
+    let count = if wide > 3.0 { 3 } else { 2 }
+    for i in 0u32..count {
+        let t = i.to_f32() / (count - 1).to_f32() * 2.0 - 1.0
+        let u = x + t * wide * 0.36 + r.range(-0.15, 0.15)
+        let high = 0.5f32
+        while high < LEG_LONG && !g.deep(u, top + high) { high += 0.25 }
+        let (size, bend) = (r.range(0.13, 0.24), r.range(-0.25, 0.25))
+        let line: Vec<f32> = [
+            u, y - 0.1, size * 2.6, u, top + 0.05, size * 1.5, u + bend, top + high * 0.32, size, u - t * 0.3 + bend * 0.4, top + high * 0.7, size * 0.9
+            u - t * 0.5, top + high + 0.5, size * 1.9
+        ]
+        tube(mut s, line, 6) { _, v, k => leg_tone(0.15 + 0.85 * (v - top) / LEG_LONG, mist, k) }
+    }
+}

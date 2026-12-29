@@ -1,0 +1,221 @@
+/// The bones of an `Actor` at one moment. The arms mix angles of the walk, the run, the air and each `Act` by their weights, so one
+/// arm can wave while the legs run.
+namespace nullblood.act
+
+@derive(Copy)
+pub struct Place { pub at: math.Vec3 = math.Vec3.ZERO, pub turn: math.Quat = math.Quat.IDENTITY }
+
+/// A point in the space of this part.
+pub fn Place.point(p: Place, v: math.Vec3) -> math.Vec3 { p.at.add(p.turn.mul_vec3(v)) }
+
+/// Two bones: hip, knee and ankle, or shoulder, elbow and hand.
+@derive(Copy)
+pub struct Limb { pub root: math.Vec3 = math.Vec3.ZERO, pub joint: math.Vec3 = math.Vec3.ZERO, pub end: math.Vec3 = math.Vec3.ZERO }
+
+/// Places in the world. The first of two is the left one. Each part looks along +z.
+@derive(Copy)
+pub struct Figure {
+    /// The middle between the hips. It goes up along the back.
+    pub body: Place = Place {}
+    pub head: Place = Place {}
+    pub legs: [Limb; 2] = [Limb {}; 2]
+    pub feet: [Place; 2] = [Place {}; 2]
+    pub arms: [Limb; 2] = [Limb {}; 2]
+    pub hands: [Place; 2] = [Place {}; 2]
+    pub face: Face = Face {}
+}
+
+@derive(Copy)
+pub struct Face {
+    /// 1 is open, 0 is closed.
+    pub eyes: f32 = 1.0
+    /// To the left and up, radians on the head.
+    pub gaze: math.Vec2 = math.Vec2.ZERO
+    pub mouth: f32 = 0.0
+    pub smile: f32 = 0.25
+    pub brow: f32 = 0.0
+}
+
+/// The angles of one arm. All of them mix as numbers.
+@derive(Copy)
+priv struct Arm { swing: f32 = 0.0, splay: f32 = 0.0, bend: f32 = 0.0, wag: f32 = 0.0 }
+
+priv fn Arm.to(a: Arm, b: Arm, part: f32) -> Arm {
+    Arm { swing: mix(a.swing, b.swing, part), splay: mix(a.splay, b.splay, part), bend: mix(a.bend, b.bend, part), wag: mix(a.wag, b.wag, part) }
+}
+
+const TAU: f32 = 6.2831853
+
+/// The middle between the hips, the turn of the body, and the ankles with the turns of the feet.
+@derive(Copy)
+struct Stance { hip: math.Vec3, turn: math.Quat, feet: [Place; 2] = [Place {}; 2], step: f32, beat: f32, twist: f32 }
+
+/// The time of one figure in seconds: each has its own.
+fn Actor.own_time(a: Actor, time: f32) -> f32 { time + (a.seed % 97).to_f32() * 0.731 }
+
+/// All that the legs need. `own`: from `own_time`.
+fn Actor.stance(a: Actor, s: Sway, own: f32) -> Stance {
+    let b = a.build
+    let size = b.scale()
+    let facing = math.Quat.from_rotation_y(s.facing)
+    let ground = 1.0 - s.air
+    let step = std.f32.cos(s.phase * TAU) * s.pace * ground
+    // A walk is highest in the middle of a step, a run is lowest there.
+    let beat = std.f32.cos(2.0 * TAU * (s.phase - standing(s.run) * 0.5)) * s.pace * ground
+    let bob = (beat * mix(0.016, -0.045, s.run) - 0.02 * s.pace * s.run) * size
+    let breath = 0.006 * std.f32.sin(own * 1.9) * (1.0 - s.pace)
+    let twist = step * mix(0.10, 0.24, s.run)
+    let tilt = math.Quat.from_rotation_x(s.lean.x + s.crouch * 1.4 + 0.10 * s.acts[2]).mul(math.Quat.from_rotation_z(-s.lean.y))
+    let out = Stance { hip: s.at.add(math.Vec3.Y.scale(b.hip + bob + breath - s.crouch * size)), turn: facing.mul(tilt).mul(math.Quat.from_rotation_y(twist)), step, beat, twist }
+
+    // The soles and the ankles. The foot turns around its toes.
+    let hip = out.hip
+    let sink: f32 = 0.0
+    for k in 0..2 {
+        // A foot that is far behind the body stands on its toes.
+        let behind = hip.sub(s.feet[k]).dot(turn_flat(facing, 1.0))
+        let heel = std.f32.max(s.heels[k], std.f32.smoothstep(0.06, 0.42, behind / size) * s.pace * ground)
+        let turn = facing.mul(math.Quat.from_rotation_y(if k == 0 { 0.12 } else { -0.12 })).mul(math.Quat.from_rotation_x(heel * 1.1))
+        let toe = s.feet[k].add(turn_flat(facing, 0.075 * size))
+        let ankle = toe.add(turn.mul_vec3(math.Vec3.new(0.0, b.ankle, -0.10 * size)))
+        out.feet[k] = Place { at: ankle, turn }
+        let joint = hip.add(facing.mul_vec3(math.Vec3.new(if k == 0 { b.hips } else { -b.hips }, 0.0, 0.0)))
+        let flat = std.f32.hypot(joint.x - ankle.x, joint.z - ankle.z)
+        let long = (b.thigh + b.shin) * 0.995
+        let most = std.f32.max(long * long - flat * flat, 0.01).sqrt()
+        // A leg that is too short takes the body down. It is a little shorter at a long step.
+        sink = std.f32.max(sink, std.f32.min(joint.y - ankle.y - most, (0.12 - 0.07 * s.run) * size) * (1.0 - s.heels[k]) * ground)
+    }
+    out.hip.y -= sink
+    out
+}
+
+/// `time` in seconds moves the breath, the blinks and the hand that waves.
+pub fn Actor.figure(a: Actor, s: Sway, time: f32) -> Figure {
+    let b = a.build
+    let f = Figure {}
+    let own = a.own_time(time)
+    let facing = math.Quat.from_rotation_y(s.facing)
+    let pose = a.stance(s, own)
+    let (hip, step, beat, twist) = (pose.hip, pose.step, pose.beat, pose.twist)
+    f.body = Place { at: hip, turn: pose.turn }
+    f.feet = pose.feet
+    for k in 0..2 {
+        let side: f32 = if k == 0 { 1.0 } else { -1.0 }
+        let root = hip.add(facing.mul_vec3(math.Vec3.new(side * b.hips, 0.0, 0.0)))
+        let ahead = facing.mul_vec3(math.Vec3.new(side * 0.18, 0.0, 1.0))
+        let joint = nullblood.r3d.knee(root, pose.feet[k].at, b.thigh, b.shin, ahead)
+        f.legs[k] = Limb { root, joint, end: pose.feet[k].at }
+
+        let arm = a.arm(s, k, own, step)
+        let shoulder = f.body.point(math.Vec3.new(side * b.shoulders, b.shoulder - b.hip, 0.0))
+        let upper = f.body.turn.mul(math.Quat.from_rotation_z(side * arm.splay)).mul(math.Quat.from_rotation_x(-arm.swing))
+        let elbow = shoulder.add(upper.mul_vec3(math.Vec3.new(0.0, -b.arm, 0.0)))
+        let lower = upper.mul(math.Quat.from_rotation_z(side * arm.wag)).mul(math.Quat.from_rotation_x(-arm.bend))
+        let hand = elbow.add(lower.mul_vec3(math.Vec3.new(0.0, -b.forearm, 0.0)))
+        if s.holds[k] > 0.0 {
+            // The hand goes to its point, as far as the arm is long. The elbow points down and out.
+            let part = std.f32.smoothstep(0.0, 1.0, s.holds[k])
+            let way = hand.lerp(s.hands[k], part).sub(shoulder)
+            let far = std.f32.min(way.length(), (b.arm + b.forearm) * 0.999)
+            hand = shoulder.add(way.normalize_or_zero().scale(far))
+            elbow = nullblood.r3d.knee(shoulder, hand, b.arm, b.forearm, facing.mul_vec3(math.Vec3.new(side * 0.6, -1.0, -0.4)))
+            lower = math.Quat.from_rotation_arc(math.Vec3.NEG_Y, hand.sub(elbow).normalize_or_zero())
+        }
+        f.arms[k] = Limb { root: shoulder, joint: elbow, end: hand }
+        f.hands[k] = Place { at: hand, turn: lower }
+    }
+
+    // The head stays level when the body leans, and it looks around a little when nothing happens.
+    let look = a.gaze(s, own)
+    let talk = s.acts[5]
+    let nod = 0.05 * talk * std.f32.sin(own * 5.3) + 0.03 * s.run * beat + 0.12 * s.acts[4]
+    f.head.turn = facing.mul(math.Quat.from_rotation_y(look.x * 0.72 + twist * 0.3))
+        .mul(math.Quat.from_rotation_x(s.lean.x * 0.35 - look.y * 0.75 + nod - 0.18 * s.acts[1]))
+        .mul(math.Quat.from_rotation_z(-s.lean.y * 0.5 + 0.10 * s.acts[4] + 0.05 * talk * std.f32.sin(own * 2.7)))
+    f.head.at = f.body.point(math.Vec3.new(0.0, b.neck - b.hip, 0.0)).add(f.head.turn.mul_vec3(math.Vec3.new(0.0, b.head * 0.92, 0.015)))
+    let voice = std.f32.sin(own * 17.0) * 0.5 + std.f32.sin(own * 26.3 + 1.0) * 0.35 + 0.35
+    f.face = Face {
+        eyes: blink(a.seed, own)
+        gaze: math.Vec2.new(look.x * 0.28, look.y * 0.3)
+        mouth: std.f32.max(std.f32.clamp(voice, 0.0, 1.0) * talk, std.f32.max(s.acts[1] * 0.9, 0.55 * s.air * std.f32.max(-s.rise, 0.0)))
+        smile: s.smile, brow: s.brow
+    }
+    f
+}
+
+/// Where the head looks: its goal, or here and there when nothing happens.
+fn Actor.gaze(a: Actor, s: Sway, own: f32) -> math.Vec2 {
+    let idle = (1.0 - s.pace) * (1.0 - std.f32.min(s.look.length() * 4.0, 1.0))
+    if idle <= 0.0 { return s.look }
+    s.look.add(math.Vec2.new(slow(a.seed, own * 0.31) * 0.5, slow(a.seed.wrapping_add(7), own * 0.23) * 0.12).scale(idle))
+}
+
+priv fn turn_flat(facing: math.Quat, ahead: f32) -> math.Vec3 { facing.mul_vec3(math.Vec3.new(0.0, 0.0, ahead)) }
+
+/// Left is 0. The base is the walk. Then the air, and then each act on top of it.
+priv fn Actor.arm(_a: Actor, s: Sway, k: u64, time: f32, step: f32) -> Arm {
+    let side: f32 = if k == 0 { -1.0 } else { 1.0 }                    // the left arm goes back when the left foot is in front
+    let arm = Arm {
+        swing: side * step * mix(0.55, 0.85, s.run) + 0.06 + 0.10 * s.run
+        splay: 0.34 + 0.03 * std.f32.sin(time * 1.9) - 0.06 * s.run
+        bend: mix(0.28, 1.55, s.run * s.pace) + 0.15 * std.f32.max(side * step, 0.0)
+    }
+    arm = arm.to(Arm { swing: 0.35 * side, splay: 1.15 + 0.35 * std.f32.max(-s.rise, 0.0), bend: 0.5 }, s.air)
+    let talk = Arm { swing: 0.55 + 0.30 * std.f32.sin(time * 3.1 + side), splay: 0.45, bend: 1.3 + 0.35 * std.f32.sin(time * 4.3 + side * 2.0) }
+    arm = arm.to(talk, s.acts[5] * (if k == 0 { 0.65 } else { 1.0 }))
+    if k == 1 {
+        arm = arm.to(Arm { swing: 0.7, splay: 0.15, bend: 2.25, wag: 0.35 }, s.acts[4])
+        arm = arm.to(Arm { swing: 1.5, splay: 0.05, bend: 0.05 }, s.acts[3])
+        arm = arm.to(Arm { swing: 0.1, splay: 2.25, bend: 0.15, wag: 0.45 + 0.55 * std.f32.sin(time * 11.0) }, s.acts[0])
+    }
+    arm = arm.to(Arm { swing: 1.35, splay: 0.12, bend: 0.25 }, s.acts[2])
+    arm.to(Arm { swing: 0.15, splay: 2.45 + 0.18 * std.f32.sin(time * 13.0), bend: 0.25, wag: 0.1 }, s.acts[1])
+}
+
+/// A slow value from -1 to 1 that stays for a time and then goes to a new one.
+priv fn slow(seed: u32, time: f32) -> f32 {
+    let cell = time.floor()
+    let one = nullblood.feel.Rand.at(seed, cell.to_u64(), 3)
+    let two = nullblood.feel.Rand.at(seed, cell.to_u64() + 1, 3)
+    mix(one.spread(), two.spread(), std.f32.smoothstep(0.75, 1.0, time - cell))
+}
+
+/// 1 is open. It closes one time in each 2.6 s, at a moment that nobody can guess, and sometimes twice.
+fn blink(seed: u32, time: f32) -> f32 {
+    let cell = (time / 2.6).floor()
+    let r = nullblood.feel.Rand.at(seed, cell.to_u64(), 5)
+    let at = r.range(0.2, 2.0)
+    let twice = r.chance(0.2)
+    let t = time - cell * 2.6 - at
+    let lid = lid_at(t)
+    if twice { lid = std.f32.min(lid, lid_at(t - 0.26)) }
+    lid
+}
+/// Closes in 50 ms, stays for 40 ms and opens in 90 ms.
+priv fn lid_at(t: f32) -> f32 {
+    if t < 0.0 || t > 0.18 { return 1.0 }
+    if t < 0.05 { 1.0 - t / 0.05 } else if t < 0.09 { 0.0 } else { (t - 0.09) / 0.09 }
+}
+
+/// The figure of this tick as round parts, for `tools/motion`.
+pub fn Actor.film(a: Actor, time: f32, mut film: Film) {
+    let f = a.figure(a.now, time)
+    let k = a.build.scale()
+    film.frame(a.now.at, f.body.turn.mul_vec3(math.Vec3.Z))
+    film.bone("hips", f.body.at, f.body.point(math.Vec3.new(0.0, 0.10, 0.0).scale(k)), 0.13 * k, 0.13 * k)
+    film.bone("chest", f.body.point(math.Vec3.new(0.0, 0.12, 0.0).scale(k)), f.body.point(math.Vec3.new(0.0, 0.34, 0.0).scale(k)), 0.14 * k, 0.12 * k)
+    film.bone("head", f.head.at, f.head.point(math.Vec3.new(0.0, 0.02, 0.0).scale(k)), 0.15 * k, 0.15 * k)
+    film.bone("nose", f.head.point(math.Vec3.new(0.0, 0.0, 0.14).scale(k)), f.head.point(math.Vec3.new(0.0, 0.0, 0.19).scale(k)), 0.03 * k, 0.02 * k)
+    for i in 0..2 {
+        let end = if i == 0 { "l" } else { "r" }
+        film.bone("arm.$end", f.arms[i].root, f.arms[i].joint, 0.05 * k, 0.045 * k)
+        film.bone("fore.$end", f.arms[i].joint, f.arms[i].end, 0.045 * k, 0.04 * k)
+        film.bone("hand.$end", f.hands[i].at, f.hands[i].at, 0.05 * k, 0.05 * k)
+        film.bone("thigh.$end", f.legs[i].root, f.legs[i].joint, 0.06 * k, 0.05 * k)
+        film.bone("shin.$end", f.legs[i].joint, f.legs[i].end, 0.05 * k, 0.045 * k)
+        let (heel, toe) = (f.feet[i].point(math.Vec3.new(0.0, -a.build.ankle, -0.05 * k)), f.feet[i].point(math.Vec3.new(0.0, -a.build.ankle, 0.13 * k)))
+        film.bone("boot.$end", heel.add(math.Vec3.new(0.0, 0.045, 0.0).scale(k)), toe.add(math.Vec3.new(0.0, 0.035, 0.0).scale(k)), 0.045 * k, 0.035 * k)
+        film.foot("foot.$end", heel, toe)
+    }
+}

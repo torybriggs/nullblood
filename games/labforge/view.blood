@@ -1,0 +1,154 @@
+namespace labforge
+
+const CIRCLE: f32 = 7.0
+/// The middle of the camp.
+const FIRE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -20.0 }
+
+/// Where the Warden stands.
+const HILL: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 34.0 }
+
+/// The acts of the Warden, one after the other: how it stands, and since how many ticks, and which blow.
+priv fn show(time: f32) -> (slumberfell.Stand, (u32, u32)) {
+    let t = (time * 60.0).to_u32() % 1100
+    if t < 120 { return (.Sit, (t, 0)) }
+    if t < 250 { return (.Rise, (t - 120, 0)) }
+    if t < 400 { return (.Walk, (t - 250, 0)) }
+    t -= 400
+    for b in 0u32..3 {
+        let k = slumberfell.BLOWS[b.to_u64()]
+        if t < k.wind { return (.Wind, (t, b)) }
+        t -= k.wind
+        if t < k.hit { return (.Blow, (t, b)) }
+        t -= k.hit
+        if t < k.rest { return (.Open, (t, b)) }
+        t -= k.rest
+    }
+    if t < 130 { (.Kneel, (t, 0)) } else { (.Broken, (t - 130, 0)) }
+}
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    hero: slumberfell.models.Hero
+    oda: slumberfell.models.Hero
+    pell: slumberfell.models.Hero
+    manners: [slumberfell.Manner; 2]
+    coals: nullblood.model.Prop
+    great: slumberfell.Great
+    cairns: slumberfell.Cairns
+    spread: f32 = 0.0
+    before: f32 = 0.0
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        s.sun = nullblood.r3d.Sun { to: math.Vec3.new(0.75, 0.42, 0.35), power: 8.0, reach: 34.0 }
+        s.sky = nullblood.r3d.Sky { clouds: 0.35, haze: 0.5 }
+        s.fog = nullblood.r3d.Fog { density: 0.010, falloff: 0.2 }
+        s.exposure = 0.75
+        let ground = s.material(nullblood.r3d.Material {
+            color: nullblood.r3d.rgb(0x6E7050), second: nullblood.r3d.rgb(0x8C8468), mottle: 0.7, rough: 0.92, finish: .Sand, size: 2.0, relief: 0.8
+        })
+        let _ = s.place(s.mesh(nullblood.r3d.plane(160.0, 160.0)), nullblood.r3d.Instance { material: ground })
+        let posts: Vec<nullblood.r3d.Instance> = []
+        for i in 0u32..9 {
+            let (sin, cos) = (i.to_f32() / 9.0 * std.f32.TAU + 0.3).sin_cos()
+            posts.push(nullblood.r3d.Instance { at: math.Vec3.new(sin * 11.5, 0.0, cos * 11.5), turn: math.Quat.from_rotation_y(i.to_f32()) })
+        }
+        column().open(mut s).show(mut s, posts)
+        tree().open(mut s).show(mut s, [nullblood.r3d.Instance { at: math.Vec3.new(0.6, 0.0, 0.4) }])
+        let cloth = s.look(mut gpu, slumberfell.models.CLOTH_LOOK)
+        let hero = slumberfell.models.Hero.open(mut s, .Traveller, cloth)
+        slumberfell.models.camp_bench().open(mut s).show(mut s, [nullblood.r3d.Instance { at: FIRE.add(math.Vec3.new(-1.05, 0.0, 0.0)), turn: math.Quat.from_rotation_y(1.5707963) }])
+        slumberfell.models.map_table().open(mut s).show(mut s, [nullblood.r3d.Instance { at: FIRE.add(math.Vec3.new(1.7, slumberfell.models.TABLE_UP, -0.9)), turn: math.Quat.from_rotation_y(-0.5) }])
+        slumberfell.models.camp_pots().open(mut s).show(mut s, [nullblood.r3d.Instance { at: FIRE.add(math.Vec3.new(-0.5, 0.0, 0.85)) }])
+        slumberfell.models.tent().open(mut s).show(mut s, [nullblood.r3d.Instance { at: FIRE.add(math.Vec3.new(-0.6, 0.0, -4.4)), turn: math.Quat.from_rotation_y(0.3) }])
+        let (oda, pell) = (slumberfell.models.Hero.open(mut s, .Oda, cloth), slumberfell.models.Hero.open(mut s, .Pell, cloth))
+        let coals = slumberfell.models.camp_fire().open(mut s)
+        let stone = s.look(mut gpu, slumberfell.models.STONE_SURFACE)
+        let (great, cairns) = (slumberfell.Great.open(mut s, stone), slumberfell.Cairns.open(mut s, stone))
+        Picture { scene: move s, great: move great, cairns: move cairns, hero: move hero, oda: move oda, pell: move pell, manners: slumberfell.both(), coals: move coals }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = w.seconds + alpha * nullblood.DT
+        let speed = SPEED[w.act.to_u64()]
+        let angle = (w.way + speed * alpha * nullblood.DT) / CIRCLE
+        let (sin, cos) = angle.sin_cos()
+        let ground = math.Vec3.new(sin * CIRCLE, 0.0, cos * CIRCLE)
+        let yaw = angle + 1.5707963
+        let gone = std.f32.clamp(time - p.before, 0.0, 0.1)
+        p.before = time
+        let goal: f32 = if w.act == GLIDE { 1.0 } else { 0.0 }
+        p.spread += (goal - p.spread) * (1.0 - (-7.0 * gone).exp())
+        if time < 0.05 { p.spread = goal }
+
+        let k = p.spread
+        let at = ground.add(math.Vec3.new(0.0, 2.4 * k, 0.0))
+        let s = slumberfell.models.stride(at, yaw, w.phase, speed * (1.0 - k))
+        if k > 0.0 {
+            // The body lies on the air and the legs are behind it.
+            let turn = math.Quat.from_rotation_y(yaw)
+            s.spread = k
+            s.lean = s.lean.lerp(math.Vec3.new(1.12, 0.10 * (time * 1.3).sin(), 0.0), k)
+            for i in 0u64..2 {
+                let side: f32 = if i == 0 { 1.0 } else { -1.0 }
+                let back = at.add(turn.mul_vec3(math.Vec3.new(0.11 * side, 0.55 + 0.05 * (time * 2.0 + side).sin(), -0.78 + 0.05 * side)))
+                s.feet[i] = s.feet[i].lerp(back, k)
+                s.pitch[i] = 1.9 * k
+            }
+        }
+        if w.act == FIGHT { s.armed = 1.0; s.hands[1] = slumberfell.models.WRISTS[1].add(math.Vec3.new(0.04, 0.22, 0.26)) }
+        // The air that goes past the traveller is not wind: the cloak feels its own speed.
+        let wind = math.Vec3.new(1.2, 0.0, 0.8 * (time * 0.7).sin())
+        p.hero.draw(mut p.scene, s, wind, time)
+        p.scene.lights = [nullblood.r3d.Light { at: p.hero.lamp(), color: nullblood.r3d.rgb(0xFF9A40), power: 3.0, range: 6.0 }]
+
+        // The table is 0.62 m in front of Pell.
+        let table = math.Quat.from_rotation_y(-0.5 + 3.1415927)
+        let oda = slumberfell.Spot { at: FIRE.add(math.Vec3.new(-1.05, 0.0, 0.1)), turn: 1.5707963 }
+        let pell = slumberfell.Spot { at: FIRE.add(math.Vec3.new(1.7, 0.0, -0.9)).sub(table.mul_vec3(math.Vec3.new(0.0, 0.0, 0.62))), turn: -0.5 + 3.1415927 }
+        let eyes = at.add(math.Vec3.Y.scale(1.5))
+        p.oda.draw(mut p.scene, p.manners[0].step(oda, eyes, .None, FIRE, pell.at, gone), wind, time)
+        p.pell.draw(mut p.scene, p.manners[1].step(pell, eyes, .None, FIRE, oda.at, gone), wind, time)
+        let flicker = 1.0 + 0.18 * (time * 9.0).sin() + 0.12 * (time * 15.7).sin()
+        p.coals.show(mut p.scene, [nullblood.r3d.Instance { at: FIRE, data: math.Vec4.new(flicker, 0.0, 0.0, 0.0) }])
+        p.scene.lights.push(nullblood.r3d.Light { at: FIRE.add(math.Vec3.new(0.0, 0.35, 0.0)), color: nullblood.r3d.rgb(0xFF7A2A), power: 5.0 * flicker, range: 7.0 })
+
+        let (stand, since) = show(time)
+        p.great.step(mut p.scene, slumberfell.Warden { at: HILL, facing: 0.0, stand, since: since.0, blow: since.1, walked: if stand == .Walk { time * 2.7 } else { 0.0 }, velocity: if stand == .Walk { math.Vec3.new(0.0, 0.0, 2.7) } else { math.Vec3.ZERO } }, 0.0, time)
+
+        let (herd, wicks) = nest(w.seconds)
+        p.cairns.step(mut p.scene, herd, wicks, [], NEST, 0.0, time)
+
+        let look = if w.act == CAIRNS { NEST.add(math.Vec3.new(0.0, 0.95, 0.0)) } else if w.act == WARDEN { HILL.add(math.Vec3.new(0.0, 2.7, 0.0)) } else if w.act == CAMP { FIRE.add(math.Vec3.new(0.35, 0.7, -0.3)) } else { at.add(math.Vec3.new(0.0, 0.95, 0.0)) }
+        let (up, side) = (w.height.sin(), w.height.cos())
+        let around = if w.act >= WARDEN { w.turn - 1.9 } else { yaw + w.turn }
+        let away: f32 = if w.act == WARDEN { 12.5 } else if w.act == CAIRNS { 6.0 } else if gpu.width > gpu.height { 3.3 } else { 4.6 }
+        p.scene.camera = nullblood.r3d.Camera { eye: look.add(math.Vec3.new(around.sin() * side, up, around.cos() * side).scale(away)), target: look, fov: 0.75 }
+        p.scene.draw_extra(mut gpu, nullblood.r3d.skin_part)
+    }
+}
+
+/// Where the cairns stand.
+const NEST: math.Vec3 = math.Vec3 { x: -30.0, y: 0.0, z: 20.0 }
+
+/// Six cairns: a heap, one that walks, two before and in a strike, one that is hit, and one that falls each 3 s. Behind them two wicks: one aims, one is out.
+priv fn nest(time: f32) -> (Vec<slumberfell.Shard>, Vec<slumberfell.Wick>) {
+    let moods: [slumberfell.Mood; 6] = [.Heap, .Hunt, .Lift, .Slam, .Reel, .Fallen]
+    let tick = (time * 60.0).to_u32()
+    let herd: Vec<slumberfell.Shard> = []
+    for i in 0u32..6 {
+        let at = NEST.add(math.Vec3.new((i.to_f32() - 2.5) * 1.75, 0.0, if i % 2 == 0 { 0.5 } else { -0.4 }))
+        let mood = moods[i.to_u64()]
+        let walks = mood == .Hunt
+        herd.push(slumberfell.Shard { at, home: at, group: 0, mood, since: if mood == .Reel { 4 } else if mood == .Fallen { tick % 180 } else { 30 }, walked: if walks { time } else { 0.0 } })
+    }
+    let wicks = slumberfell.wicks([NEST.add(math.Vec3.new(-1.8, 0.0, -3.0)), NEST.add(math.Vec3.new(2.2, 0.0, -3.0))])
+    wicks[0].glow = .Aim
+    wicks[0].since = tick % 50
+    wicks[0].high = 2.1
+    (herd, wicks)
+}

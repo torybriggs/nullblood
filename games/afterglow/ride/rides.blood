@@ -1,0 +1,342 @@
+/// Machines that you ride with. None of them can kill: a mistake costs speed or line.
+namespace afterglow.ride
+
+/// Upward force that the wheels put on one gadget in the last step, the number of wheels on it, and their middle.
+@derive(Copy)
+struct Load { force: f64 = 0.0, count: u32 = 0, x: f64 = 0.0 }
+
+fn load(w: nullblood.box2d.World, bike: Bike, id: u32) -> Load {
+    let l = Load {}
+    for i in 0u64..2 {
+        let body = bike.hub(i).body
+        let touch = false
+        let e = w.contact_list(body)
+        while e.exists() {
+            let c = w.touch(e)
+            e = w.next_contact(e)
+            if !c.touching || gadget_of(w.tag(c.theirs)) != id.to_i32() { continue }
+            touch = true
+            l.force += w.manifold_impulse(c.contact) / STEP
+        }
+        if touch {
+            l.count += 1
+            l.x += w.position(body).x
+        }
+    }
+    l.x = if l.count > 0 { l.x / l.count.to_f64() } else { 0.0 }
+    l
+}
+
+// Slats: a floor of short parts whose joints can go up and down. The machine moves the joints, and the slats follow.
+
+fn Live.build_slats(mut live: Live, mut w: nullblood.box2d.World, id: u32, at: Vec2, length: f64, stuff: Stuff) {
+    let s = strip(length)
+    for i in 0u64..s.n {
+        let b = w.create_body(nullblood.box2d.BodyDef { kind: .Kinematic, position: p2(at.x + (i.to_f64() + 0.5) * s.dx, at.y - SLAT_THICKNESS / 2.0) })
+        // A little longer than the pitch: a slat on a slope must still reach its neighbor.
+        let fixture = solid(nullblood.box2d.Shape.rect(s.dx * 0.53, SLAT_THICKNESS / 2.0), 1.0, stuff, id)
+        fixture.mask = BIKE | RIDER | PROP
+        let _ = w.create_fixture(b, move fixture)
+        live.bodies.push(b)
+    }
+    for _ in 0u64..=s.n { live.joints.push(0.0) }
+}
+
+fn Live.lay(live: Live, mut w: nullblood.box2d.World, at: Vec2, dx: f64) {
+    let h = SLAT_THICKNESS / 2.0
+    for i in 0..live.bodies.len() {
+        let (y0, y1) = (live.joints[i], live.joints[i + 1])
+        let a = std.f64.atan2(y1 - y0, dx)
+        move_to(mut w, live.bodies[i], at.x + (i.to_f64() + 0.5) * dx + a.sin() * h, at.y + (y0 + y1) / 2.0 - a.cos() * h, a)
+    }
+}
+
+/// Waves that go to the right.
+fn Live.roll(mut live: Live, mut w: nullblood.box2d.World, at: Vec2, length: f64, height: f64, wave: f64, speed: f64) {
+    let dx = strip(length).dx
+    let k = (2.0 * std.f64.PI) / wave
+    let edge = wave * 0.5
+    // It wakes slowly, and the waves are born and die at the ends, so the floor always meets the ground.
+    let up = least(1.0, live.time / 1.2)
+    for i in 0..live.joints.len() {
+        let x = i.to_f64() * dx
+        let rim = clamp(least(x, length - x) / edge, 0.0, 1.0)
+        live.joints[i] = height * up * rim * rim * (3.0 - 2.0 * rim) * (k * (x - speed * live.time)).sin()
+    }
+    live.lay(mut w, at, dx)
+}
+
+/// The tarp is one mass on one spring. Its shape is a smooth valley with the floor under the wheels.
+@derive(Copy)
+struct Net {
+    deep: f64 = 0.0
+    speed: f64 = 0.0
+    mid: f64 = 0.0
+    /// Its deepest point of the last moment, because thumbs are late.
+    held: f64 = 0.0
+    /// Seconds since the last wheel left it.
+    left: f64 = 1.0
+}
+const NET_MASS: f64 = 60.0
+const NET_K: f64 = 5200.0
+const NET_STIFF: f64 = 2600.0
+const NET_DAMP: f64 = 620.0
+const NET_POP: f64 = 8.0
+const NET_MAX: f64 = 7.5
+const NET_FORGET: f64 = 1.2
+
+fn Live.bounce(mut live: Live, mut w: nullblood.box2d.World, bike: Bike, id: u32, at: Vec2, length: f64) {
+    let l = load(w, bike, id)
+    let n = live.net
+    n.left = if l.count > 0 { 0.0 } else { n.left + STEP }
+    if l.count > 0 {
+        let to = clamp(l.x - at.x, 1.4, length - 1.4)
+        n.mid = if n.deep < 0.05 { to } else { n.mid + clamp(to - n.mid, -20.0 * STEP, 20.0 * STEP) }
+    }
+    // A tarp is tight near its edge, so there is no steep wall at the far end.
+    let q = (length * length) / 4.0 / (n.mid * (length - n.mid))
+    let tight = q * q
+    n.speed += ((l.force - tight * (NET_K * n.deep + NET_STIFF * n.deep * n.deep * n.deep) - NET_DAMP * n.speed) / NET_MASS) * STEP
+    n.deep += n.speed * STEP
+    if n.deep < -0.12 {
+        n.deep = -0.12
+        n.speed = 0.0
+    }
+    // The rider jumps off the deep point: the tarp gives back what it holds.
+    n.held = most(n.deep, n.held - NET_FORGET * STEP)
+    if bike.popped > 0.0 && n.left < HOP_LATE {
+        bike.kick(mut w, p2(0.0, least(NET_MAX, NET_POP * n.held) * bike.popped))
+        n.speed = -3.0
+    }
+    let dx = strip(length).dx
+    for i in 0..live.joints.len() {
+        let p = i.to_f64() * dx
+        let u = clamp(if p < n.mid { p / (n.mid - 0.7) } else { (length - p) / (length - n.mid - 0.7) }, 0.0, 1.0)
+        live.joints[i] = -n.deep * u * (2.0 - u)
+    }
+    live.lay(mut w, at, dx)
+    live.net = n
+    live.warm = clamp(n.deep, 0.0, 1.0)
+}
+
+@derive(Copy, Eq)
+enum Sway { Near, Go, Far, Back }
+
+/// A deck that hangs like a gondola: level at rest, nose down when it goes off, nose up when it slows down. So a bike with
+/// no brakes stays about where it is, a fast bike rides on without a drop, and the way up is a ramp.
+@derive(Copy)
+struct Swing {
+    tail: nullblood.box2d.FixtureId = nullblood.box2d.FixtureId { index: 0 }
+    phase: Sway = .Near
+    /// Angle of the cables and its speed.
+    a: f64 = 0.0
+    v: f64 = 0.0
+    tilt: f64 = 0.0
+    empty: f64 = 0.0
+    lost: f64 = 0.0
+    hop: f64 = 0.0
+}
+/// Part of the speed of the bike that the deck takes, and how far it turns with the forces of the swing.
+const SWING_SHARE: f64 = 0.9
+const SWING_OVER: f64 = 0.36
+const SWING_TILT: f64 = 0.65
+const SWING_LAG: f64 = 0.2
+const SWING_SLIP: f64 = 1.0
+const SWING_HOLD: f64 = 18.0
+const SWING_GRIP: f64 = 600.0
+
+/// The middle of the deck.
+fn deck_at(pivot: Vec2, length: f64, h: f64, a: f64, tilt: f64) -> nullblood.box2d.V2 {
+    p2(pivot.x + a.sin() * length + (tilt.sin() * h) / 2.0, pivot.y - a.cos() * length - (tilt.cos() * h) / 2.0)
+}
+
+fn Live.build_swing(mut live: Live, mut w: nullblood.box2d.World, id: u32, pivot: Vec2, length: f64, wide: f64, h: f64, amplitude: f64) {
+    let b = w.create_body(nullblood.box2d.BodyDef { kind: .Kinematic, position: deck_at(pivot, length, h, -amplitude, 0.0) })
+    let _ = w.create_fixture(b, solid(nullblood.box2d.Shape.rect(wide / 2.0, h / 2.0), 1.0, .Wood, id))
+    // The tail board comes up behind the bike when the deck goes, so nobody rolls off the back.
+    let board = solid(nullblood.box2d.Shape.rect_at(0.05, TAIL_BOARD / 2.0, p2(-wide / 2.0 + 0.05, (h + TAIL_BOARD) / 2.0), 0.0), 1.0, .Wood, id)
+    board.mask = 0
+    live.swing.tail = w.create_fixture(b, move board)
+    live.swing.a = -amplitude
+    live.bodies.push(b)
+}
+
+/// The whole bike is over the deck and low. It need not touch: a fast one flies over the edge.
+fn aboard(w: nullblood.box2d.World, bike: Bike, deck: nullblood.box2d.BodyId, near: bool, wide: f64) -> bool {
+    let p = w.position(deck)
+    let r = w.position(bike.rear.body)
+    let f = w.position(bike.front.body)
+    // A slow bike must be well on it, because the deck pulls away under its rear wheel.
+    let inside = if near { clamp(1.3 - w.linear_velocity(bike.chassis).x * 0.12, 0.45, 1.2) } else { 0.0 }
+    r.x > p.x - wide / 2.0 + inside && f.x < p.x + wide / 2.0 + 0.3 && r.y > p.y && r.y < p.y + 1.4
+}
+
+/// Angular speed that carries the deck from `a` to `top`.
+fn swing_reach(length: f64, a: f64, top: f64) -> f64 { most(0.0, ((2.0 * GRAVITY) / length) * (a.cos() - top.cos())).sqrt() }
+
+fn Live.sway(mut live: Live, mut w: nullblood.box2d.World, bike: Bike, id: u32, pivot: Vec2, length: f64, wide: f64, h: f64, amplitude: f64) {
+    let s = live.swing
+    let deck = live.bodies[0]
+    let was = s.v
+    let loaded = load(w, bike, id).count > 0
+    s.empty = if aboard(w, bike, deck, s.phase == .Near, wide) || loaded { 0.0 } else { s.empty + STEP }
+    if s.phase == .Near && aboard(w, bike, deck, true, wide) {
+        s.phase = .Go
+        // Who comes fast swings high.
+        s.v = clamp(w.linear_velocity(bike.chassis).x * SWING_SHARE, 0.0, 14.0) / length
+    }
+    if s.phase == .Go {
+        s.v += -(GRAVITY / length) * s.a.sin() * STEP
+        let low = if s.a < amplitude { most(0.12, swing_reach(length, s.a, amplitude)) } else { -9.0 }
+        s.v = least(most(s.v, low), swing_reach(length, s.a, amplitude + SWING_OVER) + 0.02)
+        // The deck gets its speed from the bike. So a bike that is much too fast is held back on the way down, and does not shoot off the front into the far wall.
+        let extra = w.linear_velocity(bike.chassis).x - s.v * length - SWING_SLIP
+        if s.a < 0.0 && extra > 0.0 && loaded {
+            for i in 0u64..bike.count() {
+                let m = bike.part(i)
+                let mass = w.mass(m)
+                let at = w.position(m)
+                w.apply_linear_impulse(m, p2(-extra * SWING_HOLD * STEP * mass, 0.0), at)
+            }
+        }
+        if s.a >= amplitude && s.v < 0.1 { s.phase = .Far }
+    } else if s.phase == .Far {
+        s.v += (7.0 * (amplitude - s.a) - 5.3 * s.v) * STEP
+        // A bike that lies on the deck or hangs between the deck and the edge does not hold the deck: it goes back, and the bike slides or falls.
+        s.lost = if bike.rear.grounded && bike.front.grounded && w.angle(bike.chassis).cos() > 0.5 { 0.0 } else { s.lost + STEP }
+        if s.empty > 1.2 || s.lost > 3.0 {
+            s.phase = .Back
+            s.lost = 0.0
+        }
+    } else if s.phase == .Back {
+        s.v += clamp(2.2 * (-amplitude - s.a) - 3.2 * s.v, -1.1, 1.1) * STEP
+        if s.a < -amplitude + 0.01 && s.v.abs() < 0.03 {
+            s.phase = .Near
+            s.v = 0.0
+            s.a = -amplitude
+        }
+    }
+    s.a += s.v * STEP
+    // The deck turns away under the front wheel, and full gas would then throw a slow bike on its back. So the deck holds a front wheel that lifts off.
+    // Not in a hop: that lifts the nose first.
+    s.hop = if bike.crouch != 0.0 || bike.popped != 0.0 { 0.4 } else { s.hop - STEP }
+    if s.hop <= 0.0 && w.linear_velocity(bike.chassis).x - s.v * length < 6.0 && loaded {
+        let c = w.position(deck)
+        let f = w.position(bike.front.body)
+        let (sn, cs) = (s.tilt.sin(), s.tilt.cos())
+        let (dx, dy) = (f.x - c.x, f.y - c.y)
+        let gap = dy * cs - dx * sn - h / 2.0 - 0.36
+        if gap > 0.02 && gap < 1.0 && (dx * cs + dy * sn).abs() < wide / 2.0 { w.apply_force_to_center(bike.front.body, p2(sn * SWING_GRIP, -cs * SWING_GRIP)) }
+    }
+    let up = if s.phase == .Near || s.phase == .Back { 0.0 } else { 1.0 }
+    if up != live.warm {
+        live.warm = up
+        w.set_filter(s.tail, 0, WORLD, if up > 0.0 { ALL } else { 0 })
+    }
+    // The kick at the start is no force that the deck must follow.
+    let acc = clamp((s.v - was) / STEP, -2.0, 2.0)
+    let ax = length * (acc * s.a.cos() - s.v * s.v * s.a.sin())
+    let ay = length * (acc * s.a.sin() + s.v * s.v * s.a.cos())
+    s.tilt += (-std.f64.atan2(ax, GRAVITY + ay) * SWING_TILT - s.tilt) * (STEP / SWING_LAG)
+    let p = deck_at(pivot, length, h, s.a, s.tilt)
+    move_to(mut w, deck, p.x, p.y, s.tilt)
+    live.swing = s
+}
+
+fn Live.build_boards(mut live: Live, mut w: nullblood.box2d.World, id: u32, at: Vec2, rows: u32) {
+    for i in 0u32..rows {
+        let b = w.create_body(nullblood.box2d.BodyDef { position: p2(at.x, at.y + (i.to_f64() + 0.5) * BOARD_H) })
+        // The bike never collides with a board. A broken one can so never jam a wheel or throw the rider.
+        let fixture = loose(nullblood.box2d.Shape.rect(BOARD_W / 2.0, BOARD_H / 2.0 - 0.01), 30.0, .Wood, id)
+        fixture.mask = 0
+        let _ = w.create_fixture(b, move fixture)
+        live.bodies.push(b)
+        live.whole.push(true)
+    }
+}
+
+/// A circle touches the board with the center `c`.
+fn board_touch(p: nullblood.box2d.V2, r: f64, c: nullblood.box2d.V2) -> bool {
+    std.f64.hypot(most(0.0, (p.x - c.x).abs() - BOARD_W / 2.0), most(0.0, (p.y - c.y).abs() - BOARD_H / 2.0 + 0.02)) < r
+}
+
+fn Live.smash(mut live: Live, mut w: nullblood.box2d.World, bike: Bike, surging: bool, at: Vec2, mut facts: Vec<Fact>) {
+    let c = w.position(bike.chassis)
+    if (c.x - at.x).abs() > 3.0 || !bike.rider.exists() { return }
+    let chest = w.position(bike.rider)
+    let rear = w.position(bike.rear.body)
+    let front = w.position(bike.front.body)
+    let vel = w.linear_velocity(bike.chassis)
+    let broken: u32 = 0
+    let y: f64 = 0.0
+    for i in 0..live.bodies.len() {
+        let b = live.bodies[i]
+        let p = w.position(b)
+        if !live.whole[i] || !(board_touch(rear, 0.36, p) || board_touch(front, 0.36, p) || board_touch(c, 0.42, p) || board_touch(chest, 0.4, p)) { continue }
+        live.whole[i] = false
+        broken += 1
+        y = p.y
+        w.set_dynamic(b)
+        w.set_filter(w.fixture_list(b), 0, PROP, WORLD | PROP)
+        let k = if surging { 1.25 } else { 0.85 }
+        w.set_linear_velocity(b, p2(vel.x * k + (i % 3).to_f64() * 0.5, vel.y * 0.5 + 1.2 + ((i * 7) % 5).to_f64() * 0.5))
+        w.set_angular_velocity(b, ((i * 5) % 7).to_f64() * 1.6 - 4.5)
+    }
+    if broken == 0 { return }
+    facts.push(.Smash { at: v(at.x, y), count: broken })
+    if surging { return }
+    let keep: f64 = 1.0
+    for _ in 0u32..broken { keep *= 1.0 - BOARD_COST }
+    for i in 0u64..bike.count() {
+        let q = w.linear_velocity(bike.part(i))
+        w.set_linear_velocity(bike.part(i), p2(q.x * keep, q.y))
+    }
+    for i in 0u64..2 {
+        let spin = w.angular_velocity(bike.hub(i).body)
+        w.set_angular_velocity(bike.hub(i).body, spin * keep)
+    }
+}
+
+@derive(Copy)
+struct Floor {
+    /// The bike flies over it now.
+    over: bool = false
+    air: f64 = 0.0
+    dark: bool = false
+}
+/// Seconds of the charge-up that one can see.
+const CHARGE_UP: f64 = 1.1
+
+fn Live.glow(mut live: Live, w: nullblood.box2d.World, bike: Bike, mut battery: Battery, id: u32, at: Vec2, length: f64, period: f64, on_time: f64, phase: f64, mut facts: Vec<Fact>) {
+    let near = at.x - length / 2.0
+    let far = at.x + length / 2.0
+    let u = (live.time + phase) % period
+    let warm = if u < on_time { 1.0 } else { clamp(1.0 - (period - u) / CHARGE_UP, 0.0, 1.0) }
+    let c = w.position(bike.chassis)
+    let airborne = bike.airborne()
+    // Nobody can steer a jump away from a floor that wakes under it. So a landing on it, or less than a second before it, puts it out until its next charge-up.
+    let landed = !airborne && live.floor.air > JUMP
+    live.floor.air = if airborne { live.floor.air + STEP } else { 0.0 }
+    if warm == 0.0 { live.floor.dark = false } else if landed && c.x < far + 1.0 && c.x + most(0.0, w.linear_velocity(bike.chassis).x) > near - 1.0 { live.floor.dark = true }
+    let on = warm == 1.0 && !live.floor.dark
+    if on && !live.on { facts.push(.Zap { at: v(at.x, at.y + 0.1), gadget: id, hit: false }) }
+    live.on = on
+    live.warm = if live.floor.dark { 0.0 } else { warm }
+    if !on {
+        live.floor.over = false
+        return
+    }
+    for i in 0u64..2 {
+        let k = bike.hub(i)
+        if k.grounded && (k.contact.x - at.x).abs() < length / 2.0 && (k.contact.y - at.y).abs() < 0.12 {
+            live.floor.over = false
+            if battery.shock() { facts.push(.Zap { at: v(k.contact.x, k.contact.y + 0.1), gadget: id, hit: true }) }
+            return
+        }
+    }
+    // Clean over the live floor and low: the coils in the bike catch the field. It pays when the last wheel is past the edge.
+    if (c.x - at.x).abs() < length / 2.0 && airborne && c.y < at.y + 2.6 { live.floor.over = true } else if live.floor.over && least(w.position(bike.rear.body).x, w.position(bike.front.body).x) > far + 0.35 {
+        live.floor.over = false
+        battery.spark(mut facts)
+    }
+}

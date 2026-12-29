@@ -1,0 +1,179 @@
+/// The game side of audio. It only writes commands: the synth runs in another wasm instance.
+namespace nullblood.audio
+
+/// A sound that plays until `stop`.
+@derive(Copy)
+pub struct Loop {
+    voice: u32
+    /// The level of the recipe, and its pitch factor for the key of the song.
+    gain: f32
+    key: f32
+}
+
+pub struct Audio {
+    /// Commands that set a state: loops, room, music. The host keeps them until audio can start.
+    pub state: Vec<u8>
+    /// Single sounds. The host drops them while audio is off.
+    pub cues: Vec<u8>
+    /// The rumble of this tick: the strong motor, the weak motor, seconds.
+    held: bool = false
+    pub shakes: [f32; 3] = [0.0; 3]
+    /// The app sets this before each `hear`.
+    pub tick: u32 = 0
+    voices: u32 = 0
+    /// The files that the synth knows.
+    files: Vec<u32> = []
+    ear: math.Vec3
+    right: math.Vec3
+    ahead: math.Vec3
+    intensity: f32 = -1.0
+    song: u32 = 0
+    /// The pitch factor from D to the key of the song.
+    key: f32 = 1.0
+}
+
+/// The lists have room for a loud tick, about 8 sounds, so play makes no heap allocation.
+pub fn Audio.new() -> Audio {
+    Audio { state: Vec.with_capacity<u8>(4096), cues: Vec.with_capacity<u8>(8192), ear: math.Vec3.ZERO, right: math.Vec3.X, ahead: math.Vec3.new(0.0, 0.0, -1.0) }
+}
+
+/// Plays a sound once. `volume` 1 is the level of the recipe, `pitch` 2 is one octave up,
+/// `pan` is -1 to 1.
+pub fn Audio.play(mut a: Audio, sound: Sound, volume: f32 = 1.0, pitch: f32 = 1.0, pan: f32 = 0.0) {
+    a.cue(sound, Place { volume, pitch, pan }, .None)
+}
+
+/// Plays a note of music that the game writes itself, on its ticks. It has the music volume of the player and of `levels`, and a hit with `duck` pushes it down.
+pub fn Audio.note(mut a: Audio, sound: Sound, volume: f32 = 1.0, pitch: f32 = 1.0, pan: f32 = 0.0) {
+    let voice = a.next_voice()
+    a.command_play(voice, Sound { duck: 0.0, ..sound }, Place { volume, pitch, pan }, .None, .Notes)
+}
+
+/// Shakes the gamepad, or the phone if its browser can do it (not an iPhone). `strong` is the slow heavy motor and `weak` the fast light one, 0 to 1.
+/// A new rumble replaces the one before it. Two in one tick become one with the larger values. A shot: `rumble(0.5, 0.8, 0.09)`.
+pub fn Audio.rumble(mut a: Audio, strong: f32, weak: f32, seconds: f32) {
+    a.shakes = [limit(strong, a.shakes[0], 1.0), limit(weak, a.shakes[1], 1.0), limit(seconds, a.shakes[2], 2.0)]
+}
+
+/// Plays a sound on the next step of the music. Without music it plays now.
+pub fn Audio.play_on(mut a: Audio, grid: Grid, sound: Sound, volume: f32 = 1.0, pitch: f32 = 1.0, pan: f32 = 0.0) {
+    a.cue(sound, Place { volume, pitch, pan }, .Some(grid))
+}
+
+/// Plays a sound at a place in the world. `occluded` is 0 in the open and 1 behind a thick wall.
+pub fn Audio.play_at(mut a: Audio, sound: Sound, at: math.Vec3, volume: f32 = 1.0, pitch: f32 = 1.0, occluded: f32 = 0.0) {
+    let place = a.locate(at, volume, pitch, occluded)
+    if place.volume > 0.002 { a.cue(sound, place, .None) }
+}
+
+/// Sets the ear for `play_at`, usually the camera. One unit is one metre.
+pub fn Audio.listen(mut a: Audio, ear: math.Vec3, ahead: math.Vec3, up: math.Vec3) {
+    a.ear = ear
+    a.ahead = ahead.normalize_or_zero()
+    a.right = ahead.cross(up).normalize_or_zero()
+}
+
+pub fn Audio.start(mut a: Audio, sound: Sound, volume: f32 = 1.0, pitch: f32 = 1.0, pan: f32 = 0.0) -> Loop {
+    let voice = a.next_voice()
+    a.command_play(voice, sound, Place { volume, pitch, pan }, .None, .Loops)
+    Loop { voice, gain: sound.gain, key: a.key_of(sound) }
+}
+
+/// Moves a loop to a new level, pitch and pan. The synth smooths the change.
+pub fn Audio.tune(mut a: Audio, l: Loop, volume: f32, pitch: f32 = 1.0, pan: f32 = 0.0) {
+    Command.Tune { voice: l.voice, place: l.place(Place { volume, pitch, pan }) }.pack(mut a.state.items)
+}
+
+pub fn Audio.tune_at(mut a: Audio, l: Loop, at: math.Vec3, volume: f32 = 1.0, pitch: f32 = 1.0, occluded: f32 = 0.0) {
+    let place = a.locate(at, volume, pitch, occluded)
+    Command.Tune { voice: l.voice, place: l.place(place) }.pack(mut a.state.items)
+}
+
+priv fn Loop.place(l: Loop, p: Place) -> Place { Place { volume: p.volume * l.gain, pitch: p.pitch * l.key, ..p } }
+
+priv fn Audio.key_of(a: Audio, sound: Sound) -> f32 { if sound.tonal { a.key } else { 1.0 } }
+
+pub fn Audio.stop(mut a: Audio, l: Loop, fade: f32 = 0.3) {
+    Command.Stop { voice: l.voice, fade }.pack(mut a.state.items)
+}
+
+/// Tells the synth that a new phrase starts. After the first call, a recording takes the place of its stand-in (`File.or`) only here, so the players never change in a phrase.
+pub fn Audio.phrase(mut a: Audio) { Command.Phrase.pack(mut a.state.items) }
+
+pub fn Audio.room(mut a: Audio, room: Room) { Command.Space { room }.pack(mut a.state.items) }
+
+pub fn Audio.levels(mut a: Audio, master: f32, music: f32) { Command.Levels { master, music }.pack(mut a.state.items) }
+
+/// The volumes that the player selected, 0 to 1. `nullblood.Settings` sets them. They multiply the mix of the game, which is `levels`.
+/// Each game has this call, so it writes the bytes of `Command.Player` itself: the packer for all commands is 11 kB, and a game
+/// with no sound does not need it.
+pub fn Audio.player(mut a: Audio, music: f32, sound: f32) {
+    a.state.push(PLAYER)
+    for x in [music, sound] {
+        let bits = x.to_bits()
+        for i in 0u32..4 { a.state.push((bits >> (i * 8) & 255).to_u8()) }
+    }
+}
+/// The place of `Player` in `Command`.
+priv const PLAYER: u8 = 7
+
+/// The world stands: its loops are silent and the music is quiet, but new effects play. The pause of the engine calls it.
+/// `again` sends it also when it is not new.
+pub fn Audio.hold(mut a: Audio, on: bool, again: bool = false) {
+    if on == a.held && !again { return }
+    a.held = on
+    Command.Hold { on }.pack(mut a.state.items)
+}
+
+/// Starts a song, or changes to it at the next bar. The same song again has no effect, so a game
+/// can call this in each tick.
+pub fn Audio.music(mut a: Audio, move song: Song) {
+    if a.song == song.id { return }
+    a.song = song.id
+    a.key = song.key_factor()
+    Command.Music { song: move song }.pack(mut a.state.items)
+}
+
+/// 0 is calm, 1 is full. The music adds and removes layers.
+pub fn Audio.intensity(mut a: Audio, value: f32) {
+    let v = limit(value, 0.0, 1.0)
+    if (v - a.intensity).abs() < 0.01 { return }
+    a.intensity = v
+    Command.Intensity { value: v }.pack(mut a.state.items)
+}
+
+pub fn Audio.cue(mut a: Audio, sound: Sound, place: Place, grid: Option<Grid>) {
+    let voice = a.next_voice()
+    a.command_play(voice, sound, place, grid, .Effects)
+}
+
+pub fn Audio.next_voice(mut a: Audio) -> u32 {
+    a.voices = a.voices.wrapping_add(1)
+    a.voices
+}
+
+pub fn Audio.command_play(mut a: Audio, voice: u32, sound: Sound, p: Place, grid: Option<Grid>, bus: Bus) {
+    let place = Place { volume: p.volume * sound.gain, pitch: p.pitch * a.key_of(sound), ..p }
+    let command = Command.Play {
+        voice, tick: a.tick, grid, bus, duck: sound.duck * limit(p.volume, 0.0, 1.0), send: sound.send
+        vary_pitch: sound.vary_pitch, vary_gain: sound.vary_gain, place, layers: sound.layers
+    }
+    if bus == .Loops { command.pack(mut a.state.items) } else { command.pack(mut a.cues.items) }
+}
+
+/// Distance lowers the level and the high frequencies. The reverb falls less than the direct sound.
+pub fn Audio.locate(a: Audio, at: math.Vec3, volume: f32, pitch: f32, occluded: f32) -> Place {
+    let to = at.sub(a.ear)
+    let distance = to.length()
+    let way = to.normalize_or_zero()
+    let near = limit(distance / 2.0, 0.0, 1.0)
+    let gain = 2.0 / std.num.max(distance, 2.0)
+    let behind = limit(-way.dot(a.ahead), 0.0, 1.0) * near
+    Place {
+        volume: volume * gain * (1.0 - 0.55 * occluded)
+        pitch
+        pan: way.dot(a.right) * near * 0.85
+        air: 20000.0 * exp(-distance / 45.0) * (1.0 - 0.45 * behind) * exp(-3.4 * occluded) + 120.0
+        wet: std.f32.sqrt(1.0 / gain)
+    }
+}

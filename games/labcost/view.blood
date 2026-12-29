@@ -1,0 +1,126 @@
+/// A court with columns and a pool. The camera stands still and looks along -z.
+namespace labcost
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    smoke: nullblood.r3d.Group
+    boards: nullblood.r3d.Group
+    leaves: nullblood.r3d.Group
+    stone: nullblood.r3d.MaterialId
+    /// The same water without and with a mirror.
+    pools: Vec<nullblood.r3d.Water>
+    eye: nullblood.r3d.Eye
+    /// A screen in the court that shows the court.
+    screen: nullblood.r3d.Group
+    cinema: nullblood.r3d.Eye
+}
+
+const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 2.4, z: 9.0 }
+
+const SMOKE: str = r"
+fn glow(in: SurfaceIn) -> vec4f { return vec4f(vec3f(0.5, 0.6, 0.7), 1.0) * 0.14 * soft_noise(in.uv * 3.0 + in.data.x); }
+"
+/// Leaves on a grid. About one half of the picture is a hole.
+const LEAVES: str = r"
+fn cut(in: CutIn) -> f32 {
+    let p = fract(in.uv * 40.0 + in.data.x) - 0.5;
+    return 0.5 + (0.40 - length(p * vec2f(1.0, 1.5))) * 6.0;
+}
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).color = vec3f(0.12, 0.25, 0.05) * (0.6 + 0.8 * soft_noise(in.uv * 60.0)); (*s).rough = 0.7; }
+"
+const SCREEN: str = r"
+@group(2) @binding(0) var court: texture_2d<f32>;
+@group(2) @binding(1) var court_sampler: sampler;
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    (*s).color = vec3f(0.0);
+    (*s).glow = textureSampleGrad(court, court_sampler, in.uv + 0.5, in.uv_dx, in.uv_dy).rgb;
+}
+"
+const POOL: str = "fn water_bed(p: vec2f) -> f32 { return -1.2; }"
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        s.lamp_shadows(mut gpu)
+        s.sun = nullblood.r3d.Sun { to: v(0.5, 0.6, 0.35), reach: 40.0 }
+        s.exposure = 0.9
+        let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB8A890), second: nullblood.r3d.rgb(0x6E6352), mottle: 0.6, rough: 0.8, finish: .Stone, size: 1.6 })
+        court(mut s, stone)
+        let smoke = s.look(mut gpu, SMOKE, true)
+        let leaf = s.leaf_look(mut gpu, LEAVES)
+        let sheet = s.mesh(nullblood.r3d.plane(1.0, 1.0))
+        let smoke = s.group(sheet, [], smoke, false)
+        let boards = s.group(sheet, [], nullblood.r3d.STANDARD, false)
+        let leaves = s.group(sheet, [], leaf, false)
+        let look = nullblood.r3d.WaterLook { level: 0.02, from: math.Vec2 { x: -9.0, y: -14.0 }, to: math.Vec2 { x: 9.0, y: 7.0 } }
+        let pool = nullblood.r3d.Water.open(mut gpu, mut s, POOL, look)
+        let mirrored = nullblood.r3d.Water.open(mut gpu, mut s, POOL, look)
+        mirrored.add_mirror(mut gpu, mut s) // Here, so that no shader compiles during a measurement.
+        let eye = nullblood.r3d.Eye.open(mut gpu, mut s, nullblood.post.Part { x: 0.75, y: 0.05, wide: 0.2, high: 0.3 })
+        let cinema = nullblood.r3d.Eye.open_picture(mut gpu, mut s, 640, 360)
+        cinema.camera = nullblood.r3d.Camera { eye: v(9.0, 5.0, 8.0), target: v(0.0, 1.0, -2.0), fov: 0.8 }
+        let layout = gpu.bind_layout("screen", [nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float"), nullblood.gfx.Slot.sampler(1, nullblood.gfx.STAGE_FRAGMENT, "filtering")])
+        let smooth = gpu.sampler(nullblood.gfx.SamplerDesc { label: "screen", mag_filter: "linear", min_filter: "linear" })
+        let shown = gpu.bind_group("screen", layout, [nullblood.gfx.Bind.view(0, cinema.view()), nullblood.gfx.Bind.sampler(1, smooth)])
+        let screen = s.group(sheet, [], s.look(mut gpu, SCREEN, false, .Some(layout), .Some(shown)))
+        s.camera = nullblood.r3d.Camera { eye: EYE, target: EYE.add(v(0.0, -0.18, -1.0)), fov: 0.9 }
+        Picture { scene: move s, smoke, boards, leaves, stone, pools: [move pool, move mirrored], eye: move eye, screen, cinema: move cinema }
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, _alpha: f32) {
+        let on = w.on
+        p.scene.time = w.seconds
+        p.scene.set(p.smoke, sheets(on.smoke, p.stone, 0.0))
+        p.scene.set(p.boards, sheets(on.boards, p.stone, 0.02))
+        p.scene.set(p.leaves, sheets(on.leaves, p.stone, 0.04))
+        p.scene.lights.clear()
+        for i in 0..on.lamps { p.scene.lights.push(nullblood.r3d.Light { at: v(i.to_f32() * 3.1 - 5.0, 2.2, -2.0 - (i % 2).to_f32() * 3.0), color: v(1.0, 0.7, 0.4), power: 30.0, range: 12.0, radius: 0.08, shadow: i < on.dark }) }
+        for i in 0..on.spots { p.scene.lights.push(nullblood.r3d.Light { at: v(i.to_f32() * 4.0 - 4.0, 4.5, 1.0), aim: v(0.0, -0.7, -0.7), cone: 0.6, power: 60.0, range: 16.0, radius: 0.08, shadow: true }) }
+        let half = on.eye == 2
+        let part = if half { nullblood.post.Part { wide: 0.5 } } else { nullblood.post.Part {} }
+        if part.wide != p.scene.part.wide { p.scene.part = part; p.scene.resize(mut gpu) }
+        p.cinema.on = on.eye == 3
+        let board = nullblood.r3d.Instance { at: v(0.0, 1.9, 4.4), turn: math.Quat.from_rotation_x(1.5707963), scale: v(4.0, 1.0, 2.25), material: p.stone }
+        if on.eye == 3 { p.scene.set(p.screen, [board]) } else { p.scene.set(p.screen, []) }
+        p.eye.on = on.eye == 1 || half
+        p.eye.part = if half { nullblood.post.Part { x: 0.5, wide: 0.5 } } else { nullblood.post.Part { x: 0.75, y: 0.05, wide: 0.2, high: 0.3 } }
+        p.eye.camera = if half { nullblood.r3d.Camera { eye: v(3.0, 2.4, 9.0), target: v(1.0, 2.0, 0.0), fov: 0.9 } } else { nullblood.r3d.Camera { eye: v(0.0, 30.0, -3.0), target: v(0.0, 0.0, -3.0), fov: 0.7 } }
+
+        p.scene.lamp_shadows(mut gpu)
+        let (pools, eye, cinema) = (p.pools, p.eye, p.cinema)
+        p.scene.draw_extra(mut gpu, { mut s, mut gpu, m =>
+            if on.water > 0 { pools[on.water - 1].part(mut s, mut gpu, m) }
+            eye.part_with(mut s, mut gpu, m, { mut s, mut gpu, m => if on.water > 0 { pools[on.water - 1].part(mut s, mut gpu, m) } })
+            cinema.part(mut s, mut gpu, m)
+        })
+        if eye.on { eye.show(mut gpu, p.scene) }
+        p.pools = pools
+        p.eye = eye
+        p.cinema = cinema
+    }
+}
+
+/// Sheets that fill the screen, the far ones first. `more` keeps the kinds apart.
+priv fn sheets(count: u32, material: nullblood.r3d.MaterialId, more: f32) -> Vec<nullblood.r3d.Instance> {
+    let out: Vec<nullblood.r3d.Instance> = []
+    let way = v(0.0, -0.18, -1.0).normalize_or_zero()
+    for i in 0..count {
+        let far = 3.6 - i.to_f32() * 0.15 - more
+        out.push(nullblood.r3d.Instance { at: EYE.add(way.scale(far)), turn: math.Quat.from_rotation_x(1.5707963 - 0.178), scale: v(far * 2.4, 1.0, far * 1.1), material, data: math.Vec4 { x: i.to_f32() * 0.37, y: 0.0, z: 0.0, w: 0.0 } })
+    }
+    out
+}
+
+priv fn court(mut s: nullblood.r3d.Scene, stone: nullblood.r3d.MaterialId) {
+    let _ = s.place(s.mesh(nullblood.r3d.plane(60.0, 60.0)), nullblood.r3d.Instance { at: v(0.0, -1.2, 0.0), material: stone })
+    let column = nullblood.r3d.Shape.new()
+    column.add(nullblood.r3d.cylinder(0.36, 5.4, 0.3, 0.02, 32), v(0.0, 1.5, 0.0))
+    column.add(nullblood.r3d.box(1.0, 0.3, 1.0, 0.03), v(0.0, 4.3, 0.0))
+    let columns: Vec<nullblood.r3d.Instance> = []
+    for i in 0..9 { for j in 0..8 {
+        columns.push(nullblood.r3d.Instance { at: v(i.to_f32() * 3.0 - 12.0, 0.0, 3.0 - j.to_f32() * 3.2), material: stone })
+    } }
+    let _ = s.group(s.mesh(column), columns)
+}

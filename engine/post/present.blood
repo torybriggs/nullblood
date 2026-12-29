@@ -1,0 +1,213 @@
+namespace nullblood.post
+
+/// Scene-linear exposure multiplier. The output is linear for the canvas sRGB view.
+/// Set bloom to zero to skip the pyramid. Offset is in output pixels at the edge.
+@derive(Copy)
+pub struct Settings {
+    pub exposure: f32 = 1.0
+    pub agx: bool = true
+    pub bloom: f32 = 0.12
+    pub threshold: f32 = 1.0
+    pub vignette: f32 = 0.0
+    pub grain: f32 = 0.0
+    pub dither: bool = true
+    pub chromatic: f32 = 0.0
+    pub saturation: f32 = 1.0
+    pub contrast: f32 = 1.0
+    pub warmth: f32 = 0.0
+    pub fade: f32 = 0.0
+    pub frame: u32 = 0
+    /// Makes the edges of a source with one sample soft. It costs much less than 4 samples on a phone.
+    pub smooth: bool = false
+    /// Enable only after the phone reports less than 0.4 ms for quarter-size bloom.
+    pub phone_bloom: bool = false
+    /// The part of the width and height of the source that has the picture, from the top left corner.
+    pub part_x: f32 = 1.0
+    pub part_y: f32 = 1.0
+    /// Color that the dark parts get, and a factor for the bright parts.
+    pub shadow: math.Vec3 = math.Vec3.ZERO
+    pub light: math.Vec3 = math.Vec3.ONE
+    /// 0 to 1: the wide part of the bloom gets warmer. Only after `widen`, as the next values.
+    pub halation: f32 = 0.0
+    /// Beams that go away from the point `rays_x`, `rays_y` of the picture (UV). `rays` is their light. The alpha of the
+    /// source says how much light a pixel sends: 1 is none, 0 is all of it. So things in front of the sky cut the beams.
+    pub rays: math.Vec3 = math.Vec3.ZERO
+    pub rays_x: f32 = 0.5
+    pub rays_y: f32 = 0.5
+    /// How fast the beams get weak with the distance. The unit is 1 / the height of the picture.
+    pub rays_end: f32 = 2.4
+    /// Moves their pattern: seconds, times a speed.
+    pub rays_time: f32 = 0.0
+}
+
+/// A part of the canvas, from 0 to 1: the left top corner and the size.
+@derive(Copy)
+pub struct Part { pub x: f32 = 0.0, pub y: f32 = 0.0, pub wide: f32 = 1.0, pub high: f32 = 1.0 }
+
+fn Part.whole(p: Part) -> bool { p.x == 0.0 && p.y == 0.0 && p.wide == 1.0 && p.high == 1.0 }
+/// Its size in pixels.
+fn Part.size(p: Part, g: nullblood.gfx.Gpu) -> (u32, u32) {
+    (std.num.max((g.width.to_f32() * p.wide).round().to_u32(), 1), std.num.max((g.height.to_f32() * p.high).round().to_u32(), 1))
+}
+
+/// The first and the last pixel edge of a part of `whole` pixels.
+fn edges(from: f32, size: f32, whole: u32) -> (u32, u32) {
+    (edge(from, whole.to_f32()), edge(from + size, whole.to_f32()))
+}
+priv fn edge(at: f32, whole: f32) -> u32 { std.f32.min(std.f32.max((at * whole).round(), 0.0), whole).to_u32() }
+
+const CONTROL_BYTES: u64 = 144
+
+@derive(Copy)
+struct Filters {
+    layout: nullblood.gfx.BindLayout
+    sampler: nullblood.gfx.Sampler
+    data: nullblood.gfx.Buffer
+    mode: nullblood.gfx.Buffer
+    bloom: nullblood.gfx.RenderPipeline
+    present: nullblood.gfx.RenderPipeline
+}
+
+struct Chain {
+    images: Vec<Image>
+    bloom: Vec<Screen>
+    output: Screen
+    compact: bool
+}
+
+/// One per HDR source. The caller owns the input texture.
+pub struct Post {
+    filters: Filters
+    chain: Chain
+    idle: bool
+    wide: bool = false
+    /// Where the picture goes. After a new size call `resize`.
+    pub part: Part = Part {}
+    /// The canvas has a picture, and this one comes over it.
+    over: bool = false
+}
+
+/// A wide bloom at each quality, with `rays` and `halation`. It starts at a quarter of the size, so it costs little.
+pub fn Post.widen(mut p: Post, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView) {
+    p.wide = true
+    p.resize(mut g, hdr)
+}
+
+/// `idle`: nothing will be drawn, so the images have one pixel.
+pub fn Post.create(mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, idle: bool = false, part: Part = Part {}, over: bool = false) -> Post {
+    let layout = g.bind_layout("post", [
+        nullblood.gfx.Slot.texture(0, FRAG, "float")
+        nullblood.gfx.Slot.texture(1, FRAG, "float")
+        nullblood.gfx.Slot.sampler(2, FRAG, "filtering")
+        nullblood.gfx.Slot.buffer(3, FRAG, "uniform")
+        nullblood.gfx.Slot.buffer(4, FRAG, "uniform")
+    ])
+    let module = g.shader("post", "$TRIANGLE$AGX$FINISH")
+    // Reuse one entry point. The bloom operations share one pipeline.
+    let mode = uniform(mut g, "post step", 1280)
+    for i in 0..5 { g.write_u32(mode, i.to_u32()*256, [i.to_u32()]) }
+    let filters = Filters {
+        layout, mode, sampler: linear_sampler(mut g), data: g.buffer(nullblood.gfx.BufferDesc {
+            label: "grade", size: CONTROL_BYTES, usage: nullblood.gfx.BUFFER_COPY_DST | nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_STORAGE
+        })
+        bloom: fragment(mut g, layout, module, "finish", HDR)
+        present: fragment(mut g, layout, module, "finish", nullblood.gfx.CANVAS_FORMAT)
+    }
+    let chain = filters.build(mut g, hdr, idle, false, part, over)
+    Post { filters: move filters, chain: move chain, idle, part, over }
+}
+
+fn Filters.bind(f: Filters, mut g: nullblood.gfx.Gpu, a: nullblood.gfx.TextureView, b: nullblood.gfx.TextureView, mode: u64) -> nullblood.gfx.BindGroup {
+    g.bind_group("post", f.layout, [
+        nullblood.gfx.Bind.view(0, a), nullblood.gfx.Bind.view(1, b)
+        nullblood.gfx.Bind.sampler(2, f.sampler), nullblood.gfx.Bind.buffer(3, f.data, 0, CONTROL_BYTES)
+        nullblood.gfx.Bind.buffer(4, f.mode, mode*256, 4)
+    ])
+}
+
+fn Filters.build(f: Filters, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, idle: bool, wide: bool, part: Part, over: bool) -> Chain {
+    let (width, height) = if idle { (1u32, 1u32) } else { part.size(g) }
+    let compact = !g.graphics.wide_bloom
+    let levels: u64 = if wide { if compact { 4 } else { 5 } } else if compact { 1 } else { 4 }
+    let images: Vec<Image> = []
+    let bloom: Vec<Screen> = []
+    let prev = hdr
+    let scale: u32 = if compact || wide { 4 } else { 2 }
+    for i in 0..levels {
+        let target = image(mut g, "bloom", HDR, (width + scale - 1) / scale, (height + scale - 1) / scale)
+        let group = f.bind(mut g, prev, prev, if i == 0 { 0 } else { 1 })
+        bloom.push(screen(mut g, "bloom", target.view, f.bloom, group))
+        images.push(target)
+        prev = target.view
+        scale *= 2
+    }
+    scale /= 2
+    for i in 1..levels {
+        scale /= 2
+        let target = image(mut g, "bloom", HDR, (width + scale - 1) / scale, (height + scale - 1) / scale)
+        let level = levels - i - 1
+        // The beams start at an eighth of the size.
+        let group = f.bind(mut g, prev, images[level].view, if wide && level == 1 { 4 } else { 2 })
+        bloom.push(screen(mut g, "bloom", target.view, f.bloom, group))
+        images.push(target)
+        prev = target.view
+    }
+    let group = f.bind(mut g, hdr, prev, 3)
+    let output = screen(mut g, "present", nullblood.gfx.CANVAS, f.present, group, over)
+    Chain { images: move images, bloom: move bloom, output, compact }
+}
+
+pub fn Post.resize(mut p: Post, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView) {
+    for img in p.chain.images { g.destroy_texture(img.texture) }
+    p.chain = p.filters.build(mut g, hdr, p.idle, p.wide, p.part, p.over)
+}
+
+priv fn flag(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+fn Post.blooms(p: Post, s: Settings) -> bool { s.bloom > 0.0 && (!p.chain.compact || s.phone_bloom || p.wide) }
+
+pub fn Post.prepare(p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
+    requires !p.idle
+{
+    let (width, height) = p.part.size(g)
+    let strength = if p.blooms(s) { s.bloom } else { 0.0 }
+    g.write_f32(p.filters.data, 0, [
+        s.exposure, strength, s.threshold, flag(s.agx)
+        s.vignette, s.grain, flag(s.dither), s.chromatic
+        s.saturation, s.contrast, s.warmth, s.fade
+        (s.frame % 1024).to_f32(), flag(p.chain.compact || p.wide), 1.0 / width.to_f32(), 1.0 / height.to_f32()
+        s.part_x, s.part_y, flag(s.smooth), 0.0
+        s.rays.x, s.rays.y, s.rays.z, s.halation
+        s.rays_x, s.rays_y, s.rays_end, width.to_f32() / height.to_f32()
+        s.shadow.x, s.shadow.y, s.shadow.z, s.rays_time
+        s.light.x, s.light.y, s.light.z, 0.0
+    ])
+}
+
+pub fn Post.draw(p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
+    requires !p.idle
+{
+    if p.blooms(s) {
+        for step in p.chain.bloom { step.draw(mut g) }
+    }
+    let out = p.chain.output
+    if p.part.whole() { out.draw(mut g); return }
+    g.begin(out.pass)
+    // The edges round, not the size, so two parts that touch have no gap. A view must be in the canvas.
+    let (x, right) = edges(p.part.x, p.part.wide, g.width)
+    let (y, bottom) = edges(p.part.y, p.part.high, g.height)
+    if x < right && y < bottom {
+        g.viewport(x, y, right - x, bottom - y)
+        g.use_render(out.pipe)
+        g.bind(0, out.group)
+        g.draw(3)
+    }
+    g.end()
+}
+
+pub fn Post.run(p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
+    requires !p.idle
+{
+    p.prepare(mut g, s)
+    p.draw(mut g, s)
+}

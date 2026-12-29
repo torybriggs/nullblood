@@ -1,0 +1,112 @@
+#!/usr/bin/env node
+// The memory of WebKit, the engine of Safari, on this Mac while it opens one game after the other: tools/gpu --share tools/memory [--games gilt:high,knell] [--visit]
+// Default: the games of START, in one page that opens and ends each game (site/bench/game.js).
+// `--visit` opens the game pages in one tab, as a player does. With `--back` it goes back to the gallery after each game.
+// After each game it prints the footprint of the page process and of the GPU process, and what the page reports.
+// A phone stops a page that uses too much. So the footprint must not grow from game to game.
+// `--wait 30` reads the memory again after that time. `--site https://...` opens the pages of another server.
+// SERVE_DIST can name another copy of `dist/`.
+import { execFile } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { extname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { args } from './lib/args.mjs'
+import { TYPES } from './lib/files.mjs'
+import { withSafari } from './lib/safari.mjs'
+import { dist } from './lib/telemetry.mjs'
+
+const { values: o } = args(import.meta.url, { options: { games: { type: 'string' }, visit: { type: 'boolean' }, back: { type: 'boolean' }, wait: { type: 'string', default: '0' }, site: { type: 'string' } } })
+const LEVELS = ['gilt', 'knell', 'myriad', 'lamplighter', 'labpost'] // As in site/bench/main.js.
+const all = JSON.parse(await readFile(join(dist, 'bench/games.json'), 'utf8'))
+const games = (o.games?.split(',') ?? [...all, ...LEVELS.flatMap((g) => [`${g}:low`, `${g}:high`])]).map((g) => { const [name, quality = 'medium'] = g.split(':'); return { name, quality } })
+const exec = promisify(execFile)
+const started = Date.now()
+
+const processes = async () => {
+  const { stdout } = await exec('ps', ['-axo', 'pid=,rss=,comm='])
+  return stdout.split('\n').flatMap((line) => {
+    const m = /^\s*(\d+)\s+(\d+)\s.*WebKit\.(WebContent|GPU)$/.exec(line)
+    return m ? [{ pid: Number(m[1]), kind: m[3] }] : []
+  })
+}
+const footprint = async (pid) => {
+  const { stdout } = await exec('footprint', ['-f', 'bytes', `${pid}`]).catch(() => ({ stdout: '' }))
+  return Number(/phys_footprint: (\d+)/.exec(stdout)?.[1] ?? NaN) / 2 ** 20
+}
+const before = new Map((await processes()).map((p) => [p.pid, p]))
+
+let ours // The two processes of this page. They end with it.
+const rows = []
+async function sample(name, m, error = '') {
+  if (!ours) {
+    const now = await processes()
+    const added = now.filter((p) => !before.has(p.pid))
+    const largest = async (kind) => (await Promise.all(added.filter((p) => p.kind === kind)
+      .map(async (p) => ({ ...p, mb: await footprint(p.pid) })))).sort((a, b) => b.mb - a.mb)[0]?.pid
+    ours = [await largest('WebContent'), await largest('GPU')]
+    console.log(`page process ${ours[0]}, GPU process ${ours[1]}\n`)
+    console.log('game                         page MB   GPU MB   game GPU MB  peak  wasm MB  not collected')
+  }
+  const [page, gpu] = await Promise.all(ours.map(footprint))
+  const mb = (bytes) => (bytes === undefined ? '-' : (bytes / 2 ** 20).toFixed(0))
+  rows.push({ name, page, gpu })
+  console.log(`${name.padEnd(26)} ${page.toFixed(0).padStart(9)} ${gpu.toFixed(0).padStart(8)}   ${mb(m?.gpu).padStart(11)} ${mb(m?.peak).padStart(5)} ${mb(m?.wasm).padStart(8)}  ${m?.alive ?? '-'}  ${error}`)
+}
+
+const server = createServer(async (request, response) => {
+  const path = new URL(request.url, 'http://x').pathname
+  if (request.method === 'POST') {
+    response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+    return
+  }
+  try {
+    const file = path.endsWith('/') ? `${path}index.html` : path
+    const body = await readFile(join(dist, file))
+    response.writeHead(200, {
+      'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-store',
+      'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp',
+    }).end(body)
+  } catch { response.writeHead(404).end() }
+}).listen(0, '127.0.0.1')
+await new Promise((done) => server.on('listening', done))
+
+try {
+  await withSafari(async ({ open, run, size }) => {
+    await size(951, 640)
+    const site = o.site ?? `http://127.0.0.1:${server.address().port}`
+    await open(`${site}/${o.visit ? 'index' : 'bench/index'}.html`)
+    /** An error of one game does not end the test. */
+    const ask = (body) => run(body).catch((e) => ({ error: e.message.split('\n')[0] }))
+    for (const { name, quality } of games) {
+      const search = `quality=${quality}&paused&seed=1`
+      let answer
+      if (o.visit) {
+        await open(`${site}/${name}/index.html?${search}`)
+        answer = await ask('while (!window.ready) await new Promise((r) => setTimeout(r, 20)); await ready; nullblood.draw(); await nullblood.idle()')
+      } else {
+        answer = await ask(`
+          const { openGame } = await import('/bench/game.js')
+          const session = await openGame('${name}', '${search}')
+          for (let i = 0; i < 5; i++) { session.nullblood.step(1); session.nullblood.draw() }
+          await session.nullblood.idle()
+          const memory = session.memory?.()
+          await session.close()
+          const { alive } = await import('/bench/memory.js').catch(() => ({}))
+          return { ...memory, alive: alive?.() }`)
+      }
+      await sample(`${name} ${quality}`, answer, answer?.error)
+      if (o.back) await open(`${site}/index.html`)
+    }
+    if (Number(o.wait)) {
+      await new Promise((r) => setTimeout(r, o.wait * 1000))
+      await sample(`after ${o.wait} s`)
+    }
+  }, 85)
+  const first = rows[0], last = rows.at(-1)
+  const top = (key) => rows.reduce((a, b) => (b[key] > a[key] ? b : a))
+  console.log(`\nhighest: page ${top('page').page.toFixed(0)} MB (${top('page').name}), GPU ${top('gpu').gpu.toFixed(0)} MB (${top('gpu').name})`)
+  console.log(`growth from "${first.name}" to "${last.name}": page ${(last.page - first.page).toFixed(0)} MB, GPU ${(last.gpu - first.gpu).toFixed(0)} MB. ${((Date.now() - started) / 1000).toFixed(0)} s`)
+} catch (e) { console.error(e.message); process.exitCode = 1 }
+server.closeAllConnections()
+server.close()

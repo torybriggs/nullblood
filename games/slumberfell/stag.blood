@@ -1,0 +1,155 @@
+/// The pale stag. It stands on the way to the next dark well, waits, and runs ahead when the hero comes near: a guide without a word.
+/// It leaves for the trees when the hero goes another way. The rules move it, so a play script gives the same run.
+namespace slumberfell
+
+@derive(Copy)
+pub struct Stag {
+    pub body: Deer = Deer {}
+    /// It is in the valley.
+    pub here: bool = false
+    /// The way that it shows, the meters that it is on it, and the meters where it waits next.
+    line: u64 = 0
+    on: f32 = 0.0
+    to: f32 = 0.0
+    side: f32 = 1.0
+    leaves: bool = false
+    /// Ticks since it came, left or ran.
+    since: u32 = 1000
+}
+
+/// The way to each well from where a person starts for it, and the climb to the eye. The last point fills the row.
+/// The first one goes down the hill below the cliff and along the open lane to the river. All the way the well is straight ahead,
+/// so the stag, the light of the lamp and the well show the same way. The warm wind is on the other side of the water.
+/// The second one is the lake road: from the first well over the river to the camp, through the split bell and along the south shore.
+const GUIDE_POINTS: u64 = 9
+const GUIDED: [[[f32; 2]; 9]; 4] = [
+    [[-290.0, 262.0], [-280.0, 236.0], [-275.0, 200.0], [-268.0, 160.0], [-265.0, 128.0], [-266.0, 100.0], [-266.0, 100.0], [-266.0, 100.0], [-266.0, 100.0]]
+    [[-242.0, 58.0], [-168.0, 216.0], [-90.0, 226.0], [-46.0, 231.0], [-14.0, 231.0], [6.0, 201.0], [24.0, 174.0], [96.0, 166.0], [110.0, 106.0]]
+    [[104.0, 170.0], [196.0, 190.0], [250.0, 100.0], [226.0, 10.0], [170.0, -50.0], [146.0, -78.0], [146.0, -78.0], [146.0, -78.0], [146.0, -78.0]]
+    [[138.0, -92.0], [128.0, -132.0], [150.0, -168.0], [184.0, -156.0], [184.0, -156.0], [184.0, -156.0], [184.0, -156.0], [184.0, -156.0], [184.0, -156.0]]
+]
+const TO_SHRINE: u64 = 1
+/// It runs when a person is this near, and it waits this far ahead of them.
+const TIMID: f32 = 17.0
+const AHEAD: f32 = 46.0
+const STAG_RUNS: f32 = 11.0
+
+/// The point that is `s` meters along a line, and the direction there.
+fn guide(line: u64, s: f32) -> (math.Vec3, math.Vec3) {
+    let left = std.f32.max(s, 0.0)
+    let way = math.Vec3.Z
+    let g = GUIDED[line]
+    for i in 1u64..GUIDE_POINTS {
+        let (x, z) = (g[i][0] - g[i - 1][0], g[i][1] - g[i - 1][1])
+        let long = std.f32.hypot(x, z)
+        if long < 0.1 { break }
+        way = math.Vec3.new(x / long, 0.0, z / long)
+        if left <= long { return (math.Vec3.new(g[i - 1][0], 0.0, g[i - 1][1]).add(way.scale(left)), way) }
+        left -= long
+    }
+    (math.Vec3.new(g[GUIDE_POINTS - 1][0], 0.0, g[GUIDE_POINTS - 1][1]), way)
+}
+
+/// A tree of the woods that would stand in the way of the stag, and of a person who follows it.
+fn hides_guide(x: f32, z: f32) -> bool {
+    for line in 0..GUIDED.len() { if along_guide(line, math.Vec3.new(x, 0.0, z)).1 < 4.0 { return true } }
+    false
+}
+
+/// The meters along a line that are nearest to a place, how far away the line is, and its full length.
+fn along_guide(line: u64, at: math.Vec3) -> (f32, f32, f32) {
+    let (best, near, sum): (f32, f32, f32) = (0.0, 1.0e9, 0.0)
+    let g = GUIDED[line]
+    for i in 1u64..GUIDE_POINTS {
+        let (d, t) = beside(at.x, at.z, g[i - 1][0], g[i - 1][1], g[i][0], g[i][1])
+        let long = std.f32.hypot(g[i][0] - g[i - 1][0], g[i][1] - g[i - 1][1])
+        if long < 0.1 { break }
+        if d < near { near = d; best = sum + t * long }
+        sum += long
+    }
+    (best, near, sum)
+}
+
+/// From `s` meters along a line to the first dry ground. It waits on the other side of the river, and not in it.
+priv fn Valley.past_water(v: Valley, line: u64, s: f32) -> f32 {
+    let on = s
+    for _ in 0u32..40 {
+        let (p, _) = guide(line, on)
+        if v.dry(p.x, p.z) > 3.0 { return on }
+        on += 3.0
+    }
+    s
+}
+
+/// Another dry well is much nearer than well `i`, so nobody leads past it.
+priv fn World.passes_a_well(w: World, i: u64) -> bool {
+    let at = w.hero.at()
+    let far = w.wild.wells[i].distance(at)
+    for k in 0u64..3 { if !w.wells[k] && w.wild.wells[k].distance(at) * 1.6 < far { return true } }
+    false
+}
+
+/// The way that it shows to a person at this place. An early well is a little nearer than a late one.
+fn World.guided(w: World) -> Option<u64> {
+    if w.phase != .Play || w.warden.awake() { return .None }
+    if w.stage() == 3 { return .Some(3) }
+    let best: Option<u64> = .None
+    let least: f32 = 100.0
+    for i in 0u64..3 {
+        if w.wells[i] || w.passes_a_well(i) { continue }
+        let (_, far, _) = along_guide(i, w.hero.at())
+        let far = far + 20.0 * i.to_f32()
+        if far < least { least = far; best = .Some(i) }
+    }
+    best
+}
+
+fn World.lead(mut w: World) {
+    let g = w.stag
+    g.since += 1
+    let at = w.hero.at()
+    let line = w.guided()
+    if !g.here {
+        if g.since < 240 { w.stag = g; return }
+        if line is .Some(n) {
+            let (s, _, long) = along_guide(n, at)
+            if long - s < 30.0 { w.stag = g; return }
+            // It comes out of the trees at the side of the way.
+            let to = w.valley.past_water(n, std.f32.min(s + AHEAD + 8.0, long))
+            let (p, way) = guide(n, to)
+            for side in [1.0f32, -1.0] {
+                let from = p.add(math.Vec3.new(way.z, 0.0, -way.x).scale(26.0 * side))
+                if w.valley.dry(from.x, from.z) < 4.0 || from.distance(at) < 38.0 { continue }
+                g = Stag { body: Deer { at: from, facing: std.f32.atan2(p.x - from.x, p.z - from.z) }, here: true, line: n, on: to, to, side, since: 0 }
+                break
+            }
+            g.body.at.y = w.valley.height(g.body.at.x, g.body.at.z)
+        }
+        w.stag = g
+        return
+    }
+    let far = g.body.at.distance(at)
+    let (s, _, long) = along_guide(g.line, at)
+    if !g.leaves && (line != .Some(g.line) || far > 120.0 || g.on > long - 1.0 && far < TIMID) { g.leaves = true; g.since = 0; g.body.bolt(); w.emit(.Bolted { at: g.body.at }) }
+    if !g.leaves && (far < TIMID || s > g.on - 10.0) && g.to < long && g.on >= g.to { g.to = w.valley.past_water(g.line, std.f32.min(s + AHEAD, long)); g.since = 0; g.body.bolt(); w.emit(.Bolted { at: g.body.at }) }
+    let goal = if g.leaves {
+        let out = g.body.at.sub(at)
+        out.y = 0.0
+        let (_, way) = guide(g.line, g.on)
+        g.body.at.add(out.normalize_or_zero().add(math.Vec3.new(way.z, 0.0, -way.x).scale(g.side)).normalize_or_zero().scale(20.0))
+    } else {
+        if g.body.start == 0 { g.on = std.f32.min(g.on + STAG_RUNS * 0.95 * nullblood.DT, g.to) }
+        let (p, way) = guide(g.line, g.on)
+        p.add(math.Vec3.new(way.z, 0.0, -way.x).scale(2.6 * g.side))
+    }
+    let to = math.Vec3.new(goal.x - g.body.at.x, 0.0, goal.z - g.body.at.z)
+    let gap = to.length()
+    let want = if gap < 0.8 { math.Vec3.ZERO } else { to.scale(std.f32.min(gap * 1.4, STAG_RUNS) / gap) }
+    g.body.go(w.valley, want, 1)
+    g.body.at = beside_bronze(g.body.at)
+    // In peace it eats, and it looks up again and again.
+    let eats = g.body.velocity == math.Vec3.ZERO && far > 27.0 && g.since > 200 && (g.since / 230) % 3 != 0
+    g.body.graze += ((if eats { 1.0f32 } else { 0.0 }) - g.body.graze) * 0.05
+    if g.leaves && (far > 95.0 || g.since > 420 && far > 45.0) { g = Stag { since: 0 } }
+    w.stag = g
+}

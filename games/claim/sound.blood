@@ -1,0 +1,75 @@
+/// One small sound for each verb. A flow that is faster on its own metal is also higher.
+namespace claim
+
+/// Gives each fact one time. The netcode can take a wrong fact back and put a different one in its place, so
+/// a count of the facts is not enough. This looks at the newest facts and at the tick of the last one of each kind.
+@derive(Copy)
+struct Ears { last: [u64; 8] = [0; 8], t: u64 = 0 }
+
+const NEWEST: u64 = 8
+
+/// A fact that is older than this is no news.
+const OLD: u64 = 24
+const SAME: u64 = 10
+
+fn kind(f: Fact) -> u64 {
+    match f {
+        .Count { left: _ } => 0
+        .Go => 1
+        .Rise { x: _, y: _ } => 2
+        .Stand { x: _, y: _ } => 3
+        .Burst { x: _, y: _, seat: _ } => 4
+        .Bump { x: _, y: _, loser: _ } => 5
+        .Late { left: _ } => 6
+        .Over { winner: _ } => 7
+    }
+}
+
+fn Ears.next(mut e: Ears, w: World) -> Option<nullblood.feel.Event<Fact>> {
+    let t = w.t.to_u64()
+    if t + 60 < e.t { e = Ears {} }
+    e.t = t
+    let all = w.events.total
+    let reader = nullblood.feel.Reader { seen: if all > NEWEST { all - NEWEST } else { 0 } }
+    loop {
+        let .Some(event) = w.events.next(mut reader) else { return .None }
+        let k = kind(event.what)
+        if event.tick + OLD < t || (e.last[k] > 0 && event.tick <= e.last[k] + SAME) { continue }
+        e.last[k] = event.tick
+        return .Some(event)
+    }
+}
+
+fn Picture.hear_all(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+    if p.flow.is_none() {
+        audio.room(nullblood.audio.Room { decay: 1.8, size: 1.2, damp: 0.5, level: 0.7 })
+        p.flow = .Some(audio.start(nullblood.audio.wind(), 0.0))
+    }
+    let me = w.drops[p.seat.to_u64()]
+    let (level, pitch): (f32, f32) = if w.phase != .Play { (0.03, 0.7) } else if me.slow > 0 { (0.06, 0.55) } else { (0.06 + me.speed * 0.45, 0.55 + me.speed * 1.9) }
+    if p.flow is .Some(l) { audio.tune(l, level, pitch, (me.x - 24.0) / 60.0) }
+    while p.ears.next(w) is .Some(e) {
+        match e.what {
+            .Count { left: _ } => audio.play(nullblood.audio.pulse(50.0, 0.7), 0.8)
+            .Go => audio.play(nullblood.audio.bell(nullblood.audio.pentatonic(5), 0.6, 0.5), 0.8)
+            .Rise { x, y: _ } => audio.play(nullblood.audio.pluck(nullblood.audio.pentatonic(3), 0.5), 0.6, 1.0, (x - 24.0) / 40.0)
+            .Stand { x, y: _ } => audio.play(nullblood.audio.bell(nullblood.audio.pentatonic(7), 0.4, 0.7), 0.6, 1.0, (x - 24.0) / 40.0)
+            .Burst { x, y: _, seat } => {
+                let pan = (x - 24.0) / 40.0
+                audio.play(nullblood.audio.whoosh(0.8), 0.7, 0.8, pan)
+                if p.is_mine(seat) { audio.play(nullblood.audio.mend(), 0.8, 1.0, pan) } else { audio.play(nullblood.audio.bell(nullblood.audio.pentatonic(-4), 0.6), 0.7, 1.0, pan) }
+            }
+            .Bump { x, y: _, loser } => {
+                let pan = (x - 24.0) / 40.0
+                audio.play(nullblood.audio.impact(.Metal, 0.35), 0.6, if p.is_mine(loser) { 0.75 } else { 1.1 }, pan)
+                if p.is_mine(loser) { audio.play(nullblood.audio.thud(), 0.8, 1.0, pan) }
+            }
+            .Late { left } => audio.play(nullblood.audio.pulse(if left == 1 { 62.0 } else { 57.0 }, 0.6), 0.8)
+            .Over { winner: _ } => {}
+        }
+    }
+    // The end sound waits until the winner is sure.
+    let sure = w.phase == .End && w.age >= SURE
+    if sure && !p.sung { audio.play(if p.is_mine(w.winner) { nullblood.audio.win() } else if w.winner == 2 { nullblood.audio.chord([50.0f32, 57.0, 62.0], 2.4) } else { nullblood.audio.lose() }, 0.7) }
+    p.sung = sure
+}

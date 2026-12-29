@@ -1,0 +1,92 @@
+namespace aurochs
+
+priv fn run(mut c: Rig, mut r: Ride, g: nullblood.land.Ground, seconds: f32, dt: f32) -> nullblood.r3d.Camera {
+    let view = c.step(r, g)
+    let t: f32 = 0.0
+    r.dt = dt
+    while t < seconds {
+        r.at = r.at.add(r.velocity.scale(dt))
+        r.at.y = g.at(r.at.x, r.at.z).y
+        r.since += dt
+        t += dt
+        view = c.step(r, g)
+    }
+    view
+}
+
+/// Where a point is in the picture: -1 to 1 on both axes, up is positive.
+priv fn place(v: nullblood.r3d.Camera, p: math.Vec3, aspect: f32) -> math.Vec2 {
+    let ahead = v.target.sub(v.eye).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(ahead)
+    let d = p.sub(v.eye)
+    let k = 1.0 / (d.dot(ahead) * (v.fov * 0.5).tan())
+    math.Vec2.new(d.dot(right) * k / aspect, d.dot(up) * k)
+}
+
+test "in the run the bull stays in the lower half, and the horizon is above the middle" {
+    for aspect in [0.66f32, 1.61, 1.78] {
+        let (sum, low, high, count) = (0.0f32, 1.0f32, -1.0f32, 0.0f32)
+        for seed in 1..7u32 {
+            let g = nullblood.land.Ground.new(seed)
+            let c = Rig {}
+            let r = Ride { velocity: math.Vec3.new(0.0, 0.0, -27.0), shot: .Run, aspect }
+            for _ in 0..40 {
+                let v = run(mut c, mut r, g, 0.5, 1.0 / 60.0)
+                let bull = place(v, r.at.add(math.Vec3.new(0.0, 0.9, 0.0)), aspect)
+                assert bull.x.abs() < 0.1
+                sum += bull.y
+                count += 1.0
+                low = std.f32.min(low, bull.y)
+                high = std.f32.max(high, bull.y)
+                let far = place(v, v.eye.add(math.Vec3.new(0.0, 0.0, -9000.0)), aspect)
+                assert far.y > 0.03 && far.y < 0.65
+            }
+        }
+        let mean = sum / count
+        assert mean > -0.5 && mean < -0.3
+        assert low > -0.8 && high < -0.1
+    }
+}
+
+test "at the end the camera is in front and sees the bull and the herd behind it" {
+    let g = nullblood.land.Ground.new(1)
+    for aspect in [0.66f32, 1.61] {
+        let c = Rig {}
+        let r = Ride { velocity: math.Vec3.new(0.0, 0.0, -27.0), shot: .Run, aspect }
+        let _ = run(mut c, mut r, g, 2.0, 1.0 / 60.0)
+        r.shot = .End
+        r.since = 0.0
+        r.velocity = math.Vec3.ZERO
+        let v = run(mut c, mut r, g, 5.0, 1.0 / 60.0)
+        assert v.eye.z < r.at.z - 5.0
+        let bull = place(v, r.at.add(math.Vec3.new(0.0, 0.9, 0.0)), aspect)
+        assert bull.x.abs() < 0.8 && bull.y.abs() < 0.9
+        assert v.target.z > r.at.z
+    }
+}
+
+test "the camera is above the ground on each hill" {
+    for seed in 0..12u32 {
+        let g = nullblood.land.Ground.new(seed)
+        let c = Rig {}
+        let r = Ride { heading: 0.7, turn: 0.5, velocity: math.Vec3.new(0.7f32.sin() * 33.0, 0.0, 0.7f32.cos() * -33.0), shot: .Run, aspect: 0.66, dt: 0.02 }
+        for _ in 0..1500 {
+            r.at = r.at.add(r.velocity.scale(0.02))
+            r.at.y = g.at(r.at.x, r.at.z).y
+            let v = c.step(r, g)
+            assert v.eye.y > g.at(v.eye.x, v.eye.z).y + 0.9
+            assert (v.eye.y - r.at.y).abs() < 14.0
+        }
+    }
+}
+
+test "one long frame gives almost the same picture as two short frames" {
+    let g = nullblood.land.Ground.new(3)
+    let (a, b) = (Rig {}, Rig {})
+    let r = Ride { velocity: math.Vec3.new(0.0, 0.0, -27.0), shot: .Run, turn: 0.8, heading: 0.5 }
+    let q = r
+    let v = run(mut a, mut r, g, 2.0, 1.0 / 60.0)
+    let w = run(mut b, mut q, g, 2.0, 1.0 / 120.0)
+    assert v.eye.sub(r.at).distance(w.eye.sub(q.at)) < 0.4
+}

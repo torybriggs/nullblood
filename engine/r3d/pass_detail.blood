@@ -1,0 +1,268 @@
+/// Makes the detail textures of all finishes one time, at load. Each layer tiles.
+/// Red and green: slope. Blue: height. Alpha: roughness change around 0.5.
+namespace nullblood.r3d
+
+const DETAIL_LAYERS: u32 = 11
+
+/// `crag`: also the last layer, which only a land with cliffs needs.
+priv fn bake_detail(mut gpu: nullblood.gfx.Gpu, size: u32, crag: bool) -> nullblood.gfx.TextureView {
+    let layers = if crag { DETAIL_LAYERS + 1 } else { DETAIL_LAYERS }
+    let levels = nullblood.gfx.mip_count(size, size) - 1
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "detail", size: nullblood.gfx.Extent { width: size, height: size, depth_or_array_layers: layers }
+        format: "rgba8unorm", mip_level_count: levels
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_STORAGE | nullblood.gfx.TEXTURE_TARGET
+    })
+    let layout = gpu.bind_layout("detail", [nullblood.gfx.Slot.storage_texture(0, nullblood.gfx.STAGE_COMPUTE, "write-only", "rgba8unorm", "2d-array")])
+    let base = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array", mip_level_count: .Some(1) })
+    let group = gpu.bind_group("detail", layout, [nullblood.gfx.Bind.view(0, base)])
+    let module = gpu.shader("detail", DETAIL_SHADER.clone())
+    let pipeline = gpu.compute_pipeline("detail", gpu.pipeline_layout([layout]), module, "bake")
+    gpu.begin_compute(gpu.compute_pass("detail"))
+    gpu.use_compute(pipeline)
+    gpu.bind(0, group)
+    gpu.dispatch(size / 8, size / 8, layers)
+    gpu.end()
+    let mips = nullblood.gfx.Mips.open(mut gpu, "rgba8unorm")
+    for layer in 0..layers { mips.fill(mut gpu, texture, levels, layer) }
+    gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" })
+}
+
+/// The code of the noise. Comments in WGSL are in the download of each game, so they are here:
+///
+/// - `noise`: Gradient noise that repeats after `period` cells, about -0.7 to 0.7.
+/// - `fbm`: `octaves` layers of noise. Each one is `gain` times the one before, and two times finer.
+/// - `lines`: Noise with its own scale for each axis.
+/// - `cells`: Distance to the nearest and to the second nearest point, and a random value of the cell.
+/// - in `scratch`: An integer direction keeps the tile whole.
+/// - `grains`: The noises of a layer. `pattern` makes them in one loop, because a compiler copies `fbm` to each
+///   call: a call for each noise makes a shader that needs much more time to compile.
+/// - `pattern`: Height (0 to 1) and roughness change (-0.5 to 0.5) of one layer.
+/// - in `pattern`: Stone needs one more: its faces and its cells bend with the first two.
+/// - layer 0: Smooth: molded or painted. Very small waves and soft stains.
+/// - layer 1: Stone: broken faces, cracks and pits.
+/// - layer 2: Concrete: fine grain, air holes and trowel waves.
+/// - layer 3: Metal: cast grain, dents and fine scratches.
+/// - layer 4: Brushed: long fine lines.
+/// - layer 5: Wood: four boards with rings and pores.
+/// - layer 6: Sand: wind waves and grains.
+/// - layer 7: Tiles: 4 x 4 with joints, small tilt and chips.
+/// - layer 8: Panels: metal plates of different sizes, with grooves and bolts.
+/// - layer 9: Soil: clods and small stones.
+/// - layer 10: Plain noise for `soft_noise`, `soft_fbm` and `cloud_fbm` of `surface` and `glow` code.
+/// - layer 11: `crag`, broken rock for land: flat faces in two sizes. Each face leans its own way, with a short ramp to the next one. Its slope is steep,
+///   and `b` has dark gaps between the faces.
+/// - in `bake`: One call in a loop: five calls make a shader that needs much more time to compile.
+const DETAIL_SHADER: str = r"
+@group(0) @binding(0) var image: texture_storage_2d_array<rgba8unorm, write>;
+
+fn hash(p: vec2f, period: f32) -> vec2f {
+    let q = p - floor(p / period) * period;
+    var h = vec2u(q) * vec2u(1597334677u, 3812015801u);
+    let n = (h.x ^ h.y) * vec2u(1597334677u, 3812015801u);
+    return vec2f(n) / 4294967295.0;
+}
+fn noise(p: vec2f, period: f32) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * f * (f * (f * 6 - 15) + 10);
+    var v: array<f32, 4>;
+    for (var k = 0; k < 4; k++) {
+        let c = vec2f(f32(k & 1), f32(k >> 1));
+        let a = hash(i + c, period).x * 6.2831853;
+        v[k] = dot(vec2f(cos(a), sin(a)), f - c);
+    }
+    return mix(mix(v[0], v[1], u.x), mix(v[2], v[3], u.x), u.y);
+}
+struct Grain { uv: vec2f, period: f32, octaves: i32, gain: f32 }
+fn grain(uv: vec2f, period: f32, octaves: i32) -> Grain { return Grain(uv, period, octaves, 0.52); }
+fn lines(p: vec2f, period: f32) -> Grain { return Grain(p / period, period, 1, 1); }
+fn fbm(g: Grain, ridged: bool) -> f32 {
+    var sum = 0.0;
+    var gain = 0.5;
+    var n = g.period;
+    for (var i = 0; i < g.octaves; i++) {
+        let v = noise(g.uv * n, n);
+        sum += select(v, 1 - abs(v) * 2.4, ridged) * gain;
+        gain *= g.gain;
+        n *= 2;
+    }
+    return sum;
+}
+fn cells(p: vec2f, period: f32) -> vec3f {
+    let i = floor(p);
+    var best = vec3f(9, 9, 0);
+    for (var y = -1; y <= 1; y++) { for (var x = -1; x <= 1; x++) {
+        let c = i + vec2f(f32(x), f32(y));
+        let r = hash(c, period);
+        let d = length(c + 0.1 + r * 0.8 - p);
+        if (d < best.x) { best = vec3f(d, best.x, r.x); } else if (d < best.y) { best.y = d; }
+    } }
+    return best;
+}
+fn scratch(uv: vec2f, count: f32, angle: vec2f) -> Grain {
+    return lines(vec2f(dot(uv, angle) * 3, dot(uv, vec2f(-angle.y, angle.x)) * count), count * 3);
+}
+
+fn grains(layer: u32, uv: vec2f) -> array<Grain, 6> {
+    var g: array<Grain, 6>;
+    switch layer {
+        case 0u: { g[0] = grain(uv, 24, 4); g[1] = grain(uv + 0.37, 3, 5); }
+        case 1u: { g[0] = grain(uv, 4, 4); g[1] = grain(uv + 0.5, 4, 4); g[2] = grain(uv, 32, 4); g[3] = grain(uv, 8, 5); }
+        case 2u: { g[0] = grain(uv, 5, 6); g[1] = grain(uv, 64, 3); g[2] = grain(uv + 0.2, 4, 6); }
+        case 3u: {
+            g[0] = scratch(uv, 90, vec2f(1, 1)); g[1] = scratch(uv + 0.3, 110, vec2f(2, -1)); g[2] = scratch(uv + 0.7, 70, vec2f(-1, 3));
+            g[3] = grain(uv, 6, 4); g[4] = grain(uv, 90, 2); g[5] = grain(uv, 5, 6);
+        }
+        case 4u: { g[0] = lines(uv * vec2f(4, 256), 256); g[1] = lines(uv * vec2f(8, 512) + 3, 512); g[2] = grain(uv, 4, 4); }
+        case 5u: {
+            let r = hash(vec2f(floor(uv.y * 4), 3), 64);
+            g[0] = lines(vec2f((uv.x + r.x) * 3, uv.y * 8), 24); g[1] = lines(vec2f(uv.x * 2, uv.y * 4) + 5, 8); g[2] = lines(vec2f(uv.x * 12, uv.y * 300), 300);
+        }
+        case 6u: { g[0] = grain(uv, 3, 4); g[1] = grain(uv + 0.3, 3, 2); g[2] = grain(uv, 128, 2); g[3] = grain(uv, 100, 2); }
+        case 7u: { g[0] = grain(uv, 24, 4); g[1] = grain(uv, 8, 5); g[2] = grain(uv, 64, 2); g[3] = grain(uv, 6, 5); }
+        case 8u: { g[0] = grain(uv, 6, 6); }
+        default: { g[0] = grain(uv, 5, 6); g[1] = grain(uv, 80, 2); g[2] = grain(uv, 10, 4); }
+    }
+    return g;
+}
+
+fn pattern(layer: u32, uv: vec2f) -> vec2f {
+    let asked = grains(layer, uv);
+    var n: array<f32, 7>;
+    var warp = vec2f(0);
+    for (var i = 0; i < 7; i++) {
+        var g = asked[min(i, 5)];
+        if (layer == 1 && i == 6) { warp = vec2f(n[0], n[1]) * 0.16; g = Grain(uv + warp * 0.6, 4, 6, 0.5); }
+        if (i < 6 || layer == 1) { n[i] = fbm(g, i == 6) * select(1.0, 2.0, g.gain == 1); }
+    }
+    let count = array<f32, 10>(1, 5, 26, 1, 1, 1, 1, 1, 1, 18)[layer];
+    let c = cells((uv + warp) * count, count);
+    switch layer {
+        case 0u: {
+            return vec2f(0.5 + n[0] * 0.10, n[1] * 0.55);
+        }
+        case 1u: {
+            let crack = smoothstep(0.0, 0.10, c.y - c.x);
+            return vec2f(saturate(n[6] * 0.62 * (0.75 + 0.25 * crack) + n[2] * 0.10 + c.z * 0.05), n[3] * 0.7 - (1 - crack) * 0.1);
+        }
+        case 2u: {
+            let pit = smoothstep(0.16, 0.05, c.x) * step(0.72, c.z);
+            return vec2f(0.6 + n[0] * 0.22 + n[1] * 0.10 - pit * 0.45, n[2] * 0.8 + pit * 0.2);
+        }
+        case 3u: {
+            let s = smoothstep(0.42, 0.55, max(n[0], max(n[1], n[2])));
+            return vec2f(0.6 + n[3] * 0.10 + n[4] * 0.05 - s * 0.14, n[5] * 0.85 + s * 0.28);
+        }
+        case 4u: {
+            let line = n[0] * 0.5 + n[1] * 0.35;
+            return vec2f(0.5 + line * 0.30, line * 0.45 + n[2] * 0.35);
+        }
+        case 5u: {
+            let r = hash(vec2f(floor(uv.y * 4), 3), 64);
+            let ring = 0.5 + 0.5 * sin((uv.y + n[0] * 0.05 + n[1] * 0.10 + r.y) * 210);
+            let y = fract(uv.y * 4);
+            let gap = smoothstep(0.0, 0.035, y) * smoothstep(1.0, 0.965, y);
+            return vec2f((0.55 + ring * 0.13 + n[2] * 0.16 + (r.x - 0.5) * 0.12) * gap, ring * 0.2 - 0.1 + n[2] * 0.3 + (1 - gap) * 0.3);
+        }
+        case 6u: {
+            let x = fract((uv.y + n[0] * 0.22) * 9);
+            let wave = select((1 - x) / 0.32, x / 0.68, x < 0.68);
+            return vec2f(0.25 + smoothstep(0, 1, wave) * 0.34 * (0.7 + n[1]) + n[2] * 0.16, n[3] * 0.5);
+        }
+        case 7u: {
+            let p = uv * 4;
+            let q = abs(fract(p) - 0.5);
+            let chip = n[0] * 0.03;
+            let inside = 1 - smoothstep(0.455 + chip, 0.485 + chip, max(q.x, q.y));
+            let r = hash(floor(p), 4);
+            let tilt = dot(fract(p) - 0.5, r - 0.5) * 0.10;
+            return vec2f((0.75 + tilt + (r.x - 0.5) * 0.08 + n[1] * 0.06) * inside + 0.18 * (1 - inside) * (1 + n[2]), (1 - inside) * 0.45 + (r.y - 0.5) * 0.25 + n[3] * 0.5);
+        }
+        case 8u: {
+            var p = uv * 2;
+            var cell = floor(p);
+            var f = fract(p);
+            var size = 1.0;
+            let r = hash(cell, 2);
+            if (r.x > 0.3) { f = fract(p * 2); cell = floor(p * 2) + 11; size = 2; }
+            if (r.y > 0.65) { f = vec2f(fract(p.x * 2), f.y); cell += vec2f(floor(p.x * 2) * 3, 0); }
+            let q = 0.5 - abs(f - 0.5);
+            let edge = min(q.x, q.y) / size;
+            let groove = smoothstep(0.006, 0.016, edge);
+            let corner = length(q / size - vec2f(0.045));
+            let bolt = smoothstep(0.013, 0.010, corner);
+            let ring = smoothstep(0.018, 0.015, corner) - bolt;
+            let k = hash(cell, 64);
+            let rail = smoothstep(0.02, 0.03, abs(q.y - 0.3)) + step(k.x, 0.6);
+            return vec2f((0.62 + (k.y - 0.5) * 0.12) * groove + bolt * 0.14 - ring * 0.14 - (1 - saturate(rail)) * 0.12, (k.x - 0.5) * 0.35 + n[0] * 0.6 + (1 - groove) * 0.3);
+        }
+        default: {
+            let stone = smoothstep(0.42, 0.10, c.x) * step(0.6, c.z);
+            return vec2f(0.4 + n[0] * 0.42 + stone * 0.24 + n[1] * 0.12, n[2] * 0.5 - stone * 0.25);
+        }
+    }
+}
+
+/// Height of the face at `p`, and 0 in the gap beside it.
+fn face(p: vec2f, period: f32) -> vec2f {
+    let i = floor(p);
+    var far: array<f32, 9>; var high: array<f32, 9>;
+    var near = vec2f(9);
+    for (var j = 0; j < 9; j++) {
+        let c = i + vec2f(f32(j % 3), f32(j / 3)) - 1;
+        let r = hash(c, period);
+        let way = p - (c + 0.1 + r * 0.8);
+        let d = length(way * vec2f(1.25, 0.8));
+        far[j] = d;
+        high[j] = (r.y - 0.5) * 0.5 + dot(way, hash(c + 7, period) - 0.5) * 0.9;
+        if (d < near.x) { near = vec2f(d, near.x); } else if (d < near.y) { near.y = d; }
+    }
+    var sum = vec2f(0);
+    for (var j = 0; j < 9; j++) { let w = smoothstep(0.16, 0.0, far[j] - near.x); sum += vec2f(high[j], 1) * w; }
+    return vec2f(sum.x / sum.y, smoothstep(0.0, 0.08, near.y - near.x));
+}
+/// Height for the slope, and height for the color.
+fn crag(uv: vec2f) -> vec2f {
+    let bend = vec2f(noise(uv * 4, 4), noise(uv * 4 + 2, 4)) * 0.06;
+    let big = face((uv + bend) * 5, 5);
+    let small = face((uv + bend * 0.6) * 13, 13);
+    let h = big.x * 0.62 + small.x * 0.20;
+    return vec2f(h, saturate((0.5 + h) * mix(0.50, 1.0, big.y) * mix(0.80, 1.0, small.y)));
+}
+
+fn value(p: vec2f, period: f32) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3 - 2 * f);
+    return mix(mix(hash(i, period).x, hash(i + vec2f(1, 0), period).x, u.x), mix(hash(i + vec2f(0, 1), period).x, hash(i + 1, period).x, u.x), u.y);
+}
+/// The octaves have the weights of `fbm` in `surface` code.
+fn values(uv: vec2f, first: f32, octaves: i32) -> f32 {
+    var sum = 0.0;
+    var gain = 0.5;
+    var n = first;
+    for (var i = 0; i < octaves; i++) { sum += value(uv * n + f32(i) * 0.37, n) * gain; gain *= 0.5; n *= 2; }
+    return sum;
+}
+
+@compute @workgroup_size(8, 8) fn bake(@builtin(global_invocation_id) id: vec3u) {
+    let size = f32(textureDimensions(image).x);
+    let uv = (vec2f(id.xy) + 0.5) / size;
+    if (id.z == 10) {
+        textureStore(image, id.xy, id.z, vec4f(values(uv, 8, 4), values(uv + 0.5, 8, 3), values(uv, 32, 4), value(uv * 64, 64)));
+        return;
+    }
+    let e = 1 / size;
+    var here = vec2f(0);
+    var d = vec2f(0);
+    for (var i = 0; i < 5; i++) {
+        let step = array<vec2f, 5>(vec2f(1, 0), vec2f(-1, 0), vec2f(0, 1), vec2f(0, -1), vec2f(0))[i];
+        if (id.z == 11) { here = crag(uv + step * e); } else { here = pattern(id.z, uv + step * e); }
+        d += step * here.x;
+    }
+    let slope = -d * size * 0.5 * select(0.055, 0.30, id.z == 11);
+    let high = select(vec2f(here.x, here.y + 0.5), here.yy, id.z == 11);
+    textureStore(image, id.xy, id.z, vec4f(slope / (1 + abs(slope)) * 0.5 + 0.5, high));
+}
+"

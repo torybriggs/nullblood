@@ -1,0 +1,99 @@
+namespace lablevel
+
+test "the levels have no fault" {
+    assert nullblood.level.load<World>(YARD).report() == ""
+    assert nullblood.level.load<World>(BRIDGE).report() == ""
+}
+
+test "the look and the feel do not change the start of a run" {
+    let a = World.open(1)
+    let b = World.enter(1, nullblood.level.load<World>(YARD.replace("high 38", "high 60")))
+    assert a.state() == b.state() && a.look.sun.to.y < b.look.sun.to.y
+    b.adjust(nullblood.level.load<World>(YARD.replace("speed 7", "speed 3")))
+    assert b.feel.speed == 3.0 && a.state() == b.state()
+}
+
+test "the drop rests on the floor and a tick makes no heap allocation" {
+    let w = World.open(1)
+    let controls = nullblood.Input.new()
+    nullblood.no_alloc(mut w, mut controls, 120)
+    assert w.at.y > 0.8 && w.at.y < 0.9 && w.falls == 0
+}
+
+test "a plate opens its gate" {
+    let w = World.open(1)
+    w.at = math.Vec3.new(4.2, 0.85, 4.0)
+    let controls = nullblood.Input.new()
+    for _ in 0..70 { w.tick(controls) }
+    assert w.opened() == 1.0
+}
+
+/// Rolls from point to point. It decides six times a second.
+priv struct Pilot { way: Vec<f32>, step: u64 = 0, x: f32 = 0.0, z: f32 = 0.0 }
+/// The first part is the same for the two ways, and so is the last one.
+const TO_THE_COURT: [f32; 14] = [3.5, 6.0, 4.2, 4.0, -3.4, 2.0, 0.0, 1.4, 0.0, -2.0, 1.6, -5.9, 0.0, -5.0]
+const WITH_THE_LEAP: [f32; 6] = [-3.0, -5.6, -3.0, -8.4, -3.0, -16.0]
+const AROUND_THE_LEAP: [f32; 8] = [6.2, -5.0, 8.6, -5.4, 8.6, -11.6, 7.6, -15.0]
+const TO_THE_LAST_LAMP: [f32; 26] = [
+    1.6, -15.6, -4.0, -17.3, -5.0, -15.2, -9.4, -15.2, -11.2, -15.2, -10.2, -12.0, -10.2, -5.0, -8.6, -4.4, -8.8, -2.6, -11.6, -2.0, -11.8, -0.2, -11.4, 0.8, -10.4, 1.2
+]
+const OVER_THE_BRIDGE: [f32; 16] = [2.9, 6.6, -2.2, 7.0, 0.0, 6.4, 0.0, 1.0, 0.0, -5.2, -2.7, -6.9, 0.0, -7.0, 2.7, -6.9]
+
+impl nullblood.Bot<World> for Pilot {
+    fn input(mut b: Self, w: World, tick: u32, mut controls: nullblood.Input) {
+        if tick % 10 == 0 {
+            let (x, z) = (b.way[b.step * 2] - w.at.x, b.way[b.step * 2 + 1] - w.at.z)
+            let far = (x * x + z * z).sqrt()
+            if far < 0.6 && b.step * 2 + 2 < b.way.len() { b.step += 1 }
+            let k = std.f32.min(1.0, far * 0.5) / std.f32.max(far, 0.01)
+            b.x = (x * k * 10.0).round() / 10.0
+            b.z = (z * k * 10.0).round() / 10.0
+        }
+        controls.signal("side", b.x)
+        controls.signal("ahead", b.z)
+    }
+    fn done(_b: Self, w: World) -> bool { w.won() }
+}
+
+priv fn over_the_yard(leap: bool) -> Vec<f32> {
+    let way = TO_THE_COURT.to_vec()
+    if leap { way.append_copy(WITH_THE_LEAP.to_vec()) } else { way.append_copy(AROUND_THE_LEAP.to_vec()) }
+    way.append_copy(TO_THE_LAST_LAMP.to_vec())
+    way
+}
+
+test "each of the two ways lights the yard" {
+    for leap in [true, false] {
+        let w = World.open(1)
+        let bot = Pilot { way: over_the_yard(leap) }
+        assert nullblood.solve(mut w, mut bot, 3600)
+        assert w.falls == 0
+    }
+}
+
+test "the bridge can be lit" {
+    let w = World.enter(1, nullblood.level.load<World>(BRIDGE))
+    let bot = Pilot { way: OVER_THE_BRIDGE.to_vec() }
+    assert nullblood.solve(mut w, mut bot, 2400)
+    assert w.falls == 0
+}
+
+/// A lamp that is on from the start, and one beside the drop: the second one counts one time, in the first run and after a restart.
+test "a lamp beside the start counts one time in each run" {
+    let w = World.enter(1, nullblood.level.load<World>("slab at 0 0 0 scale 4 1 4\nstart at 0 0.3 0\nlamp at 0.9 0.25 0\nlamp at 3 0.25 3 lit on"))
+    assert w.lit == 1
+    for _ in 0..REST + 5 { w.tick(nullblood.Input.new()) }
+    assert w.won() && w.lit == 2
+    let again = nullblood.Input.new()
+    again.set("Space", true)
+    w.tick(again)
+    assert w.t == 0 && w.lit == 1
+    for _ in 0..5 { w.tick(nullblood.Input.new()) }
+    assert w.won() && w.lit == 2
+}
+
+test "a level with nothing in it runs, and the drop comes back" {
+    let w = World.enter(1, nullblood.level.load<World>(""))
+    for _ in 0..200 { w.tick(nullblood.Input.new()) }
+    assert w.falls > 0 && !w.won()
+}

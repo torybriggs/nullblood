@@ -1,0 +1,211 @@
+/// The pool of the shrine. A lily opens in the dark and folds in the light of the lamp. The light does not go through a column,
+/// so a lamp behind a column makes a dark way over the water.
+namespace slumberfell
+
+@derive(Copy)
+pub struct Lily {
+    pub at: math.Vec3
+    /// 0: it is folded below the water. 1: it is open, and a person can stand on it.
+    pub open: f32 = 1.0
+    pub lit: bool = false
+    /// Ticks in the dark until it opens.
+    wait: u32 = 0
+    /// The column that its row starts at.
+    row: u32
+    /// The first of its solids. The others of `LEAF` follow it.
+    body: u32
+}
+
+/// The solids of a leaf: two boxes in a cross, almost as wide as the drawn leaf. So a person who lands on its edge stands on it.
+const LEAF: [math.Vec3; 2] = [math.Vec3 { x: 1.2, y: 0.2, z: 0.72 }, math.Vec3 { x: 0.72, y: 0.2, z: 1.2 }]
+
+/// `path`: the row that a lamp behind its column keeps open. It shines, so a person sees a way and not only flowers.
+/// `folds`: a lily that starts to fold in this tick. `opens`: one that starts to open, and its number from the ring to the isle.
+pub struct Pool { pub lilies: Vec<Lily> = [], pub folds: Option<math.Vec3> = .None, pub opens: Option<(math.Vec3, u64)> = .None, pub reach: f32 = HAND_REACH, pub path: Option<u32> = .None }
+
+/// How far the lamp shines over the water: from the hand, and from a place where it stands. In the hand the light is small, so the lilies
+/// fold in front of the person who comes. When the lamp stands, its light goes out over all of the water.
+pub const HAND_REACH: f32 = 24.0
+pub const LAMP_REACH: f32 = 42.0
+/// Meters in one tick.
+const REACH_GROWS: f32 = 0.25
+/// 0: the light of a lamp in the hand. 1: the full light of a lamp that stands.
+fn Pool.shine(p: Pool) -> f32 { (p.reach - HAND_REACH) / (LAMP_REACH - HAND_REACH) }
+
+/// Ticks from the dark to the first lily that opens, and from one lily of a row to the next. So a row is a way that grows from the ring to the isle.
+const OPENS_AFTER: u32 = 24
+const OPENS_NEXT: u32 = 22
+
+/// The well wakes only when the lamp stands in this circle around the middle.
+pub const HALL: f32 = 24.5
+/// The height of the flame above the ground.
+pub const FLAME: f32 = 0.24
+pub const LILY_DEEP: f32 = 1.3
+
+pub fn Pool.open(mut room: nullblood.phys.World) -> Pool {
+    let p = Pool {}
+    for i in 0..COLUMNS {
+        for k in 0..LILY_AT.len() {
+            // Near the isle there is room for each second one only.
+            if k == 0 && i % 2 == 1 { continue }
+            let at = around(column_turn(i), LILY_AT[k], LILY_FLOOR)
+            let body = room.bodies.len().to_u32()
+            for half in LEAF { let _ = room.add(nullblood.phys.box3(half, math.Quat.from_rotation_y(column_turn(i))), at.sub(math.Vec3.Y.scale(half.y)), 0.0) }
+            p.lilies.push(Lily { at, row: i, body })
+        }
+    }
+    p
+}
+
+/// A leaf folds when the light comes this near to its middle: a leaf that is half in the light does not hold.
+const LEAF_EDGE: f32 = 0.85
+
+/// Does the light of a lamp at `lamp` that shines `reach` meters come to the leaf at `p`? The columns are the only things that stop it.
+pub fn lit(lamp: math.Vec3, reach: f32, p: math.Vec3) -> bool {
+    let (dx, dz) = (p.x - lamp.x, p.z - lamp.z)
+    let far = std.f32.hypot(dx, dz)
+    if far > reach { return false }
+    if far < 0.01 { return true }
+    for i in 0..COLUMNS {
+        let c = around(column_turn(i), COLUMN_AT, 0.0)
+        let (x, z) = (c.x - lamp.x, c.z - lamp.z)
+        let along = (x * dx + z * dz) / far
+        if along > 0.0 && along < far && (x * dz - z * dx).abs() / far < COLUMN_RADIUS - LEAF_EDGE * along / far { return false }
+    }
+    true
+}
+
+/// The nearest place of a lamp behind a column. Nearer, all of the pool would be dark.
+const LAMP_BACK: f32 = 21.2
+
+/// The place of a lamp that a person puts down at `at`. Behind a column it moves softly to the middle of the column, so the way holds.
+pub fn behind_column(at: math.Vec3) -> math.Vec3 {
+    let (x, z) = (at.x - SHRINE.x, at.z - SHRINE.z)
+    let step = std.f32.TAU / COLUMNS.to_f32()
+    let (s, c) = (((std.f32.atan2(x, z) / step).floor() + 0.5) * step).sin_cos()
+    let (out, side) = (x * s + z * c, x * c - z * s)
+    if out < COLUMN_AT + 0.5 || out > RING_OUT || side.abs() > 1.5 { return at }
+    at.sub(math.Vec3.new(c, 0.0, -s).scale(side * 0.7)).add(math.Vec3.new(s, 0.0, c).scale(std.f32.max(LAMP_BACK - out, 0.0)))
+}
+
+/// A stand for the lamp behind each column with a full row of lilies: each second one. So a person who comes from any side has one near.
+pub const LAMP_STANDS: u32 = COLUMNS / 2
+fn lamp_stand(column: u32) -> math.Vec3 { around(column_turn(column), LAMP_BACK, RING_FLOOR) }
+/// The column of the stand on the side of `at`.
+fn stand_near(at: math.Vec3) -> u32 {
+    let part = std.f32.atan2(at.x - SHRINE.x, at.z - SHRINE.z) / std.f32.TAU * COLUMNS.to_f32() - 0.5
+    (((part * 0.5).round() + LAMP_STANDS.to_f32()).to_u32() % LAMP_STANDS) * 2
+}
+/// Meters from the middle of a stand to a hero who touches it, and to a hero who can use it: from each place on the ring and on its steps.
+const STAND_WIDE: f32 = 0.68
+const STAND_NEAR: f32 = 10.0
+
+/// The hero has the lamp in the hand near the shrine, and the well there sleeps: the lamp must go on a stand.
+fn World.lamp_wanted(w: World) -> bool {
+    !w.wells[1] && w.hero.lamp.held && std.f32.hypot(w.hero.at().x - SHRINE.x, w.hero.at().z - SHRINE.z) < SHRINE_NEAR
+}
+/// Meters from the middle of the shrine: there its signs begin.
+const SHRINE_NEAR: f32 = 45.0
+
+/// The lamp flies over to the stand on the side of the hero, from the hand or from the well. The view turns to the row that opens.
+fn World.send_lamp(mut w: World, from: math.Vec3) {
+    let to = lamp_stand(stand_near(w.hero.at())).add(math.Vec3.Y.scale(slumberfell.models.STAND_HIGH))
+    w.hero.lamp = Lamp.sent(from, to, 24 + (from.distance(to) * 2.5).to_u32())
+    w.row_shows = ROW_SHOWS + w.hero.lamp.left
+    w.emit(.LampSent)
+}
+/// The lamp comes to the hand, also from its flight. The view does not wait for the row then.
+fn World.takes_lamp(mut w: World) { w.hero.lamp = Lamp { held: true }; w.row_shows = 0 }
+/// Ticks that the view stays at the row.
+const ROW_SHOWS: u32 = 110
+
+/// While the row opens, the view turns to it softly. The player can walk, and a turn of the player ends it.
+fn World.look_at_row(mut w: World, wish: Wish) {
+    if w.row_shows == 0 { return }
+    w.row_shows = if wish.turn.length() > 0.0005 || w.hero.lamp.held { 0 } else { w.row_shows - 1 }
+    w.aim.yaw = nullblood.feel.wrap_angle(w.aim.yaw + nullblood.feel.wrap_angle(to_row(w.hero.at(), stand_near(w.hero.lamp.to)) - w.aim.yaw) * ROW_TURN)
+    w.aim.pitch += (ROW_PITCH - w.aim.pitch) * ROW_TURN
+}
+/// The turn of a view from `at` to the middle of the row of a column.
+fn to_row(at: math.Vec3, column: u32) -> f32 { let to = around(column_turn(column), 9.5, 0.0).sub(at); std.f32.atan2(to.x, to.z) }
+const ROW_TURN: f32 = 0.05
+const ROW_PITCH: f32 = 0.2
+
+/// One tick of the lilies in the light of the lamp.
+fn World.lilies(mut w: World) {
+    if w.hero.lamp.fly() { w.emit(.LampDown) }
+    let (held, at) = (w.hero.lamp.held, w.hero.at())
+    w.pool.tick(mut w.room, if held { at.add(math.Vec3.Y) } else { w.hero.lamp.at.add(math.Vec3.Y.scale(FLAME)) }, held, w.tick, w.wells[1])
+    w.pool.path = if held || w.hero.lamp.left > 0 || w.wells[1] { .None } else { column_before(w.hero.lamp.at) }
+    if w.pool.folds is .Some(leaf) && leaf.distance(at) < 16.0 { w.emit(.Folded { at: leaf }) }
+    if w.pool.opens is .Some((leaf, place)) && !held && leaf.distance(at) < HALL { w.emit(.Unfolded { at: leaf, place }) }
+}
+
+/// The column between a lamp at `at` on the ring and the pool.
+priv fn column_before(at: math.Vec3) -> Option<u32> {
+    let (x, z) = (at.x - SHRINE.x, at.z - SHRINE.z)
+    let (far, part) = (std.f32.hypot(x, z), std.f32.atan2(x, z) / std.f32.TAU * COLUMNS.to_f32())
+    let side = ((part - part.floor() - 0.5) / COLUMNS.to_f32() * std.f32.TAU * far).abs()
+    if far < COLUMN_AT + 0.5 || far > RING_OUT || side > 0.6 { .None } else { .Some((part.floor() + COLUMNS.to_f32()).to_u32() % COLUMNS) }
+}
+
+/// Meters that the camera goes to the side, so that the column of the lamp does not hide the open row from a hero behind it.
+fn World.past_column(w: World) -> f32 {
+    let .Some(column) = w.pool.path else { return 0.0 }
+    let (s, c) = column_turn(column).sin_cos()
+    let (at, view) = (w.hero.at().sub(SHRINE.at()), nullblood.phys.way_of(w.aim.yaw))
+    let (out, side) = (at.x * s + at.z * c, at.x * c - at.z * s)
+    if out < COLUMN_AT || out > RING_OUT + 6.0 { return 0.0 }
+    // `side` grows to the right of a hero who looks at the well.
+    PAST_COLUMN * (if side > 0.0 { 1.0 } else { -1.0 }) * (1.0 - std.f32.smoothstep(1.2, 3.0, side.abs())) * std.f32.max(-(view.x * s + view.z * c), 0.0)
+}
+const PAST_COLUMN: f32 = 1.3
+
+/// `held`: the lamp is in the hand. `free`: the well is awake, so all of them stay open.
+pub fn Pool.tick(mut p: Pool, mut room: nullblood.phys.World, lamp: math.Vec3, held: bool, tick: u32, free: bool) {
+    p.folds = .None
+    p.opens = .None
+    p.reach += std.f32.clamp((if held { HAND_REACH } else { LAMP_REACH }) - p.reach, -REACH_GROWS, REACH_GROWS)
+    if std.f32.hypot(lamp.x - SHRINE.x, lamp.z - SHRINE.z) > 90.0 && !free { return }
+    for i in 0..p.lilies.len() {
+        let l = p.lilies[i]
+        let was = l.lit
+        // A fourth part of the rays in each tick.
+        if (i.to_u32() + tick) % 4 == 0 { l.lit = !free && lit(lamp, p.reach, l.at) }
+        let place = LILY_AT.len() - 1 - i_of_row(l.at)
+        if was && !l.lit && l.open == 0.0 { l.wait = OPENS_AFTER + OPENS_NEXT * place.to_u32() }
+        if l.wait > 0 { l.wait -= 1; if l.wait == 0 && !l.lit && p.opens is .None { p.opens = .Some((l.at, place)) } }
+        if l.lit && !was && l.open > 0.6 { p.folds = .Some(l.at) }
+        // It warns: a lily folds slowly at first.
+        l.open = std.f32.clamp(l.open + (if l.lit { -nullblood.DT / 1.5 } else if l.wait > 0 { 0.0 } else { nullblood.DT / 1.1 }), 0.0, 1.0)
+        for k in 0..LEAF.len() {
+            let b = l.body.to_u64() + k
+            room.bodies[b].position = l.at.sub(math.Vec3.Y.scale(LEAF[k].y + LILY_DEEP * (1.0 - std.f32.smoothstep(0.0, 0.7, l.open))))
+            room.bodies[b].enabled = l.open > 0.25
+        }
+        p.lilies[i] = l
+    }
+}
+
+/// The place of a lily in its row (`LILY_AT`).
+priv fn i_of_row(at: math.Vec3) -> u64 {
+    let far = std.f32.hypot(at.x - SHRINE.x, at.z - SHRINE.z)
+    for k in 0..LILY_AT.len() { if far < LILY_AT[k] + 1.0 { return k } }
+    LILY_AT.len() - 1
+}
+
+/// Is this place above or in the black water?
+pub fn in_pool(at: math.Vec3) -> bool {
+    let far = std.f32.hypot(at.x - SHRINE.x, at.z - SHRINE.z)
+    far < RING_IN - 0.1 && far > ISLE && at.y < 3.0
+}
+
+/// Over the leaves or on the isle. While the well sleeps, the light of the lamp can close each way from there. So the hero never comes back to
+/// such a place, and the lamp does not stay there.
+fn past_ring(at: math.Vec3) -> bool { std.f32.hypot(at.x - SHRINE.x, at.z - SHRINE.z) < RING_IN - 0.1 && at.y < RING_FLOOR + 3.0 }
+
+/// The same place, or the place on the ring that is nearest to it for a hero who came over the lake through the air.
+fn on_ring(at: math.Vec3) -> math.Vec3 {
+    let (x, z) = (at.x - SHRINE.x, at.z - SHRINE.z)
+    if std.f32.hypot(x, z) < RING_OUT { at } else { around(std.f32.atan2(x, z), LAMP_BACK, RING_FLOOR) }
+}

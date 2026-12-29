@@ -1,0 +1,125 @@
+/// The sound: a heavy ball on stone, wind, the sea, and one bell for each idol.
+/// All notes are in D minor pentatonic, so the order of the bells is always a melody.
+namespace gilt
+
+pub struct Ears {
+    heard: nullblood.feel.Reader = nullblood.feel.Reader {}
+    loops: Option<Loops> = .None
+    /// The roll volume follows the speed with a short delay, so it does not click.
+    roll: f32 = 0.0
+}
+
+@derive(Copy)
+struct Loops { roll: nullblood.audio.Loop, stone: nullblood.audio.Loop, wind: nullblood.audio.Loop, sea: nullblood.audio.Loop, hum: nullblood.audio.Loop }
+
+/// D3 F3 G3 A3 C4 D4.
+const BELLS: [f32; 6] = [50.0, 53.0, 55.0, 57.0, 60.0, 62.0]
+/// The lamps climb this scale.
+const STEPS: [f32; 10] = [62.0, 65.0, 67.0, 69.0, 72.0, 74.0, 77.0, 79.0, 81.0, 84.0]
+
+fn Ears.hear(mut e: Ears, w: World, mut audio: nullblood.audio.Audio, eye: math.Vec3) {
+    if e.loops.is_none() {
+        audio.room(nullblood.audio.Room { decay: 4.2, size: 1.0, damp: 0.45, level: 0.8 })
+        e.loops = .Some(Loops {
+            roll: audio.start(rumble(), 0.0), stone: audio.start(grain(), 0.0)
+            wind: audio.start(nullblood.audio.wind(), 0.18, 0.7), sea: audio.start(surf(), 0.16), hum: audio.start(hum(), 0.0)
+        })
+    }
+    let way = ahead(w.yaw)
+    audio.listen(eye, way, math.Vec3.Y)
+    let speed = w.drop.v.length()
+    let on = w.drop.grounded && w.phase != .Title && w.lost == 0
+    let goal = if on { std.f32.min(speed / 9.0, 1.2) } else { 0.0 }
+    e.roll += (goal - e.roll) * 0.22
+    if e.loops is .Some(l) {
+        let k = e.roll
+        audio.tune(l.roll, k * k * 0.34, 0.6 + k * 0.55)
+        audio.tune(l.stone, k * 0.17, 0.7 + k * 0.5)
+        audio.tune(l.wind, 0.126 + 0.29 * k + (if w.drop.grounded { 0.0 } else { 0.32 }), 0.65 + 0.4 * k)
+        // Gold sings very softly. More idols, more voice.
+        audio.tune(l.hum, 0.012 + 0.007 * w.awake.to_f32(), 1.0)
+    }
+    while w.events.next(mut e.heard) is .Some(event) {
+        match event.what {
+            .Begin => audio.play(bell(50.0, 0.5), 0.35)
+            .Wake(idol) => {
+                let i = idol.to_u64()
+                // The bells and the lamp notes are the tune of the game, so the distance does not make them weak.
+                audio.play(bell(BELLS[i], 1.0), 0.95)
+                audio.play(bell(BELLS[i] + 12.0, 0.6), 0.40)
+                audio.play(pour(), 0.42)
+                audio.play(nullblood.audio.impact(.Stone, 0.9), 0.35, 0.7)
+            }
+            .Lamp { lamp, chain } => {
+                let note = STEPS[std.num.min(chain.to_u64() - 1, 9)]
+                audio.play(bell(note, 0.25), 0.42, 1.0, w.level.lamps[lamp.to_u64()].side * 0.35)
+            }
+            .Launch => audio.play(nullblood.audio.whoosh(0.5), 0.45, 0.8)
+            .Land(speed) => {
+                audio.play(nullblood.audio.land(std.f32.min(speed / 16.0, 1.0)), 0.8, 0.85)
+                audio.play(nullblood.audio.impact(.Stone, 0.7), std.f32.min(speed * 0.05, 0.6))
+            }
+            .Bump(speed) => audio.play(nullblood.audio.impact(.Stone, 0.4), std.f32.min(speed * 0.08, 0.6))
+            .Fall => audio.play(nullblood.audio.whoosh(0.2), 0.5, 0.55)
+            .Return => audio.play(bell(57.0, 0.3), 0.3)
+            .Win => {
+                for n in [50.0f32, 57.0, 62.0, 69.0] { audio.play(bell(n, 1.0), 0.6) }
+                audio.play(pour(), 0.8, 0.7)
+            }
+        }
+    }
+}
+
+/// A struck bronze bowl. `size` is 0 for a small one and 1 for a great one.
+priv fn bell(midi: f32, size: f32) -> nullblood.audio.Sound {
+    let f = nullblood.audio.note(midi)
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Modal, material: .Bell, freq: f, decay: 1.2 + size * 4.0, gain: 0.55, contact: 0.002 + size * 0.002, grit: 0.08, width: 0.7 }
+        nullblood.audio.Layer { source: .Sine, freq: f, bright: 0.12, attack: 0.004, decay: 1.4 + size * 4.5, gain: 0.34, wobble: 0.03, wobble_rate: 3.1, width: 0.5 }
+        nullblood.audio.Layer { source: .Sine, freq: f * 0.5, attack: 0.02, decay: 0.8 + size * 3.0, gain: 0.26 * size }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: f * 6.0, q: 1.4, decay: 0.05, gain: 0.06 }
+    ])
+    s.send = 0.5
+    s.vary_pitch = 0.0
+    s
+}
+
+/// Liquid gold that runs over stone.
+priv fn pour() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 180.0, cutoff_end: 1500.0, cutoff_time: 0.35, attack: 0.12, hold: 0.25, decay: 1.4, gain: 0.5, width: 1.0 }
+        nullblood.audio.Layer { source: .Grains, material: .Glass, freq: 1500.0, freq_end: 2600.0, freq_time: 0.6, density: 26.0, density_end: 5.0, attack: 0.05, hold: 0.5, decay: 1.6, gain: 0.10, width: 1.0 }
+        nullblood.audio.Layer { source: .Sine, freq: 52.0, freq_end: 38.0, freq_time: 0.4, attack: 0.02, decay: 1.1, gain: 0.7, drive: 0.4 }
+    ])
+    s.send = 0.35
+    s.duck = 0.4
+    s
+}
+
+priv fn rumble() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 130.0, q: 0.9, wander: 0.35, gain: 1.3, width: 0.3 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 260.0, q: 1.6, wander: 0.5, gain: 0.45, width: 0.5 }
+    ])
+}
+priv fn grain() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Grains, material: .Stone, freq: 420.0, density: 34.0, gain: 0.5, width: 0.6 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 900.0, q: 0.8, wander: 0.6, gain: 0.12, width: 0.8 }
+    ])
+}
+priv fn surf() -> nullblood.audio.Sound {
+    nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Noise, filter: .Low, cutoff: 420.0, wander: 1.4, gain: 0.8, width: 1.0 }
+        nullblood.audio.Layer { source: .Noise, filter: .Band, cutoff: 1400.0, q: 0.6, wander: 1.8, gain: 0.10, width: 1.0 }
+    ])
+}
+priv fn hum() -> nullblood.audio.Sound {
+    let s = nullblood.audio.Sound.of([
+        nullblood.audio.Layer { source: .Sine, freq: 73.42, bright: 0.25, wobble: 0.05, wobble_rate: 0.3, gain: 0.7, width: 0.8 }
+        nullblood.audio.Layer { source: .Sine, freq: 110.0, bright: 0.15, wobble: 0.06, wobble_rate: 0.23, gain: 0.45, width: 1.0 }
+        nullblood.audio.Layer { source: .Sine, freq: 146.83, bright: 0.1, wobble: 0.05, wobble_rate: 0.17, gain: 0.25, width: 1.0 }
+    ])
+    s.send = 0.5
+    s
+}

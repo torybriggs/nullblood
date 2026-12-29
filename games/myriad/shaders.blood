@@ -1,0 +1,261 @@
+/// The WGSL of the picture. World units have y up, and texture rows of the grid go up too.
+namespace myriad
+
+/// The titan is invisible until the camera is this far back.
+const SHOW: f32 = 0.12
+
+const FRAME_WGSL: str = "
+struct Frame {
+    cam: vec2f, scale: f32, time: f32,
+    size: vec2f, ahead: f32, children: f32,
+    call: vec2f, calls: f32, call_age: f32,
+    flood: f32, life: f32, slide: vec2f,
+    // The end: how far the camera is back, how far the eyes are open, seconds since the last heart,
+    // how far the head is up.
+    away: f32, eyes: f32, ending: f32, lift: f32,
+    hearts: array<vec4f, 5>,
+    shades: array<vec4f, 5>,
+    // Where the camera is when the titan stands still: the center and the scale.
+    stand: vec4f,
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+
+/// How much the titan covers the scene at `p`. `wall` is the value of the wall map there.
+/// The gold of the veins gets thinner until only the cracks are left.
+fn veil(p: vec2f, wall: f32) -> f32 {
+    let thin = smoothstep(0.45, 0.95, frame.away) * 50.0;
+    let d = wall - length(max(abs(p - 320.0) - 320.0, vec2f(0)));
+    return smoothstep($SHOW, 0.45, frame.away) * (1.0 - smoothstep(thin - 1.5, thin + 1.5, d));
+}
+"
+
+/// Each mote draws `children` small triangles. A child has a fixed place around its mote and
+/// lags behind it, so the swarm draws streaks when it moves fast.
+const MOTES_WGSL: str = r"
+struct Varying { @builtin(position) clip: vec4f, @location(0) at: vec2f, @location(1) @interpolate(flat) mass: vec2f }
+
+fn hash(n: u32) -> vec4f {
+    var v = vec4u(n, n ^ 0x9e3779b9u, n * 3u + 7u, n * 5u + 11u) * 1664525u + 1013904223u;
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    v ^= v >> vec4u(16);
+    v.x += v.y * v.w; v.y += v.z * v.x; v.z += v.x * v.y; v.w += v.y * v.z;
+    return vec4f(v >> vec4u(8)) / 16777216.0;
+}
+
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) mote: u32,
+    @location(0) x: f32, @location(1) y: f32, @location(2) vx: f32, @location(3) vy: f32) -> Varying {
+    let child = i / 3u;
+    let h = hash(mote * 64u + child);
+    let v = vec2f(vx, vy);
+    let speed = length(v);
+    let turn = h.x * 6.2831853 + frame.time * (h.w - 0.5) * 1.5;
+    let around = vec2f(cos(turn), sin(turn)) * sqrt(h.y) * 2.2;
+    let at = vec2f(x, y) + v * (frame.ahead - h.z * 0.055) + around;
+    // The size never goes below one pixel, or a mote would flicker.
+    let r = max(mix(0.36, 0.66, h.w), 0.9 / frame.scale);
+    let corner = array<vec2f, 3>(vec2f(-1.7320508, -1), vec2f(1.7320508, -1), vec2f(0, 2))[i % 3u];
+    let p = (at + corner * r - frame.cam) * frame.scale * 2.0 / frame.size;
+    // All children of a mote together have the light of half a square unit.
+    let light = 0.5 / (frame.children * r * r * 1.1);
+    return Varying(vec4f(p, 0, 1), corner, vec2f(light, light * speed / 150.0));
+}
+
+@fragment fn fs(v: Varying) -> @location(0) vec2f {
+    let d = dot(v.at, v.at);
+    let k = max(1.0 - d, 0.0);
+    return v.mass * k * k;
+}
+"
+
+const LIGHT_IN_WGSL: str = r"
+@group(0) @binding(0) var<storage, read> grid: array<vec4f>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i],0,1);
+}
+fn cell(x: i32, y: i32) -> vec4f { return grid[u32(clamp(y, 0, 159) * 160 + clamp(x, 0, 159))]; }
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let p = vec2i(pixel.xy);
+    var sum = vec4f(0);
+    var w = array<f32, 5>(0.06, 0.24, 0.4, 0.24, 0.06);
+    for (var i = 0; i < 5; i++) { sum += cell(p.x + i - 2, p.y) * w[i]; }
+    // Motes for each square unit, and the light of fast gold.
+    return vec4f(sum.x, sum.w / 150.0, 0, 0) / 32.0;
+}
+"
+
+const LIGHT_BLUR_WGSL: str = r"
+@group(0) @binding(0) var smooth_: sampler;
+@group(0) @binding(1) var source: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> step: vec4f;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i],0,1);
+}
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let size = vec2f(textureDimensions(source));
+    var sum = vec4f(0);
+    var total = 0.0;
+    let reach = select(2, 6, max(step.x, step.y) > 1.5);
+    for (var i = -reach; i <= reach; i++) {
+        let w = exp(-f32(i * i) / f32(reach * reach) * 2.6);
+        sum += textureSampleLevel(source, smooth_, (pixel.xy + step.xy * f32(i)) / size, 0) * w;
+        total += w;
+    }
+    return sum / total;
+}
+"
+
+const PAINT_WGSL: str = r"
+@group(0) @binding(1) var smooth_: sampler;
+@group(0) @binding(2) var mass: texture_2d<f32>;
+@group(0) @binding(3) var near_light: texture_2d<f32>;
+@group(0) @binding(4) var wide_light: texture_2d<f32>;
+@group(0) @binding(5) var stone: texture_2d<f32>;
+
+@group(0) @binding(6) var<storage, read> far: array<f32>;
+
+const EMBER = vec3f(0.759, 0.080, 0.042);
+const INK = vec3f(0.0033, 0.0030, 0.0052);
+const VEIN = vec3f(0.0116, 0.0086, 0.0382);
+const STONE = vec3f(0.0423, 0.0356, 0.0802);
+const AMBER = vec3f(0.462, 0.130, 0.012);
+const GOLD = vec3f(1.0, 0.539, 0.069);
+const WHITE_GOLD = vec3f(1.0, 0.880, 0.539);
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3))[i],0,1);
+}
+
+fn noise(p: vec2f) -> f32 {
+    let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f);
+    let h = vec4f(0, 1, 57, 58) + i.x + i.y * 57.0;
+    let r = fract(sin(h) * 43758.5453);
+    return mix(mix(r.x, r.y, u.x), mix(r.z, r.w, u.x), u.y);
+}
+
+/// The shortest way from the last heart, at any point in a vein.
+fn way_at(p: vec2f) -> f32 {
+    let g = p / 4.0 - 0.5; let i = vec2i(floor(g)); let f = fract(g);
+    let w = vec4f((1.0-f.x)*(1.0-f.y), f.x*(1.0-f.y), (1.0-f.x)*f.y, f.x*f.y);
+    var sum = 0.0; var total = 0.0;
+    for (var k = 0; k < 4; k++) {
+        let c = clamp(i + vec2i(k & 1, k >> 1), vec2i(0), vec2i(159));
+        let v = far[u32(c.y * 160 + c.x)];
+        if (v < 1e8) { sum += v * w[k]; total += w[k]; }
+    }
+    return select(1e9, sum / total, total > 0.001);
+}
+
+// The light comes from the grid of the motes, which moves a little in each tick.
+fn near_at(uv: vec2f) -> vec2f { return textureSampleLevel(near_light, smooth_, uv + frame.slide, 0).xy; }
+fn wide_at(uv: vec2f) -> vec2f { return textureSampleLevel(wide_light, smooth_, uv + frame.slide, 0).xy; }
+fn wall_at(uv: vec2f) -> f32 { return textureSampleLevel(stone, smooth_, uv, 0).x; }
+
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let p = frame.cam + (pixel.xy - 0.5 * frame.size) * vec2f(1, -1) / frame.scale;
+    let uv = p / 640.0;
+    let e = 1.0 / 160.0;
+    let d = wall_at(uv);
+    if (veil(p, d) >= 1.0) { return vec4f(0, 0, 0, 1); }
+    let dn = vec2f(wall_at(uv + vec2f(e * 0.5, 0)) - wall_at(uv - vec2f(e * 0.5, 0)), wall_at(uv + vec2f(0, e * 0.5)) - wall_at(uv - vec2f(0, e * 0.5)));
+    let wn = dn / max(length(dn), 0.001);
+
+    // Light from the gold. Its slope gives the direction that it comes from.
+    let wide = wide_at(uv);
+    let near = near_at(uv);
+    let slope = vec2f(wide_at(uv + vec2f(e, 0)).x - wide_at(uv - vec2f(e, 0)).x, wide_at(uv + vec2f(0, e)).x - wide_at(uv - vec2f(0, e)).x);
+    // The map ends in dark stone.
+    let past = length(max(abs(p - 320.0) - 316.0, vec2f(0)));
+    var glow = (wide.x + wide.y * 1.6) * exp(-past * 0.09) * frame.life;
+    var toward = slope * 6.0;
+    var red = 0.0;
+    var pearl = 0.0;
+    var core = 0.0;
+    for (var i = 0; i < 5; i++) {
+        let h = frame.hearts[i];
+        let hv = h.xy - p; let hd = length(hv);
+        let warm = h.z * exp(-max(hd - 26.0, 0.0) / 20.0);
+        glow += warm; toward += hv / (hd + 1.0) * warm;
+        pearl += h.w * exp(-abs(hd - 41.0) / 9.0);
+        // A live heart has a light in the middle and a warm edge.
+        core += select(0.0, h.z * (exp(-hd * hd / 90.0) + 0.16 * exp(-abs(hd - 40.0) / 5.0)), h.w == 0.0);
+        let s = frame.shades[i];
+        let sv = s.xy - p; let sd = length(sv);
+        let r = s.z * exp(-max(sd - 12.0, 0.0) / 13.0);
+        red += r; toward += sv / (sd + 1.0) * r * 0.5;
+    }
+    // At the end the light runs through each vein.
+    var flooded = 0.0;
+    var crest = 0.0;
+    if (frame.flood > 0.0) {
+        let front = frame.flood - way_at(p);
+        flooded = smoothstep(0.0, 40.0, front) * exp(-past * 0.5);
+        crest = exp(-max(front - 14.0, 0.0) / 26.0) * smoothstep(0.0, 14.0, front);
+    }
+
+    // Most pixels are only stone or only vein. Each branch does the work of one of them.
+    let grain = noise(p * 0.32) * 0.6 + noise(p * 1.1) * 0.4;
+    let inside = smoothstep(-0.7, 0.7, d);
+    var color = vec3f(0);
+    if (inside < 1.0) {
+        // Stone. It is bright only at the edge of a vein that has gold near it.
+        let depth = max(-d, 0.0);
+        let ridge = noise(p * vec2f(0.12, 0.12) + 7.0);
+        let bump = vec2f(noise(p * 0.5 + 3.1) - noise(p * 0.5 + 3.6), noise(p * 0.5 + 9.7) - noise(p * 0.5 + 10.2));
+        let source = toward / (length(toward) + 0.02);
+        let facing = max(dot(normalize(wn + bump * 0.9), source), 0.0) * 0.8 + 0.2;
+        let lit = glow * facing * exp(-depth / (5.0 + 8.0 * ridge)) * (0.5 + grain);
+        // Without gold the stone is almost dark. A cold edge shows where the veins go.
+        color = INK * (0.6 + 0.8 * grain) + STONE * exp(-depth * 0.11) * (0.25 + 0.9 * grain) * 0.10;
+        color += AMBER * lit * 1.5;
+        color += GOLD * glow * exp(-depth * 1.4) * 0.35 * facing;
+        color += EMBER * red * facing * exp(-depth / 6.0) * (0.3 + grain) * 0.8;
+        color *= 1.0 - inside;
+        color += AMBER * flooded * exp(-depth / 7.0) * (1.0 - inside) * (0.3 + grain) * 0.6;
+    }
+    if (inside > 0.0) {
+        // The empty vein: a dark hollow with a little light on it.
+        let hollow = VEIN * 0.7 * (0.35 + 0.65 * exp(-max(d, 0.0) / 9.0)) * (0.7 + 0.5 * grain) + AMBER * glow * 0.12 + EMBER * red * 0.10 + STONE * pearl + GOLD * core * 0.7 * (0.6 + 0.6 * grain);
+        color += hollow * inside;
+
+        // The liquid.
+        let texel = 1.0 / frame.size;
+        let suv = pixel.xy * texel;
+        let m = textureSampleLevel(mass, smooth_, suv, 0);
+        let thick = mix(mix(near.x, m.x, 0.6), 1.5, flooded);
+        let heat = mix(clamp(mix(near.y / (near.x + 0.02), m.y / (m.x + 0.02), 0.4), 0.0, 1.0), 0.45, flooded);
+        let cover = (1.0 - exp(-1.9 * thick)) * inside * frame.life;
+        if (cover > 0.001) {
+            let o = texel * max(frame.scale * 0.5, 1.0);
+            let mx = textureSampleLevel(mass, smooth_, suv + vec2f(o.x, 0), 0).x - textureSampleLevel(mass, smooth_, suv - vec2f(o.x, 0), 0).x;
+            let my = textureSampleLevel(mass, smooth_, suv - vec2f(0, o.y), 0).x - textureSampleLevel(mass, smooth_, suv + vec2f(0, o.y), 0).x;
+            let bx = near_at(uv + vec2f(e, 0)).x - near_at(uv - vec2f(e, 0)).x;
+            let by = near_at(uv + vec2f(0, e)).x - near_at(uv - vec2f(0, e)).x;
+            var tilt = vec2f(bx, by) * 1.5 + vec2f(mx, my) * 0.13;
+            if (flooded > 0.0) {
+                // A flooded vein is a full tube of slow gold.
+                let drift = p * 0.045 + vec2f(frame.time * 0.12, -frame.time * 0.09);
+                let wave = drift + 1.6 * vec2f(noise(drift * 1.7 + 4.0), noise(drift * 1.7 + 19.0));
+                let swell = vec2f(noise(wave * 2.0 + vec2f(0.35, 0)) - noise(wave * 2.0 - vec2f(0.35, 0)), noise(wave * 2.0 + vec2f(0, 0.35)) - noise(wave * 2.0 - vec2f(0, 0.35)));
+                tilt = mix(tilt, wn * exp(-max(d, 0.0) / 7.0) * 0.9 + swell * 0.8, flooded);
+            }
+            let n = normalize(vec3f(-tilt, 1.0));
+            let sun = normalize(vec3f(-0.5, 0.7, 0.55));
+            let up = dot(n.xy, normalize(sun.xy));
+            // Polished metal: a bright sky, a dark horizon and a warm ground.
+            let sky = smoothstep(-0.02, 0.42, up);
+            let ground = smoothstep(0.05, 0.6, -up);
+            let shine = pow(max(dot(n, normalize(sun + vec3f(0, 0, 1))), 0.0), 40.0);
+            var metal = mix(AMBER * 0.8, GOLD, smoothstep(0.0, 0.42, heat + thick * 0.10));
+            metal = mix(metal, vec3f(1.0, 0.66, 0.17), smoothstep(0.45, 1.0, heat));
+            // The shade of gold is deep amber, not grey.
+            let shade = vec3f(0.30, 0.082, 0.007) * (0.55 + 0.6 * thick);
+            let body = mix(shade, metal * 1.05, 0.22 + 0.62 * sky + 0.16 * heat) + AMBER * ground * 0.3 + WHITE_GOLD * shine * (0.15 + 0.9 * heat);
+            color = mix(color, body, cover);
+            // Bright single drops.
+            color += metal * max(m.x - near.x * 1.3, 0.0) * 0.16 * inside * (1.0 - flooded);
+        }
+        color += vec3f(1.0, 0.62, 0.16) * crest * 0.7 * inside;
+    }
+    return vec4f(color * mix(1.0, frame.life, 0.6), 1);
+}
+"

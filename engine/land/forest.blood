@@ -1,0 +1,529 @@
+/// Woods: some thousand trees. A tree near the camera has a trunk with branches as a mesh, and all trees have cards of leaves.
+/// The vertex shader makes both, so a tree is 8 numbers. The game gives the kinds of its trees.
+///
+/// The cards of a kind are in an order in which each first part covers the crown. A far tree draws the first cards only, and
+/// they are larger. A card gets small before it goes away, so no tree changes its form in one frame.
+namespace nullblood.land
+
+@derive(Copy)
+pub struct Tree {
+    pub x: f32, pub y: f32, pub z: f32
+    /// Half of the width of the crown.
+    pub radius: f32
+    pub height: f32
+    /// The number of its `Growth`.
+    pub kind: u32 = 0
+    pub turn: f32 = 0.0
+}
+
+/// A branch from the trunk to its end.
+@derive(Copy)
+pub struct Limb { pub from: math.Vec3, pub to: math.Vec3 }
+
+/// A kind of tree: a crown with a radius of 1 and a height of 1.
+pub struct Growth {
+    /// The trunk and the branches, without leaves. With no triangles, the tree is only a ball of leaves.
+    pub wood: nullblood.r3d.Shape
+    /// The branches of the wood, and the branch of each vertex: 0 is the trunk, 1 is the first one. A branch near the camera folds into the trunk.
+    /// Empty: all of the wood stays. The kinds together have 2000 or less.
+    pub limbs: Vec<Limb> = []
+    pub limb_of: Vec<u32> = []
+    /// 320 cards of 8 numbers: place, half size, direction away from the crown, and a number for each card. Each first part of
+    /// the list covers the crown.
+    pub cards: Vec<f32>
+    /// The layer of `nullblood.plant.LEAF`.
+    pub leaf: u32
+    /// Needles hang on flat branches, and they have their own color.
+    pub needles: bool = false
+    /// 0: the crown has the color of the woods at its place. 1: it is deep red.
+    pub red: f32 = 0.0
+}
+
+const CARDS: u32 = 320
+const KINDS: u64 = 8
+/// A tree is at most once in each of three shadow maps, in the picture, and in the wood of the near trees.
+const VIEWS: u64 = 5
+/// A tree has branches as a mesh to this distance.
+const BARK_END: f32 = 80.0
+/// Cards of each level. A tree gets the first level with all cards that it shows, see `level_of`.
+const TREE_CARDS: [u32; 12] = [320, 250, 196, 154, 120, 94, 74, 58, 46, 38, 30, 20]
+/// From here a tree is only some pixels and has the last level.
+const TREE_FAR: f32 = 400.0
+/// Cards of a tree in the shadow map of each cascade. A far cascade has large texels.
+const DARK_CARDS: [u32; 3] = [150, 56, 26]
+const TREE_CELL: f32 = 32.0
+const TREE_CELLS: u32 = 40
+
+@derive(Copy)
+priv struct Span { first: u32 = 0, count: u32 = 0 }
+
+pub struct Forest {
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    pipes: Solid
+    bark: Solid
+    /// The first index and the count of the wood of each kind.
+    woods: [Span; 8]
+    near: [Vec<u32>; 8]
+    near_drawn: [Span; 8] = [Span {}; 8]
+    ids: nullblood.gfx.Buffer
+    /// Two triangles of each card, then the triangles of the wood. A corner that triangles share runs one time.
+    corners: nullblood.gfx.Buffer
+    needles: [bool; 8]
+    trees: Vec<Tree>
+    /// The trees of each cell of 32 m: first, count.
+    cells: Vec<(u32, u32)>
+    /// Middle and radius of each cell with its crowns.
+    balls: Vec<math.Vec4>
+    lists: [Vec<u32>; 12]
+    /// First and count of each level in the picture, and of each shadow map.
+    drawn: [Span; 12] = [Span {}; 12]
+    dark: [Span; 3] = [Span {}; 3]
+    all: Vec<u32> = []
+    /// `Vale.near`.
+    near_part: f32 = 1.0
+}
+
+pub fn Forest.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale: Vale, trees: [Tree], kinds: [Growth]) -> Forest {
+    // The shader finds the cards of a kind at its number * `CARDS`.
+    assert kinds.len() <= KINDS
+    for k in kinds { assert k.cards.len() == CARDS.to_u64() * 8 }
+    let storage = nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
+    // The trees in the order of their cells.
+    let sorted = Vec.with_capacity<Tree>(trees.len())
+    let cells = Vec.with_capacity<(u32, u32)>((TREE_CELLS * TREE_CELLS).to_u64())
+    let bins: Vec<Vec<u32>> = []
+    for _ in 0..TREE_CELLS * TREE_CELLS { bins.push([]) }
+    for i in 0..trees.len() {
+        let t = trees[i]
+        let most = TREE_CELLS.to_f32() - 1.0
+        let c = std.f32.clamp((t.x / TREE_CELL + TREE_CELLS.to_f32() * 0.5).floor(), 0.0, most).to_u64()
+        let r = std.f32.clamp((t.z / TREE_CELL + TREE_CELLS.to_f32() * 0.5).floor(), 0.0, most).to_u64()
+        bins[r * TREE_CELLS.to_u64() + c].push(i.to_u32())
+    }
+    let rand = nullblood.feel.Rand.stream(7, 12)
+    let balls = Vec.with_capacity<math.Vec4>(bins.len())
+    let values = Vec.with_capacity<f32>(trees.len() * 8)
+    for bin in bins {
+        cells.push((sorted.len().to_u32(), bin.len().to_u32()))
+        balls.push(ball_of(trees, bin))
+        for i in bin {
+            let t = trees[i.to_u64()]
+            sorted.push(t)
+            for v in [t.x, t.y, t.z, t.radius, t.height, t.kind.to_f32(), t.turn, rand.unit()] { values.push(v) }
+        }
+    }
+    let count = std.num.max(sorted.len(), 1)
+    // Room for each tree in each list, so that no turn of the camera makes a list larger.
+    let near: [Vec<u32>; 8] = [[], [], [], [], [], [], [], []]
+    let lists: [Vec<u32>; 12] = [[], [], [], [], [], [], [], [], [], [], [], []]
+    for k in 0..KINDS {
+        let same = 0u64
+        for t in sorted { if kind_of(t) == k { same += 1 } }
+        near[k].reserve(same)
+    }
+    for list in mut lists { list.reserve(count) }
+    while values.len() < 8 { values.push(0.0) }
+    let data = gpu.buffer(nullblood.gfx.BufferDesc { label: "trees", size: count * 32, usage: storage })
+    gpu.write_f32(data, 0, values)
+    let cards = Vec.with_capacity<f32>(kinds.len() * CARDS.to_u64() * 8)
+    let sorts: Vec<f32> = []
+    let words: Vec<u32> = []
+    let corners: Vec<u32> = []
+    for k in 0..CARDS { for v in [0u32, 1, 2, 2, 1, 3] { corners.push(k * 4 + v) } }
+    let woods: [Span; 8] = [Span {}; 8]
+    let needles: [bool; 8] = [false; 8]
+    let limbs: Vec<f32> = []
+    for k in 0..kinds.len() {
+        for x in kinds[k].cards { cards.push(x) }
+        for x in [kinds[k].leaf.to_f32(), if kinds[k].needles { 1.0 } else { 0.0 }, kinds[k].red, if kinds[k].wood.indices.len() == 0 { 1.0 } else { 0.0 }] { sorts.push(x) }
+        needles[k] = kinds[k].needles
+        let (first, limb) = (words.len().to_u32() / 4, (kinds.len() + limbs.len() / 4).to_u32())
+        woods[k] = Span { first: corners.len().to_u32(), count: kinds[k].wood.indices.len().to_u32() }
+        for i in kinds[k].wood.indices { corners.push(first + i) }
+        for i in 0..kinds[k].wood.count() {
+            let at = (i * 7).to_u64()
+            for n in 0u64..3 { words.push(kinds[k].wood.words[at + n]) }
+            let of = if kinds[k].limbs.len() == 0 { 0u32 } else { kinds[k].limb_of[i] }
+            words.push(octahedral(kinds[k].wood.normal(i)) | (if of == 0 { 0 } else { limb + 2 * (of - 1) }) << 20)
+        }
+        for l in kinds[k].limbs { for x in [l.from.x, l.from.y, l.from.z, 0.0, l.to.x, l.to.y, l.to.z, 0.0] { limbs.push(x) } }
+    }
+    // The branches come after the kinds.
+    assert kinds.len() + limbs.len() / 4 < 4096
+    for x in limbs { sorts.push(x) }
+    let list = gpu.buffer(nullblood.gfx.BufferDesc { label: "tree cards", size: cards.len() * 4, usage: storage })
+    gpu.write_f32(list, 0, cards)
+    let sort = gpu.buffer(nullblood.gfx.BufferDesc { label: "tree kinds", size: sorts.len() * 4, usage: storage })
+    gpu.write_f32(sort, 0, sorts)
+    let wood = gpu.buffer(nullblood.gfx.BufferDesc { label: "tree wood", size: words.len() * 4, usage: storage })
+    gpu.write_u32(wood, 0, words)
+    let indices = gpu.buffer(nullblood.gfx.BufferDesc { label: "tree corners", size: corners.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_u32(indices, 0, corners)
+    let both = nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT
+    let layout = gpu.bind_layout("trees", [
+        nullblood.gfx.Slot.buffer(0, VERTEX, "read-only-storage"), nullblood.gfx.Slot.buffer(1, VERTEX, "read-only-storage")
+        nullblood.gfx.Slot.buffer(2, both, "read-only-storage"), nullblood.gfx.Slot.buffer(3, VERTEX, "read-only-storage")
+    ])
+    let one = nullblood.gfx.VertexBuffer { array_stride: 4, step_mode: "instance", attributes: [nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "uint32" }] }
+    let two = one.clone()
+    Forest {
+        group: gpu.bind_group("trees", layout, [
+            nullblood.gfx.Bind.buffer(0, data, 0, count * 32), nullblood.gfx.Bind.buffer(1, list, 0, cards.len() * 4)
+            nullblood.gfx.Bind.buffer(2, sort, 0, sorts.len() * 4), nullblood.gfx.Bind.buffer(3, wood, 0, words.len() * 4)
+        ])
+        bark: solid(mut s, mut gpu, "bark", join([VALE, nullblood.plant.LEAF, TREE_SHAPE, BARK_SHAPE]), BARK_DARK, join([VALE_LIGHT, BARK_LIGHT]), [move two], [vale.layout, layout], false, "back", "", true, vale.near == 1.0)
+        woods, near: move near
+        layout, pipes: solid(mut s, mut gpu, "trees", join([VALE, nullblood.plant.LEAF, TREE_SHAPE, TREE_HOLE]), TREE_DARK, join([VALE_LIGHT, "const LEAF_OUT: f32 = ${gpu.graphics.pick([0.0f32, 0.0, 3.2, 3.2])};\n", TREE_LIGHT]), [move one], [vale.layout, layout], true)
+        ids: gpu.buffer(nullblood.gfx.BufferDesc { label: "trees in view", size: count * VIEWS * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+        corners: indices, needles, near_part: vale.near, trees: move sorted, cells: move cells, balls: move balls, lists: move lists, all: Vec.with_capacity<u32>(count * VIEWS)
+    }
+}
+
+priv fn kind_of(t: Tree) -> u64 { std.num.min(t.kind.to_u64(), KINDS - 1) }
+
+priv fn ball_of(trees: [Tree], some: [u32]) -> math.Vec4 {
+    let low = math.Vec3.splat(1.0e9)
+    let high = math.Vec3.splat(-1.0e9)
+    for i in some {
+        let t = trees[i.to_u64()]
+        low = low.min(math.Vec3.new(t.x - t.radius, t.y, t.z - t.radius))
+        high = high.max(math.Vec3.new(t.x + t.radius, t.y + t.height, t.z + t.radius))
+    }
+    let c = low.add(high).scale(0.5)
+    math.Vec4.new(c.x, c.y, c.z, high.sub(low).length() * 0.5)
+}
+
+priv fn sign(a: f32) -> f32 { if a >= 0.0 { 1.0 } else { -1.0 } }
+priv fn word(a: f32) -> u32 { (a * 511.0).round().to_i32().to_u32() & 0x3ff }
+/// A normal in 2 x 10 bits.
+priv fn octahedral(n: math.Vec3) -> u32 {
+    let sum = std.f32.max(n.x.abs() + n.y.abs() + n.z.abs(), 0.0001)
+    let (x, y) = (n.x / sum, n.y / sum)
+    if n.z < 0.0 { let (a, b) = ((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y)); x = a; y = b }
+    word(x) | word(y) << 10
+}
+
+/// Finds the trees of the camera and of each shadow map, and sends their numbers. The scene knows its views at `.Select`.
+fn Forest.select(mut f: Forest, mut gpu: nullblood.gfx.Gpu, s: nullblood.r3d.Scene) {
+    let eye = s.camera.eye
+    let maps = if s.sun.power > 0.0 { s.views.len() - 1 } else { 0 }
+    let seen = s.views[s.views.len() - 1]
+    for list in mut f.lists { list.clear() }
+    for list in mut f.near { list.clear() }
+    f.all.clear()
+    // One list for each view. A cell of trees is a ball.
+    for v in 0..maps {
+        let first = f.all.len().to_u32()
+        for c in 0..f.cells.len() {
+            let (from, count) = f.cells[c]
+            if count == 0 || !s.views[v].sees(f.balls[c].x, f.balls[c].y, f.balls[c].z, f.balls[c].w) { continue }
+            for i in from..from + count {
+                let t = f.trees[i.to_u64()]
+                if s.views[v].sees(t.x, t.y + t.height * 0.5, t.z, std.f32.max(t.radius, t.height * 0.55)) { f.all.push(i) }
+            }
+        }
+        f.dark[v] = Span { first, count: f.all.len().to_u32() - first }
+    }
+    for c in 0..f.cells.len() {
+        let (from, count) = f.cells[c]
+        if count == 0 || !seen.sees(f.balls[c].x, f.balls[c].y, f.balls[c].z, f.balls[c].w) { continue }
+        for i in from..from + count {
+            let t = f.trees[i.to_u64()]
+            if !seen.sees(t.x, t.y + t.height * 0.5, t.z, t.radius + t.height * 0.55) { continue }
+            let (ex, ez) = (t.x - eye.x, t.z - eye.z)
+            let d = (ex * ex + ez * ez).sqrt() / f.near_part
+            let kind = kind_of(t)
+            f.lists[level_of(d, f.needles[kind])].push(i)
+            if d < BARK_END { f.near[kind].push(i) }
+        }
+    }
+    for k in 0..f.lists.len() {
+        f.drawn[k] = Span { first: f.all.len().to_u32(), count: f.lists[k].len().to_u32() }
+        for i in f.lists[k] { f.all.push(i) }
+    }
+    for k in 0..KINDS {
+        f.near_drawn[k] = Span { first: f.all.len().to_u32(), count: f.near[k].len().to_u32() }
+        for i in f.near[k] { f.all.push(i) }
+    }
+    if f.all.len() > 0 { gpu.write_u32(f.ids, 0, f.all) }
+}
+
+/// The level of a tree at the distance `d`. The shader gives the size 0 to each card after `want`, so the level leaves out only
+/// such cards. The same rule as `want` in `leaf`. After `TREE_FAR` a fir also loses the last 10 of its 30 cards.
+priv fn level_of(d: f32, needles: bool) -> u64 {
+    let last = TREE_CARDS.len() - 1
+    if d >= TREE_FAR { return last }
+    let want = std.f32.max(320.0 * (38.0 / std.f32.max(d, 1.0)).pow(1.25), if needles { 30.0 } else { 14.0 })
+    let k: u64 = 0
+    while k + 1 < last && TREE_CARDS[k + 1].to_f32() >= want { k += 1 }
+    k
+}
+
+/// In the prepass and in the light. With no prepass, the light draws the depth of what has holes first.
+fn Forest.draw(f: Forest, mut gpu: nullblood.gfx.Gpu, lit: bool) {
+    gpu.bind(3, f.group)
+    gpu.vertex_buffer(0, f.ids)
+    gpu.index_buffer(f.corners, true)
+    if !lit {
+        f.crowns(mut gpu, f.pipes.depth)
+        f.branches(mut gpu, f.bark.depth, f.near_drawn)
+        return
+    }
+    // What has no holes comes first: it hides leaves.
+    f.branches(mut gpu, f.bark.light, f.near_drawn)
+    if f.pipes.holes is .Some(p) { f.crowns(mut gpu, p) }
+    f.crowns(mut gpu, f.pipes.light)
+}
+
+priv fn Forest.crowns(f: Forest, mut gpu: nullblood.gfx.Gpu, pipe: nullblood.gfx.RenderPipeline) {
+    gpu.use_render(pipe)
+    for k in 0..f.drawn.len() {
+        let s = f.drawn[k]
+        if s.count > 0 { gpu.draw_indexed(TREE_CARDS[k] * 6, s.count, 0, 0, s.first) }
+    }
+}
+
+/// The wood of the near trees.
+priv fn Forest.branches(f: Forest, mut gpu: nullblood.gfx.Gpu, pipe: nullblood.gfx.RenderPipeline, trees: [Span; 8]) {
+    if (trees.all() { s => s.count == 0 }) { return }
+    gpu.use_render(pipe)
+    for k in 0..KINDS {
+        let (s, w) = (trees[k], f.woods[k])
+        if s.count > 0 && w.count > 0 { gpu.draw_indexed(w.count, s.count, w.first, 0, s.first) }
+    }
+}
+
+fn Forest.shadow(f: Forest, mut gpu: nullblood.gfx.Gpu, map: u32) {
+    if map >= 3 { return }
+    let s = f.dark[map.to_u64()]
+    if s.count == 0 { return }
+    gpu.use_render(f.pipes.shadow)
+    gpu.bind(3, f.group)
+    gpu.vertex_buffer(0, f.ids)
+    gpu.index_buffer(f.corners, true)
+    gpu.draw_indexed(std.num.min((DARK_CARDS[map.to_u64()].to_f32() * f.near_part).to_u32(), CARDS) * 6, s.count, 0, 0, s.first)
+    if map == 0 && f.near_part == 1.0 { f.branches(mut gpu, f.bark.shadow, f.near_drawn) }
+}
+
+const TREE_SHAPE: str = r"
+struct Tree { at: vec4f, form: vec4f }        // place, radius | height, kind, turn, random
+struct Card { at: vec4f, way: vec4f }
+@group(3) @binding(0) var<storage, read> trees: array<Tree>;
+@group(3) @binding(1) var<storage, read> cards: array<Card>;
+/// For each kind: the layer of the leaves, 1 for needles, 1 for red, 1 for no trunk. Then the two ends of each branch.
+@group(3) @binding(2) var<storage, read> sorts: array<vec4f>;
+/// How the wind moves a part of a tree. `up`: 0 at the foot, 1 at the top.
+fn blow(root: vec3f, up: f32, high: f32) -> vec3f {
+    let gust = textureSampleLevel(air_noise, around_it, vec3f((root.xz - vale.drift.xy * 2.2) / 170, 0.6), 0).a;
+    let lean = vale.wet.zw * (up * up * high * 0.0032 * (0.4 + 1.6 * gust) * (1 + 0.25 * sin(vale.drift.w * 1.7 + root.x)));
+    return vec3f(lean.x, 0, lean.y);
+}
+/// How far `p` is from the line that starts at 0 and goes to `way`.
+fn from_line(p: vec3f, way: vec3f) -> f32 { return distance(p, way * clamp(dot(p, way) / dot(way, way), 0.0, 0.9)); }
+/// 0 for a leaf that would hide a hero who is near, or the place in front of them. `size`: half of the card.
+fn clear_view(at: vec3f, size: f32) -> f32 {
+    let p = at - frame.eye.xyz;
+    let way = vale.hero.xyz + vec3f(0, 1.1, 0) - frame.eye.xyz;
+    if (dot(way, way) > 144) { return smoothstep(0.6, 1.2, length(p) - size); }
+    return smoothstep(0.6, 1.2, min(from_line(p, way), from_line(p, way + vec3f(way.x, 1.6, way.z))) - size);
+}
+struct Leaf { world: vec3f, old: vec3f, normal: vec3f, uv: vec4f, inside: vec3f }
+/// `shadow`: 0 in the picture, or the cards of a tree in this shadow map.
+fn leaf(index: u32, id: u32, shadow: f32) -> Leaf {
+    let tree = trees[id];
+    let k = index / 4;
+    let corner = vec2f(f32(index & 1), f32((index >> 1) & 1)) * 2 - 1;
+    let root = tree.at.xyz;
+    let r = tree.at.w;
+    let high = tree.form.x;
+    let kind = u32(tree.form.y);
+    let needles = sorts[kind].y > 0;
+    let d = max(distance(root.xz, frame.eye.xz), 1.0) / vale.work.y;
+    var out: Leaf;
+    if (k == 0 && needles && (d > 28 || shadow > 0)) {
+        // The dark middle of a fir: a cone with the edge of its branches. It closes the gaps between the cards.
+        let to = normalize(select(frame.eye.xz - root.xz, vale.sun.xz, shadow > 0));
+        let side = vec3f(to.y, 0, -to.x);
+        let up = corner.y * 0.5 + 0.5;
+        let wide = r * 0.74 * select(smoothstep(28.0, 60.0, d), 1.0, shadow > 0);
+        out.world = root + side * (corner.x * wide) + vec3f(0, up * high * 0.97, 0) + blow(root, up, high);
+        out.old = out.world;
+        out.normal = normalize(side * corner.x * 0.9 + vec3f(to.x, 0.35, to.y));
+        out.uv = vec4f(corner.x, up, 10, tree.form.w);
+        out.inside = vec3f(0.35, up * 0.8, clamp(d / 420, 0.0, 1.0));
+        return out;
+    }
+    if (k == 0 && (sorts[kind].w > 0 || (d < 80 && shadow == 0))) {
+        // This tree has a mesh of wood, or no wood.
+        out.world = root; out.old = root; out.normal = vec3f(0, 1, 0); out.uv = vec4f(0, 0, 9, 0);
+        return out;
+    }
+    if (k == 0) {
+        // The trunk is one card with a round light.
+        let to = normalize(select(frame.eye.xz - root.xz, vale.sun.xz, shadow > 0));
+        let side = vec3f(to.y, 0, -to.x);
+        let up = corner.y * 0.5 + 0.5;
+        let thick = r * select(0.075, 0.055, needles) * mix(1.5, 0.45, up);
+        out.world = root + side * (corner.x * thick) + vec3f(0, -0.6 + up * high * 0.72, 0);
+        out.old = out.world;
+        out.normal = normalize(side * corner.x * 0.9 + vec3f(to.x, 0, to.y));
+        out.uv = vec4f(corner, 9, tree.form.w);
+        out.inside = vec3f(0.5, up * 0.5, 0);
+        return out;
+    }
+    let card = cards[kind * 320 + k];
+    let want = clamp(320 * pow(38 / d, 1.25), select(14.0, 30.0, needles), 320.0);
+    // The last cards of the list get small first.
+    var alive = select(saturate((want - f32(k)) / (want * 0.18)), 1.0, shadow > 0);
+    // Far cards are large. At the thin tip of a fir such a card is a leaf that stands free in the air: there the dark middle is the tip.
+    if (needles) { alive *= 1 - smoothstep(0.84, 0.92, card.at.y) * smoothstep(28.0, 60.0, d); }
+    let count = select(want, shadow, shadow > 0);
+    let s = sin(tree.form.z); let c = cos(tree.form.z);
+    let spin = mat3x3f(c, 0, -s, 0, 1, 0, s, 0, c);
+    let way = spin * card.way.xyz;
+    let at = root + spin * (card.at.xyz * vec3f(r, high, r));
+    let full = card.at.w * r * pow(320 / count, 0.42) * alive * select(1.0, 1.2 - 0.85 * card.at.y, needles);
+    let size = full * select(clear_view(at, full), 1.0, shadow > 0);
+    let to = normalize(select(frame.eye.xyz - at, vale.sun.xyz, shadow > 0));
+    let face = normalize(way * 0.75 + to);
+    let turn = card.way.w * 6.28;
+    var side = normalize(cross(face, vec3f(0.02, 1, 0.01)));
+    var up = cross(side, face);
+    let swing = turn + 0.10 * sin(vale.drift.w * (1.6 + card.way.w) + at.x * 0.3) * min(vale.drift.z * 0.2, 1.0);
+    let cs = cos(swing); let sn = sin(swing);
+    let tilt = select(1.0, 0.25, needles);
+    let sx = mix(side, side * cs + up * sn, tilt);
+    let sy = mix(up, up * cs - side * sn, tilt);
+    let blown = blow(root, card.at.y, high);
+    let shape = select(vec2f(1.0), vec2f(1.10, 0.95), needles);
+    out.world = at + blown + (sx * corner.x * shape.x + sy * corner.y * shape.y) * size;
+    out.old = out.world;
+    // The light sees a round crown, not flat cards.
+    out.normal = normalize(way + (sx * corner.x + sy * corner.y) * 0.45);
+    out.uv = vec4f(corner, f32(kind), card.way.w + tree.form.w * 7);
+    out.inside = vec3f(length(card.at.xz), card.at.y, clamp(d / 420, 0.0, 1.0));
+    return out;
+}
+"
+/// The holes of the leaves.
+const TREE_HOLE: str = r"
+/// The layer of the picture of leaves.
+fn leaf_kind(kind: f32) -> i32 { return i32(sorts[u32(kind)].x); }
+fn hole(uv: vec4f, dx: vec4f, dy: vec4f) -> bool {
+    if (uv.z > 9) {
+        let row = uv.y * 11 + abs(uv.x) * 1.5 + uv.w * 5;
+        let edge = (1 - uv.y) * (0.62 + 0.38 * (1 - fract(row)) + 0.12 * sin(uv.x * 23 + floor(row) * 2.4)) + 0.03;
+        return abs(uv.x) > select(edge, 0.07, uv.y < 0.10);
+    }
+    if (uv.z > 8) { return false; }
+    return leaf_cover(leaf_texel(uv.xy * 0.5 + 0.5, dx.xy * 0.5, dy.xy * 0.5, leaf_kind(uv.z)), dx.xy * 0.5, dy.xy * 0.5) < 0.5;
+}
+"
+const TREE_DARK: str = r"
+@vertex fn vs_depth(@builtin(vertex_index) index: u32, @location(0) id: u32) -> Deep {
+    let l = leaf(index, id, 0.0);
+    return deep(l.world, l.old, l.normal, l.uv);
+}
+@vertex fn vs_shadow(@builtin(vertex_index) index: u32, @location(0) id: u32) -> Shade {
+    let l = leaf(index, id, array<f32, 3>(150, 56, 26)[min(shadow_view.cascade, 2)] * vale.work.y);
+    return Shade(to_shadow(l.world), l.uv);
+}
+"
+const TREE_LIGHT: str = r"
+struct Out {
+    @builtin(position) @invariant clip: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f, @location(2) uv: vec4f,
+    @location(3) inside: vec3f, @location(4) @interpolate(flat) color: vec3f,
+}
+@vertex fn vs(@builtin(vertex_index) index: u32, @location(0) id: u32) -> Out {
+    let l = leaf(index, id, 0.0);
+    let t = trees[id];
+    var c = mix(wood_color(t.at.xz, t.form.w), mix(vec3f(0.250, 0.018, 0.012), vec3f(0.400, 0.046, 0.014), t.form.w), sorts[u32(t.form.y)].z);
+    if (sorts[u32(t.form.y)].y > 0) { c = mix(vec3f(0.066, 0.118, 0.074), vec3f(0.125, 0.155, 0.058), t.form.w); }
+    c *= 0.55 + 0.45 * fract(l.uv.w * 3.7);
+    if (l.uv.z > 9) { c *= 0.62; } else if (l.uv.z > 8) { c = vec3f(0.150, 0.108, 0.078); }
+    return Out(frame.clip * vec4f(l.world, 1), l.world, l.normal, l.uv, l.inside, c);
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let away = v.world - frame.eye.xyz;
+    let view = normalize(away);
+    let l = frame.sun.xyz;
+    let n = normalize(v.normal);
+    let trunk = v.uv.z > 8;
+    let spot = leaf_texel(v.uv.xy * 0.5 + 0.5, dpdx(v.uv.xy) * 0.5, dpdy(v.uv.xy) * 0.5, leaf_kind(select(v.uv.z, 0.0, trunk)));
+    var c = v.color * select((0.35 + 1.0 * spot.r) * (0.75 + 0.5 * spot.g), 1.0, trunk);
+    // The shadow maps have the crown as a wall of cards, but real leaves let light through. So a leaf takes the sun from up to `LEAF_OUT` meters
+    // nearer to it, and each card has its own part of that. Without this, a crown gets dark where the shadow maps start: the far shadows have no
+    // crown that hides itself.
+    let sun = vale_sun(v.world + l * select(LEAF_OUT * abs(fract(v.uv.w * 7.3) * 2 - 1), 0.0, trunk), n, v.clip.xy);
+    let toward = saturate(dot(view, l));
+    // Inside the crown it is dark. The outer and upper leaves are open to the sky.
+    let red = select(sorts[u32(v.uv.z)].z, 0.0, trunk);
+    // Near the eye, a fir from below is not black: the ground gives light back to it, and that light is warm.
+    let under = select(0.0, 1 - smoothstep(6.0, 24.0, length(away) / vale.work.y), !trunk && sorts[u32(v.uv.z)].y > 0);
+    c *= mix(vec3f(1), vec3f(1.9, 1.55, 1.3), under * (1 - v.inside.y));
+    let open = select(mix(max(0.30 + 0.12 * red, 0.55 * under), 1.0, smoothstep(0.20, 0.82, v.inside.x * 0.62 + v.inside.y * 0.60)), 0.8, trunk);
+    let front = saturate(dot(n, l) * 0.75 + 0.25);
+    let back = saturate(0.40 - 0.60 * dot(n, l)) * (0.35 + 1.5 * pow(toward, 4));
+    let through = select(back, 0.0, trunk);
+    let warm = mix(c, c * c * 1.7 + c * 0.6, 0.6);
+    var light = frame.sunlight.rgb * sun * open * (c * front + warm * through) / PI;
+    light += c * vale_around(normalize(n + vec3f(0, 0.35 + 0.6 * under, 0))) * open * mix(1.0, screen_occlusion(v.clip.xy), 0.7);
+    // The sky fills the upper side of the crown, so a crown in the shade keeps its round form.
+    light += (c * 0.55 + 0.012) * vale.up.rgb * smoothstep(-0.1, 0.9, n.y) * v.inside.y * v.inside.y * select(1.0, 0.0, trunk);
+    light = moonlit(light) + c * lamps_at(v.world, n, select(0.4, 0.0, trunk), v.clip.xy) * open;
+    return vec4f(min(aired(light, v.world), vec3f(frame.jitter.w)), 1);
+}
+"
+
+const BARK_SHAPE: str = r"
+@group(3) @binding(3) var<storage, read> wood: array<vec4u>;
+struct Bark { world: vec3f, normal: vec3f, uv: vec4f }
+/// How much of a branch from `a` to `b` stays, 0 to 1: it goes where its leaves go (`clear_view`).
+fn bough(a: vec3f, b: vec3f) -> f32 { return min(clear_view(mix(a, b, 0.5), 0.4), clear_view(mix(a, b, 0.95), 0.4)); }
+/// `shadow`: the branches in front of the camera keep their shadow.
+fn bark(index: u32, id: u32, shadow: bool) -> Bark {
+    let tree = trees[id];
+    let w = wood[index];
+    var p = bitcast<vec3f>(w.xyz);
+    let n2 = vec2f(vec2i(i32(w.w << 22) >> 22, i32(w.w << 12) >> 22)) / 511;
+    let s = sin(tree.form.z); let c = cos(tree.form.z);
+    let spin = mat3x3f(c, 0, -s, 0, 1, 0, s, 0, c);
+    let full = vec3f(tree.at.w, tree.form.x, tree.at.w);
+    let limb = w.w >> 20;
+    if (limb > 0 && !shadow && distance(tree.at.xz, frame.eye.xz) < 20) {
+        let a = sorts[limb].xyz;
+        p = mix(a, p, bough(tree.at.xyz + spin * (a * full), tree.at.xyz + spin * (sorts[limb + 1].xyz * full)));
+    }
+    var n = vec3f(n2, 1 - abs(n2.x) - abs(n2.y));
+    if (n.z < 0) { n = vec3f((1 - abs(n.yx)) * select(vec2f(-1), vec2f(1), n.xy >= vec2f(0)), n.z); }
+    let at = tree.at.xyz + spin * (p * full) + blow(tree.at.xyz, max(p.y, 0.0), tree.form.x);
+    return Bark(at, normalize(spin * (n / full)), vec4f(p.y, tree.form.w, length(p.xz), 0));
+}
+"
+const BARK_DARK: str = r"
+@vertex fn vs_depth(@builtin(vertex_index) index: u32, @location(0) id: u32) -> Deep { let b = bark(index, id, false); return deep(b.world, b.world, b.normal, b.uv); }
+@vertex fn vs_shadow(@builtin(vertex_index) index: u32, @location(0) id: u32) -> Shade { let b = bark(index, id, true); return Shade(to_shadow(b.world), b.uv); }
+"
+const BARK_LIGHT: str = r"
+struct Out { @builtin(position) @invariant clip: vec4f, @location(0) world: vec3f, @location(1) normal: vec3f, @location(2) uv: vec4f }
+@vertex fn vs(@builtin(vertex_index) index: u32, @location(0) id: u32) -> Out { let b = bark(index, id, false); return Out(frame.clip * vec4f(b.world, 1), b.world, b.normal, b.uv); }
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let line = textureSampleLevel(air_noise, around_it, vec3f(v.world.x * 0.9, v.world.y * 0.16, v.world.z * 0.9), 0);
+    let round = normalize(v.normal);
+    let dx = dpdx(v.world); let dy = dpdy(v.world);
+    // Broad plates from the root to the crown. The picture is large and soft, so the crumbs in it do not glitter.
+    let fine = ground_on(v.world / 2.4, dx / 1.3, dy / 1.3, round, 4);
+    let n = ground_bump(round, dx, dy, ground_smooth(v.world / 2.4, ground_texels(dx / 2.4, dy / 2.4), round, 4) * 0.10);
+    var c = fine.rgb * mix(vec3f(0.85, 0.72, 0.62), vec3f(1.75, 1.55, 1.40), saturate(line.a * 1.3 - 0.15)) * (0.60 + 0.65 * fine.a);
+    c = mix(c, vec3f(0.120, 0.125, 0.045), smoothstep(0.12, 0.0, v.uv.x) * smoothstep(0.35, 0.65, line.g) * 0.8);
+    let sun = vale_sun(v.world, n, v.clip.xy);
+    let deep = mix(1.0, 0.45, smoothstep(0.25, 0.7, v.uv.x));
+    let face = dot(n, frame.sun.xyz);
+    var light = c * (frame.sunlight.rgb * sun * saturate(face * 0.85 + 0.15) / PI + vale_around(n) * deep * screen_occlusion(v.clip.xy));
+    // The floor of leaves sends a warm light back, most of all to the side of the sun.
+    light += c * frame.sunlight.rgb * vec3f(0.060, 0.036, 0.018) * saturate(frame.sun.y * 3) * (0.6 - 0.4 * n.y) * (1 + 0.8 * face) * deep;
+    light = moonlit(light) + c * lamps_at(v.world, n, 0.0, v.clip.xy);
+    return vec4f(min(aired(light, v.world), vec3f(frame.jitter.w)), 1);
+}
+"

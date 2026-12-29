@@ -1,0 +1,167 @@
+/// Thousands of boxes and balls in 3D. For meshes, capsules, joints, sensors and 2D use `nullblood.phys`.
+/// Units are metres, seconds, kilograms and radians. IDs are indices and stay valid.
+namespace nullblood.rigid
+
+pub struct Body {
+    pub at: math.Vec3
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spin: math.Vec3 = math.Vec3.ZERO
+    pub half: math.Vec3
+    pub radius: f32 = 0.0
+    pub friction: f32 = 0.5
+    /// A fixed body does not move. `World.free` makes it move.
+    pub fixed: bool = false
+    pub awake: bool = true
+    /// Zero for a body that can never move.
+    mass: f32 = 0.0
+    /// Square of the way in one step that needs a longer look ahead. It is small for a thin body.
+    quick: f32 = 0.01
+    root_mass: f32 = 1.0
+    root_inertia: math.Vec3 = math.Vec3.ONE
+    still: f32 = 0.0
+    island: u32 = 0
+    moved: bool = true
+    large: bool = false
+    low: math.Vec3 = math.Vec3.ZERO
+    high: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn Body.moves(b: Body) -> bool { b.awake && !b.fixed }
+
+/// Two bodies start to touch. `speed` is the speed along `normal`, which points from `a` to `b`.
+@derive(Copy)
+pub struct Hit {
+    pub a: u32
+    pub b: u32
+    pub at: math.Vec3
+    pub normal: math.Vec3
+    pub speed: f32
+}
+
+pub struct World {
+    pub gravity: math.Vec3
+    pub bodies: Vec<Body>
+    /// The hits of the last step that are faster than `hit_speed`.
+    pub hits: Vec<Hit>
+    pub hit_speed: f32 = 1.0
+    /// Small steps in one step. More of them make a high stack stiffer.
+    pub steps: u32 = 4
+    pub sleeps: bool = true
+    /// Loss of spin for each second. Without it a ball on a level floor never stops.
+    pub spin_loss: f32 = 0.0
+    tick: u32 = 0
+    grid: Grid
+    pairs: Vec<Pair>
+    known: Known
+    solver: Solver
+    parent: Vec<u32>
+    frames: Vec<Frame>
+}
+
+/// Reserve all memory for `capacity` bodies. More bodies are possible, but then `box` and `ball` allocate. `World.step` allocates nothing while each body has 16 near
+/// neighbours or fewer on average.
+pub fn World.new(gravity: math.Vec3, capacity: u64) -> World {
+    let w = World { gravity, bodies: Vec.with_capacity<Body>(capacity), hits: Vec.with_capacity<Hit>(capacity*4),
+        grid: Grid.new(capacity), pairs: Vec.with_capacity<Pair>(capacity*16+1), known: Known.new(capacity*16),
+        solver: Solver.new(capacity), parent: Vec.with_capacity<u32>(capacity), frames: Vec.with_capacity<Frame>(capacity) }
+    // Pair 0 fills the lanes that a group of four does not use.
+    w.pairs.push(Pair {})
+    w
+}
+
+pub fn World.add(mut w: World, move b: Body, mass: f32, moment: math.Vec3) -> u32 {
+    let id = w.bodies.len().to_u32()
+    b.fixed = mass == 0.0
+    let thin = if b.radius > 0.0 { b.radius } else { std.f32.min(b.half.x,std.f32.min(b.half.y,b.half.z)) }
+    b.quick = std.f32.min(0.01,thin*thin)
+    if mass > 0.0 {
+        b.mass = mass
+        b.root_mass = 1.0/mass.sqrt()
+        b.root_inertia = math.Vec3.new(1.0/(moment.x*mass).sqrt(),1.0/(moment.y*mass).sqrt(),1.0/(moment.z*mass).sqrt())
+        w.grid.fit(2.0*(b.half.length()+b.radius))
+    }
+    w.bodies.push(b)
+    w.grid.reserve(w.bodies.len())
+    w.parent.push(id)
+    w.frames.push(frame(w.bodies[id.to_u64()].turn))
+    w.grid.changed = true
+    id
+}
+
+/// Zero mass makes a fixed body that can never move.
+pub fn World.box(mut w: World, half: math.Vec3, at: math.Vec3, turn: math.Quat, mass: f32) -> u32 {
+    assert half.x > 0.0 && half.y > 0.0 && half.z > 0.0 && mass >= 0.0
+    let h = half.mul(half)
+    w.add(Body { at, turn: turn.normalize_or_identity(), half },mass,
+        math.Vec3.new(h.y+h.z,h.x+h.z,h.x+h.y).scale(1.0/3.0))
+}
+
+pub fn World.ball(mut w: World, radius: f32, at: math.Vec3, mass: f32) -> u32 {
+    assert radius > 0.0 && mass >= 0.0
+    w.add(Body { at, half: math.Vec3.ZERO, radius },mass,math.Vec3.splat(0.4*radius*radius))
+}
+
+/// Hold a body in its place as a part of the level, until `free`.
+pub fn World.hold(mut w: World, id: u32) {
+    let i = id.to_u64()
+    w.bodies[i].fixed = true
+    w.bodies[i].velocity = math.Vec3.ZERO
+    w.bodies[i].spin = math.Vec3.ZERO
+}
+
+/// Let a held body move. Bodies that sleep on it wake up at the next contact.
+pub fn World.free(mut w: World, id: u32) {
+    let i = id.to_u64()
+    assert w.bodies[i].mass > 0.0
+    if !w.bodies[i].fixed { return }
+    w.bodies[i].fixed = false
+    w.bodies[i].awake = true
+    w.bodies[i].still = 0.0
+    w.bodies[i].moved = true
+    w.grid.changed = true
+}
+
+/// Set the speed of a body, and wake it with its island. A held body stays: use `free` before `launch`.
+pub fn World.launch(mut w: World, id: u32, velocity: math.Vec3, spin: math.Vec3) {
+    if w.bodies[id.to_u64()].fixed { return }
+    w.wake(id)
+    w.bodies[id.to_u64()].velocity = velocity
+    w.bodies[id.to_u64()].spin = spin
+}
+
+/// Put a body at a new place. Bodies that sleep at the old place or at the new one wake up. Do not write `at` or `turn` of a body directly.
+pub fn World.place(mut w: World, id: u32, at: math.Vec3, turn: math.Quat) {
+    let turn = turn.normalize_or_identity()
+    w.wake(id)
+    w.bodies[id.to_u64()].at = at
+    w.bodies[id.to_u64()].turn = turn
+    w.bodies[id.to_u64()].moved = true
+    w.grid.changed = true
+    w.frames[id.to_u64()] = frame(turn)
+}
+
+/// Run one fixed tick. Read `hits` before the next one.
+pub fn World.step(mut w: World, dt: f32) {
+    assert dt > 0.0
+    w.hits.clear()
+    w.find_pairs(dt)
+    w.touch(dt)
+    w.solver.run(mut w.bodies,mut w.frames,mut w.pairs,w.gravity,dt,w.steps,w.spin_loss)
+    w.tick += 1
+    if w.sleeps { w.rest(dt) }
+}
+
+/// A hash of the full state that changes the future. Use it in the state of a game.
+@overflow(wrap)
+pub fn World.digest(w: World) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in w.bodies {
+        let q = b.turn
+        for x in [b.at.x,b.at.y,b.at.z,q.x,q.y,q.z,q.w,b.velocity.x,b.velocity.y,b.velocity.z,b.spin.x,b.spin.y,b.spin.z,b.still] {
+            h = (h ^ x.to_bits().to_u64())*1099511628211
+        }
+        h = (h ^ (if b.moves() { 1 } else { 0 }))*1099511628211
+    }
+    h
+}

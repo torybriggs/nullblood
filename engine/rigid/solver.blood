@@ -1,0 +1,527 @@
+namespace nullblood.rigid
+
+// Soft contacts in small steps, four pairs together. Two pairs of one group never move the same body, so the
+// lanes of a group are independent. Order: groups of moving bodies first, then those on a fixed body.
+//
+// The solver uses scaled speeds: v' = v*sqrt(mass), and w' = sqrt(inertia)*w in the axes of the body. In these
+// units one vector for each point gives both the speed of the point and the answer of the body to a push.
+
+@derive(Copy)
+pub struct V3 { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+
+@inline
+priv fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x+b.x, y: a.y+b.y, z: a.z+b.z } }
+@inline
+priv fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x-b.x, y: a.y-b.y, z: a.z-b.z } }
+@inline
+priv fn V3.scale(a: V3, s: simd<f32, 4>) -> V3 { V3 { x: a.x*s, y: a.y*s, z: a.z*s } }
+@inline
+priv fn V3.dot(a: V3, b: V3) -> simd<f32, 4> { a.x*b.x+a.y*b.y+a.z*b.z }
+@inline
+priv fn V3.cross(a: V3, b: V3) -> V3 { V3 { x: a.y*b.z-a.z*b.y, y: a.z*b.x-a.x*b.z, z: a.x*b.y-a.y*b.x } }
+
+/// The speeds of one body and its way in this step, all in scaled units. Slot 0 stands for all fixed bodies.
+@repr(C) @derive(Copy)
+pub struct Motion {
+    v: simd<f32, 4>
+    w: simd<f32, 4>
+    p: simd<f32, 4>
+    q: simd<f32, 4>
+    /// The speeds before the contacts of this small step.
+    v0: simd<f32, 4>
+    w0: simd<f32, 4>
+}
+
+priv const STILL: Motion = Motion { v: ZERO, w: ZERO, p: ZERO, q: ZERO, v0: ZERO, w0: ZERO }
+
+/// The axes of one body, divided by the square root of the inertia. The last lane of `x` is 1/sqrt(mass).
+@repr(C) @derive(Copy)
+pub struct Axes {
+    x: simd<f32, 4>
+    y: simd<f32, 4>
+    z: simd<f32, 4>
+}
+
+@repr(C) @derive(Copy)
+pub struct Row {
+    a: V3
+    b: V3
+    mass: simd<f32, 4>
+    push: simd<f32, 4>
+}
+
+@repr(C) @derive(Copy)
+pub struct Group {
+    a: [u32; 4]
+    b: [u32; 4]
+    pair: [u32; 4]
+    /// The largest number of points of a lane.
+    most: u32
+    /// True if each point touched in the last pass with springs.
+    shut: bool
+    n: V3
+    t: V3
+    u: V3
+    sa: simd<f32, 4>
+    sb: simd<f32, 4>
+    friction: simd<f32, 4>
+    lever: simd<f32, 4>
+    gap: [simd<f32, 4>; 4]
+    points: [Row; 4]
+    drag_t: Row
+    drag_u: Row
+    twist: Row
+}
+
+pub struct Solver {
+    motion: Vec<Motion>
+    axes: Vec<Axes>
+    used: Vec<u64>
+    active: Vec<u32>
+    color: Vec<u32>
+    lanes: Vec<u32>
+    groups: Vec<Group>
+}
+
+priv const ZERO: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+priv const COLORS: u64 = 64
+/// Pairs on a fixed body take their colors from here.
+priv const GROUND: u64 = 18446744004990074880
+
+pub fn Solver.new(capacity: u64) -> Solver {
+    Solver { motion: Vec.with_capacity<Motion>(capacity+1), axes: Vec.with_capacity<Axes>(capacity+1), used: Vec.with_capacity<u64>(capacity+1),
+        active: Vec.with_capacity<u32>(capacity*16), color: Vec.with_capacity<u32>(capacity*16),
+        lanes: Vec.with_capacity<u32>(capacity*12), groups: Vec.with_capacity<Group>(capacity*3) }
+}
+
+priv struct Four { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, w: simd<f32, 4> }
+
+@inline
+priv fn across(a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4>) -> Four {
+    let p = std.simd.f32x4.to_array(a)
+    let q = std.simd.f32x4.to_array(b)
+    let r = std.simd.f32x4.to_array(c)
+    let s = std.simd.f32x4.to_array(d)
+    Four { x: std.simd.f32x4.from_array([p[0],q[0],r[0],s[0]]), y: std.simd.f32x4.from_array([p[1],q[1],r[1],s[1]]),
+        z: std.simd.f32x4.from_array([p[2],q[2],r[2],s[2]]), w: std.simd.f32x4.from_array([p[3],q[3],r[3],s[3]]) }
+}
+
+@inline
+priv fn Four.v(f: Four) -> V3 { V3 { x: f.x, y: f.y, z: f.z } }
+
+@inline
+priv fn slot(b: Body, i: u32) -> u32 { if b.fixed { 0 } else { i+1 } }
+
+// Give each pair a color. Two pairs with one color have no common body that moves.
+priv fn paint(bodies: [Body], pairs: [Pair], mut used: Vec<u64>, mut active: Vec<u32>, mut color: Vec<u32>, mut lanes: Vec<u32>) -> u64 {
+    used.clear()
+    for _ in 0..bodies.len()+1 { used.push(0) }
+    active.clear()
+    color.clear()
+    lanes.clear()
+    let size: [u32; 65] = [0; 65]
+    for k in 1..pairs.len() {
+        if pairs[k].count == 0 { continue }
+        let a = pairs[k].a.to_u64()
+        let b = pairs[k].b.to_u64()
+        let ma = bodies[a].moves()
+        let mb = bodies[b].moves()
+        if !ma && !mb { continue }
+        let taken: u64 = 0
+        if ma { taken = taken | used[a] }
+        if mb { taken = taken | used[b] }
+        let free = ~taken
+        if !(ma && mb) && free & GROUND != 0 { free = free & GROUND }
+        let c = free.trailing_zeros()
+        if c < COLORS {
+            if ma { used[a] = used[a] | (1u64 << c) }
+            if mb { used[b] = used[b] | (1u64 << c) }
+        }
+        active.push(k.to_u32())
+        color.push(c.to_u32())
+        size[c] += 1
+    }
+    // The first lane of each color. The pairs without a color get a group each.
+    let next: [u32; 65] = [0; 65]
+    let sum: u32 = 0
+    for c in 0u64..65 {
+        next[c] = sum
+        sum += if c < COLORS { (size[c]+3)/4*4 } else { size[c]*4 }
+    }
+    for _ in 0..sum { lanes.push(0) }
+    for i in 0..active.len() {
+        let c = color[i].to_u64()
+        lanes[next[c].to_u64()] = active[i]
+        next[c] += if c < COLORS { 1 } else { 4 }
+    }
+    (sum/4).to_u64()
+}
+
+@inline
+priv fn vec4(p: math.Vec3, q: math.Vec3, r: math.Vec3, s: math.Vec3) -> V3 {
+    V3 { x: std.simd.f32x4.from_array([p.x,q.x,r.x,s.x]), y: std.simd.f32x4.from_array([p.y,q.y,r.y,s.y]), z: std.simd.f32x4.from_array([p.z,q.z,r.z,s.z]) }
+}
+
+/// Speed and way of the bodies for this step.
+priv fn enter(bodies: [Body], frames: [Frame], mut motion: Vec<Motion>, mut axes: Vec<Axes>) {
+    motion.clear()
+    axes.clear()
+    motion.push(STILL)
+    axes.push(Axes { x: ZERO, y: ZERO, z: ZERO })
+    for i in 0..bodies.len() {
+        let b = bodies[i]
+        if !b.moves() {
+            motion.push(STILL)
+            axes.push(Axes { x: ZERO, y: ZERO, z: ZERO })
+            continue
+        }
+        let f = frames[i]
+        let r = b.root_inertia
+        let k = 1.0/b.root_mass
+        motion.push(Motion { v: std.simd.f32x4.from_array([b.velocity.x*k,b.velocity.y*k,b.velocity.z*k,0.0]),
+            w: std.simd.f32x4.from_array([f.x.dot(b.spin)/r.x,f.y.dot(b.spin)/r.y,f.z.dot(b.spin)/r.z,0.0]), ..STILL })
+        axes.push(Axes { x: std.simd.f32x4.from_array([f.x.x*r.x,f.x.y*r.x,f.x.z*r.x,b.root_mass]),
+            y: std.simd.f32x4.from_array([f.y.x*r.y,f.y.y*r.y,f.y.z*r.y,0.0]), z: std.simd.f32x4.from_array([f.z.x*r.z,f.z.y*r.z,f.z.z*r.z,0.0]) })
+    }
+}
+
+@inline
+priv fn turned(x: V3, y: V3, z: V3, v: V3) -> V3 { V3 { x: x.dot(v), y: y.dot(v), z: z.dot(v) } }
+
+@inline
+priv fn row(xa: V3, ya: V3, za: V3, xb: V3, yb: V3, zb: V3, ra: V3, rb: V3, n: V3, base: simd<f32, 4>, push: simd<f32, 4>) -> Row {
+    let a = turned(xa,ya,za,ra.cross(n))
+    let b = turned(xb,yb,zb,rb.cross(n))
+    Row { a, b, mass: std.simd.f32x4.splat(1.0)/(base+a.dot(a)+b.dot(b)), push }
+}
+
+priv fn prepare(bodies: [Body], pairs: [Pair], axes: [Axes], lanes: [u32], mut groups: Vec<Group>, count: u64) {
+    groups.clear()
+    let one = std.simd.f32x4.splat(1.0)
+    for g in 0..count {
+        let k = [lanes[4*g],lanes[4*g+1],lanes[4*g+2],lanes[4*g+3]]
+        let p0 = pairs[k[0].to_u64()]
+        let p1 = pairs[k[1].to_u64()]
+        let p2 = pairs[k[2].to_u64()]
+        let p3 = pairs[k[3].to_u64()]
+        let ia = [p0.a.to_u64(),p1.a.to_u64(),p2.a.to_u64(),p3.a.to_u64()]
+        let ib = [p0.b.to_u64(),p1.b.to_u64(),p2.b.to_u64(),p3.b.to_u64()]
+        let a = [slot(bodies[ia[0]],p0.a),slot(bodies[ia[1]],p1.a),slot(bodies[ia[2]],p2.a),slot(bodies[ia[3]],p3.a)]
+        let b = [slot(bodies[ib[0]],p0.b),slot(bodies[ib[1]],p1.b),slot(bodies[ib[2]],p2.b),slot(bodies[ib[3]],p3.b)]
+        // An empty lane is pair 0, which has no points. It must not touch body 0.
+        for i in 0u64..4 {
+            if k[i] == 0 {
+                a[i] = 0
+                b[i] = 0
+            }
+        }
+        let a0 = axes[a[0].to_u64()]
+        let a1 = axes[a[1].to_u64()]
+        let a2 = axes[a[2].to_u64()]
+        let a3 = axes[a[3].to_u64()]
+        let b0 = axes[b[0].to_u64()]
+        let b1 = axes[b[1].to_u64()]
+        let b2 = axes[b[2].to_u64()]
+        let b3 = axes[b[3].to_u64()]
+        let fa = across(a0.x,a1.x,a2.x,a3.x)
+        let fb = across(b0.x,b1.x,b2.x,b3.x)
+        let xa = fa.v()
+        let xb = fb.v()
+        let ya = across(a0.y,a1.y,a2.y,a3.y).v()
+        let yb = across(b0.y,b1.y,b2.y,b3.y).v()
+        let za = across(a0.z,a1.z,a2.z,a3.z).v()
+        let zb = across(b0.z,b1.z,b2.z,b3.z).v()
+        // A lane without a body that moves is empty. One keeps its division finite.
+        let base = fa.w*fa.w+fb.w*fb.w
+        let empty = base <= ZERO
+        base = std.simd.f32x4.select(empty,one,base)
+        let n = vec4(p0.n,p1.n,p2.n,p3.n)
+        // Two directions in the contact plane. Take the axis that is farthest from the normal.
+        let steep = std.simd.f32x4.abs(n.y) > std.simd.f32x4.splat(0.7)
+        let ex = std.simd.f32x4.select(steep,one,ZERO)
+        let ey = std.simd.f32x4.select(steep,ZERO,one)
+        let t = V3 { x: ey*n.z, y: -(ex*n.z), z: ex*n.y-ey*n.x }
+        t = t.scale(one/std.simd.f32x4.sqrt(t.dot(t)))
+        let u = n.cross(t)
+        let counts = [p0.count,p1.count,p2.count,p3.count]
+        let points: [Row; 4] = [Row { a: V3 { x: ZERO, y: ZERO, z: ZERO }, b: V3 { x: ZERO, y: ZERO, z: ZERO }, mass: ZERO, push: ZERO }; 4]
+        // A lane without a point has a deep gap, no mass and no push. So it is shut, and it does nothing.
+        let gap: [simd<f32, 4>; 4] = [-one; 4]
+        let ma = V3 { x: ZERO, y: ZERO, z: ZERO }
+        let mb = ma
+        let arms: [V3; 4] = [ma; 4]
+        let some: [simd<f32, 4>; 4] = [ZERO; 4]
+        let most = std.num.max(std.num.max(counts[0],counts[1]),std.num.max(counts[2],counts[3])).to_u64()
+        for i in 0..most {
+            let on = std.simd.f32x4.from_array([has(counts[0],i),has(counts[1],i),has(counts[2],i),has(counts[3],i)])
+            some[i] = on
+            let ra = vec4(p0.points[i].arm_a,p1.points[i].arm_a,p2.points[i].arm_a,p3.points[i].arm_a)
+            let rb = vec4(p0.points[i].arm_b,p1.points[i].arm_b,p2.points[i].arm_b,p3.points[i].arm_b)
+            arms[i] = ra
+            ma = ma.add(ra.scale(on))
+            mb = mb.add(rb.scale(on))
+            let r = row(xa,ya,za,xb,yb,zb,ra,rb,n,base,std.simd.f32x4.from_array([p0.points[i].push,p1.points[i].push,p2.points[i].push,p3.points[i].push])*on)
+            r.mass = r.mass*on
+            points[i] = r
+            gap[i] = std.simd.f32x4.select(on > ZERO,std.simd.f32x4.from_array([p0.points[i].gap,p1.points[i].gap,p2.points[i].gap,p3.points[i].gap]),-one)
+        }
+        let share = one/std.simd.f32x4.max(std.simd.f32x4.from_array([counts[0].to_f32(),counts[1].to_f32(),counts[2].to_f32(),counts[3].to_f32()]),one)
+        ma = ma.scale(share)
+        mb = mb.scale(share)
+        // The mean distance of the points from their middle is the lever of the twist friction.
+        let lever = ZERO
+        for i in 0..most {
+            let s = arms[i].sub(ma)
+            lever = lever+std.simd.f32x4.sqrt(s.dot(s))*some[i]
+        }
+        let drag = vec4(p0.drag,p1.drag,p2.drag,p3.drag)
+        let on = std.simd.f32x4.select(empty,ZERO,one)
+        let drag_t = row(xa,ya,za,xb,yb,zb,ma,mb,t,base,drag.dot(t)*on)
+        let drag_u = row(xa,ya,za,xb,yb,zb,ma,mb,u,base,drag.dot(u)*on)
+        let ta = turned(xa,ya,za,n)
+        let tb = turned(xb,yb,zb,n)
+        let stiff = ta.dot(ta)+tb.dot(tb)
+        let twist = Row { a: ta, b: tb, mass: std.simd.f32x4.select(stiff > ZERO,one/std.simd.f32x4.max(stiff,std.simd.f32x4.splat(1.0e-20)),ZERO),
+            push: std.simd.f32x4.from_array([p0.twist,p1.twist,p2.twist,p3.twist])*on }
+        let friction = std.simd.f32x4.sqrt(std.simd.f32x4.from_array([bodies[ia[0]].friction*bodies[ib[0]].friction,bodies[ia[1]].friction*bodies[ib[1]].friction,
+            bodies[ia[2]].friction*bodies[ib[2]].friction,bodies[ia[3]].friction*bodies[ib[3]].friction]))
+        groups.push(Group { a, b, pair: k, most: most.to_u32(), shut: false, n, t, u, sa: fa.w, sb: fb.w, friction, lever: lever*share, gap, points, drag_t, drag_u, twist })
+    }
+}
+
+@inline
+priv fn has(count: u32, i: u64) -> f32 { if i < count.to_u64() { 1.0 } else { 0.0 } }
+
+// Put four vectors back in the slots of their bodies.
+@inline
+priv fn keep(mut m: [Motion], ids: [u32; 4], v: V3, w: V3) {
+    let a = across(v.x,v.y,v.z,ZERO)
+    let b = across(w.x,w.y,w.z,ZERO)
+    m[ids[0].to_u64()].v = a.x
+    m[ids[0].to_u64()].w = b.x
+    m[ids[1].to_u64()].v = a.y
+    m[ids[1].to_u64()].w = b.y
+    m[ids[2].to_u64()].v = a.z
+    m[ids[2].to_u64()].w = b.z
+    m[ids[3].to_u64()].v = a.w
+    m[ids[3].to_u64()].w = b.w
+}
+
+// Start the step with the pushes of the last one.
+priv fn warm(mut m: [Motion], groups: [Group]) {
+    for g in groups {
+        let a0 = m[g.a[0].to_u64()]
+        let a1 = m[g.a[1].to_u64()]
+        let a2 = m[g.a[2].to_u64()]
+        let a3 = m[g.a[3].to_u64()]
+        let b0 = m[g.b[0].to_u64()]
+        let b1 = m[g.b[1].to_u64()]
+        let b2 = m[g.b[2].to_u64()]
+        let b3 = m[g.b[3].to_u64()]
+        let va = across(a0.v,a1.v,a2.v,a3.v).v()
+        let wa = across(a0.w,a1.w,a2.w,a3.w).v()
+        let vb = across(b0.v,b1.v,b2.v,b3.v).v()
+        let wb = across(b0.w,b1.w,b2.w,b3.w).v()
+        let sum = ZERO
+        for r in g.points {
+            sum = sum+r.push
+            wa = wa.sub(r.a.scale(r.push))
+            wb = wb.add(r.b.scale(r.push))
+        }
+        let p = g.n.scale(sum).add(g.t.scale(g.drag_t.push)).add(g.u.scale(g.drag_u.push))
+        wa = wa.sub(g.drag_t.a.scale(g.drag_t.push)).sub(g.drag_u.a.scale(g.drag_u.push)).sub(g.twist.a.scale(g.twist.push))
+        wb = wb.add(g.drag_t.b.scale(g.drag_t.push)).add(g.drag_u.b.scale(g.drag_u.push)).add(g.twist.b.scale(g.twist.push))
+        va = va.sub(p.scale(g.sa))
+        vb = vb.add(p.scale(g.sb))
+        keep(mut m,g.a,va,wa)
+        keep(mut m,g.b,vb,wb)
+    }
+}
+
+@derive(Copy)
+priv struct Soft { rate: f32, mass: f32, ease: f32 }
+
+// Friction first, with the pushes that the points have now. The points come last, because they matter most.
+@inline
+priv fn rub(mut g: Group, mut va: V3, mut wa: V3, mut vb: V3, mut wb: V3) {
+    let total = g.points[0].push+g.points[1].push+g.points[2].push+g.points[3].push
+    let limit = g.friction*total
+    let bound = limit*g.lever
+    let spin = wb.dot(g.twist.b)-wa.dot(g.twist.a)
+    let turn = std.simd.f32x4.max(-bound,std.simd.f32x4.min(bound,g.twist.push-spin*g.twist.mass))
+    let dt = turn-g.twist.push
+    g.twist.push = turn
+    wa = wa.sub(g.twist.a.scale(dt))
+    wb = wb.add(g.twist.b.scale(dt))
+    let dv = vb.scale(g.sb).sub(va.scale(g.sa))
+    let ft = g.drag_t.push-(dv.dot(g.t)+wb.dot(g.drag_t.b)-wa.dot(g.drag_t.a))*g.drag_t.mass
+    let fu = g.drag_u.push-(dv.dot(g.u)+wb.dot(g.drag_u.b)-wa.dot(g.drag_u.a))*g.drag_u.mass
+    let size = std.simd.f32x4.sqrt(ft*ft+fu*fu)
+    let cut = std.simd.f32x4.select(size > limit,limit/std.simd.f32x4.max(size,std.simd.f32x4.splat(1.0e-20)),std.simd.f32x4.splat(1.0))
+    ft = ft*cut
+    fu = fu*cut
+    let ht = ft-g.drag_t.push
+    let hu = fu-g.drag_u.push
+    g.drag_t.push = ft
+    g.drag_u.push = fu
+    let p = g.t.scale(ht).add(g.u.scale(hu))
+    va = va.sub(p.scale(g.sa))
+    vb = vb.add(p.scale(g.sb))
+    wa = wa.sub(g.drag_t.a.scale(ht)).sub(g.drag_u.a.scale(hu))
+    wb = wb.add(g.drag_t.b.scale(ht)).add(g.drag_u.b.scale(hu))
+}
+
+// With `springs` a contact pushes the bodies apart. Without them it takes away the speed that the springs added.
+priv fn solve(mut m: [Motion], mut groups: [Group], h: f32, soft: Soft, springs: bool) {
+    let rate = std.simd.f32x4.splat(soft.rate)
+    let stiff = std.simd.f32x4.splat(soft.mass)
+    let ease = std.simd.f32x4.splat(soft.ease)
+    let slowest = std.simd.f32x4.splat(-3.0)
+    let often = std.simd.f32x4.splat(1.0/h)
+    let one = std.simd.f32x4.splat(1.0)
+    for g in mut groups {
+        let a0 = m[g.a[0].to_u64()]
+        let a1 = m[g.a[1].to_u64()]
+        let a2 = m[g.a[2].to_u64()]
+        let a3 = m[g.a[3].to_u64()]
+        let b0 = m[g.b[0].to_u64()]
+        let b1 = m[g.b[1].to_u64()]
+        let b2 = m[g.b[2].to_u64()]
+        let b3 = m[g.b[3].to_u64()]
+        let va = across(a0.v,a1.v,a2.v,a3.v).v()
+        let wa = across(a0.w,a1.w,a2.w,a3.w).v()
+        let vb = across(b0.v,b1.v,b2.v,b3.v).v()
+        let wb = across(b0.w,b1.w,b2.w,b3.w).v()
+        rub(mut g,mut va,mut wa,mut vb,mut wb)
+        // All points share the normal, so their speeds along it start from one number.
+        let along = vb.scale(g.sb).sub(va.scale(g.sa)).dot(g.n)
+        let light = g.sa*g.sa+g.sb*g.sb
+        let sum = ZERO
+        if !springs && g.shut {
+            for i in 0..g.most.to_u64() {
+                let r = g.points[i]
+                let push = std.simd.f32x4.max(r.push-(along+wb.dot(r.b)-wa.dot(r.a))*r.mass,ZERO)
+                let d = push-r.push
+                g.points[i].push = push
+                sum = sum+d
+                along = along+d*light
+                wa = wa.sub(r.a.scale(d))
+                wb = wb.add(r.b.scale(d))
+            }
+        } else {
+            let pa = across(a0.p,a1.p,a2.p,a3.p).v()
+            let qa = across(a0.q,a1.q,a2.q,a3.q).v()
+            let pb = across(b0.p,b1.p,b2.p,b3.p).v()
+            let qb = across(b0.q,b1.q,b2.q,b3.q).v()
+            let ahead = pb.scale(g.sb).sub(pa.scale(g.sa)).dot(g.n)
+            let widest = -one
+            for i in 0..g.most.to_u64() {
+                let r = g.points[i]
+                let s = g.gap[i]+ahead+qb.dot(r.b)-qa.dot(r.a)
+                widest = std.simd.f32x4.max(widest,s)
+                let open = s > ZERO
+                let bias = std.simd.f32x4.select(open,s*often,std.simd.f32x4.max(s*rate,slowest))
+                let k = std.simd.f32x4.select(open,one,stiff)
+                let e = std.simd.f32x4.select(open,ZERO,ease)
+                let push = std.simd.f32x4.max(r.push-(along+wb.dot(r.b)-wa.dot(r.a)+bias)*r.mass*k-r.push*e,ZERO)
+                let d = push-r.push
+                g.points[i].push = push
+                sum = sum+d
+                along = along+d*light
+                wa = wa.sub(r.a.scale(d))
+                wb = wb.add(r.b.scale(d))
+            }
+            if springs { g.shut = !std.simd.boolx4.any(widest > ZERO) }
+        }
+        va = va.sub(g.n.scale(sum*g.sa))
+        vb = vb.add(g.n.scale(sum*g.sb))
+        keep(mut m,g.a,va,wa)
+        keep(mut m,g.b,vb,wb)
+    }
+}
+
+// Add the pull to each body. After the first small step, also add the push that its contacts gave in the last one:
+// that is the sum of all their pushes, so it starts the contacts warm without a look at them.
+priv fn fall(mut m: [Motion], bodies: [Body], gravity: math.Vec3, h: f32, spin_loss: f32, first: bool) {
+    let g = std.simd.f32x4.from_array([gravity.x*h,gravity.y*h,gravity.z*h,0.0])
+    let hold = std.simd.f32x4.splat(1.0/(1.0+h*spin_loss))
+    for i in 0..bodies.len() {
+        if !bodies[i].moves() { continue }
+        let b = m[i+1]
+        let v = b.v+g*std.simd.f32x4.splat(1.0/bodies[i].root_mass)
+        let w = b.w*hold
+        m[i+1].v = if first { v } else { v+(b.v-b.v0) }
+        m[i+1].w = if first { w } else { w+(b.w-b.w0) }
+        m[i+1].v0 = v
+        m[i+1].w0 = w
+    }
+}
+
+priv fn go(mut m: [Motion], h: f32) {
+    let t = std.simd.f32x4.splat(h)
+    for b in mut m {
+        b.p = b.p+b.v*t
+        b.q = b.q+b.w*t
+    }
+}
+
+priv fn leave(mut bodies: [Body], mut frames: [Frame], m: [Motion], axes: [Axes]) {
+    for i in 0..bodies.len() {
+        if !bodies[i].moves() { continue }
+        let k = bodies[i].root_mass
+        let v = std.simd.f32x4.to_array(m[i+1].v)
+        let p = std.simd.f32x4.to_array(m[i+1].p)
+        let w = std.simd.f32x4.to_array(m[i+1].w)
+        let q = std.simd.f32x4.to_array(m[i+1].q)
+        let x = std.simd.f32x4.to_array(axes[i+1].x)
+        let y = std.simd.f32x4.to_array(axes[i+1].y)
+        let z = std.simd.f32x4.to_array(axes[i+1].z)
+        let f = Frame { x: math.Vec3.new(x[0],x[1],x[2]), y: math.Vec3.new(y[0],y[1],y[2]), z: math.Vec3.new(z[0],z[1],z[2]) }
+        bodies[i].velocity = math.Vec3.new(v[0],v[1],v[2]).scale(k)
+        bodies[i].at = bodies[i].at.add(math.Vec3.new(p[0],p[1],p[2]).scale(k))
+        bodies[i].spin = f.to(math.Vec3.new(w[0],w[1],w[2]))
+        let half = f.to(math.Vec3.new(q[0],q[1],q[2])).scale(0.5)
+        bodies[i].turn = math.Quat { x: half.x, y: half.y, z: half.z, w: 1.0 }.mul(bodies[i].turn).normalize_or_identity()
+        frames[i] = frame(bodies[i].turn)
+    }
+}
+
+priv fn store(mut pairs: [Pair], groups: [Group]) {
+    for g in groups {
+        let twist = std.simd.f32x4.to_array(g.twist.push)
+        let d = g.t.scale(g.drag_t.push).add(g.u.scale(g.drag_u.push))
+        let dx = std.simd.f32x4.to_array(d.x)
+        let dy = std.simd.f32x4.to_array(d.y)
+        let dz = std.simd.f32x4.to_array(d.z)
+        let push = [std.simd.f32x4.to_array(g.points[0].push),std.simd.f32x4.to_array(g.points[1].push),
+            std.simd.f32x4.to_array(g.points[2].push),std.simd.f32x4.to_array(g.points[3].push)]
+        for i in 0u64..4 {
+            let k = g.pair[i].to_u64()
+            if k == 0 { continue }
+            pairs[k].drag = math.Vec3.new(dx[i],dy[i],dz[i])
+            pairs[k].twist = twist[i]
+            for j in 0u64..4 { pairs[k].points[j].push = push[j][i] }
+        }
+    }
+}
+
+pub fn Solver.run(mut s: Solver, mut bodies: [Body], mut frames: [Frame], mut pairs: [Pair], gravity: math.Vec3, dt: f32, steps: u32, spin_loss: f32) {
+    enter(bodies,frames,mut s.motion,mut s.axes)
+    let count = paint(bodies,pairs,mut s.used,mut s.active,mut s.color,mut s.lanes)
+    prepare(bodies,pairs,s.axes,s.lanes,mut s.groups,count)
+    let h = dt/steps.to_f32()
+    // A spring of 30 Hz, or slower for large steps, with ten times the critical damping.
+    let omega = 6.2831853*std.f32.min(30.0,0.25/h)
+    let a1 = 20.0+h*omega
+    let a2 = h*omega*a1
+    let a3 = 1.0/(1.0+a2)
+    for i in 0..steps {
+        fall(mut s.motion,bodies,gravity,h,spin_loss,i == 0)
+        if i == 0 { warm(mut s.motion,s.groups) }
+        solve(mut s.motion,mut s.groups,h,Soft { rate: omega/a1, mass: a2*a3, ease: a3 },true)
+        go(mut s.motion,h)
+        solve(mut s.motion,mut s.groups,h,Soft { rate: 0.0, mass: 1.0, ease: 0.0 },false)
+    }
+    leave(mut bodies,mut frames,s.motion,s.axes)
+    store(mut pairs,s.groups)
+}

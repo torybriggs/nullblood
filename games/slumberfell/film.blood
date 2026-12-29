@@ -1,0 +1,159 @@
+/// Short views of what the hero did far away: the gold that runs to the Sleeper, the eye that opens, and the face that answers the bell. The valley waits for it.
+namespace slumberfell
+
+@derive(Copy, Eq)
+pub enum Scene { Vein { well: u32 }, Eye, Bell }
+@derive(Copy)
+pub struct Film { pub scene: Scene, pub since: u32 = 0, skip: bool = false }
+
+/// The first ticks of a film: it shows its place, and a press in them ends it after them.
+const HOLD: u32 = 45
+
+/// The first line is the longest.
+const VEIN_TICKS: [u32; 3] = [500, 330, 300]
+fn Film.ticks(f: Film) -> u32 { match f.scene { .Vein { well } => VEIN_TICKS[well.to_u64()], .Eye => 540, .Bell => 180 } }
+
+/// One tick of the film in place of the valley. The gold and the eye go on at the speed of the camera.
+fn World.show(mut w: World, old: Film, pressed: bool) {
+    let f = Film { scene: old.scene, since: old.since + 1, skip: old.skip || pressed }
+    let part = std.f32.min(f.since.to_f32() / f.ticks().to_f32(), 1.0)
+    let ends = part == 1.0 || f.skip && f.since > HOLD
+    match f.scene {
+        .Vein { well } => {
+            w.veins[well.to_u64()] = if ends { 1.0 } else { std.f32.max(w.veins[well.to_u64()], std.f32.min(part * (if well == 0 { 1.12 / TIGHT } else { 1.12 }), 1.0)) }
+            if well == 0 && call_flies(part) == 1.0 && call_flies(part - 1.0 / f.ticks().to_f32()) < 1.0 { w.emit(.Called { ear: over_first(part).eye }) }
+        }
+        .Eye => w.eye = if ends { 1.0 } else { std.f32.smoothstep(0.16, 0.86, part) }
+        .Bell => w.rung += 1
+    }
+    if !ends { w.film = .Some(f); return }
+    w.film = .None
+    // The world stood still in the film. The first picture after it must not show the sign of an act that is done.
+    w.chance = w.offer()
+    w.pull.near = 0
+    w.hush()
+    if f.scene is .Bell { w.looks_in() }
+    if f.scene is .Vein { well } {
+        if w.stage() == 3 { w.emit(.Eye); w.film = .Some(Film { scene: .Eye }) } else { w.looks_on() }
+        if well == 0 { w.pass_day() }
+    }
+}
+
+/// A person comes back from a film to a fight that they do not see yet. So all enemies lie down in the film, and no stone flies.
+/// The first one wakes after `PEACE`, and the others one by one.
+priv fn World.hush(mut w: World) {
+    let wait = PEACE
+    for i in 0..w.shards.len() {
+        if !w.shards[i].awake() { continue }
+        w.shards[i] = Shard { mood: .Heap, since: 0, velocity: math.Vec3.ZERO, blow: math.Vec3.ZERO, wait, ..w.shards[i] }
+        wait += PEACE_NEXT
+    }
+    for i in 0..w.wicks.len() {
+        if !w.wicks[i].awake() { continue }
+        w.wicks[i].lies_down(wait)
+        wait += PEACE_NEXT
+    }
+    for i in 0..MOST_SHOTS { w.shots[i].live = false }
+}
+/// Ticks.
+const PEACE: u32 = 210
+const PEACE_NEXT: u32 = 90
+
+/// After the film the hero and the view are turned to the next goal. The cut of the film hides the turn. If the way starts at the side of the goal,
+/// the view is between the two and nearer to the goal, so both are in the picture of a phone.
+priv fn World.looks_on(mut w: World) {
+    let ((goal, ahead, _), at) = (goal_of(w), w.hero.at())
+    let (to_goal, to_way) = (std.f32.atan2(goal.x - at.x, goal.z - at.z), std.f32.atan2(ahead.x - at.x, ahead.z - at.z))
+    let apart = nullblood.feel.wrap_angle(to_way - to_goal)
+    w.turns_to(nullblood.feel.wrap_angle(to_goal + if apart.abs() < BOTH { apart * 0.35 } else { 0.0 }))
+}
+/// After the strike: the way into the bell. A light goes there one time. A person who is in the bell or before the crack sees it already.
+priv fn World.looks_in(mut w: World) {
+    let at = w.hero.at()
+    let mouth = crack_mouth(at)
+    if std.f32.hypot(at.x - BELL.x, at.z - BELL.z) < (BRONZE_IN + BRONZE_OUT) * 0.5 || std.f32.hypot(at.x - mouth.x, at.z - mouth.z) < 9.0 { return }
+    w.turns_to(std.f32.atan2(mouth.x - at.x, mouth.z - at.z))
+    w.pull.once(mouth, round_bell(at, mouth))
+}
+priv fn World.turns_to(mut w: World, yaw: f32) {
+    w.aim = nullblood.phys.Aim.new(yaw, NEXT_PITCH)
+    w.hero.walk.facing = yaw
+}
+const BOTH: f32 = 0.75
+const NEXT_PITCH: f32 = 0.04
+
+/// The camera of the film, or of the last picture. `calm` is for a person who does not want much motion: it stands.
+fn World.film_view(w: World, part: f32, calm: bool) -> Option<nullblood.r3d.Camera> {
+    if w.phase == .Ended {
+        let t = std.f32.smoothstep(0.0, 1.0, std.f32.min((w.since.to_f32() + part) / 900.0, 1.0))
+        return .Some(before_eye(w.valley, 0.45 + if calm { 0.5 } else { 0.55 * t }))
+    }
+    if w.film is .Some(f) {
+        let t = std.f32.min((f.since.to_f32() + part) / f.ticks().to_f32(), 1.0)
+        match f.scene {
+            .Vein { well } => .Some(if well == 0 { over_first(if !calm { t } else if t < TIGHT { TIGHT - 0.04 } else { 1.0 }) } else { along(w.valley, well.to_u64(), if calm { 0.4 } else { t }) })
+            .Bell => .Some(through_bell(w.valley, if calm { 0.55 } else { std.f32.smoothstep(-0.1, 1.05, t) }))
+            .Eye => .Some(before_eye(w.valley, if calm { 0.5 } else { std.f32.smoothstep(-0.2, 1.1, t) * 0.8 }))
+        }
+    } else { .None }
+}
+
+/// Over the grass of the ledge to the eye.
+priv fn before_eye(v: Valley, t: f32) -> nullblood.r3d.Camera {
+    let (x, z) = (174.0 + 15.0 * t, -127.0 - 16.0 * t)
+    let high = std.f32.max(v.height(x, z), EYE.y) + 8.0 - 4.5 * t
+    nullblood.r3d.Camera { eye: math.Vec3.new(x, high, z), target: LID.sub(math.Vec3.Y.scale(3.0)), fov: 0.95, near: 0.08 }
+}
+
+/// From the road before the bell through its crack: the bronze goes to both sides, and the face of the giant fills the picture.
+priv fn through_bell(v: Valley, t: f32) -> nullblood.r3d.Camera {
+    let eye = BELL.at().add(nullblood.phys.way_of(BELL_YAW).scale(-23.0 + 30.0 * t))
+    eye.y = v.height(eye.x, eye.z) + 3.4
+    nullblood.r3d.Camera { eye, target: LID.sub(math.Vec3.Y.scale(16.0 - 6.0 * t)), fov: 0.95 - 0.36 * t, near: 0.08 }
+}
+
+/// The first well: the camera goes up from the well, and gold runs to the needle. The thread of the needle becomes tight. Then a light leaves the thread,
+/// and the view turns with it to the split bell. So a person sees the cause (the well), the change (the thread) and the next place (the bell).
+fn over_first(t: f32) -> nullblood.r3d.Camera {
+    let way = RING.at().sub(LONE.at()).normalize_or_zero()
+    let (go, turn) = (std.f32.smoothstep(0.0, TIGHT, t), std.f32.smoothstep(TIGHT - 0.04, 0.91, t))
+    let up = LONE.at().add(way.scale(-9.0 + 40.0 * go)).add(math.Vec3.Y.scale(4.0 + 24.0 * go))
+    let eye = up.lerp(BELL.at().add(math.Vec3.Y.scale(40.0)), 0.16 * turn)
+    // At the start it looks level over the well. When the thread is tight, it is in the middle.
+    let (needle, ring) = (NEEDLE.at().add(math.Vec3.Y.scale(30.0)), RING.at())
+    let first = LONE.at().add(needle.lerp(ring, 0.35).sub(LONE.at()).mul(math.Vec3.new(1.0, 0.10, 1.0)))
+    // It turns at an even speed, and not on a straight line between the two places.
+    let (from, to) = (first.lerp(needle.lerp(ring, 0.3), go).sub(eye), BELL.at().add(math.Vec3.Y.scale(11.0)).sub(eye))
+    let (a, b) = (std.f32.atan2(from.x, from.z), std.f32.atan2(to.x, to.z))
+    let yaw = a + nullblood.feel.wrap_angle(b - a) * turn
+    let (la, lb) = (std.f32.hypot(from.x, from.z), std.f32.hypot(to.x, to.z))
+    let fall = std.f32.lerp(from.y / la, to.y / lb, turn)
+    nullblood.r3d.Camera { eye, target: eye.add(math.Vec3.new(yaw.sin(), fall, yaw.cos()).scale(100.0)), fov: 0.95 - 0.35 * turn, near: 0.08 }
+}
+/// The part of the film where the thread is tight.
+const TIGHT: f32 = 0.60
+/// The part of its way that the light from the needle to the bell has done.
+fn call_flies(t: f32) -> f32 { std.f32.smoothstep(TIGHT - 0.06, 0.90, t) }
+/// The place of that light. It goes over the land in a high line.
+fn call_at(part: f32) -> math.Vec3 {
+    let (from, to) = (NEEDLE.at().add(math.Vec3.Y.scale(34.0)), BELL.at().add(math.Vec3.Y.scale(16.0)))
+    from.lerp(to, part).add(math.Vec3.Y.scale(60.0 * part * (1.0 - part)))
+}
+
+/// Behind the head of the light, above the trees. At the end the camera looks up at the Sleeper.
+fn along(v: Valley, line: u64, t: f32) -> nullblood.r3d.Camera {
+    let eye = above_line(v, line, t * 0.80 - 0.16, 25.0 - 6.0 * t)
+    let head = above_line(v, line, t * 0.95 + 0.12, 0.0)
+    let up = std.f32.smoothstep(0.45, 1.0, t)
+    nullblood.r3d.Camera { eye, target: head.add(LID.sub(head).scale(up)), fov: 0.95, near: 0.08 }
+}
+
+/// A smooth way over the corners of a line and over the hills. Before the start it goes on straight.
+priv fn above_line(v: Valley, line: u64, t: f32, high: f32) -> math.Vec3 {
+    let sum = math.Vec3.ZERO
+    for k in 0..9 {
+        let p = on_line(line, t + (k.to_f32() - 4.0) * 0.035)
+        sum = sum.add(math.Vec3.new(p.x, std.f32.max(v.height(p.x, p.y), 0.0), p.y))
+    }
+    sum.scale(1.0 / 9.0).add(math.Vec3.Y.scale(high))
+}

@@ -1,0 +1,185 @@
+namespace nullblood.post
+
+/// The grid stores cumulative light from the eye to each slice. The base sky
+/// and extinction stay in the surface shader. Add the sun and local lights once.
+@derive(Copy)
+struct FogGrid {
+    volume: nullblood.gfx.Texture
+    group: nullblood.gfx.BindGroup
+    apply: Screen
+    x: u32
+    y: u32
+}
+
+@derive(Copy)
+pub struct Volume {
+    layout: nullblood.gfx.BindLayout
+    result: nullblood.gfx.BindLayout
+    data: nullblood.gfx.Buffer
+    linear: nullblood.gfx.Sampler
+    pass: nullblood.gfx.ComputePass
+    pipe: nullblood.gfx.ComputePipeline
+    grid: FogGrid
+}
+
+/// Source buffers have the r3d Frame and Light layouts. Use one view per camera.
+@derive(Copy)
+pub struct FogInputs {
+    pub hdr: nullblood.gfx.TextureView
+    pub depth: nullblood.gfx.TextureView
+    pub frame: nullblood.gfx.Buffer
+    pub frame_bytes: u64
+    pub lights: nullblood.gfx.Buffer
+    pub shadow: nullblood.gfx.TextureView
+    pub comparison: nullblood.gfx.Sampler
+    pub width: u32
+    pub height: u32
+}
+
+fn fog_grid(mut g: nullblood.gfx.Gpu, inputs: FogInputs, layout: nullblood.gfx.BindLayout, result: nullblood.gfx.BindLayout,
+            data: nullblood.gfx.Buffer, linear: nullblood.gfx.Sampler, combine: nullblood.gfx.RenderPipeline) -> FogGrid {
+    let x = (inputs.width+15)/16
+    let y = (inputs.height+15)/16
+    let volume = g.texture(nullblood.gfx.TextureDesc {
+        label: "lit fog", dimension: "3d", format: HDR, size: nullblood.gfx.Extent { width: x, height: y, depth_or_array_layers: 48 }
+        usage: nullblood.gfx.TEXTURE_STORAGE | nullblood.gfx.TEXTURE_BINDING
+    })
+    let view = g.view(nullblood.gfx.ViewDesc { texture: volume, dimension: "3d" })
+    let group = g.bind_group("mist", layout, [
+        nullblood.gfx.Bind.buffer(0, inputs.frame, 0, inputs.frame_bytes), nullblood.gfx.Bind.buffer(1, inputs.lights, 0, 4096)
+        nullblood.gfx.Bind.view(2, inputs.shadow), nullblood.gfx.Bind.sampler(3, inputs.comparison)
+        nullblood.gfx.Bind.view(4, view), nullblood.gfx.Bind.buffer(5, data, 0, 16)
+    ])
+    let read = g.bind_group("mist", result, [
+        nullblood.gfx.Bind.buffer(0, inputs.frame, 0, inputs.frame_bytes), nullblood.gfx.Bind.buffer(5, data, 0, 16)
+        nullblood.gfx.Bind.view(6, view), nullblood.gfx.Bind.sampler(7, linear), nullblood.gfx.Bind.view(8, inputs.depth)
+    ])
+    let pass = g.pass(nullblood.gfx.PassDesc {
+        label: "mist", color_attachments: [nullblood.gfx.ColorAttachment { view: inputs.hdr, load_op: "load" }]
+    })
+    FogGrid { volume, group, apply: Screen { pass, pipe: combine, group: read }, x, y }
+}
+
+pub fn Volume.create(mut g: nullblood.gfx.Gpu, frame_wgsl: str, inputs: FogInputs) -> Volume {
+    let compute = nullblood.gfx.STAGE_COMPUTE
+    let layout = g.bind_layout("mist", [
+        nullblood.gfx.Slot.buffer(0, compute, "uniform")
+        nullblood.gfx.Slot.buffer(1, compute, "read-only-storage")
+        nullblood.gfx.Slot.texture(2, compute, "depth", "2d-array")
+        nullblood.gfx.Slot.sampler(3, compute, "comparison")
+        nullblood.gfx.Slot.storage_texture(4, compute, "write-only", HDR.clone(), "3d")
+        nullblood.gfx.Slot.buffer(5, compute, "uniform")
+    ])
+    let result = g.bind_layout("mist", [
+        nullblood.gfx.Slot.buffer(0, FRAG, "uniform"), nullblood.gfx.Slot.buffer(5, FRAG, "uniform")
+        nullblood.gfx.Slot.texture(6, FRAG, "float", "3d"), nullblood.gfx.Slot.sampler(7, FRAG, "filtering")
+        nullblood.gfx.Slot.texture(8, FRAG, "depth")
+    ])
+    let module = g.shader("mist", "$TRIANGLE$frame_wgsl$VOLUME")
+    let combine = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "mist", layout: g.pipeline_layout([result])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState {
+            module, targets: [nullblood.gfx.Target { format: HDR, blend: .Some(nullblood.gfx.Blend.add()), write_mask: 7 }]
+        })
+    })
+    let data = uniform(mut g, "mist", 16)
+    let linear = g.sampler(nullblood.gfx.SamplerDesc {
+        address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge", address_mode_w: "clamp-to-edge"
+    })
+    let grid = fog_grid(mut g, inputs, layout, result, data, linear, combine)
+    Volume {
+        layout, result, data, linear, grid, pass: g.compute_pass("mist")
+        pipe: g.compute_pipeline("mist", g.pipeline_layout([layout]), module, "scatter")
+    }
+}
+
+pub fn Volume.resize(mut v: Volume, mut g: nullblood.gfx.Gpu, inputs: FogInputs) {
+    g.destroy_texture(v.grid.volume)
+    v.grid = fog_grid(mut g, inputs, v.layout, v.result, v.data, v.linear, v.grid.apply.pipe)
+}
+
+pub fn Volume.prepare(v: Volume, mut g: nullblood.gfx.Gpu, reach: f32, sun: f32, lamps: f32) {
+    assert reach>0.0
+    g.write_f32(v.data, 0, [reach,sun,lamps,0.0])
+}
+
+pub fn Volume.draw(v: Volume, mut g: nullblood.gfx.Gpu) {
+    g.begin_compute(v.pass)
+    g.use_compute(v.pipe)
+    g.bind(0,v.grid.group)
+    g.dispatch((v.grid.x+7)/8,(v.grid.y+7)/8)
+    g.end()
+    v.grid.apply.draw(mut g)
+}
+
+const VOLUME: str = r"
+struct Lamp { at: vec3f, range: f32, color: vec3f, radius: f32, aim: vec3f, cone: f32, misc: vec4f }
+@group(0) @binding(1) var<storage,read> lamps: array<Lamp>;
+@group(0) @binding(2) var shadows: texture_depth_2d_array;
+@group(0) @binding(3) var cmp: sampler_comparison;
+@group(0) @binding(4) var grid: texture_storage_3d<rgba16float,write>;
+@group(0) @binding(5) var<uniform> params: vec4f;
+@group(0) @binding(6) var light: texture_3d<f32>;
+@group(0) @binding(7) var lin: sampler;
+@group(0) @binding(8) var depth: texture_depth_2d;
+
+fn sun_at(pos: vec3f, d: f32) -> f32 {
+    let count = i32(frame.sunlight.w);
+    if (count==0) { return 1; }
+    let layer = i32(d>frame.splits.x)+i32(d>frame.splits.y);
+    if (layer>=count || d>frame.splits[count-1]) { return 1; }
+    let p = frame.sun_clip[layer]*vec4f(pos,1.0);
+    let uv = p.xy*vec2f(0.5,-0.5)+0.5;
+    return textureSampleCompareLevel(shadows,cmp,uv,layer,p.z-0.00006);
+}
+
+// A thread integrates one column. Quadratic spacing gives the first few
+// meters fine slices, and smooth interpolation at the surface of a wall.
+@compute @workgroup_size(8,8) fn scatter(@builtin(global_invocation_id) id: vec3u) {
+    let size = textureDimensions(grid);
+    if (any(id.xy>=size.xy)) { return; }
+    let uv = (vec2f(id.xy)+0.5)/vec2f(size.xy);
+    let xy = (uv-0.5)*vec2f(2,-2);
+    let ray = frame.ahead.xyz + xy.x*frame.right.w*frame.right.xyz + xy.y*frame.up.w*frame.up.xyz;
+    let mu = dot(normalize(ray),frame.sun.xyz);
+    let phase = 0.079577*0.75/pow(1.25-mu,1.5);
+    let sunlight = frame.sunlight.rgb*phase*params.y;
+    var through = 1.0;
+    var fog = vec3f(0);
+    var start = 0.0;
+    textureStore(grid,vec3u(id.xy,0),vec4f(fog,through));
+    for (var i=1u; i<size.z; i++) {
+        let t = f32(i)/f32(size.z-1u);
+        let end = params.x*t*t;
+        let d = (start+end)*0.5;
+        let pos = frame.eye.xyz+d*ray;
+        let density = frame.fog.x*exp(clamp(-frame.fog.y*(pos.y-frame.fog.z),-12.0,6.0));
+        let transmit = exp(-density*(end-start)*length(ray));
+        var source = sun_at(pos,d)*sunlight;
+        for (var k=0u; k<u32(frame.time.z); k++) {
+            let l = lamps[k];
+            let delta = pos-l.at;
+            let d2 = dot(delta,delta);
+            let q = d2/max(l.range*l.range,0.0001);
+            if (q>=1) { continue; }
+            let dist = sqrt(d2+0.0001);
+            var beam = 1.0;
+            if (l.cone > -1.5) { beam = smoothstep(l.cone,l.misc.x,dot(delta/dist,l.aim)); }
+            let fade = (1-q*q)*(1-q*q)*exp(-density*dist)/(d2+l.radius*l.radius+0.05);
+            source += params.z*0.079577*beam*fade*l.color;
+        }
+        fog += through*(1-transmit)*source;
+        through *= transmit;
+        textureStore(grid,vec3u(id.xy,i),vec4f(fog,through));
+        start = end;
+    }
+}
+
+@fragment fn fs(v: Pixel) -> @location(0) vec4f {
+    let z = textureLoad(depth,vec2i(v.pos.xy),0);
+    let t = sqrt(saturate(frame.eye.w/(params.x*max(z,1e-8))));
+    let uvw = vec3f(v.uv-frame.jitter.xy,(0.5+t*47)/48);
+    return vec4f(textureSampleLevel(light,lin,uvw,0).rgb,0);
+}
+"

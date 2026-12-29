@@ -1,0 +1,212 @@
+/// Recorded sound: a file that the game plays through the same mix as the synth. The synth asks the host for a file
+/// by its name. The host decodes it and gives the samples in small parts, so a long song does not stop the audio thread.
+namespace nullblood.audio
+
+/// Frames in one part. The host sends each part full, and only the last one can be shorter.
+const PART: u64 = 32768
+/// A sound waits this long for its file, in seconds. Then it is too late to play.
+const PATIENCE: f32 = 0.5
+
+/// The handle of a file from `Audio.file`.
+@derive(Copy, Eq)
+pub struct File { id: u32 }
+
+/// Which channel a layer plays.
+@derive(Copy, Eq, bind.Pack)
+pub enum Side { Both, Left, Right }
+
+/// A sound or a song from `assets/`. The first call for a name starts the download, so call it before you need the sound.
+/// A loop goes back to second `loop_from` when it reaches second `loop_to`. 0 is the end of the file.
+pub fn Audio.file(mut a: Audio, name: str, loop_from: f32 = 0.0, loop_to: f32 = 0.0) -> File {
+    // The id comes from the name, so it is the same after a restart.
+    let id: u32 = 2166136261
+    let bytes: [u8] = name
+    for b in bytes { id = (id ^ b.to_u32()).wrapping_mul(16777619) }
+    id = id | 1
+    if !a.files.contains(id) {
+        a.files.push(id)
+        Command.File { id, name: name.clone(), loop_from, loop_to }.pack(mut a.state.items)
+    }
+    File { id }
+}
+
+/// The file as a sound. Both channels go to one point, so it can have a place in the world.
+/// All fields of the layer work: filter, drive, attack, and `decay` after `hold`.
+pub fn File.sound(f: File) -> Sound {
+    Sound { layers: Layers.of([Layer { source: .File, file: f.id, hold: FOREVER, decay: 0.05, width: 0.0 }]), vary_pitch: 0.0, vary_gain: 0.0 }
+}
+
+/// The file in stereo: rain, a room, a crowd.
+pub fn File.wide(f: File) -> Sound {
+    let half = Layer { source: .File, file: f.id, hold: FOREVER, decay: 0.05, width: 0.0, gain: 0.7071 }
+    Sound { layers: Layers.of([Layer { side: .Left, pan: -1.0, ..half }, Layer { side: .Right, pan: 1.0, ..half }]), vary_pitch: 0.0, vary_gain: 0.0 }
+}
+
+/// A piece of the file, from second `from`. So one file can have many short sounds.
+pub fn File.part(f: File, from: f32, seconds: f32) -> Sound {
+    Sound { layers: Layers.of([Layer { source: .File, file: f.id, from, hold: seconds, decay: 0.02, width: 0.0 }]), vary_pitch: 0.0, vary_gain: 0.0 }
+}
+
+/// One take in a file with many short recordings. `peak` is the time from its start to its loudest moment, and `midi` is the note that it has. `tools/cuts` makes the table.
+@derive(Copy)
+pub struct Cut { pub from: f32, pub long: f32, pub peak: f32 = 0.0, pub midi: f32 = 0.0 }
+
+/// Take `n` of a set as a layer, so that a recording and the synth make one sound. The next number is another take, and after the last one the first comes again.
+pub fn File.take(f: File, cuts: [Cut], n: u32) -> Layer {
+    let c = cuts[n.to_u64() % cuts.len()]
+    Layer { source: .File, file: f.id, from: c.from, to: c.from + c.long, hold: FOREVER, decay: 0.02, width: 0.0 }
+}
+
+/// The take that is nearest to the note `midi`, tuned to it. When more than one take has this note, `n` chooses.
+pub fn File.tone(f: File, cuts: [Cut], midi: f32, n: u32 = 0) -> Layer {
+    let near = f32.INFINITY
+    for c in cuts { near = std.num.min(near, (c.midi - midi).abs()) }
+    // The takes of one note can differ by some cents.
+    let same: u32 = 0
+    for c in cuts { if (c.midi - midi).abs() < near + 0.1 { same += 1 } }
+    let (left, at) = (if same > 0 { n % same } else { 0 }, 0u32)
+    for i in 0..cuts.len() {
+        if (cuts[i].midi - midi).abs() >= near + 0.1 { continue }
+        if left == 0 { at = i.to_u32(); break }
+        left -= 1
+    }
+    Layer { detune: (midi - cuts[at.to_u64()].midi) * 100.0, ..f.take(cuts, at) }
+}
+
+/// The recording with the synth as its stand-in. When a sound starts and its file is not fully here, only `synth` plays. So a note is never silent on a slow network.
+/// Use it for sounds and notes. A loop keeps the voice that it starts with. `Audio.phrase` says when the change can come.
+pub fn File.or(f: File, recorded: Sound, synth: Sound) -> Sound {
+    let s = recorded
+    for l in synth.layers.view() { s.layers.push(Layer { until: f.id, gain: l.gain * synth.gain / std.num.max(recorded.gain, 0.001), ..l }) }
+    s
+}
+
+/// A file as music. It repeats. `play_on` and the start of the next song follow `tempo`, so a loop needs full bars.
+/// With `tempo` 0, the next song starts at once. The intensity does not change it.
+pub fn Song.of(f: File, tempo: f32 = 0.0) -> Song { Song { id: f.id, file: f.id, tempo, chords: [] } }
+
+/// The samples of a file in the synth.
+struct Tape {
+    id: u32
+    name: str
+    loop_from: f32
+    loop_to: f32
+    asked: bool = false
+    rate: f32 = 48000.0
+    channels: u64 = 1
+    /// All frames of the file, and the frames that are here. 0 until the first part comes.
+    frames: u64 = 0
+    have: u64 = 0
+    parts: Vec<Vec<i16>> = []
+    /// A phrase started after the full file was here.
+    open: bool = false
+}
+
+/// A sound that starts at second `from` needs a lead of 2 seconds, or the full file.
+fn Tape.ready(t: Tape, from: f32) -> bool { t.frames > 0 && t.have >= std.num.min(t.frames, (from * t.rate).to_u64() + 96000) }
+
+/// Where a loop goes back from, and how far it goes back, in frames.
+priv fn Tape.turn(t: Tape) -> (u64, u64) {
+    let all = t.frames
+    let end = if t.loop_to > 0.0 { std.num.clamp((t.loop_to * t.rate + 0.5).to_u64(), 1, std.num.max(all, 1)) } else { std.num.max(all, 1) }
+    let start = std.num.min((t.loop_from * t.rate + 0.5).to_u64(), end - 1)
+    (end, end - start)
+}
+
+@inline
+priv fn Tape.at(t: Tape, i: u64, side: Side) -> f32 {
+    if i >= t.have { return 0.0 }
+    let k = i % PART * t.channels
+    let part = t.parts[i / PART].view_of()
+    let a = part[k].to_f32()
+    if t.channels == 1 { return a * 3.0517578e-5 }
+    let b = part[k + 1].to_f32()
+    (match side { .Both => (a + b) * 0.5, .Left => a, .Right => b }) * 3.0517578e-5
+}
+
+/// Fills `out` from sample `first` on, with the file from the place `at` (in frames) and moves it. It gives false at the end of the file, or at second `to`. A loop has no end.
+fn Tape.play(t: Tape, mut out: [f32], first: u64, mut at: f64, to: f32, pitch: f32, side: Side, loops: bool) -> bool {
+    // With pitch 0, a sound has no end.
+    let step = (limit(pitch, 0.01, 64.0) * t.rate / RATE).to_f64()
+    at = std.num.max(at, 0.0)
+    let (end, back) = if loops { t.turn() } else { (if to > 0.0 { std.num.min((to * t.rate).to_u64(), t.frames) } else { t.frames }, 0u64) }
+    for i in first..out.len() {
+        if at >= end.to_f64() {
+            if !loops {
+                for k in i..out.len() { out[k] = 0.0 }
+                return false
+            }
+            let turns = ((at - end.to_f64()) / back.to_f64()).floor() + 1.0
+            at = std.num.max(at - turns * back.to_f64(), (end - back).to_f64())
+        }
+        let n = at.to_u64()
+        let f = (at - n.to_f64()).to_f32()
+        out[i] = if f == 0.0 { t.at(n, side) } else {
+            // A cubic through four samples. In a loop, the samples after the end are those of its start.
+            let before = t.at(if n > 0 { n - 1 } else { n }, side)
+            let (a, b, c) = (t.at(n, side), t.at(around(n + 1, end, back), side), t.at(around(n + 2, end, back), side))
+            let (p, q) = ((b - before) * 0.5, (c - a) * 0.5)
+            a + f * (p + f * (3.0 * (b - a) - 2.0 * p - q + f * (2.0 * (a - b) + p + q)))
+        }
+        at += step
+    }
+    true
+}
+
+@inline
+priv fn around(n: u64, end: u64, back: u64) -> u64 { if n < end || back == 0 { n } else { n - back } }
+
+fn tape_of(tapes: Vec<Tape>, id: u32) -> Option<u64> {
+    for i in 0..tapes.len() { if tapes[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Tape.whole(t: Tape) -> bool { t.frames > 0 && t.have >= t.frames }
+
+/// True when the recording takes the place of its stand-in.
+fn Synth.plays_tape(s: Synth, id: u32) -> bool {
+    match tape_of(s.tapes, id) { .Some(i) => s.tapes[i].whole() && (s.tapes[i].open || !s.phrased), .None => false }
+}
+
+fn Synth.has_tape(s: Synth, id: u32, from: f32 = 0.0) -> bool {
+    match tape_of(s.tapes, id) { .Some(i) => s.tapes[i].ready(from), .None => false }
+}
+
+/// The name of a file that the game needs and that the host has not heard of yet. The host asks after each `feed`, until it is empty.
+pub fn Synth.wanted(mut s: Synth) -> str {
+    for t in mut s.tapes {
+        if t.asked { continue }
+        t.asked = true
+        return t.name.clone()
+    }
+    ""
+}
+
+/// The next part of a file from the host: `samples` has the channels in turns, and `frames` is the length of the full file.
+pub fn Synth.give(mut s: Synth, name: str, rate: u32, channels: u32, frames: u32, samples: [i16]) {
+    for t in mut s.tapes {
+        if t.name != name || channels == 0 { continue }
+        t.rate = rate.to_f32()
+        t.channels = channels.to_u64()
+        t.frames = frames.to_u64()
+        t.have += samples.len() / t.channels
+        t.parts.push(samples.to_vec())
+    }
+}
+
+/// Starts the file of the song, or stops it when the song is another one. It gives false while the song waits for its file.
+fn Synth.play_file(mut s: Synth) -> bool {
+    let id = match s.score.song { .Some(song) => song.file, .None => 0 }
+    if id == s.score.tape { return true }
+    if s.score.tape != 0 {
+        for x in mut s.strands { if x.live && x.bus == .Music && x.voice == TAPE { x.release(1.2) } }
+        s.score.tape = 0
+    }
+    if id == 0 { return true }
+    if !s.has_tape(id) { return false }
+    s.score.tape = id
+    for (side, pan) in [(Side.Left, -1.0f32), (Side.Right, 1.0)] {
+        s.note_on(TAPE, Layer { source: .File, file: id, side, pan, gain: 0.7071 / MUSIC, attack: 0.01, hold: FOREVER, width: 0.0 }, 0.0, 0)
+    }
+    true
+}

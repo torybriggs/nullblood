@@ -1,0 +1,246 @@
+/// The game contract and the fixed-step loop.
+namespace nullblood
+
+/// Simulation rate. Each tick is exactly `DT` seconds, so a run depends only on its inputs.
+pub const TICK_RATE: u32 = 60
+pub const DT: f32 = 1.0 / 60.0
+
+/// The most ticks that one displayed frame can run. More debt than this is dropped.
+const MAX_TICKS_PER_FRAME: u32 = 8
+
+/// The game state and its rules. It knows nothing about drawing, so native tests can run it.
+pub trait Sim {
+    /// The same seed and the same input give the same run.
+    fn open(seed: u32) -> Self;
+    fn tick(mut sim: Self, input: Input);
+    /// The state as JSON, for agents and for the state hash.
+    fn state(sim: Self) -> str;
+    /// Names the values that `nullblood.tune` can change. A game without them leaves this out.
+    fn knobs(mut _sim: Self, mut _k: nullblood.feel.Knobs) {}
+    /// Names the values that stay on this device until the next visit: `nullblood.Save`. A test, a replay and a capture start without them.
+    fn saves(mut _sim: Self, mut _s: Save) {}
+    /// What the game wants from the page now. The host asks one time for each displayed frame.
+    fn asks(_sim: Self) -> Asks { Asks {} }
+    /// Starts a new run now, without the title: the player selected it in the pause. What stays (`saves`) stays.
+    fn again(mut _sim: Self) {}
+    /// The player wants to lose the save and begin at the start: `Asks.fresh`. Make the World of a first visit, and keep only its options and its `tick`.
+    fn fresh(mut _sim: Self) {}
+    /// The player changed the row "Easier" of the menu: `Asks.easy`. Keep the value in the World and in `saves`.
+    fn ease(mut _sim: Self, _on: bool) {}
+    /// Rows of the game in the debug menu: places, acts, switches and values. `nullblood.debug.Panel` explains it.
+    fn debug(mut _sim: Self, mut _p: nullblood.debug.Panel) {}
+    /// Where the player is. The page of the debug menu can load again for a new value, and then the player must be at the same place. Name the
+    /// values as in `saves`. If one changed in here, it came from the text: move the player there.
+    fn spot(mut _sim: Self, mut _s: Save) {}
+}
+
+pub struct Asks {
+    /// The mouse turns the view: `Input.mouse` has its motion, and the pointer is hidden. The browser gives the mouse at the next
+    /// click, and Escape takes it back: the game gets that Escape. A phone has no such mouse, so keep a drag or a stick for the turn.
+    pub mouse: bool = false
+    /// The player can open the menu of the engine: `nullblood.ui`. Then the picture must draw it, and `again` must start a run.
+    pub pause: nullblood.ui.Pause = .Never
+    /// Go back to the gallery now: for a game with a menu of its own.
+    pub leave: bool = false
+    /// Go to another game of the site now, by the name of its folder: `"heartstitch"`. If it is not there, the player comes to the gallery.
+    pub open: str = ""
+    /// The easier rules are on. `.None`: the game has none, and the menu has no row for them. `Sim.ease` gets each change.
+    pub easy: Option<bool> = .None
+    /// The menu has a row that loses the save, after a question. For a game with a long save. At a title give it only when there is a save.
+    pub fresh: nullblood.ui.Fresh = .Never
+}
+
+/// The picture of a simulation. It reads the state and cannot change it.
+pub trait View<S> {
+    fn open(sim: S, mut gpu: nullblood.gfx.Gpu) -> Self;
+    /// `gpu.width`, `gpu.height`, `gpu.dpr` or `gpu.safe` has changed: make the textures and passes that
+    /// depend on them again. A rotation or a new window size of a phone calls this during play.
+    fn resize(mut view: Self, mut gpu: nullblood.gfx.Gpu);
+    /// `alpha` is the part of the next tick that has passed (0 to 1), for interpolation.
+    fn draw(mut view: Self, sim: S, mut gpu: nullblood.gfx.Gpu, alpha: f32);
+    /// Runs after each tick. The view turns the events of that tick into sound. It is optional.
+    fn hear(mut view: Self, sim: S, mut audio: nullblood.audio.Audio) {}
+    /// The sound of the menu, in place of `hear` while it is open.
+    fn menu(mut _view: Self, said: nullblood.ui.Said, mut audio: nullblood.audio.Audio) { nullblood.ui.hear(said, mut audio) }
+}
+
+/// One running game. Each call appends to `gpu.words`; the host submits them.
+pub struct App<S: std.Storable, V: std.Storable> {
+    pub sim: S
+    pub view: V
+    pub input: Input
+    pub gpu: nullblood.gfx.Gpu
+    pub audio: nullblood.audio.Audio
+    pub ticks: u64 = 0
+    pub dropped_ticks: u64 = 0
+    debt: f64 = 0.0
+    /// The settings of the player. A menu changes them here, and `settle` applies them.
+    pub settings: Settings = Settings {}
+    applied: Settings = Settings {}
+    /// The sum of the values that stay, now and in the last text.
+    mark: u64 = 0
+    kept: u64 = 0
+    /// The debug menu and its canvas: only when the host opens the game with a debug text.
+    pub debug: Option<nullblood.debug.Debug> = .None
+    over: Option<nullblood.r2d.Canvas> = .None
+}
+
+pub fn App.open<S: Sim + std.Storable, V: View<S> + std.Storable>(seed: u32, move g: nullblood.gfx.Gpu, debug: str = "") -> App<S, V> {
+    if debug != "" { return debugging<S, V>(seed, move g, debug) }
+    let sim = Sim.open<S>(seed)
+    let view = View.open<V>(sim, mut g)
+    let a = App<S, V> { sim: move sim, view: move view, input: Input.new(), gpu: move g, audio: nullblood.audio.Audio.new() }
+    a.settle()
+    a.kept = a.mark
+    move a
+}
+
+/// Gives the text of earlier visits to the game. It can be old or damaged.
+pub fn App.recall<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, text: str) {
+    let s = Save.reading(text, a.settings)
+    Sim.saves<S>(mut a.sim, mut s)
+    a.settings = s.now
+    a.settle()
+    a.kept = a.mark
+}
+
+/// The text to keep until the next visit, if a value changed after the last text.
+pub fn App.keep<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) -> Option<str> {
+    if a.mark == a.kept || a.unsaved() { return .None }
+    a.kept = a.mark
+    let s = Save.writing(a.settings)
+    Sim.saves<S>(mut a.sim, mut s)
+    .Some(s.text.clone())
+}
+
+/// Looks at the values that stay, and applies new settings. `step` calls it. Call it after a change with no step.
+pub fn App.settle<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) {
+    let s = Save.watching(a.applied, a.settings)
+    Sim.saves<S>(mut a.sim, mut s)
+    let now = s.now
+    s.player(mut now)
+    a.mark = s.sum
+    if now == a.applied { return }
+    a.settings = now
+    a.applied = now
+    a.gpu.motion = if now.calm { 0.0 } else { 1.0 }
+    a.gpu.language = now.language()
+    a.audio.player(loudness(now.music), loudness(now.sound))
+}
+
+/// The ear hears equal steps as equal factors, so half of the scale is a quarter of the level.
+priv fn loudness(step: u32) -> f32 {
+    let x = step.to_f32() / 10.0
+    x * x
+}
+
+/// Runs exactly `ticks` ticks. Tests, replays and captures use this, not `frame`.
+pub fn App.step<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, ticks: u32) {
+    for _ in 0..ticks {
+        let alone: Option<u32> = if a.debug is .Some(_) { a.probe() } else { .None }
+        if alone is .Some(n) {
+            a.idle(n)
+            a.input.end_tick()
+            a.ticks += 1
+            a.audio.tick = a.ticks.to_u32()
+            continue
+        }
+        let turn = a.menu()
+        match turn {
+            .Go => Sim.tick<S>(mut a.sim, a.input)
+            .Again => Sim.again<S>(mut a.sim)
+            .Fresh => {
+                Sim.fresh<S>(mut a.sim)
+                a.fresh_probe()
+            }
+            .Ease { on } => Sim.ease<S>(mut a.sim, on)
+            .Hold => {}
+        }
+        a.input.end_tick()
+        a.ticks += 1
+        a.audio.tick = a.ticks.to_u32()
+        if turn == .Go { View.hear<V>(mut a.view, a.sim, mut a.audio) } else { View.menu<V>(mut a.view, a.gpu.pause.said, mut a.audio) }
+    }
+    if ticks > 0 { a.settle() }
+}
+
+/// Gives the tick to the menu first. Only `Go` is a tick of the World, so a pause changes nothing in a run.
+priv fn App.menu<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) -> nullblood.ui.Turn {
+    let (width, height, safe) = (a.gpu.width.to_f32() / a.gpu.dpr, a.gpu.height.to_f32() / a.gpu.dpr, a.gpu.safe)
+    let stood = a.gpu.pause.holds()
+    let asks = Sim.asks<S>(a.sim)
+    let turn = a.gpu.pause.tick(a.input, asks.pause, width, height, safe, mut a.settings, asks.easy, asks.fresh)
+    a.audio.hold(turn != .Go)
+    if stood && !a.gpu.pause.holds() && a.gpu.pause.list.touch { a.input.cursor = a.gpu.pause.cursor }
+    // After a jump in time the ear has the values of another moment.
+    if a.input.lost() {
+        a.audio.hold(turn != .Go, true)
+        a.audio.player(loudness(a.applied.music), loudness(a.applied.sound))
+    }
+    turn
+}
+
+/// What the page must do now, as bits: 1 give the mouse, 2 the game has a menu, 4 it is open, 8 go back to the gallery, 16 or
+/// better to the game of `Asks.open`, 32 the debug menu is open. A host that cannot do 16 does 8.
+pub fn App.asks<S: Sim + std.Storable, V: View<S> + std.Storable>(a: App<S, V>) -> u32 {
+    let (asks, menu) = (Sim.asks<S>(a.sim), a.gpu.pause)
+    (if asks.mouse && menu.show == 0.0 && !a.probes() { 1 } else { 0 }) + (if asks.pause != .Never || menu.open { 2 } else { 0 }) + (if menu.open || a.probes() { 4 } else { 0 }) + (if a.probes() { 32 } else { 0 }) + (if menu.leaves || asks.leave { 8 } else if asks.open != "" { 24 } else { 0 })
+}
+
+/// The state as JSON. An open menu is the first field: `menu`.
+pub fn App.state<S: Sim + std.Storable, V: View<S> + std.Storable>(a: App<S, V>) -> str {
+    a.probe_state(a.gpu.pause.over(move Sim.state<S>(a.sim)))
+}
+
+pub fn App.draw<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, alpha: f32) {
+    // A world that stands shows its last tick, with no shake between two ticks.
+    let at = if a.gpu.pause.holds() { 1.0 } else if a.debug is .Some(d) { d.alpha(alpha) } else { alpha }
+    View.draw<V>(mut a.view, a.sim, mut a.gpu, at)
+    if a.debug is .Some(_) { a.draw_probe() }
+}
+
+pub fn App.resize<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, screen: [f32]) {
+    a.gpu.set_screen(screen)
+    View.resize<V>(mut a.view, mut a.gpu)
+    if a.over is .Some(_) { a.fit_probe() }
+}
+
+/// Sets one knob of the game. False if the game has no knob with this name.
+pub fn App.tune<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, name: str, value: f32) -> bool {
+    let k = nullblood.feel.Knobs.set(name, value)
+    Sim.knobs<S>(mut a.sim, mut k)
+    k.found
+}
+
+/// All knobs as JSON, with the value and the range of each.
+pub fn App.knobs<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) -> str {
+    let k = nullblood.feel.Knobs.set("", 0.0)
+    Sim.knobs<S>(mut a.sim, mut k)
+    k.json()
+}
+
+/// Moves the clock by `seconds` of real time, runs the ticks that are due and draws once.
+pub fn App.frame<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, seconds: f64) {
+    let due = a.due(seconds)
+    a.step(due)
+    a.draw_due()
+}
+
+/// Moves the clock and gives the ticks that are due now.
+@inline
+pub fn App.due<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, seconds: f64) -> u32 {
+    let ms = (seconds * 1000.0).to_f32()
+    a.gpu.frame_ms = if a.gpu.frame_ms == 0.0 { ms } else { a.gpu.frame_ms + (ms - a.gpu.frame_ms) * 0.1 }
+    a.gpu.pace.frame(ms)
+    let rate = TICK_RATE.to_f64() * (if a.debug is .Some(_) { a.probe_frame(ms) } else { 1.0 })
+    a.debt += seconds * rate
+    let due = a.debt.floor()
+    a.debt -= due
+    let steps = std.num.min(due, MAX_TICKS_PER_FRAME.to_f64())
+    a.dropped_ticks += (due - steps).to_u64()
+    steps.to_u32()
+}
+
+/// Draws with the part of the next tick that has passed.
+@inline
+pub fn App.draw_due<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) { a.draw(a.debt.to_f32()) }

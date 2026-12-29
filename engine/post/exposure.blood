@@ -1,0 +1,98 @@
+namespace nullblood.post
+
+/// Meter the linear scene before bloom. Post.prepare writes manual exposure
+/// first. The compute pass multiplies that value once per frame.
+@derive(Copy)
+pub struct Meter {
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    pass: nullblood.gfx.ComputePass
+    pipe: nullblood.gfx.ComputePipeline
+    data: nullblood.gfx.Buffer
+    gain: nullblood.gfx.Buffer
+}
+
+fn meter_group(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, hdr: nullblood.gfx.TextureView, post: Post,
+               data: nullblood.gfx.Buffer, gain: nullblood.gfx.Buffer) -> nullblood.gfx.BindGroup {
+    g.bind_group("exposure", layout, [
+        nullblood.gfx.Bind.view(0, hdr)
+        nullblood.gfx.Bind.buffer(1, data, 0, 16)
+        nullblood.gfx.Bind.buffer(2, gain, 0, 4)
+        nullblood.gfx.Bind.buffer(3, post.filters.data, 0, 64)
+    ])
+}
+
+pub fn Meter.create(mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, post: Post) -> Meter {
+    let stage = nullblood.gfx.STAGE_COMPUTE
+    let layout = g.bind_layout("exposure", [
+        nullblood.gfx.Slot.texture(0, stage, "float")
+        nullblood.gfx.Slot.buffer(1, stage, "uniform")
+        nullblood.gfx.Slot.buffer(2, stage, "storage")
+        nullblood.gfx.Slot.buffer(3, stage, "storage")
+    ])
+    let data = uniform(mut g, "meter", 16)
+    let gain = g.buffer(nullblood.gfx.BufferDesc { label: "gain", size: 4, usage: nullblood.gfx.BUFFER_STORAGE })
+    let shader = g.shader("exposure", METER.clone())
+    Meter {
+        layout, data, gain, group: meter_group(mut g, layout, hdr, post, data, gain)
+        pass: g.compute_pass("exposure")
+        pipe: g.compute_pipeline("exposure", g.pipeline_layout([layout]), shader, "adapt")
+    }
+}
+
+pub fn Meter.resize(mut m: Meter, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, post: Post) {
+    m.group = meter_group(mut g, m.layout, hdr, post, m.data, m.gain)
+}
+
+pub fn Meter.prepare(m: Meter, mut g: nullblood.gfx.Gpu, seconds: f32, cut: bool = false, gray: f32 = 0.18) {
+    let reset: f32 = if cut { 1.0 } else { 0.0 }
+    g.write_f32(m.data, 0, [seconds,reset,gray,0.0])
+}
+
+pub fn Meter.draw(m: Meter, mut g: nullblood.gfx.Gpu) {
+    g.begin_compute(m.pass)
+    g.use_compute(m.pipe)
+    g.bind(0, m.group)
+    g.dispatch(1)
+    g.end()
+}
+
+const METER: str = r"
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: vec4f;
+@group(0) @binding(2) var<storage,read_write> gain: f32;
+@group(0) @binding(3) var<storage,read_write> grade: array<vec4f,4>;
+var<workgroup> histogram: array<atomic<u32>,64>;
+
+@compute @workgroup_size(256) fn adapt(@builtin(local_invocation_index) lane: u32) {
+    let size = vec2f(textureDimensions(hdr));
+
+    for (var i=lane; i<4096u; i+=256u) {
+        let pixel = vec2i((vec2f(f32(i%64u),f32(i/64u))+0.5)*size/64);
+        let value = dot(textureLoad(hdr,pixel,0).rgb,vec3f(0.2126,0.7152,0.0722));
+        // The first bin holds black. Give each other bin a quarter stop.
+        let bin = u32(clamp(4*(10+log2(max(value,1e-5))),0,63));
+        atomicAdd(&histogram[bin],1u);
+    }
+    workgroupBarrier();
+    if (lane==0u) {
+        // Trim the outer five percent. A small bright lamp must not darken a room.
+        let count = 4096u-atomicLoad(&histogram[0]);
+        let trim = count/20u;
+        var prefix = 0u;
+        var sum = 0.0;
+        for (var i=1u; i<64u; i++) {
+            let end = prefix+atomicLoad(&histogram[i]);
+            let kept = clamp(end,trim,count-trim)-clamp(prefix,trim,count-trim);
+            sum += f32(kept)*((f32(i)+0.5)*0.25-10);
+            prefix = end;
+        }
+        let mean = exp2(sum/f32(max(1u,count-2u*trim)));
+        let wanted = select(clamp(params.z/mean,0.125,8.0),1.0,count==0);
+        let speed = select(1.5,4.5,wanted<gain);
+        let alpha = select(1.0-exp(-speed*max(params.x,0.0)),1.0,gain<=0 || params.y>0);
+        gain = exp2(mix(log2(max(gain,0.125)),log2(wanted),alpha));
+        grade[0].x *= gain;
+    }
+}
+"

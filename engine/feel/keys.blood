@@ -1,0 +1,83 @@
+/// The time of a motion that is made of key poses. The poses and their sum belong to the figure, in 2D or 3D:
+///
+///     struct Key { beat: nullblood.feel.Beat, pose: Pose }
+///     let blend = nullblood.feel.blend(KEYS.len, t, false) { i => KEYS[i].beat }
+///     for i in 0..4 { sum.add(KEYS[blend.key[i]].pose, blend.weight[i]) }
+///
+/// `Pose.add` adds each number of a key times the weight. For a part that comes later, for example a hand after the hips,
+/// call `blend` again with a smaller `t`. For a change from walk to run, multiply the weights of each with its share.
+namespace nullblood.feel
+
+/// What the motion does at a key.
+@derive(Copy, Eq)
+pub enum Way {
+    /// It goes through and the speed does not jump. A slow part and a fast part are only the times between the keys.
+    Flow
+    /// It becomes slow, rests there, and starts again slowly.
+    Stop
+    /// It becomes faster to the end and stops hard: a strike, a foot on the ground.
+    Hit
+    /// It stays at this key, and jumps to the next one at its time: a drawing in a sprite.
+    Hold
+}
+
+/// The time of a key, 0 to 1 of the motion. In a loop the last key goes on to the first one, so do not write 1 again.
+@derive(Copy)
+pub struct Beat { pub at: f32, pub way: Way = .Flow }
+
+/// The numbers of four keys and how much of each: the weights add to 1. Some can be less than 0.
+@derive(Copy)
+pub struct Blend { pub key: [u64; 4], pub weight: [f32; 4] }
+
+/// The keys at time `t`. Before the first key and after the last one it stays there. A loop goes round at each whole number.
+pub fn blend(count: u64, t: f32, loops: bool, beat: u64 -> Beat) -> Blend {
+    let last = count - 1
+    if count == 1 { return still(0) }
+    let first = beat(0).at
+    let time = if loops { t - std.f32.floor(t - first) } else { t }
+    if !loops && time <= first { return still(0) }
+    // The key before `time`. A loop has one more part, from the last key to the first one.
+    let a = last
+    while a > 0 && beat(a).at > time { a -= 1 }
+    if !loops && a == last { return still(last) }
+    let b = if a == last { 0 } else { a + 1 }
+    let (ka, kb) = (beat(a), beat(b))
+    if ka.way == .Hold { return still(a) }
+    let long = kb.at - ka.at + (if b == 0 { 1.0f32 } else { 0.0f32 })
+    let u = (time - ka.at) / long
+    // Hermite: the two places, and the speeds with which it leaves `a` and comes to `b`.
+    let s = u * u * (3.0 - 2.0 * u)
+    let (go, come) = (u * (1.0 - u) * (1.0 - u) * long, u * u * (u - 1.0) * long)
+    let r = Blend { key: [a, a, b, b], weight: [0.0, 1.0 - s, s, 0.0] }
+    if ka.way == .Flow && (loops || a > 0) {
+        let p = if a == 0 { last } else { a - 1 }
+        let short = ka.at - beat(p).at + (if a == 0 { 1.0f32 } else { 0.0f32 })
+        let (wp, wn) = speeds(short, long)
+        r.key[0] = p
+        r.weight[0] = -go * wp
+        r.weight[1] += go * (wp - wn)
+        r.weight[2] += go * wn
+    }
+    if kb.way == .Hit {
+        r.weight[1] -= 2.0 * come / long
+        r.weight[2] += 2.0 * come / long
+    } else if kb.way == .Flow && (loops || b < last) {
+        let n = if b == last { 0 } else { b + 1 }
+        let after = beat(n).at - kb.at + (if n == 0 { 1.0f32 } else { 0.0f32 })
+        let (wp, wn) = speeds(long, after)
+        r.key[3] = n
+        r.weight[1] -= come * wp
+        r.weight[2] += come * (wp - wn)
+        r.weight[3] = come * wn
+    }
+    r
+}
+
+priv fn still(i: u64) -> Blend { Blend { key: [i, i, i, i], weight: [0.0, 1.0, 0.0, 0.0] } }
+
+/// The speed at a key from the part before it and the part after it, for each unit of difference. The longer part counts more,
+/// so a slow wind-up does not swing out before a fast strike.
+priv fn speeds(before: f32, after: f32) -> (f32, f32) {
+    let all = before * before + after * after
+    (before / all, after / all)
+}

@@ -1,0 +1,181 @@
+namespace nullblood.box2d
+
+@derive(Copy, Eq)
+enum Limit { Free, Low, High, Fixed }
+
+/// A hinge: one point of A stays on one point of B.
+@derive(Copy)
+struct Revolute {
+    pair: Pair
+    motor: Motor
+    reference: f64
+    limited: bool
+    lower: f64
+    upper: f64
+    limit: Limit = .Free
+    impulse: V2 = V2 {}
+    limit_impulse: f64 = 0.0
+    ra: V2 = V2 {}
+    rb: V2 = V2 {}
+    /// The symmetric mass matrix.
+    m11: f64 = 0.0
+    m12: f64 = 0.0
+    m13: f64 = 0.0
+    m22: f64 = 0.0
+    m23: f64 = 0.0
+    m33: f64 = 0.0
+}
+
+fn Revolute.of(d: RevoluteDef) -> Revolute {
+    Revolute {
+        pair: Pair { a: d.a.index, b: d.b.index, anchor_a: d.anchor_a, anchor_b: d.anchor_b },
+        motor: Motor { on: d.motor, speed: d.motor_speed, max_torque: d.max_motor_torque },
+        reference: d.reference_angle, limited: d.limit, lower: d.lower, upper: d.upper,
+    }
+}
+
+fn Revolute.prepare(mut j: Revolute, mut states: [State], step: Step) {
+    let p = j.pair
+    let sa = states[p.a]
+    let sb = states[p.b]
+    let ra = p.arm_a(Rot.of(sa.a))
+    let rb = p.arm_b(Rot.of(sb.a))
+    j.ra = ra
+    j.rb = rb
+    let turns = p.ia + p.ib != 0.0
+    j.m11 = p.ma + p.mb + ra.y * ra.y * p.ia + rb.y * rb.y * p.ib
+    j.m12 = -ra.y * ra.x * p.ia - rb.y * rb.x * p.ib
+    j.m13 = -ra.y * p.ia - rb.y * p.ib
+    j.m22 = p.ma + p.mb + ra.x * ra.x * p.ia + rb.x * rb.x * p.ib
+    j.m23 = ra.x * p.ia + rb.x * p.ib
+    j.m33 = p.ia + p.ib
+    j.motor.mass = p.ia + p.ib
+    if j.motor.mass > 0.0 { j.motor.mass = 1.0 / j.motor.mass }
+    if !j.motor.on || !turns { j.motor.impulse = 0.0 }
+
+    let old = j.limit
+    if j.limited && turns {
+        let angle = sb.a - sa.a - j.reference
+        if (j.upper - j.lower).abs() < 2.0 * ANGULAR_SLOP {
+            j.limit = .Fixed
+        } else {
+            j.limit = if angle <= j.lower { .Low } else if angle >= j.upper { .High } else { .Free }
+            if j.limit == .Free || j.limit != old { j.limit_impulse = 0.0 }
+        }
+    } else {
+        j.limit = .Free
+    }
+    // The impulses of the last step.
+    j.impulse = j.impulse.scale(step.ratio)
+    j.limit_impulse *= step.ratio
+    j.motor.impulse *= step.ratio
+    let push = j.impulse
+    sa.v = sa.v.sub(push.scale(p.ma))
+    sa.w -= p.ia * (ra.cross(push) + j.motor.impulse + j.limit_impulse)
+    sb.v = sb.v.add(push.scale(p.mb))
+    sb.w += p.ib * (rb.cross(push) + j.motor.impulse + j.limit_impulse)
+    states[p.a] = sa
+    states[p.b] = sb
+}
+
+fn solve22(a11: f64, a12: f64, a22: f64, v: V2) -> V2 {
+    let det = a11 * a22 - a12 * a12
+    if det != 0.0 { det = 1.0 / det }
+    V2 { x: det * (a22 * v.x - a12 * v.y), y: det * (a11 * v.y - a12 * v.x) }
+}
+
+/// The impulse at the point and the turning impulse that stop `v` and `w`.
+fn Revolute.solve33(j: Revolute, v: V2, w: f64) -> (V2, f64) {
+    let x = j.m22 * j.m33 - j.m23 * j.m23
+    let y = j.m23 * j.m13 - j.m12 * j.m33
+    let z = j.m12 * j.m23 - j.m22 * j.m13
+    let det = j.m11 * x + j.m12 * y + j.m13 * z
+    if det != 0.0 { det = 1.0 / det }
+    let rx = det * (v.x * x + v.y * y + w * z)
+    let ry = det * (j.m11 * (v.y * j.m33 - w * j.m23) + j.m12 * (w * j.m13 - v.x * j.m33) + j.m13 * (v.x * j.m23 - v.y * j.m13))
+    let rz = det * (j.m11 * (j.m22 * w - j.m23 * v.y) + j.m12 * (j.m23 * v.x - j.m12 * w) + j.m13 * (j.m12 * v.y - j.m22 * v.x));
+    (V2 { x: -rx, y: -ry }, -rz)
+}
+
+fn Revolute.solve_velocity(mut j: Revolute, mut states: [State], dt: f64) {
+    let p = j.pair
+    let sa = states[p.a]
+    let sb = states[p.b]
+    if j.motor.on && j.limit != .Fixed && p.ia + p.ib != 0.0 { j.motor.solve(p, mut sa, mut sb, dt) }
+
+    let slip = sb.v.add(spin(sb.w, j.rb)).sub(sa.v.add(spin(sa.w, j.ra)))
+    let push = V2 {}
+    let turn = 0.0
+    if j.limit != .Free {
+        let (all, twist) = j.solve33(slip, sb.w - sa.w)
+        let sum = j.limit_impulse + twist
+        if (j.limit == .Low && sum < 0.0) || (j.limit == .High && sum > 0.0) {
+            // The limit would pull: solve the point only.
+            push = solve22(j.m11, j.m12, j.m22, mix(-1.0, slip, j.limit_impulse, V2 { x: j.m13, y: j.m23 }))
+            turn = -j.limit_impulse
+            j.limit_impulse = 0.0
+        } else {
+            push = all
+            turn = twist
+            j.limit_impulse = sum
+        }
+        j.impulse = j.impulse.add(push)
+        sa.w -= p.ia * (j.ra.cross(push) + turn)
+        sb.w += p.ib * (j.rb.cross(push) + turn)
+    } else {
+        push = solve22(j.m11, j.m12, j.m22, slip.neg())
+        j.impulse = j.impulse.add(push)
+        sa.w -= p.ia * j.ra.cross(push)
+        sb.w += p.ib * j.rb.cross(push)
+    }
+    sa.v = sa.v.sub(push.scale(p.ma))
+    sb.v = sb.v.add(push.scale(p.mb))
+    states[p.a] = sa
+    states[p.b] = sb
+}
+
+fn Revolute.solve_position(j: Revolute, mut states: [State]) -> bool {
+    let p = j.pair
+    let sa = states[p.a]
+    let sb = states[p.b]
+    let max_turn = (8.0 / 180.0) * std.f64.PI
+    let angle_error = 0.0
+    if j.limit != .Free {
+        let angle = sb.a - sa.a - j.reference
+        let c = 0.0
+        match j.limit {
+            .Fixed => {
+                c = clamp(angle - j.lower, -max_turn, max_turn)
+                angle_error = c.abs()
+            }
+            .Low => {
+                c = angle - j.lower
+                angle_error = -c
+                c = clamp(c + ANGULAR_SLOP, -max_turn, 0.0)
+            }
+            .High => {
+                c = angle - j.upper
+                angle_error = c
+                c = clamp(c - ANGULAR_SLOP, 0.0, max_turn)
+            }
+            .Free => {}
+        }
+        let turn = -j.motor.mass * c
+        sa.a -= p.ia * turn
+        sb.a += p.ib * turn
+    }
+    let ra = p.arm_a(Rot.of(sa.a))
+    let rb = p.arm_b(Rot.of(sb.a))
+    let c = sb.c.add(rb).sub(sa.c.add(ra))
+    let k11 = p.ma + p.mb + p.ia * ra.y * ra.y + p.ib * rb.y * rb.y
+    let k12 = -p.ia * ra.x * ra.y - p.ib * rb.x * rb.y
+    let k22 = p.ma + p.mb + p.ia * ra.x * ra.x + p.ib * rb.x * rb.x
+    let push = solve22(k11, k12, k22, c).neg()
+    sa.c = sa.c.sub(push.scale(p.ma))
+    sa.a -= p.ia * ra.cross(push)
+    sb.c = sb.c.add(push.scale(p.mb))
+    sb.a += p.ib * rb.cross(push)
+    states[p.a] = sa
+    states[p.b] = sb
+    c.len2().sqrt() <= LINEAR_SLOP && angle_error <= ANGULAR_SLOP
+}

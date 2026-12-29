@@ -1,0 +1,108 @@
+namespace nullblood.box2d
+
+pub struct World {
+    /// The events of the last step, in order. `step` clears it first.
+    pub post_solves: Vec<PostSolve> = []
+    /// Each event of `post_solves` also holds the angle of this body.
+    pub watch: BodyId = BodyId { index: NONE }
+
+    priv gravity: V2 = V2 {}
+    priv allow_sleep: bool = true
+    priv last_step: Step = Step {}
+    priv new_fixture: bool = false
+    /// A body, a fixture and a joint keep their place for the life of the world. A higher index is newer.
+    priv bodies: Vec<Body> = []
+    priv states: Vec<State> = []
+    priv fixtures: Vec<Fixture> = []
+    priv proxies: Vec<u32> = []
+    priv tree: Tree = Tree {}
+    priv contacts: Vec<Contact> = []
+    priv contact_links: Vec<Link> = []
+    /// The list of all contacts, the newest first.
+    priv contact_order: Vec<Link> = []
+    priv first_contact: u32 = NONE
+    priv free_contacts: Vec<u32> = []
+    priv joints: Vec<Joint> = []
+    priv joint_links: Vec<Link> = []
+    priv revolutes: Vec<Revolute> = []
+    priv wheels: Vec<Wheel> = []
+    priv island: Island = Island {}
+}
+
+pub fn World.new(def: WorldDef) -> World {
+    let w = World { gravity: def.gravity, allow_sleep: def.allow_sleep }
+    // Room for 512 contacts, so that a step does not allocate.
+    w.contacts.reserve(512)
+    w.contact_order.reserve(512)
+    w.contact_links.reserve(1024)
+    w.free_contacts.reserve(512)
+    w.post_solves.reserve(512)
+    w.tree.free.reserve(64)
+    w.tree.moved.reserve(512)
+    w.island.reserve(512)
+    w
+}
+pub fn World.set_gravity(mut w: World, g: V2) { w.gravity = g }
+pub fn World.gravity(w: World) -> V2 { w.gravity }
+
+/// 0 iterations give the numbers of planck: 8 and 3.
+pub fn World.step(mut w: World, dt: f64, velocity_iterations: u32, position_iterations: u32) {
+    w.post_solves.clear()
+    if w.new_fixture {
+        w.find_contacts()
+        w.new_fixture = false
+    }
+    w.last_step.begin(dt)
+    w.last_step.velocity = if velocity_iterations == 0 { 8 } else { velocity_iterations }
+    w.last_step.position = if position_iterations == 0 { 3 } else { position_iterations }
+    w.update_contacts()
+    if dt > 0.0 {
+        w.solve_islands()
+        for k in 0..w.bodies.len() {
+            let i = w.bodies.len() - 1 - k
+            if w.bodies[i].island && w.bodies[i].kind != .Static { w.sweep_proxies(i.to_u32()) }
+        }
+        w.find_contacts()
+        w.solve_impacts()
+    }
+    for b in mut w.bodies {
+        b.force = V2 {}
+        b.torque = 0.0
+    }
+}
+
+/// Calls `hit(fixture, point, normal, fraction)` for the fixtures on the line. The result controls the ray, as in planck:
+/// -1 ignores the fixture, 0 stops, `fraction` clips the ray, 1 continues.
+pub fn World.ray_cast(w: World, a: V2, b: V2, hit: (FixtureId, V2, V2, f64) -> f64) {
+    if w.tree.root == NONE { return }
+    let across = spin(1.0, b.sub(a).unit_or_same())
+    let limit = 1.0
+    let box = Aabb.of(a, mix(1.0 - limit, a, limit, b))
+    let stack: [u32; 64] = [w.tree.root; 64]
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        let n = w.tree.nodes[stack[depth]]
+        if !n.box.overlaps(box) { continue }
+        let center = V2 { x: (n.box.lo.x + n.box.hi.x) * 0.5, y: (n.box.lo.y + n.box.hi.y) * 0.5 }
+        let half = V2 { x: (n.box.hi.x - n.box.lo.x) * 0.5, y: (n.box.hi.y - n.box.lo.y) * 0.5 }
+        let far = across.dot(a.sub(center)).abs() - (across.x.abs() * half.x + across.y.abs() * half.y)
+        if far > 0.0 { continue }
+        if !n.is_leaf() {
+            stack[depth] = n.left
+            stack[depth + 1] = n.right
+            depth += 2
+            continue
+        }
+        let xf = w.bodies[w.fixtures[n.fixture].body].xf
+        if w.fixtures[n.fixture].shape.ray(xf, n.child, a, b, limit) is .Some(h) {
+            let point = mix(1.0 - h.fraction, a, h.fraction, b)
+            let answer = hit(FixtureId { index: n.fixture }, point, h.normal, h.fraction)
+            if answer == 0.0 { return }
+            if answer > 0.0 {
+                limit = answer
+                box = Aabb.of(a, mix(1.0 - limit, a, limit, b))
+            }
+        }
+    }
+}

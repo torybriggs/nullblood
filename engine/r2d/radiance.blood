@@ -1,0 +1,251 @@
+/// Light for a picture where each pixel can emit light or stop it: radiance cascades in 2D.
+///
+/// The game draws `field`: the light that each texel gives in rgb, and how much it stops in alpha. Then `run`
+/// finds the light at each second texel. The cost does not depend on the number of lights. A source has the
+/// size that it has in the field, so its shadows are soft and its color is right.
+///
+/// Near a point few directions are enough, and far from it few points are enough. So each cascade has four
+/// times the directions and a quarter of the points of the one before it, and its rays start where the others
+/// stop. A cascade adds what the next one saw to its own rays. The last pass does the first cascade, and it
+/// writes the light and its mean direction.
+namespace nullblood.r2d
+
+/// Texels between two points of the first cascade.
+const SPACING: u64 = 2
+const CASCADES: u64 = 6
+/// The length of the first rays in texels. 6 cascades reach 2047 texels.
+const FIRST_RAY: f32 = 1.5
+/// Each size is a multiple of this, because the last cascade has points so far apart.
+const COARSE: u64 = 64
+const FIELD_LEVELS: u32 = 6
+const RAY_BYTES: u64 = 48
+const RAY_STRIDE: u64 = 256
+
+pub struct Radiance {
+    /// The size of `field` in texels.
+    pub width: u64
+    pub height: u64
+    /// Draw the field in this pass, before `run`. Its format is `rgba16float`.
+    pub into: nullblood.gfx.Pass
+    /// The field with its smaller levels.
+    pub field: nullblood.gfx.TextureView
+    /// The mean light from all directions in rgb. The field pass can read the light of the last frame.
+    pub light: nullblood.gfx.TextureView
+    /// The mean direction to the light in xy, times its brightness. y goes down, as in the texture.
+    pub toward: nullblood.gfx.TextureView
+    textures: [nullblood.gfx.Texture; 5]
+    rays: nullblood.gfx.Buffer
+    halve: nullblood.gfx.RenderPipeline
+    cascade: nullblood.gfx.RenderPipeline
+    gather: nullblood.gfx.RenderPipeline
+    halves: Vec<Step>
+    cascades: Vec<Step>
+    last: Step
+}
+
+/// One pass and what it reads.
+@derive(Copy)
+struct Step { pass: nullblood.gfx.Pass, group: nullblood.gfx.BindGroup }
+
+/// The smallest permitted size that has `texels`.
+pub fn Radiance.fit(texels: u64) -> u64 { (texels + COARSE - 1) / COARSE * COARSE }
+
+/// Get each size from `fit`.
+pub fn Radiance.open(mut g: nullblood.gfx.Gpu, width: u64, height: u64) -> Radiance
+    requires width % COARSE == 0 && height % COARSE == 0
+{
+    let fragment = nullblood.gfx.STAGE_FRAGMENT
+    let (points_w, points_h) = (width / SPACING, height / SPACING)
+    let field = target(mut g, "radiance field", width, height, FIELD_LEVELS)
+    // Two directions for each point and axis, so each cascade has the same size.
+    let a = target(mut g, "radiance rays", points_w * 2, points_h * 2)
+    let b = target(mut g, "radiance rays", points_w * 2, points_h * 2)
+    let light = target(mut g, "radiance light", points_w, points_h)
+    let toward = target(mut g, "radiance direction", points_w, points_h)
+    let field_view = g.view(nullblood.gfx.ViewDesc { texture: field })
+    let (light_view, toward_view) = (g.view(nullblood.gfx.ViewDesc { texture: light }), g.view(nullblood.gfx.ViewDesc { texture: toward }))
+    let sides = [g.view(nullblood.gfx.ViewDesc { texture: a }), g.view(nullblood.gfx.ViewDesc { texture: b })]
+
+    let rays = g.buffer(nullblood.gfx.BufferDesc {
+        label: "radiance rays", size: RAY_STRIDE * CASCADES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST
+    })
+    let sampler = g.sampler(nullblood.gfx.SamplerDesc { label: "radiance", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge", mipmap_filter: "nearest" })
+    let half_layout = g.bind_layout("radiance level", [nullblood.gfx.Slot.sampler(1, fragment, "filtering"), nullblood.gfx.Slot.texture(2, fragment, "float")])
+    let ray_layout = g.bind_layout("radiance rays", [
+        nullblood.gfx.Slot.buffer(0, fragment, "uniform"), nullblood.gfx.Slot.sampler(1, fragment, "filtering")
+        nullblood.gfx.Slot.texture(2, fragment, "float"), nullblood.gfx.Slot.texture(3, fragment, "float")
+    ])
+    let module = g.shader("radiance", RADIANCE_WGSL.clone())
+
+    let level = one_level(mut g, field, 0)
+    let into = pass(mut g, "radiance field", [level])
+    let halves: Vec<Step> = []
+    for i in 1..FIELD_LEVELS {
+        let next = one_level(mut g, field, i)
+        halves.push(Step {
+            pass: pass(mut g, "radiance", [next])
+            group: g.bind_group("radiance level", half_layout, [nullblood.gfx.Bind.sampler(1, sampler), nullblood.gfx.Bind.view(2, level)])
+        })
+        level = next
+    }
+    // From the far cascade to the near one. Each reads the texture that the one before it wrote.
+    let cascades: Vec<Step> = []
+    let groups: Vec<nullblood.gfx.BindGroup> = []
+    for i in 0..CASCADES {
+        groups.push(g.bind_group("radiance rays", ray_layout, [
+            nullblood.gfx.Bind.buffer(0, rays, i * RAY_STRIDE, RAY_BYTES), nullblood.gfx.Bind.sampler(1, sampler)
+            nullblood.gfx.Bind.view(2, field_view), nullblood.gfx.Bind.view(3, sides[(i + 1) % 2])
+        ]))
+    }
+    for k in 1..CASCADES {
+        let i = CASCADES - k
+        cascades.push(Step { pass: pass(mut g, "radiance", [sides[i % 2]]), group: groups[i] })
+    }
+    Radiance {
+        width, height, into, field: field_view, light: light_view, toward: toward_view
+        textures: [field, a, b, light, toward], rays
+        halve: pipe(mut g, "halve", half_layout, module, 1), cascade: pipe(mut g, "cascade", ray_layout, module, 1)
+        gather: pipe(mut g, "gather", ray_layout, module, 2)
+        halves: move halves, cascades: move cascades
+        last: Step { pass: pass(mut g, "radiance", [light_view, toward_view]), group: groups[0] }
+    }
+}
+
+pub fn Radiance.destroy(r: Radiance, mut g: nullblood.gfx.Gpu) {
+    for t in r.textures { g.destroy_texture(t) }
+}
+
+/// Finds the light. `dense` is the factor from the values in the field to the values for one texel: 1 if the
+/// field has the light and the loss for each texel.
+pub fn Radiance.run(r: Radiance, mut g: nullblood.gfx.Gpu, dense: f32 = 1.0) {
+    let (w, h) = (r.width.to_f32(), r.height.to_f32())
+    let (from, length, grid, gap): (f32, f32, f32, f32) = (0.0, FIRST_RAY, 2.0, SPACING.to_f32())
+    for i in 0..CASCADES {
+        let values: [f32; 12] = [w, h, w / gap, h / gap, grid, gap, from, from + length, dense, if i + 1 == CASCADES { 0.0 } else { 1.0 }, 0.0, 0.0]
+        g.write_f32(r.rays, (i * RAY_STRIDE).to_u32(), values)
+        from += length
+        length *= 4.0
+        grid *= 2.0
+        gap *= 2.0
+    }
+    for s in r.halves { s.draw(mut g, r.halve) }
+    for s in r.cascades { s.draw(mut g, r.cascade) }
+    r.last.draw(mut g, r.gather)
+}
+
+priv fn Step.draw(s: Step, mut g: nullblood.gfx.Gpu, with: nullblood.gfx.RenderPipeline) {
+    g.begin(s.pass)
+    g.use_render(with)
+    g.bind(0, s.group)
+    g.draw(3)
+    g.end()
+}
+
+priv fn target(mut g: nullblood.gfx.Gpu, label: str, w: u64, h: u64, levels: u32 = 1) -> nullblood.gfx.Texture {
+    g.texture(nullblood.gfx.TextureDesc {
+        label: label.clone(), format: HDR.clone(), usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING, mip_level_count: levels
+        size: nullblood.gfx.Extent { width: w.to_u32(), height: h.to_u32() }
+    })
+}
+
+priv fn one_level(mut g: nullblood.gfx.Gpu, t: nullblood.gfx.Texture, i: u32) -> nullblood.gfx.TextureView {
+    g.view(nullblood.gfx.ViewDesc { texture: t, base_mip_level: i, mip_level_count: .Some(1) })
+}
+
+priv fn pass(mut g: nullblood.gfx.Gpu, label: str, views: [nullblood.gfx.TextureView]) -> nullblood.gfx.Pass {
+    let list: Vec<nullblood.gfx.ColorAttachment> = []
+    for view in views { list.push(nullblood.gfx.ColorAttachment { view }) }
+    g.pass(nullblood.gfx.PassDesc { label: label.clone(), color_attachments: move list })
+}
+
+priv fn pipe(mut g: nullblood.gfx.Gpu, entry: str, layout: nullblood.gfx.BindLayout, module: nullblood.gfx.Shader, targets: u64) -> nullblood.gfx.RenderPipeline {
+    let list: Vec<nullblood.gfx.Target> = []
+    for _ in 0..targets { list.push(nullblood.gfx.Target { format: HDR.clone() }) }
+    g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "radiance $entry", layout: g.pipeline_layout([layout]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: entry.clone(), targets: move list })
+    })
+}
+
+const RADIANCE_WGSL: str = r"
+struct Rays {
+    size: vec2f,    // the field in texels
+    points: vec2f,  // the points of this cascade
+    grid: f32,      // it has grid * grid directions, each in its own tile
+    gap: f32,       // texels between two points
+    near: f32, far: f32,
+    dense: f32,
+    more: f32,      // 0 for the last cascade
+}
+@group(0) @binding(0) var<uniform> rays: Rays;
+@group(0) @binding(1) var smooth_: sampler;
+@group(0) @binding(2) var field: texture_2d<f32>;
+@group(0) @binding(3) var farther: texture_2d<f32>;
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32((i << 1) & 2) * 2 - 1, f32(i & 2) * 2 - 1, 0, 1);
+}
+
+@fragment fn halve(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return textureSampleLevel(field, smooth_, pos.xy * 2 / vec2f(textureDimensions(field, 0)), 0);
+}
+
+const TAU = 6.2831853;
+
+/// The light along one ray in rgb, and the part that comes through in alpha.
+fn march(start: vec2f, dir: vec2f, wide: f32) -> vec4f {
+    var t = rays.near; var sum = vec3f(0); var through = 1.0;
+    // `wide` is the distance to the next ray for each texel of distance. A sample is as wide as that.
+    for (var k = 0; k < 24 && t < rays.far; k++) {
+        let step = min(max(t * wide, 0.75), rays.far - t);
+        let q = start + dir * (t + step * 0.5);
+        if any(q < vec2f(0)) || any(q > rays.size) { break; }
+        let s = textureSampleLevel(field, smooth_, q / rays.size, log2(max(t * wide * 0.8, 1.0))) * rays.dense;
+        let keep = exp(-s.a * step);
+        sum += through * s.rgb * select(step, (1 - keep) / s.a, s.a > 0.001);
+        through *= keep;
+        t += step;
+        if through < 0.02 { return vec4f(sum, 0); }
+    }
+    return vec4f(sum, through);
+}
+
+/// What the next cascade saw from this point in one of its directions.
+fn beyond(point: vec2f, dir: f32) -> vec4f {
+    let grid = rays.grid * 2; let points = rays.points * 0.5;
+    let tile = vec2f(dir % grid, floor(dir / grid));
+    let at = clamp((point + 0.5) * 0.5, vec2f(0.5), points - 0.5);
+    return textureSampleLevel(farther, smooth_, (tile * points + at) / (points * grid), 0);
+}
+
+@fragment fn cascade(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let tile = floor(pos.xy / rays.points);
+    let point = floor(pos.xy - tile * rays.points);
+    let d = tile.y * rays.grid + tile.x;
+    let wide = TAU / (rays.grid * rays.grid);
+    let a = (d + 0.5) * wide;
+    let here = march((point + 0.5) * rays.gap, vec2f(cos(a), sin(a)), wide);
+    if rays.more == 0 || here.a == 0 { return here; }
+    var sum = vec4f(0);
+    for (var k = 0.0; k < 4; k += 1) { sum += beyond(point, d * 4 + k); }
+    return vec4f(here.rgb + here.a * sum.rgb * 0.25, here.a * sum.a * 0.25);
+}
+
+struct Lit { @location(0) light: vec4f, @location(1) toward: vec4f }
+@fragment fn gather(@builtin(position) pos: vec4f) -> Lit {
+    let point = floor(pos.xy);
+    var out = Lit(vec4f(0), vec4f(0));
+    for (var d = 0.0; d < 4; d += 1) {
+        let a = (d + 0.5) * TAU / 4;
+        let here = march((point + 0.5) * rays.gap, vec2f(cos(a), sin(a)), TAU / 4);
+        for (var k = 0.0; k < 4; k += 1) {
+            let s = beyond(point, d * 4 + k);
+            let sum = here.rgb + here.a * s.rgb;
+            let b = (d * 4 + k + 0.5) * TAU / 16;
+            out.light += vec4f(sum, here.a * s.a) / 16;
+            out.toward += vec4f(vec2f(cos(b), sin(b)) * dot(sum, vec3f(0.3, 0.5, 0.2)), 0, 0) / 16;
+        }
+    }
+    return out;
+}
+"

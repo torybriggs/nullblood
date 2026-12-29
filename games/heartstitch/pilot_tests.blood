@@ -1,0 +1,289 @@
+/// A player made of rules. It knows where to go and which moves there are, and it finds its way with the `Atlas`. It strikes what
+/// stands in it. A changed room needs no change here.
+namespace heartstitch
+
+/// What to do next: strike a thing, or stand at a place.
+enum Aim { Thing { kind: PropKind, room: str }, Place { x: f32, y: f32 } }
+
+/// The way through the giant.
+const WAY: [Aim; 9] = [
+    .Thing { kind: .Nugget, room: "ribs" }
+    .Thing { kind: .Knot, room: "sternum" }
+    .Thing { kind: .Dash, room: "thread" }
+    .Place { x: 22.4, y: 64.0 }
+    .Thing { kind: .Knot, room: "sternum" }
+    .Thing { kind: .Climb, room: "barb" }
+    .Thing { kind: .Knot, room: "sternum" }
+    .Thing { kind: .Knot, room: "valve" }
+    .Thing { kind: .Heart, room: "heart" }
+]
+
+struct Pilot {
+    leg: u64 = 0
+    /// The leg after the last one.
+    end: u64 = 9
+    atlas: Option<Atlas> = .None
+    /// The skills that the atlas knows.
+    dash: bool = false
+    climb: bool = false
+    /// Ticks from each place to the aim, for this leg.
+    far: Vec<u32> = []
+    planned: bool = false
+    /// The move that runs.
+    now: Option<Try> = .None
+    t: u32 = 0
+    until: u32 = 0
+    hold: u32 = 0
+    wait: u32 = 0
+    creep: u32 = 0
+    falls: u32 = 0
+    struck: bool = false
+    jumped: bool = false
+    /// It sees the heap this many ticks late, as a person does.
+    slow: u64 = 0
+    seen: [Cairn; 24] = [Cairn {}; 24]
+    /// Beads that it lost, and its beads one tick before.
+    lost: u32 = 0
+    beads: u32 = 0
+    /// The least life of the heap that it saw.
+    low: u32 = CAIRN_LIFE
+}
+
+impl nullblood.Bot<World> for Pilot {
+    /// Each control gets one value in a tick. Two values, first 0 and then 1, are a new press.
+    fn input(mut p: Self, w: World, _tick: u32, mut c: nullblood.Input) {
+        let hands = nullblood.Input.new()
+        p.act(w, mut hands)
+        for name in ["move", "look", "jump", "strike", "dash"] {
+            let value: f32 = 0.0
+            for s in hands.named { if s.name == name { value = s.value } }
+            // A finger lets a button go before it presses again.
+            if name == "strike" { if p.struck { value = 0.0 }; p.struck = value > 0.0 }
+            if name == "jump" { p.jumped = value > 0.0 }
+            c.signal(name, value)
+        }
+    }
+    fn done(p: Self, _w: World) -> bool { p.leg >= p.end }
+}
+
+priv fn Pilot.act(mut p: Pilot, w: World, mut c: nullblood.Input) {
+    if p.wait > 0 { p.wait -= 1 }
+    if w.hero.dead == 1 { p.falls += 1 }
+    if w.hero.beads < p.beads { p.lost += p.beads - w.hero.beads }
+    p.beads = w.hero.beads
+    p.low = std.num.min(p.low, w.cairn.life)
+    p.seen[w.tick % 24] = w.cairn
+    if w.cairn.t == 1 && w.cairn.mood == .Sweep { let _ = dbg("@ ${w.tick} high ${w.cairn.high} angry ${w.cairn.angry()} beads ${w.hero.beads}") }
+    if p.leg >= p.end || w.tick < 150 || !w.clock.world.steps { return }
+    if p.done_leg(w) { p.leg += 1; p.planned = false; p.now = .None; return }
+    if !w.hero.free() || w.hero.run.held.live() && (w.hero.hurt.live() || w.hero.strike.live()) { p.now = .None; return }
+    if w.room == w.cairn.room && w.cairn.mood != .Sleep && w.cairn.mood != .Dead { p.now = .None; p.duel(w, mut c); return }
+    let r = w.hero.run
+    if p.now is .None && r.grounded || p.wait > 0 {
+        if p.fights(w, mut c) || p.heals(w, mut c) || p.opens(w, mut c) { p.now = .None; return }
+        if p.now is .None { p.choose(w, mut c) }
+    } else if p.strikes(w, mut c) { }
+    let .Some(m) = p.now else { return }
+    if p.t == 0 && m.jump > 0 && p.jumped { return }
+    let i = m.input(p.t, mut p.hold, r.sliding)
+    c.signal("move", i.move_x)
+    c.signal("jump", if i.jump_held { 1.0 } else { 0.0 })
+    c.signal("dash", if i.dash_pressed { 1.0 } else { 0.0 })
+    p.t += 1
+    if p.t >= p.until || p.t > 3 && r.grounded && m.jump > 0 { p.now = .None }
+}
+
+/// The place in the list of the thing of this leg.
+priv fn aim_at(w: World, leg: u64) -> Option<u64> {
+    if WAY[leg] is .Thing { kind, room } {
+        for i in 0..w.props.len() { if w.props[i].kind == kind && w.giant.rooms[w.props[i].room].name == room { return .Some(i) } }
+    }
+    .None
+}
+
+priv fn Pilot.done_leg(p: Pilot, w: World) -> bool {
+    match WAY[p.leg] {
+        .Place { x, y } => (w.hero.run.x - x).abs() < 1.0 && (w.hero.run.y - y).abs() < 1.0
+        .Thing { kind, .. } => aim_at(w, p.leg) is .Some(i) && (w.props[i].gone && kind != .Heart || kind == .Heart && w.won > 0 || kind == .Knot && w.hero.rest.live() && (w.rest_x - w.props[i].x).abs() < 0.1)
+    }
+}
+
+/// The map for the skills of now, and the ticks to the aim.
+priv fn Pilot.plan(mut p: Pilot, w: World) {
+    let h = w.hero
+    if p.atlas is .None || p.dash != h.can_dash || p.climb != h.can_climb {
+        p.atlas = .Some(Atlas.of(w, h.run.x, h.run.y, h.can_dash, h.can_climb))
+        p.dash = h.can_dash
+        p.climb = h.can_climb
+    }
+    let .Some(a) = p.atlas else { return }
+    let goals: Vec<u32> = []
+    for i in 0..a.at.len() {
+        let (x, y) = a.at[i]
+        let good = match WAY[p.leg] {
+            .Place { x: gx, y: gy } => (x - gx).abs() < 0.8 && (y - gy).abs() < 0.8
+            .Thing { .. } => {
+                let .Some(k) = aim_at(w, p.leg) else { return }
+                w.props[k].box().touches(nullblood.feel.Box2 { x0: x - 1.25, y0: y + 0.2, x1: x + 1.25, y1: y + 1.3 })
+            }
+        }
+        if good { goals.push(i.to_u32()) }
+    }
+    p.far = a.ticks_to(goals)
+    p.planned = true
+}
+
+/// Plays all moves from here and takes the one with the shortest way to the aim.
+priv fn Pilot.choose(mut p: Pilot, w: World, mut c: nullblood.Input) {
+    if !p.planned { p.plan(w) }
+    let .Some(a) = p.atlas else { return }
+    let r = w.hero.run
+    let found = a.find(r.x, r.y)
+    let here = if found is .Some(n) { p.far[n] } else { LOST }
+    // Each move must end nearer to the aim, so the pilot cannot go to and fro.
+    let (least, ticks, take): (u32, u32, Option<Try>) = (LOST, 0, .None)
+    if p.creep == 0 {
+        for m in tries(p.dash, p.climb) {
+            // The wall moves are long. Play them only if no simple move is good.
+            if m.wall && least < here + 3 { continue }
+            w.fly_through(r, w.hero.config(), m, { x, y, t =>
+                if a.find(x, y) is .Some(n) && p.far[n] < here && p.far[n] + t < least { least = p.far[n] + t; ticks = t; take = .Some(m) }
+            }, { _b => })
+        }
+    }
+    // No move from here: go to the middle of this place, where the map is exact. A play script knows only full presses, so
+    // these are short taps.
+    if take is .None {
+        p.creep += 1
+        let dx = a.nearest(r.x, r.y) - r.x
+        if dx.abs() < 0.04 || p.creep > 60 { p.creep = 0 } else if p.creep % 6 == 1 { c.signal("move", if dx < 0.0 { -1.0 } else { 1.0 }) }
+        return
+    }
+    p.creep = 0
+    p.now = take
+    p.t = 0
+    p.until = ticks
+}
+
+/// A foe near the hero comes first. It waits for the run of a slab, jumps over it and strikes from behind.
+priv fn Pilot.fights(mut p: Pilot, w: World, mut c: nullblood.Input) -> bool {
+    let r = w.hero.run
+    if p.strikes(w, mut c) { return true }
+    for f in w.foes {
+        let (dx, dy) = (f.x - r.x, f.y - r.y)
+        if f.gone || f.room != w.room || f.kind != .Cleft || dy.abs() > 1.6 || dx.abs() > 4.5 { continue }
+        let side: f32 = if dx < 0.0 { -1.0 } else { 1.0 }
+        if f.state == .Rush && dx * f.side < 0.0 && r.grounded { p.wait = 26 }
+        if p.wait > 0 {
+            c.signal("jump", 1.0)
+            c.signal("move", side)
+            return true
+        }
+        if f.state == .Ready && dx.abs() > 2.0 { return true }
+        c.signal("move", side)
+        return true
+    }
+    false
+}
+
+/// Strikes a foe that the needle can hit, also in the air.
+priv fn Pilot.strikes(p: Pilot, w: World, mut c: nullblood.Input) -> bool {
+    let r = w.hero.run
+    for f in w.foes {
+        let (dx, dy) = (f.x - r.x, f.y - r.y)
+        if f.gone || f.room != w.room || dx.abs() > 2.0 { continue }
+        let press = if w.hero.next.live() { 0.0 } else { 1.0 }
+        if dx.abs() < 0.9 && dy > 0.8 && dy < 2.4 { c.signal("look", 1.0); c.signal("strike", press); return true }
+        if dy.abs() > 1.1 { continue }
+        let side: f32 = if dx < 0.0 { -1.0 } else { 1.0 }
+        if r.facing != side { c.signal("move", side) } else { c.signal("strike", press) }
+        return true
+    }
+    let _ = p.t
+    false
+}
+
+/// The fight with the heap: stay away from what falls, jump over what runs, and strike the open chest.
+priv fn Pilot.duel(mut p: Pilot, w: World, mut c: nullblood.Input) {
+    let (b, r) = (p.seen[(w.tick + 24 - p.slow) % 24], w.hero.run)
+    let room = w.giant.rooms[b.room].box
+    let goal = b.x - 7.0
+    let jump = p.wait > 0
+    for v in b.waves { if v.side != 0.0 && (v.x - r.x) * v.side < 0.0 && (v.x - r.x).abs() < 1.9 && r.grounded { jump = true; p.wait = 20 } }
+    match b.mood {
+        .Open => {
+            let last = b.gapes - 18
+            goal = b.x - 3.4
+            if (r.x - goal).abs() < 0.5 && b.t < last {
+                if r.facing < 0.0 { c.signal("move", 1.0) } else if !w.hero.next.live() { c.signal("strike", 1.0) }
+                return
+            }
+            if b.t > last { goal = b.x - 7.0 }
+            if goal - r.x > 5.0 && r.facing > 0.0 && b.t % 20 == 2 { c.signal("dash", 1.0) }
+        }
+        .Slam => {
+            let f = b.fists[b.hand]
+            // Go away from under the hand when it stops.
+            if b.down == 0 && b.t > SLAM_AIM - 8 { goal = if f.x > room.x0 + 9.0 { f.x - 4.5 } else { f.x + 4.5 } } else if b.down == 0 { goal = r.x }
+        }
+        .Sweep => {
+            let f = b.fists[b.hand]
+            goal = b.x - 9.0
+            if f.fast && f.y < b.y + 0.8 && (f.x - r.x).abs() < 4.6 && r.grounded { jump = true; p.wait = 22 }
+        }
+        .Rain => goal = b.x - 11.0 + ((b.t / 40) % 2).to_f32() * 5.0
+        _ => if w.hero.beads < w.hero.most && w.hero.gold >= HEAL_COST { c.signal("look", -1.0); return }
+    }
+    if jump { c.signal("jump", 1.0) }
+    if (goal - r.x).abs() > 0.4 { c.signal("move", if goal < r.x { -1.0 } else { 1.0 }) }
+}
+
+/// Kneels when life is low, there is gold and no foe is near.
+priv fn Pilot.heals(_p: Pilot, w: World, mut c: nullblood.Input) -> bool {
+    let h = w.hero
+    if h.beads > 2 || h.gold < HEAL_COST { return false }
+    for f in w.foes { if !f.gone && f.room == w.room && (f.x - h.run.x).abs() < 8.0 && (f.y - h.run.y).abs() < 5.0 { return false } }
+    c.signal("look", -1.0)
+    true
+}
+
+/// Strikes the thing of this leg, or a weak wall in the way.
+priv fn Pilot.opens(p: Pilot, w: World, mut c: nullblood.Input) -> bool {
+    let r = w.hero.run
+    let aim = aim_at(w, p.leg)
+    for i in 0..w.props.len() {
+        let t = w.props[i]
+        if !t.rings() || t.kind != .Weak && aim != .Some(i) { continue }
+        if !t.box().touches(nullblood.feel.Box2 { x0: r.x - 1.8, y0: r.y + 0.2, x1: r.x + 1.8, y1: r.y + 1.3 }) { continue }
+        let side: f32 = if t.x < r.x { -1.0 } else { 1.0 }
+        if r.facing != side { c.signal("move", side) } else if !w.hero.next.live() { c.signal("strike", 1.0) }
+        return true
+    }
+    false
+}
+
+/// Plays the legs from `from` to `to`. The seed selects the first room and its skills.
+priv fn plays(from: u64, to: u64, seed: u32) -> bool { play_late(from, to, seed, 0) }
+priv fn play_late(from: u64, to: u64, seed: u32, slow: u64) -> bool {
+    let w = World.open(seed)
+    if from > 5 { w.hero.can_climb = true }
+    let p = Pilot { leg: from, end: to, slow }
+    let done = nullblood.solve(mut w, mut p, 60 * 160)
+    let _ = dbg("leg ${p.leg} at ${w.hero.run.x} ${w.hero.run.y} in ${w.tick} ticks, ${p.falls} falls, ${p.lost} lost, ${w.hero.beads} beads, ${w.hero.sewn} gold, room ${w.giant.rooms[w.room].name}, heap ${w.cairn.life}")
+    done
+}
+
+test "the pilot falls in, finds the dash and comes back" { assert plays(0, 5, 1) }
+test "the pilot finds the climb" { assert plays(5, 6, 108) }
+test "the pilot climbs out of the pit" { assert plays(6, 7, 109) }
+test "the pilot climbs the spine" { assert plays(7, 8, 110) }
+test "the pilot beats the heap and wakes the Sleeper" { assert plays(8, 9, 111) }
+/// A person sees and answers about a quarter of a second late. Such a player must feel the danger, and must also have a chance.
+test "a late pilot gets the heap below half in one life or more, and loses beads" {
+    let w = World.open(111)
+    w.hero.can_climb = true
+    let p = Pilot { leg: 8, end: 9, slow: 15 }
+    let _ = nullblood.solve(mut w, mut p, 5000)
+    let _ = dbg("leg 8 late: low ${p.low}, lost ${p.lost}")
+    assert p.low * 2 < CAIRN_LIFE && p.lost >= 3
+}

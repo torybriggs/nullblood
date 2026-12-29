@@ -1,0 +1,364 @@
+/// A person can come away from each place of the valley: out of the river, from below a cliff, from behind the Sleeper.
+namespace slumberfell
+
+const GRID: i32 = 12
+const STEP_AWAY: f32 = 62.0
+
+/// Walks to one side. When it makes no way, it takes another side, as a person does. True after 45 m.
+priv fn World.leaves(mut w: World, from: math.Vec3, side: f32) -> bool {
+    let c = w.feel.walk
+    w.hero.walk.place(mut w.room, c, from.add(math.Vec3.Y.scale(0.2)), 0.0)
+    w.hero.health = w.hero.most_health
+    w.phase = .Play
+    let i = nullblood.Input.new()
+    let way = side
+    let mark = from
+    for t in 0u32..3000 {
+        if t % 100 == 99 {
+            let at = w.hero.at()
+            if std.f32.hypot(at.x - mark.x, at.z - mark.z) < 3.5 { way += 1.9 }
+            mark = at
+        }
+        // The stick is relative to the view.
+        w.aim.yaw = way
+        i.signal("walkY", -1.0)
+        i.signal("jump", if t % 50 == 0 { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        w.hero.health = w.hero.most_health
+        let at = w.hero.at()
+        if std.f32.hypot(at.x - from.x, at.z - from.z) > 45.0 { return true }
+    }
+    false
+}
+
+/// One quarter of the valley, so that the four can run at the same time.
+priv fn walk_out(quarter: i32) -> u32 {
+    let w = World.open(1)
+    w.shards.clear()
+    let caught: u32 = 0
+    for k in 0..GRID * GRID {
+        if k % 4 != quarter { continue }
+        let (x, z) = (((k % GRID).to_f32() - 5.5) * STEP_AWAY, ((k / GRID).to_f32() - 5.5) * STEP_AWAY)
+        // Not in the stone of the Sleeper.
+        if out_of_giant(w.valley, math.Vec3.new(x, w.valley.floor(x, z).y + 1.0, z), 0.5) != math.Vec3.ZERO { continue }
+        if !w.leaves(math.Vec3.new(x, w.valley.floor(x, z).y, z), k.to_f32() * 0.7) { caught += 1; dbg("stuck at $x $z, now ${w.hero.at().x} ${w.hero.at().y} ${w.hero.at().z}") }
+    }
+    caught
+}
+
+test "nobody is stuck, first quarter" { assert walk_out(0) == 0 }
+test "nobody is stuck, second quarter" { assert walk_out(1) == 0 }
+test "nobody is stuck, third quarter" { assert walk_out(2) == 0 }
+test "nobody is stuck, last quarter" { assert walk_out(3) == 0 }
+
+/// A person with the lamp in the hand came to the isle through the air. They do not press the button, and the light closes each way.
+priv fn off_the_isle(from: u32) {
+    for k in from..from + 4 {
+        let w = World.open(1)
+        let i = nullblood.Input.new()
+        w.enter(.Play)
+        let side = k.to_f32() * std.f32.TAU / 8.0
+        // Half of them jumped from the ring. The others came over the lake.
+        w.hero.good = around(side, if k % 2 == 0 { 20.0 } else { 90.0 }, RING_FLOOR)
+        w.put(around(side, 2.0, ISLE_FLOOR), side)
+        w.run(mut i, 120)
+        assert !past_ring(w.hero.good)
+        i.signal("walkY", -1.0)
+        let ticks: u32 = 0
+        while ticks < 400 && past_ring(w.hero.at()) { w.run(mut i, 1); ticks += 1 }
+        i.signal("walkY", 0.0)
+        w.run(mut i, 60)
+        let at = w.hero.at()
+        assert !past_ring(at) && at.y > RING_FLOOR - 0.1 && w.hero.walk.grounded && w.hero.health == w.hero.most_health
+        // From there they come away over the lake.
+        assert w.leaves(at, side)
+    }
+}
+test "nobody is stuck on the isle of the shrine with the lamp in the hand, first half" { off_the_isle(0) }
+test "nobody is stuck on the isle of the shrine with the lamp in the hand, second half" { off_the_isle(4) }
+
+/// Meters from the middle of the shrine.
+priv fn World.from_well(w: World) -> f32 { std.f32.hypot(w.hero.at().x - SHRINE.x, w.hero.at().z - SHRINE.z) }
+
+/// 16 ways from the middle of the shrine: some go over the leaves, some between two rows, and some along the edges of the leaves.
+priv fn way_out(k: u32) -> f32 { k.to_f32() * std.f32.TAU / 16.0 + (k % 4).to_f32() * std.f32.TAU / 64.0 }
+
+/// Holds one direction and jumps now and then, for this many ticks or until `done`. The ticks.
+priv fn World.goes(mut w: World, way: f32, most: u32, done: World -> bool) -> u32 {
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    for t in 0u32..most {
+        if done(w) { return t }
+        // The stick is relative to the view, and near the shrine the view turns by itself.
+        w.aim.yaw = way
+        i.signal("jump", if t % 50 == 0 { 1.0 } else { 0.0 })
+        w.run(mut i, 1)
+    }
+    most
+}
+
+/// The well of the shrine is awake, and a person walks away from it.
+priv fn out_of_pool(held: bool) {
+    let caught: u32 = 0
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.wells = [true, true, false]
+    if !held { w.hero.lamp = Lamp { held: false, at: around(0.3, 1.8, ISLE_FLOOR) } }
+    for k in 0u32..16 {
+        w.pull.falls = 0
+        w.put(around(way_out(k), 2.0, ISLE_FLOOR), way_out(k))
+        w.run(mut i, 60)
+        let ticks = w.goes(way_out(k), 1200) { w => w.from_well() > RING_IN && w.hero.walk.grounded && w.hero.at().y > RING_FLOOR - 0.1 }
+        dbg("way $k: $ticks ticks, ${w.pull.falls} times back, now ${w.from_well()} m and y ${w.hero.at().y}")
+        if ticks == 1200 || w.pull.falls > 2 { caught += 1 }
+    }
+    assert caught == 0
+}
+test "each way from the well of the shrine leads out of the pool, with the lamp in the hand" { out_of_pool(true) }
+test "each way from the well of the shrine leads out of the pool, without the lamp" { out_of_pool(false) }
+
+test "nobody wades to the well of the shrine while it sleeps" {
+    let w = World.open(1)
+    w.enter(.Play)
+    let came: u32 = 0
+    for k in 0u32..16 {
+        w.pull.falls = 0
+        w.hero.good = around(way_out(k), RING_IN + 0.5, RING_FLOOR)
+        w.put(w.hero.good, way_out(k) + std.f32.PI)
+        let ticks = w.goes(way_out(k) + std.f32.PI, 1200) { w => w.from_well() < ISLE + 1.0 }
+        dbg("way $k: $ticks ticks, ${w.pull.falls} times back, now ${w.from_well()} m and y ${w.hero.at().y}")
+        if ticks < 1200 || w.pull.falls < 3 { came += 1 }
+    }
+    assert came == 0
+}
+
+/// The place of a leaf in its row: 0 is at the ring.
+priv fn place_of(l: Lily) -> u64 { ((LILY_AT[3] - std.f32.hypot(l.at.x - SHRINE.x, l.at.z - SHRINE.z)) / 3.0).round().to_u64() }
+/// A person comes to the shrine with the lamp in the hand and presses the button. `from`: where they stand then. The hero stays there.
+/// It ends when the row is open and the view is at it.
+priv fn World.opens_row(mut w: World, from: math.Vec3, closes: bool) {
+    let i = nullblood.Input.new()
+    w.put(from, 0.0)
+    w.run(mut i, 180)
+    // In the light of the hand the near leaves of the row are closed. Who stands behind the column has the row in its shadow already.
+    let (at, isle, column) = (w.hero.at(), past_ring(from), stand_near(from))
+    let (closed, up): (u32, [bool; 4]) = (0, [false; 4])
+    for l in w.pool.lilies { if l.row == column { if l.open == 0.0 { closed += 1 } else { up[place_of(l)] = true } } }
+    dbg("from ${from.x} ${from.z}: $closed closed")
+    assert (closed >= 2 || !closes) && w.chance == if isle { Chance.Wake { well: 1 } } else { Chance.Stand }
+    i.signal("act", 1.0)
+    w.run(mut i, 1)
+    i.signal("act", 0.0)
+    assert !w.hero.lamp.held && !w.wells[1]
+    // The lamp flies to the stand. Then the row opens, first the leaf at the ring, and the view is at it.
+    let opened: Vec<u64> = []
+    for _ in 0u32..260 {
+        w.run(mut i, 1)
+        let whole = true
+        for l in w.pool.lilies { if l.row == column {
+            if l.open > 0.0 && !up[place_of(l)] { up[place_of(l)] = true; opened.push(place_of(l)) }
+            whole = whole && l.open == 1.0
+        } }
+        if whole && w.row_shows == 0 { break }
+    }
+    dbg("opened $opened")
+    assert opened.len() == closed.to_u64() && w.hero.at().distance(at) < 0.1
+    assert nullblood.feel.wrap_angle(to_row(at, column) - w.aim.yaw).abs() < 0.05
+    for k in 1..opened.len() { assert opened[k] > opened[k - 1] }
+    for l in w.pool.lilies { if l.row == column { assert l.open == 1.0 } }
+    if !isle { assert w.pull.goal == .Some(w.wild.wells[1]) }
+}
+/// The next press at the well wakes it, and the lamp comes back to the hand.
+priv fn over_the_row(from: math.Vec3, closes: bool) {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.opens_row(from, closes)
+    let column = stand_near(from)
+    if !past_ring(from) { w.put(around(column_turn(column), 2.0, ISLE_FLOOR), std.f32.PI); w.run(mut i, 30) }
+    i.signal("act", 1.0)
+    w.run(mut i, 1)
+    assert w.wells[1] && w.hero.lamp.held
+}
+test "the lamp on its stand opens a row of lilies in the view of the hero, from the door and from the isle" {
+    over_the_row(lamp_stand(0).add(math.Vec3.new(-3.6, 0.0, 1.2)), true)
+    over_the_row(around(2.0, 2.0, ISLE_FLOOR), true)
+}
+test "the lamp on its stand opens a row of lilies in the view of the hero, from behind the column and from beside it" {
+    for (x, z) in [(0.3f32, 1.6f32), (2.6, -1.0)] { over_the_row(lamp_stand(0).add(math.Vec3.new(x, 0.0, z)), false) }
+}
+
+test "from each side of the ring the light goes to a stand and not over the pool, and the lamp there opens a row. The place says its name" {
+    let w = World.open(1)
+    w.enter(.Play)
+    for k in 0u32..8 {
+        // Between two stands: the farthest places from them, on the outer steps and on the ring.
+        let turn = column_turn(k * 2 + 1) + 0.02
+        w.takes_lamp()
+        for from in [around(turn, RING_OUT + 1.3, RING_FLOOR - 0.75), around(turn, 19.8, RING_FLOOR)] {
+            w.tale = Tale { flown: true }
+            w.put(from, 0.0)
+            w.run(mut nullblood.Input.new(), 1)
+            let goal = goal_of(w).0
+            assert w.chance == .Stand && w.tale.note == .Name { place: 2 }
+            for i in 0u32..11 { assert !in_pool(from.lerp(goal, i.to_f32() / 10.0)) }
+        }
+        w.opens_row(around(turn, 19.8, RING_FLOOR), false)
+    }
+}
+
+/// One press of the act button, and `then` ticks after it.
+priv fn press(mut w: World, mut i: nullblood.Input, then: u32) { i.signal("act", 1.0); w.run(mut i, 1); i.signal("act", 0.0); w.run(mut i, then) }
+test "a second press takes the lamp out of its flight to the stand, and the well on the isle still answers" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.put(lamp_stand(0).add(math.Vec3.new(-3.6, 0.0, 1.2)), 0.0)
+    w.run(mut i, 240)
+    press(mut w, mut i, 10)
+    assert !w.hero.lamp.held && w.hero.lamp.left > 0
+    press(mut w, mut i, 1)
+    assert w.hero.lamp.held && w.hero.lamp.left == 0
+    w.put(around(2.0, 2.0, ISLE_FLOOR), 0.0)
+    w.run(mut i, 60)
+    // The first press sends the lamp to the stand, and the next one wakes the well.
+    for _ in 0u32..5 { press(mut w, mut i, 200) }
+    assert w.wells[1]
+}
+
+/// Holds one direction and jumps now and then, for two seconds. True: the hero is 4 m to the side of `from`. A fall into a pocket is not a way out.
+priv fn World.gets_off(mut w: World, from: math.Vec3, way: f32) -> bool {
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    for t in 0u32..120 {
+        w.aim.yaw = way
+        i.signal("jump", if t % 40 == 20 { 1.0 } else { 0.0 })
+        w.run(mut i, 1)
+        let at = w.hero.at()
+        if std.f32.hypot(at.x - from.x, at.z - from.z) > 4.0 { return true }
+    }
+    false
+}
+
+/// One of eight directions leads away from here, and the hero is not in the ground.
+fn World.is_free(mut w: World) -> bool {
+    let from = w.hero.at()
+    if from.y < w.valley.floor(from.x, from.z).y - 0.5 { return false }
+    for k in 0u32..8 { if w.gets_off(from, k.to_f32() * std.f32.TAU / 8.0) { return true } }
+    false
+}
+
+/// A hero falls on each piece of the river and into the space beside it, then pushes into the wall. From there one of eight directions leads away.
+priv fn off_the_bank(part: u64) {
+    let w = World.open(1)
+    w.enter(.Play)
+    let caught = ""
+    let count = 0u64
+    for c in w.crags.clone() {
+        if !c.bank { continue }
+        count += 1
+        if count % 2 != part { continue }
+        let out = c.turn.mul_vec3(math.Vec3.new(0.0, 0.0, 1.0))
+        let along = c.turn.mul_vec3(math.Vec3.new(1.0, 0.0, 0.0))
+        let way = std.f32.atan2(out.x, out.z)
+        for side in [0.0f32, 3.6, -3.6] {
+            w.hero.health = 100.0
+            let at = c.at.add(along.scale(side * c.size)).add(out.scale(1.2 * c.size)).add(math.Vec3.Y.scale(6.5 * c.size))
+            // Not in the hill.
+            w.put(math.Vec3.new(at.x, at.y.max(w.valley.floor(at.x, at.z).y + 1.0), at.z), way + std.f32.PI)
+            let i = nullblood.Input.new()
+            i.signal("walkY", -1.0)
+            w.run(mut i, 50)
+            let from = w.hero.at()
+            if !w.is_free() { caught = "$caught (${c.at.x} ${c.at.z} side $side at ${from.x} ${from.y} ${from.z})" }
+        }
+    }
+    dbg("caught:$caught")
+    assert count > 40 && caught == ""
+}
+test "nobody is caught between the stones at the river, first half" { off_the_bank(0) }
+test "nobody is caught between the stones at the river, second half" { off_the_bank(1) }
+
+/// Holds one of 16 directions for 15 s, with jumps, from places at the river. The walls of the river stand on some of the ways.
+priv fn along_the_river(from: [(f32, f32)]) {
+    let w = World.open(1)
+    w.enter(.Play)
+    let caught = ""
+    for (x, z) in from {
+        for k in 0u32..16 {
+            let way = k.to_f32() * std.f32.TAU / 16.0
+            w.put(math.Vec3.new(x, w.valley.floor(x, z).y + 0.3, z), way)
+            let i = nullblood.Input.new()
+            i.signal("walkY", -1.0)
+            for t in 0u32..900 {
+                w.aim.yaw = way
+                i.signal("jump", if t % 50 == 0 { 1.0 } else { 0.0 })
+                w.run(mut i, 1)
+                w.hero.health = w.hero.most_health
+            }
+            let at = w.hero.at()
+            if !w.is_free() { caught = "$caught ($x $z way $k at ${at.x} ${at.y} ${at.z})" }
+        }
+    }
+    dbg("caught:$caught")
+    assert caught == ""
+}
+test "nobody who holds one direction is caught, from the camp and the first well" { along_the_river([(CAMP.x, CAMP.z), (LONE.x + 4.0, LONE.z)]) }
+test "nobody who holds one direction is caught, from the beach and the shore" { along_the_river([(-228.0, 22.0), (-262.0, 125.0)]) }
+
+/// True if a hero who holds one of 8 directions and jumps comes 3 m away from here.
+priv fn World.comes_away(mut w: World) -> bool {
+    let from = w.hero.at()
+    for k in 0u32..8 {
+        let ticks = w.goes(k.to_f32() * std.f32.TAU / 8.0, 200) { w => std.f32.hypot(w.hero.at().x - from.x, w.hero.at().z - from.z) > 3.0 }
+        if ticks < 200 { return true }
+    }
+    false
+}
+/// A hero falls on the bell from above at 24 angles.
+priv fn off_the_bell(far: f32) {
+    let caught: u32 = 0
+    let w = World.open(1)
+    w.enter(.Play)
+    for k in 0u32..24 {
+        let side = (k.to_f32() + far % 1.0) * std.f32.TAU / 24.0
+        w.put(math.Vec3.new(BELL.x + side.sin() * far, 24.0, BELL.z + side.cos() * far), side)
+        w.run(mut nullblood.Input.new(), 180)
+        let from = w.hero.at()
+        if !w.comes_away() { caught += 1; dbg("caught at $side: ${from.x} ${from.y} ${from.z}") }
+    }
+    assert caught == 0
+}
+test "nobody is caught on the bell, 9 m from its middle" { off_the_bell(9.0) }
+test "nobody is caught on the bell, 10.7 m from its middle" { off_the_bell(10.7) }
+test "nobody is caught on the bell, 11.9 m from its middle" { off_the_bell(11.9) }
+test "nobody is caught on the bell, 12.7 m from its middle" { off_the_bell(12.7) }
+
+/// A hero glides from the hill south of the bell, holds the cloak open all the time, and slides around the edge of the crack.
+priv fn glide_to_bell(x: f32, z: f32, yaw: f32) {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.wells = [true, false, false]
+    w.tale.glided = true
+    w.hero.green = false
+    w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), yaw)
+    w.run(mut i, 30)
+    i.signal("walkY", -1.0)
+    i.signal("sprint", 1.0)
+    w.run(mut i, 20)
+    i.signal("jump", 1.0)
+    w.run(mut i, 4)
+    i.signal("jump", 0.0)
+    w.run(mut i, 14)
+    i.signal("jump", 1.0)
+    let near = 99.0f32
+    for _ in 0u32..1205 { w.run(mut i, 1); near = std.f32.min(near, std.f32.hypot(w.hero.at().x - BELL.x, w.hero.at().z - BELL.z)) }
+    let at = w.hero.at()
+    dbg("glide from $x $z: near $near, ends at ${at.x} ${at.y} ${at.z}")
+    assert near < 13.0 && w.comes_away()
+}
+test "nobody who glides to the bell is caught, the first way" { glide_to_bell(27.111, 255.592, -2.6561) }
+test "nobody who glides to the bell is caught, the second way" { glide_to_bell(25.157, 244.476, -2.5113) }

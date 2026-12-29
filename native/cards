@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+// Makes the labels of the start screen: games/shelf/cards.blood and games/shelf/assets/{<game>,signs}.webp
+// Chrome draws each label with the card, the style, the faces and the bars of the gallery, so both look the same. The desktop host has no fonts.
+// Run it after a change of site/: native/cards. `--check` says if the files are old, with no Chrome. `--games` writes only the names.
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { extname, join } from 'node:path'
+import { promisify } from 'node:util'
+import { TYPES, root } from '../tools/lib/files.mjs'
+import { openChrome } from '../tools/lib/browser.mjs'
+import { shelf } from './lib.mjs'
+
+const cards = shelf()
+if (process.argv.includes('--games')) { console.log(cards.map((c) => c.id).join(' ')); process.exit() }
+
+const file = join(root, 'games/shelf/cards.blood'), assets = join(root, 'games/shelf/assets')
+// The large label needs more than the 960 px of a gallery picture. native/covers/ has the same moment in 1920 px, from a replay of the clip in site/clips.json.
+const poster = (id) => [`native/covers/${id}.webp`, `site/media/${id}.webp`].find((f) => existsSync(join(root, f)))
+const sources = ['native/cards', 'site/index.html', 'site/style.css', 'site/barcode.js', 'games/drop/assets/still-large.webp', 'site/fonts/anybody.woff2', 'site/fonts/instrument.woff2', ...cards.map((c) => poster(c.id))]
+const sum = createHash('sha256').update(JSON.stringify(cards))
+for (const f of sources) sum.update(readFileSync(join(root, f)))
+const source = `/// Source: ${sum.digest('hex').slice(0, 16)}`
+// The stamp of the pictures: an old one with the right name is also a fault.
+const result = () => {
+  const sum = createHash('sha256')
+  for (const id of [...cards.map((c) => c.id), 'signs']) if (existsSync(join(assets, `${id}.webp`))) sum.update(readFileSync(join(assets, `${id}.webp`)))
+  return `/// Pictures: ${sum.digest('hex').slice(0, 16)}`
+}
+if (process.argv.includes('--check')) {
+  if (!readFileSync(file, 'utf8').includes(`${source}\n${result()}\n`)) { console.error('the shelf is old: run native/cards'); process.exit(1) }
+  process.exit()
+}
+
+// A label is a square of 600 CSS px. The words are larger than in the gallery: a person reads them from a sofa.
+const SIDE = 600, DENSITY = 2
+const site = readFileSync(join(root, 'site/index.html'), 'utf8')
+const label = site.match(/<template id="card">([\s\S]*?)<\/template>/)[1], logo = site.match(/<a class="logo"[\s\S]*?<\/a>/)[0]
+const html = `<!doctype html><link rel="stylesheet" href="/site/style.css"><script src="/site/barcode.js"></script><style>
+html, body { background: none; padding: 0; width: max-content }
+.card { width: ${SIDE}px; height: ${SIDE}px; border-radius: 0; grid-template: minmax(0, 1fr) 104px 46px 76px 80px / 1fr 160px }
+.card .media { aspect-ratio: auto; min-height: 0; overflow: hidden } .card .media img { width: 100%; height: 100%; object-fit: cover }
+.card { font-size: 84px } .card h3 { padding: .1em 24px 0; white-space: nowrap; min-width: 0 } .type { min-width: 0; padding: .1em 0 0 }
+.card .genre { font-size: 36px; padding: 14px 24px 0; white-space: nowrap; min-width: 0 }
+.card p { font-size: 25px; font-weight: 500; line-height: 1.25; padding: 0 24px; display: grid; align-content: center }
+.code { width: calc(100% - 48px); height: 44px; margin: 0 24px } .play { font-size: 46px; min-width: 0; padding-top: .1em; background: #fff }
+#signs { width: max-content } #signs canvas { display: block; height: 1400px }
+#signs .logo { width: max-content; font-size: 116px; padding: 0; margin-top: 20px } #signs .logo svg { height: 134px; margin-right: 30px }
+</style><div id="signs"><canvas></canvas>${logo}</div>${label}`
+
+const browser = await openChrome()
+const page = await browser.newPage({ viewport: { width: 1280, height: 1600 }, deviceScaleFactor: DENSITY })
+await page.route('http://localhost/**', (route) => {
+  const path = new URL(route.request().url()).pathname
+  return route.fulfill(path === '/' ? { body: html, contentType: TYPES['.html'] } : { body: readFileSync(join(root, path)), contentType: TYPES[extname(path)] ?? 'application/octet-stream' })
+})
+await page.goto('http://localhost/')
+const faces = await page.evaluate(async () => {
+  await Promise.all(['900 20px Anybody', '500 20px Instrument'].map((face) => document.fonts.load(face))) // The labels have no words yet.
+  return [...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family)
+})
+if (!faces.includes('Anybody') || !faces.includes('Instrument')) throw Error(`a face did not load: ${faces}`)
+
+// The drop without the empty border of its picture.
+await page.evaluate(async (src) => {
+  const image = Object.assign(new Image(), { src }), canvas = document.querySelector('#signs canvas')
+  await image.decode()
+  const { width, height } = image, c = new OffscreenCanvas(width, height).getContext('2d')
+  c.drawImage(image, 0, 0)
+  const { data } = c.getImageData(0, 0, width, height)
+  let [left, top, right, bottom] = [width, height, 0, 0]
+  for (let i = 3; i < data.length; i += 4) if (data[i] > 8) {
+    const x = (i >> 2) % width, y = Math.floor((i >> 2) / width)
+    left = Math.min(left, x); right = Math.max(right, x); top = Math.min(top, y); bottom = Math.max(bottom, y)
+  }
+  Object.assign(canvas, { width: right - left + 9, height: bottom - top + 9 })
+  canvas.getContext('2d').drawImage(image, 4 - left, 4 - top)
+}, '/games/drop/assets/still-large.webp')
+
+mkdirSync(assets, { recursive: true })
+for (const f of readdirSync(assets)) if (f.endsWith('.webp')) rmSync(join(assets, f))
+const work = join(root, '.build/native/cards')
+mkdirSync(work, { recursive: true })
+const files = [] // The encoders run beside the browser.
+async function bake(selector, name, quality, size) {
+  await page.evaluate(() => Promise.all([...document.images].map((i) => i.decode())))
+  const png = join(work, `${name}.png`)
+  await page.locator(selector).screenshot({ path: png, omitBackground: true })
+  files.push(promisify(execFile)('cwebp', ['-quiet', '-q', quality, '-m', '4', '-sharp_yuv', ...(size ? ['-resize', ...size] : []), png, '-o', join(assets, `${name}.webp`)]))
+}
+for (const game of cards) {
+  const wide = await page.evaluate(({ game, poster }) => {
+    const $ = (s) => document.querySelector(`.card ${s}`)
+    $('h3').textContent = game.name
+    $('.type').textContent = game.type
+    $('.genre').textContent = game.genre
+    $('p').textContent = game.pitch
+    $('.media').replaceChildren(Object.assign(new Image(), { src: poster }))
+    const { path, width } = barcode(game.name.toUpperCase())
+    $('.code').setAttribute('viewBox', `0 0 ${width} 1`)
+    $('.code').innerHTML = `<path d="${path}"/>`
+    return $('h3').scrollWidth > $('h3').clientWidth || $('.genre').scrollWidth > $('.genre').clientWidth || $('p').scrollHeight > $('p').clientHeight
+  }, { game, poster: '/' + poster(game.id) })
+  if (wide) throw Error(`the words of ${game.name} do not fit on the label`)
+  await bake('.card', game.id, '88')
+}
+const place = await page.evaluate(() => {
+  const part = (inner, outer) => {
+    const [a, b] = [inner, outer].map((s) => document.querySelector(s).getBoundingClientRect())
+    return [(a.x - b.x) / b.width, (a.y - b.y) / b.height, a.width / b.width, a.height / b.height]
+  }
+  const { width, height } = document.querySelector('#signs').getBoundingClientRect()
+  return { play: part('.card .play', '.card'), drop: part('#signs canvas', '#signs'), logo: part('#signs .logo', '#signs'), signs: [width, height].map(Math.round) }
+})
+await bake('#signs', 'signs', '90', place.signs.map(String))
+await browser.close()
+await Promise.all(files)
+
+const list = (numbers) => `[${numbers.map((v) => v.toFixed(5)).join(', ')}]`
+writeFileSync(file, `/// Generated by native/cards from site/. Do not edit.
+${source}
+${result()}
+namespace shelf
+
+pub const COUNT: u32 = ${cards.length}
+/// The pixels of a label, which is a square, and of the picture with the two signs.
+pub const LABEL: u32 = ${SIDE * DENSITY}
+pub const SIGNS: [u32; 2] = [${place.signs.join(', ')}]
+/// Parts of these pictures, as x, y, width and height from 0 to 1.
+pub const PLAY: [f32; 4] = ${list(place.play)}
+pub const DROP: [f32; 4] = ${list(place.drop)}
+pub const LOGO: [f32; 4] = ${list(place.logo)}
+
+pub fn game(n: u32) -> str {
+    match n {
+${cards.map((c, i) => `        ${i === cards.length - 1 ? '_' : i} => "${c.id}"`).join('\n')}
+    }
+}
+`)
+console.log(`${cards.length} labels`)

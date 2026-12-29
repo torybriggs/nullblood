@@ -1,0 +1,71 @@
+namespace nullblood.gfx
+
+/// Makes the mip chain of a texture. Keep one for each texture format.
+/// The texture needs `TEXTURE_BINDING | TEXTURE_TARGET` and a format that can be a target.
+pub struct Mips {
+    format: str
+    layout: BindLayout
+    sampler: Sampler
+    pipeline: RenderPipeline
+}
+
+/// The number of levels down to 1 x 1.
+pub fn mip_count(width: u32, height: u32) -> u32 {
+    let size = std.num.max(width, height)
+    let count: u32 = 1
+    while size > 1 {
+        size = size / 2
+        count += 1
+    }
+    count
+}
+
+pub fn Mips.open(mut gpu: Gpu, format: str) -> Mips {
+    let layout = gpu.bind_layout("mips", [
+        Slot.texture(0, STAGE_FRAGMENT, "float")
+        Slot.sampler(1, STAGE_FRAGMENT, "filtering")
+    ])
+    let module = gpu.shader("mips", MIPS_SHADER.clone())
+    let pipeline = gpu.render_pipeline(RenderPipelineDesc {
+        label: "mips $format"
+        layout: gpu.pipeline_layout([layout])
+        vertex: VertexState { module }
+        fragment: .Some(FragmentState { module, targets: [Target { format: format.clone() }] })
+    })
+    let sampler = gpu.sampler(SamplerDesc { label: "mips", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+    Mips { format: format.clone(), layout, sampler, pipeline }
+}
+
+/// Fills levels 1 to `levels - 1` of one layer from level 0. Call it outside a pass.
+pub fn Mips.fill(m: Mips, mut gpu: Gpu, texture: Texture, levels: u32, layer: u32 = 0) {
+    let from = m.level(mut gpu, texture, 0, layer)
+    for level in 1..levels {
+        let to = m.level(mut gpu, texture, level, layer)
+        let group = gpu.bind_group("mips", m.layout, [Bind.view(0, from), Bind.sampler(1, m.sampler)])
+        let pass = gpu.pass(PassDesc { label: "mips", color_attachments: [ColorAttachment { view: to }] })
+        gpu.begin(pass)
+        gpu.use_render(m.pipeline)
+        gpu.bind(0, group)
+        gpu.draw(3)
+        gpu.end()
+        from = to
+    }
+}
+
+priv fn Mips.level(m: Mips, mut gpu: Gpu, texture: Texture, level: u32, layer: u32) -> TextureView {
+    gpu.view(ViewDesc {
+        texture, format: m.format.clone(), dimension: "2d", base_mip_level: level, mip_level_count: .Some(1)
+        base_array_layer: layer, array_layer_count: .Some(1)
+    })
+}
+
+const MIPS_SHADER: str = r"
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var smooth_sampler: sampler;
+struct Varying { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Varying {
+    let uv = vec2f(f32((i << 1) & 2), f32(i & 2));
+    return Varying(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f { return textureSample(source, smooth_sampler, v.uv); }
+"

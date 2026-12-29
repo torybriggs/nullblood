@@ -1,0 +1,105 @@
+/// The boat follows a slow line between the columns until the player moves it. A tap puts a light on the water.
+namespace labcistern
+
+pub struct World {
+    seconds: f32 = 0.0
+    /// The boat: place, speed and the way of its bow.
+    at: math.Vec2 = math.Vec2 { x: 0.0, y: 2.0 }
+    speed: math.Vec2 = math.Vec2.ZERO
+    yaw: f32 = 0.0
+    /// The player moved it, so the line does not.
+    held: bool = false
+    /// The lights on the water, old ones first, with the second of their birth.
+    lights: Vec<Float> = []
+    moved: f32 = 0.0
+    tune: Tune = Tune {}
+}
+
+@derive(Copy)
+pub struct Float { at: math.Vec2, born: f32 }
+
+@derive(Copy)
+pub struct Tune {
+    lamp: f32 = 110.0
+    float: f32 = 26.0
+    exposure: f32 = 1.0
+    shadow: f32 = 1.0
+    /// 0 to 1: how much light comes from the hole in the roof.
+    moon: f32 = 1.0
+}
+
+/// Columns stand on a grid with this step. The boat stays in the lanes.
+const STEP: f32 = 4.0
+const COLUMN: f32 = 0.42
+const MAX_FLOATS: u64 = 4
+/// Half of the hall that the boat can use.
+const HALF: math.Vec2 = math.Vec2 { x: 9.4, y: 9.4 }
+
+/// The slow line stays in the middle lane, so the camera always sees the boat.
+fn line_at(t: f32) -> math.Vec2 { math.Vec2.new(1.1 * (t * 0.31 + 0.5).sin(), 0.4 + 4.4 * (t * 0.16 + 0.7).cos()) }
+
+/// The middle of the nearest column. Columns are at the half steps: x and y are 2, 6, 10 and so on.
+fn column_near(p: math.Vec2) -> math.Vec2 {
+    math.Vec2.new((p.x / STEP).floor() * STEP + STEP * 0.5, (p.y / STEP).floor() * STEP + STEP * 0.5)
+}
+
+/// Moves a point out of the columns and keeps it in the hall.
+fn free(p: math.Vec2, room: f32) -> math.Vec2 {
+    let c = column_near(p)
+    let away = p.sub(c)
+    let far = away.length()
+    let out = if far < COLUMN + room { c.add(if far > 0.001 { away.scale((COLUMN + room) / far) } else { math.Vec2.new(COLUMN + room, 0.0) }) } else { p }
+    math.Vec2.new(std.f32.clamp(out.x, 0.0 - HALF.x, HALF.x), std.f32.clamp(out.y, 0.0 - HALF.y, HALF.y))
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {
+        at: line_at(0.0)
+        // Two lights in the side lanes show how deep the hall is.
+        lights: [Float { at: math.Vec2.new(-4.2, -2.6), born: -9.0 }, Float { at: math.Vec2.new(4.4, -6.4), born: -9.0 }]
+    } }
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.seconds += nullblood.DT
+        let slide = input.drag(nullblood.Region {})
+        let keys = math.Vec2.new(input.axis("side", .ArrowLeft, .ArrowRight, 0.0), input.axis("ahead", .ArrowUp, .ArrowDown, 0.0))
+        let touch = input.action("light", .Space, nullblood.Region {})
+        if touch.pressed { w.moved = 0.0 }
+        w.moved += slide.length()
+        if touch.released && w.moved < 10.0 {
+            // The light starts behind the boat.
+            let back = math.Vec2.new(w.yaw.sin(), w.yaw.cos()).scale(-0.9)
+            if w.lights.len() >= MAX_FLOATS { w.lights = w.lights.view_of()[1..].to_vec() }
+            w.lights.push(Float { at: free(w.at.add(back), 0.3), born: w.seconds })
+        }
+        let push = keys.scale(2.6 * nullblood.DT).add(if w.moved >= 10.0 { slide.scale(0.012) } else { math.Vec2.ZERO })
+        if push.length() > 0.0 { w.held = true }
+        let old = w.at
+        if w.held {
+            w.speed = w.speed.add(push).scale(0.975)
+            w.at = free(w.at.add(w.speed.scale(nullblood.DT)), 0.55)
+        } else { w.at = free(line_at(w.seconds), 0.55) }
+        w.speed = w.at.sub(old).scale(1.0 / nullblood.DT)
+        // The bow turns slowly to the way of the boat.
+        if w.speed.length() > 0.05 {
+            let wanted = w.speed.x.atan2(w.speed.y)
+            let turn = (wanted - w.yaw).sin()
+            w.yaw += turn * std.f32.min(w.speed.length(), 1.5) * 1.6 * nullblood.DT
+        }
+        for i in 0..w.lights.len() {
+            let f = w.lights[i]
+            // The boat pushes the lights away, and they drift.
+            let away = f.at.sub(w.at)
+            let near = std.f32.max(1.1 - away.length(), 0.0)
+            let drift = math.Vec2.new((w.seconds * 0.21 + i.to_f32() * 2.0).sin(), (w.seconds * 0.17 + i.to_f32()).cos()).scale(0.05)
+            w.lights[i].at = free(f.at.add(drift.add(away.normalize_or_zero().scale(near * 1.6)).scale(nullblood.DT)), 0.22)
+        }
+    }
+    fn state(w: World) -> str { "{\"seconds\":${w.seconds},\"x\":${w.at.x},\"y\":${w.at.y},\"lights\":${w.lights.len()}}" }
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.number("lamp", mut w.tune.lamp, 0.0, 200.0)
+        k.number("float", mut w.tune.float, 0.0, 60.0)
+        k.number("exposure", mut w.tune.exposure, 0.0, 8.0)
+        k.number("shadow", mut w.tune.shadow, 0.0, 1.0)
+        k.number("moon", mut w.tune.moon, 0.0, 4.0)
+    }
+}

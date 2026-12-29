@@ -1,0 +1,490 @@
+namespace nullblood.box2d
+
+// The scenes of bench/box2d/scenes.mjs. All values of each step must have the bits that planck gives.
+
+priv struct Lab {
+    world: World
+    bodies: Vec<BodyId> = []
+    joints: Vec<JointId> = []
+    rays: Vec<f64> = []
+    walk: Vec<f64> = []
+    out: Vec<f64> = []
+    tags: u32 = 0
+    seed: u32 = 7
+}
+priv fn lab(gravity: f64, allow_sleep: bool) -> Lab {
+    Lab { world: World.new(WorldDef { gravity: v2(0.0, gravity), allow_sleep }) }
+}
+priv fn Lab.add(mut l: Lab, def: BodyDef) -> BodyId {
+    let b = l.world.create_body(def)
+    l.bodies.push(b)
+    b
+}
+priv fn Lab.fixed(mut l: Lab, x: f64, y: f64, angle: f64) -> BodyId { l.add(BodyDef { position: v2(x, y), angle }) }
+priv fn Lab.free(mut l: Lab, x: f64, y: f64, angle: f64) -> BodyId {
+    l.add(BodyDef { kind: .Dynamic, position: v2(x, y), angle })
+}
+priv fn Lab.fix(mut l: Lab, b: BodyId, move def: FixtureDef) -> FixtureId {
+    def.tag = l.tags
+    l.tags += 1
+    l.world.create_fixture(b, move def)
+}
+priv fn solid(move shape: Shape, density: f64, friction: f64, restitution: f64) -> FixtureDef {
+    FixtureDef { shape: move shape, density, friction, restitution }
+}
+@overflow(wrap)
+priv fn Lab.rand(mut l: Lab) -> f64 {
+    l.seed = l.seed * 1103515245 + 12345
+    (l.seed >> 8).to_f64() / 16777216.0
+}
+priv fn Lab.cast(mut l: Lab, a: V2, b: V2) {
+    let rays: Vec<f64> = []
+    l.world.ray_cast(a, b, { f, p, n, k =>
+        for x in [l.world.tag(f).to_f64(), p.x, p.y, n.x, n.y, k] { rays.push(x) }
+        k
+    })
+    l.rays = move rays
+}
+priv fn flag(on: bool) -> f64 { if on { 1.0 } else { 0.0 } }
+priv fn Lab.look(mut l: Lab, b: BodyId) {
+    let e = l.world.contact_list(b)
+    while e.exists() {
+        let c = l.world.touch(e)
+        l.walk.push(c.other.index.to_f64())
+        l.walk.push(flag(c.touching))
+        l.walk.push(flag(c.first))
+        if c.touching && !l.world.is_sensor(c.mine) && !l.world.is_sensor(c.theirs) {
+            let m = l.world.world_manifold(c.contact)
+            for x in [m.count.to_f64(), m.normal.x, m.normal.y, m.points[0].x, m.points[0].y] { l.walk.push(x) }
+        }
+        e = l.world.next_contact(e)
+    }
+}
+
+/// All values of the step, in the order of `values` in bench/box2d/planck.mjs.
+priv fn Lab.values(mut l: Lab) {
+    l.out.clear()
+    l.out.push(l.bodies.len().to_f64())
+    for b in l.bodies {
+        let p = l.world.position(b)
+        let c = l.world.world_center(b)
+        let u = l.world.linear_velocity(b)
+        for x in [p.x, p.y, l.world.angle(b), c.x, c.y, u.x, u.y, l.world.angular_velocity(b), flag(l.world.is_awake(b))] { l.out.push(x) }
+    }
+    for j in l.joints {
+        l.out.push(l.world.joint_speed(j))
+        l.out.push(if l.world.joints[j.index].kind == .Wheel { l.world.joint_translation(j) } else { l.world.joint_angle(j) })
+    }
+    l.out.push((l.world.post_solves.len() * 8).to_f64())
+    for e in l.world.post_solves {
+        let a = l.world.tag(e.fixture_a).to_f64()
+        let b = l.world.tag(e.fixture_b).to_f64()
+        for x in [a, b, e.normal_impulse, e.count.to_f64(), e.normal.x, e.normal.y, e.point.x, e.point.y] { l.out.push(x) }
+    }
+    l.out.push(l.rays.len().to_f64())
+    for x in l.rays { l.out.push(x) }
+    l.out.push(l.walk.len().to_f64())
+    for x in l.walk { l.out.push(x) }
+    l.rays.clear()
+    l.walk.clear()
+}
+@overflow(wrap)
+priv fn blend(h: u64, x: f64) -> u64 { (h ^ (x + 0.0).to_bits()) * 1099511628211 }
+
+/// The first mark that is not the mark of planck, or `NONE`.
+priv fn Lab.play(mut l: Lab, marks: [u64], tick: (mut Lab, u64) -> ()) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..marks.len() * 20 {
+        tick(mut l, i)
+        l.values()
+        for x in l.out { h = blend(h, x) }
+        if i % 20 == 19 && h != marks[i / 20] { return i / 20 }
+    }
+    NONE.to_u64()
+}
+
+priv const HILLS: [V2; 20] = [
+    V2 { x: -12.0, y: 3.0 }, V2 { x: -10.0, y: 0.4 }, V2 { x: -8.0, y: 0.0 }, V2 { x: -5.0, y: 0.2 }, V2 { x: -3.0, y: 0.9 },
+    V2 { x: -1.0, y: 0.3 }, V2 { x: 0.0, y: 0.0 }, V2 { x: 2.0, y: 0.1 }, V2 { x: 4.0, y: 1.1 }, V2 { x: 5.0, y: 1.3 },
+    V2 { x: 5.5, y: 0.2 }, V2 { x: 8.0, y: 0.0 }, V2 { x: 11.0, y: 0.5 }, V2 { x: 14.0, y: 0.4 }, V2 { x: 17.0, y: 1.6 },
+    V2 { x: 19.0, y: 0.3 }, V2 { x: 24.0, y: 0.0 }, V2 { x: 30.0, y: 0.6 }, V2 { x: 38.0, y: 0.2 }, V2 { x: 42.0, y: 5.0 },
+]
+
+priv fn stack() -> Lab {
+    let l = lab(-10.0, true)
+    let ground = l.fixed(0.0, -0.5, 0.0)
+    let _ = l.fix(ground, solid(Shape.rect(20.0, 0.5), 0.0, 0.6, 0.0))
+    for row in 0..5 {
+        for i in 0..5 - row {
+            let r = row.to_f64()
+            let k = i.to_f64()
+            let b = l.free((k - (5.0 - r) * 0.5) * 1.1 + r * 0.03, 0.6 + r * 1.15, 0.01 * k)
+            let _ = l.fix(b, solid(Shape.rect(0.5, 0.5), 1.0 + r, 0.5, 0.1))
+        }
+    }
+    l
+}
+priv fn stack_tick(mut l: Lab, i: u64) {
+    if i == 260 {
+        let b = l.bodies[3]
+        let x = l.world.position(b).x
+        l.world.apply_linear_impulse(b, v2(4.0, 9.0), v2(x + 0.2, 0.3))
+    }
+    if i == 330 { l.world.destroy_body(l.bodies.remove(7) ?? BodyId.none()) }
+    l.world.step(1.0 / 60.0, 8, 3)
+}
+test "boxes fall, stack, sleep and wake as in planck" {
+    let l = stack()
+    assert l.play(STACK, stack_tick) == NONE.to_u64()
+}
+
+priv fn rolling() -> Lab {
+    let l = lab(-9.8, true)
+    let ground = l.fixed(0.0, 0.0, 0.0)
+    let _ = l.fix(ground, solid(Shape.chain(HILLS, false), 0.0, 0.5, 0.1))
+    let island = l.fixed(1.0, 4.0, 0.2)
+    let ring = [v2(-1.0, -0.3), v2(1.0, -0.3), v2(1.2, 0.3), v2(0.0, 0.6), v2(-1.0, 0.2)]
+    let _ = l.fix(island, solid(Shape.chain(ring, true), 0.0, 0.4, 0.0))
+    let _ = l.fix(island, solid(Shape.edge(v2(-3.0, 1.0), v2(-1.5, 0.0)), 0.0, 0.4, 0.5))
+    for i in 0..4 {
+        let k = i.to_f64()
+        let b = l.free(-10.5 + k * 3.7, 6.0 + k, k)
+        let _ = l.fix(b, solid(Shape.circle(0.2 + 0.1 * k), 1.0, 0.7, 0.3))
+    }
+    for i in 0..3 {
+        let k = i.to_f64()
+        let b = l.add(BodyDef {
+            kind: .Dynamic, position: v2(-4.0 + k * 4.1, 7.0 + k), angle: 0.7 * k, angular_velocity: k - 1.0, linear_velocity: v2(1.5 - k, 0.0),
+        })
+        let hull = [v2(-0.5, -0.3), v2(0.4, -0.35), v2(0.6, 0.1), v2(0.0, 0.5), v2(-0.45, 0.2)]
+        let _ = l.fix(b, solid(Shape.polygon(hull), 2.0, 0.3, 0.2))
+        let _ = l.fix(b, solid(Shape.circle_at(v2(0.5, 0.3), 0.25), 1.0, 0.3, 0.2))
+    }
+    l
+}
+test "circles and hulls roll on chains and an edge as in planck" {
+    let l = rolling()
+    assert l.play(CHAIN, { m, _ => m.world.step(1.0 / 60.0, 10, 6) }) == NONE.to_u64()
+}
+
+priv fn skin(move shape: Shape, density: f64, friction: f64) -> FixtureDef {
+    FixtureDef { shape: move shape, density, friction, group: -3 }
+}
+priv fn wheel(mut l: Lab, frame: BodyId, x: f64, slope: f64) -> BodyId {
+    let b = l.add(BodyDef { kind: .Dynamic, position: l.world.world_point(frame, v2(x, -0.35)), bullet: true })
+    let _ = l.fix(b, skin(Shape.circle(0.33), 1.0, 1.2))
+    l.world.set_mass_data(b, MassData { mass: 1.6, inertia: 1.6 * 0.33 * 0.33 * 0.75 })
+    l.joints.push(l.world.create_wheel(WheelDef { a: frame, b, anchor_a: v2(x, -0.35), axis: v2(slope, 0.9), frequency_hz: 4.5, damping_ratio: 0.6 }))
+    b
+}
+priv fn bike() -> Lab {
+    let l = lab(-9.81, false)
+    let ground = l.fixed(0.0, 0.0, 0.0)
+    let _ = l.fix(ground, solid(Shape.chain(HILLS, false), 0.0, 0.9, 0.0))
+    let frame = l.add(BodyDef { kind: .Dynamic, position: v2(-6.0, 1.5), angle: 0.05, bullet: true })
+    let _ = l.fix(frame, skin(Shape.polygon([v2(-0.32, -0.3), v2(0.28, -0.3), v2(0.42, 0.05), v2(-0.25, 0.1)]), 1.0, 0.0))
+    let _ = l.fix(frame, skin(Shape.polygon([v2(-0.75, 0.38), v2(0.4, 0.2), v2(0.42, 0.45), v2(-0.75, 0.46)]), 1.0, 0.25))
+    l.world.set_mass_data(frame, MassData { mass: 9.0, center: v2(0.0, -0.05), inertia: 1.4 })
+    let _ = wheel(mut l, frame, -0.65, 0.1)
+    let _ = wheel(mut l, frame, 0.68, -0.2)
+    let rider = l.add(BodyDef { kind: .Dynamic, position: v2(-6.1, 2.3), angular_damping: 1.2 })
+    let _ = l.fix(rider, skin(Shape.circle_at(v2(0.05, 0.42), 0.16), 1.0, 0.4))
+    let _ = l.fix(rider, skin(Shape.rect_at(0.14, 0.2, V2 {}, -0.2), 1.0, 0.4))
+    let hip = RevoluteDef { a: frame, b: rider, limit: true, lower: -0.4, upper: 0.5, motor: true, max_motor_torque: 6.0 }
+    l.joints.push(l.world.create_revolute_at(hip, v2(-6.1, 1.95)))
+    l
+}
+priv fn bike_tick(mut l: Lab, i: u64) {
+    let (frame, rear, rider) = (l.bodies[1], l.bodies[2], l.bodies[4])
+    let t = i % 300
+    l.world.set_max_motor_torque(l.joints[0], 14.0)
+    l.world.set_motor_speed(l.joints[0], -26.0)
+    if t > 250 {
+        l.world.set_motor_speed(l.joints[1], 0.0)
+        l.world.set_max_motor_torque(l.joints[1], 9.0)
+    }
+    l.world.set_motor(l.joints[0], Motor { on: t > 40 && t < 220, ..l.world.motor(l.joints[0]) })
+    l.world.set_motor(l.joints[1], Motor { on: t > 250, ..l.world.motor(l.joints[1]) })
+    if i % 50 < 9 { l.world.apply_torque(frame, if i % 100 < 50 { 14.0 } else { -11.0 }) }
+    if i % 90 == 7 { l.world.apply_force(frame, v2(20.0, 60.0), l.world.world_point(frame, v2(0.3, 0.0))) }
+    if i % 170 == 90 { l.world.apply_angular_impulse(rider, 0.4) }
+    l.world.step(1.0 / 120.0, 10, 6)
+    l.look(rear)
+    l.look(frame)
+}
+test "a bike with springs, motors and a rider drives as in planck" {
+    let l = bike()
+    assert l.play(BIKE, bike_tick) == NONE.to_u64()
+}
+
+priv fn bridge() -> Lab {
+    let l = lab(-9.81, false)
+    let bank = l.fixed(0.0, 0.0, 0.0)
+    let _ = l.fix(bank, solid(Shape.rect_at(2.0, 0.5, v2(-7.0, -0.6), 0.0), 0.0, 0.6, 0.0))
+    let _ = l.fix(bank, solid(Shape.rect_at(2.0, 0.5, v2(7.0, -0.6), 0.05), 0.0, 0.6, 0.0))
+    let last = bank
+    for i in 0..10 {
+        let k = i.to_f64()
+        let b = l.add(BodyDef { kind: .Dynamic, position: v2(-4.5 + k, 0.0), angular_damping: 0.6 })
+        let _ = l.fix(b, solid(Shape.rect(0.53, 0.06), 26.0 / 0.12, 0.8, 0.0))
+        l.joints.push(l.world.create_revolute_at(RevoluteDef { a: last, b, motor: true, max_motor_torque: 18.0 }, v2(-5.0 + k, 0.0)))
+        last = b
+    }
+    l.joints.push(l.world.create_revolute_at(RevoluteDef { a: last, b: bank }, v2(5.0, 0.0)))
+    let crate = l.free(-2.0, 2.0, 0.3)
+    let _ = l.fix(crate, solid(Shape.rect(0.4, 0.3), 30.0, 0.5, 0.0))
+    let ball = l.add(BodyDef { kind: .Dynamic, position: v2(1.5, 3.0), linear_velocity: v2(1.0, -3.0) })
+    let _ = l.fix(ball, solid(Shape.circle(0.5), 20.0, 0.5, 0.2))
+    let roller = l.add(BodyDef { kind: .Dynamic, position: v2(-6.5, 1.0), linear_velocity: v2(5.0, 0.0), bullet: true })
+    let _ = l.fix(roller, solid(Shape.circle(0.35), 40.0, 0.9, 0.0))
+    l
+}
+test "a bridge of joints carries its loads as in planck" {
+    let l = bridge()
+    assert l.play(BRIDGE, { m, _ => m.world.step(1.0 / 120.0, 10, 6) }) == NONE.to_u64()
+}
+
+priv fn fast() -> Lab {
+    let l = lab(-5.0, true)
+    let room = l.fixed(0.0, 0.0, 0.0)
+    let corners = [v2(-6.0, 0.0), v2(6.0, 0.0), v2(6.0, 8.0), v2(-6.0, 8.0)]
+    for i in 0..4 { let _ = l.fix(room, solid(Shape.edge(corners[i], corners[(i + 1) % 4]), 0.0, 0.2, 0.9)) }
+    let wall = l.fixed(2.0, 3.0, 0.4)
+    let _ = l.fix(wall, solid(Shape.rect(0.03, 1.5), 0.0, 0.2, 0.8))
+    let blade = l.add(BodyDef { kind: .Kinematic, position: v2(-2.0, 4.0), angular_velocity: 9.0 })
+    let _ = l.fix(blade, solid(Shape.rect(1.4, 0.04), 0.0, 0.3, 0.5))
+    for i in 0..6 {
+        let k = i.to_f64()
+        let b = l.add(BodyDef {
+            kind: .Dynamic, position: v2(-5.0 + k * 0.7, 1.5 + k * 0.8), angle: k, bullet: i % 2 == 0,
+            linear_velocity: v2(130.0 - k * 9.0, 31.0 * k - 60.0), angular_velocity: 12.0 * k,
+        })
+        let _ = l.fix(b, if i % 3 == 0 { solid(Shape.circle(0.12), 1.0, 0.3, 0.8) } else { solid(Shape.rect(0.18, 0.06), 1.0, 0.3, 0.7) })
+    }
+    l
+}
+priv fn fast_tick(mut l: Lab, i: u64) {
+    if i % 60 == 59 {
+        for n in 3..9 {
+            let k = n.to_f64()
+            l.world.set_linear_velocity(l.bodies[n], v2(150.0 - 40.0 * k, 90.0 - 17.0 * k))
+        }
+    }
+    l.world.step(1.0 / 60.0, 8, 3)
+}
+test "fast bodies hit thin walls and a blade as in planck" {
+    let l = fast()
+    assert l.play(FAST, fast_tick) == NONE.to_u64()
+}
+
+priv fn lift() -> Lab {
+    let l = lab(-9.81, true)
+    let floor = l.fixed(0.0, -1.0, 0.0)
+    let _ = l.fix(floor, solid(Shape.rect(12.0, 0.5), 0.0, 0.6, 0.0))
+    let deck = l.add(BodyDef { kind: .Kinematic, position: v2(0.0, 0.5) })
+    let _ = l.fix(deck, solid(Shape.rect(1.5, 0.15), 1.0, 0.9, 0.0))
+    let crate = l.free(0.2, 1.2, 0.0)
+    let _ = l.fix(crate, solid(Shape.rect(0.4, 0.4), 3.0, 0.6, 0.0))
+    let small = l.free(-0.7, 1.5, 0.4)
+    let _ = l.fix(small, solid(Shape.rect(0.3, 0.3), 2.0, 0.6, 0.2))
+    let loose = l.fixed(4.0, 3.0, 0.3)
+    let _ = l.fix(loose, solid(Shape.rect(0.6, 0.2), 4.0, 0.5, 0.0))
+    let _ = l.fix(loose, solid(Shape.circle_at(v2(0.6, 0.0), 0.3), 4.0, 0.5, 0.0))
+    let gate = l.fixed(2.4, 2.0, 0.0)
+    let _ = l.fix(gate, FixtureDef { shape: Shape.rect(0.8, 0.8), sensor: true })
+    l
+}
+priv fn lift_tick(mut l: Lab, i: u64) {
+    let (deck, crate, loose) = (l.bodies[1], l.bodies[2], l.bodies[4])
+    l.world.set_linear_velocity(deck, v2(if i % 240 < 120 { 1.5 } else { -1.5 }, if i % 160 < 80 { 1.0 } else { -1.0 }))
+    if i == 100 {
+        l.world.set_dynamic(loose)
+        l.world.set_angular_velocity(loose, 2.0)
+    }
+    if i == 250 { l.world.set_sensor(l.world.fixture_list(l.bodies[5]), false) }
+    if i == 300 { l.world.set_transform(l.bodies[3], v2(-3.0, 4.0), 2.5) }
+    let box = l.world.fixture_list(crate)
+    if i == 360 { l.world.set_filter(box, 0, 2, 65534) }
+    if i == 400 {
+        l.world.set_filter(box, 0, 1, 65535)
+        l.world.set_transform(crate, v2(0.0, 5.0), 0.0)
+        l.world.set_linear_velocity(crate, V2 {})
+        l.world.set_friction(box, 0.1)
+    }
+    if i == 420 {
+        l.world.set_linear_damping(loose, 3.0)
+        l.world.set_angular_damping(loose, 2.0)
+        l.world.apply_force_to_center(loose, v2(40.0, 300.0))
+    }
+    l.world.step(1.0 / 60.0, 10, 6)
+    l.look(deck)
+}
+test "a lift, a sensor, filters and a static body that comes loose work as in planck" {
+    let l = lift()
+    assert l.play(LIFT, lift_tick) == NONE.to_u64()
+}
+
+priv const X: f64 = -9.0
+priv fn part(mut l: Lab, y: f64, move shape: Shape) -> BodyId {
+    let b = l.add(BodyDef {
+        kind: .Dynamic, position: v2(X, y), bullet: true, angular_damping: 1.2, linear_velocity: v2(6.0, 3.0), angular_velocity: -3.0,
+    })
+    let _ = l.fix(b, FixtureDef { shape: move shape, density: 1.0, friction: 0.6, restitution: 0.15, category: 4, mask: 1 })
+    b
+}
+priv fn link(mut l: Lab, a: BodyId, b: BodyId, y: f64, lower: f64, upper: f64) {
+    let def = RevoluteDef { a, b, limit: true, lower, upper, motor: true, max_motor_torque: 0.8 }
+    l.joints.push(l.world.create_revolute_at(def, v2(X, y)))
+}
+priv fn doll() -> Lab {
+    let l = lab(-9.81, false)
+    let ground = l.fixed(0.0, 0.0, 0.0)
+    let _ = l.fix(ground, solid(Shape.chain(HILLS, false), 0.0, 0.8, 0.0))
+    let chest = part(mut l, 5.0, Shape.rect(0.13, 0.28))
+    let head = part(mut l, 5.45, Shape.circle(0.15))
+    link(mut l, chest, head, 5.3, -0.5, 0.5)
+    for _ in 0..2 {
+        let arm = part(mut l, 5.05, Shape.rect(0.05, 0.15))
+        let hand = part(mut l, 4.75, Shape.rect(0.045, 0.15))
+        let leg = part(mut l, 4.5, Shape.rect(0.07, 0.2))
+        let foot = part(mut l, 4.1, Shape.rect(0.06, 0.2))
+        link(mut l, chest, arm, 5.2, -1.5, 2.8)
+        link(mut l, arm, hand, 4.9, 0.0, 2.4)
+        link(mut l, chest, leg, 4.7, -0.6, 2.2)
+        link(mut l, leg, foot, 4.3, -2.4, 0.0)
+    }
+    l
+}
+test "a doll with joint limits falls as in planck" {
+    let l = doll()
+    assert l.play(DOLL, { m, _ => m.world.step(1.0 / 120.0, 10, 6) }) == NONE.to_u64()
+}
+
+priv fn pile() -> Lab {
+    let l = lab(-9.81, true)
+    let ground = l.fixed(0.0, 0.0, 0.0)
+    let bowl = [v2(-6.0, 9.0), v2(-5.0, 1.0), v2(-2.0, 0.0), v2(0.0, 0.4), v2(2.0, 0.0), v2(5.0, 1.0), v2(6.0, 9.0)]
+    let _ = l.fix(ground, solid(Shape.chain(bowl, false), 0.0, 0.5, 0.0))
+    for i in 0..40 {
+        let x = -4.0 + (i % 8).to_f64() * 1.1 + l.rand() * 0.2
+        let y = 2.0 + (i / 8).to_f64() * 1.2
+        let b = l.add(BodyDef { kind: .Dynamic, position: v2(x, y), angle: l.rand() * 6.0, bullet: i % 7 == 0 })
+        let r = 0.2 + l.rand() * 0.3
+        let shape = if i % 3 == 0 {
+            Shape.circle(r)
+        } else if i % 3 == 1 {
+            Shape.rect(r, 0.1 + l.rand() * 0.4)
+        } else {
+            Shape.polygon([v2(-r, -r), v2(r, -r * 0.8), v2(r * 1.3, 0.0), v2(r * 0.4, r), v2(-r, r * 0.7), V2 {}])
+        }
+        let density = 1.0 + l.rand()
+        let friction = l.rand()
+        let restitution = l.rand() * 0.4
+        let _ = l.fix(b, solid(move shape, density, friction, restitution))
+    }
+    l
+}
+priv fn pile_tick(mut l: Lab, i: u64) {
+    if i % 60 == 30 && i < 400 {
+        for _ in 0..6 {
+            let b = l.bodies[1 + (l.rand() * (l.bodies.len() - 1).to_f64()).to_u64()]
+            let p = l.world.position(b)
+            let x = l.rand() * 8.0 - 4.0
+            let y = l.rand() * 9.0
+            l.world.apply_linear_impulse(b, v2(x, y), v2(p.x + l.rand() * 0.2, p.y))
+        }
+    }
+    if i % 97 == 96 && i < 400 { l.world.destroy_body(l.bodies.remove(5) ?? BodyId.none()) }
+    if i % 10 == 0 { l.cast(v2(-7.0, 3.0 + (i % 50).to_f64() * 0.05), v2(7.0, 0.5 + (i % 70).to_f64() * 0.03)) }
+    l.world.step(1.0 / 60.0, 8, 3)
+}
+test "a pile of 40 bodies with kicks, rays and destroyed bodies moves as in planck" {
+    let l = pile()
+    assert l.play(PILE, pile_tick) == NONE.to_u64()
+}
+
+priv fn calls() -> Lab {
+    let l = lab(-9.81, true)
+    let ground = l.fixed(0.0, 0.0, 0.0)
+    let _ = l.fix(ground, solid(Shape.rect(9.0, 0.5), 0.0, 0.6, 0.0))
+    let beam = l.free(-3.0, 3.0, 0.4)
+    let arm = l.free(-2.0, 3.0, 0.1)
+    let tip = l.free(-1.0, 3.0, 0.0)
+    for b in [beam, arm, tip] { let _ = l.fix(b, solid(Shape.rect(0.5, 0.1), 2.0, 0.4, 0.0)) }
+    l.joints.push(l.world.create_revolute(RevoluteDef {
+        a: beam, b: arm, anchor_a: v2(0.5, 0.0), anchor_b: v2(-0.5, 0.05), reference_angle: 0.2, limit: true, lower: -0.3, upper: 0.3,
+    }))
+    l.joints.push(l.world.create_revolute_at(RevoluteDef { a: arm, b: tip, collide_connected: true }, v2(-1.5, 3.0)))
+    let cart = l.add(BodyDef { kind: .Dynamic, position: v2(2.0, 2.0), gravity_scale: 0.5 })
+    let wheel = l.free(2.0, 1.3, 0.0)
+    let _ = l.fix(cart, solid(Shape.rect(0.6, 0.2), 3.0, 0.4, 0.0))
+    let _ = l.fix(wheel, solid(Shape.circle(0.3), 1.0, 0.9, 0.0))
+    l.joints.push(l.world.create_wheel(WheelDef { a: cart, b: wheel, anchor_a: v2(0.0, -0.7), axis: v2(0.0, 1.0), frequency_hz: 3.0, damping_ratio: 0.5 }))
+    let post = l.add(BodyDef { kind: .Dynamic, position: v2(4.0, 3.0), angle: 0.2, fixed_rotation: true, linear_damping: 0.3 })
+    let _ = l.fix(post, solid(Shape.rect(0.2, 0.6), 2.0, 0.4, 0.0))
+    l.world.watch = post
+    l
+}
+priv fn calls_tick(mut l: Lab, i: u64) {
+    let (cart, post) = (BodyId { index: 4 }, BodyId { index: 6 })
+    if i == 80 {
+        l.world.set_spring_frequency_hz(l.joints[2], 7.0)
+        l.world.set_spring_damping_ratio(l.joints[2], 0.1)
+    }
+    if i == 120 {
+        l.world.set_kind(post, .Kinematic)
+        l.world.set_linear_velocity(post, v2(-0.5, 0.4))
+        l.world.set_angular_velocity(post, 1.0)
+    }
+    if i == 150 {
+        l.world.set_gravity(v2(2.0, -6.0))
+        l.world.set_awake(cart, false)
+    }
+    if i == 170 {
+        l.world.destroy_body(l.bodies.remove(2) ?? BodyId.none())
+        l.joints = [l.joints[2]]
+    }
+    if i == 180 { l.world.set_kind(post, .Static) }
+    if i == 210 {
+        l.world.set_dynamic(post)
+        l.world.set_awake(cart, true)
+    }
+    if i % 7 == 0 {
+        let rays: Vec<f64> = []
+        for answer in [-1.0f64, 0.0, 1.0] {
+            l.world.ray_cast(v2(-8.0, 0.9), v2(8.0, 0.8), { f, p, n, k =>
+                for x in [l.world.tag(f).to_f64(), p.x, p.y, n.x, n.y, k] { rays.push(x) }
+                answer
+            })
+        }
+        l.rays = move rays
+    }
+    let few = i % 5 == 0
+    l.world.step(if i % 3 == 0 { 1.0 / 60.0 } else { 1.0 / 100.0 }, if few { 0 } else { 6 }, if few { 0 } else { 2 })
+    for e in l.world.post_solves { l.walk.push(e.watched_angle) }
+    let at = v2(1.0, 2.0)
+    for b in l.bodies {
+        let (p, q, r, s) = (
+            l.world.linear_velocity_from_world_point(b, at), l.world.local_point(b, at), l.world.world_vector(b, at), l.world.local_vector(b, at),
+        )
+        for x in [l.world.mass(b), l.world.inertia(b), p.x, p.y, q.x, q.y, r.x, r.y, s.x, s.y] { l.walk.push(x) }
+        let e = l.world.contact_list(b)
+        while e.exists() {
+            let c = l.world.touch(e)
+            if c.touching { l.walk.push(l.world.manifold_impulse(c.contact)) }
+            e = l.world.next_contact(e)
+        }
+    }
+}
+test "the other calls give the values of planck" {
+    let l = calls()
+    assert l.play(CALLS, calls_tick) == NONE.to_u64()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_steps(mut w: World, steps: u64) { for _ in 0..steps { w.step(1.0 / 60.0, 10, 6) } }
+test "a warm step does not allocate" {
+    let l = pile()
+    for i in 0..60 { pile_tick(mut l, i) }
+    check_steps(mut l.world, 300)
+}

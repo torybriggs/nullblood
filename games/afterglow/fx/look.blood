@@ -1,0 +1,147 @@
+/// One look for all that floats: a card with `Instance.data` as (kind + seed, age, color, power).
+namespace afterglow.fx
+
+const DUST: f32 = 0.0
+const CHUNK: f32 = 1.0
+const DROP: f32 = 2.0
+const DOT: f32 = 3.0
+const SPARK: f32 = 4.0
+const RING: f32 = 5.0
+const BOLT: f32 = 6.0
+const FLASH: f32 = 7.0
+const STREAK: f32 = 8.0
+/// Flies into the battery of the bike.
+const HOME: f32 = 9.0
+/// Floats in the air at all times. Its power is its light now.
+const MOTE: f32 = 10.0
+/// A piece of a line of light: age is the heat at its tail, power the heat at its head.
+const RIBBON: f32 = 11.0
+/// A mark of a tire: age is how dark it is, power how hot.
+const TRACK: f32 = 12.0
+
+/// One card, 2 by 2 meters, that looks at +Z. `uv` is -1 to 1.
+priv fn card() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let a = s.vertex(math.Vec3.new(-1.0, -1.0, 0.0), math.Vec3.Z, -1.0, -1.0)
+    let b = s.vertex(math.Vec3.new(1.0, -1.0, 0.0), math.Vec3.Z, 1.0, -1.0)
+    let c = s.vertex(math.Vec3.new(-1.0, 1.0, 0.0), math.Vec3.Z, -1.0, 1.0)
+    let d = s.vertex(math.Vec3.new(1.0, 1.0, 0.0), math.Vec3.Z, 1.0, 1.0)
+    s.quad(a, b, c, d)
+    s
+}
+
+/// Writes one card: its middle, and its half width and half height as vectors. They must turn to the left.
+fn put_card(mut out: [f32], index: u64, at: math.Vec3, x: math.Vec3, y: math.Vec3, data: math.Vec4) {
+    let k = index * nullblood.r3d.INSTANCE_FLOATS.to_u64()
+    assert k + nullblood.r3d.INSTANCE_FLOATS.to_u64() <= out.len()
+    let z = x.length()
+    out[k] = x.x
+    out[k + 1] = y.x
+    out[k + 2] = 0.0
+    out[k + 3] = at.x
+    out[k + 4] = x.y
+    out[k + 5] = y.y
+    out[k + 6] = 0.0
+    out[k + 7] = at.y
+    out[k + 8] = x.z
+    out[k + 9] = y.z
+    out[k + 10] = z
+    out[k + 11] = at.z
+    out[k + 12] = 0.0
+    out[k + 13] = 0.0
+    out[k + 15] = 0.0
+    out[k + 16] = data.x
+    out[k + 17] = data.y
+    out[k + 18] = data.z
+    out[k + 19] = data.w
+}
+
+priv fn byte(x: f32) -> f32 { std.f32.floor(std.f32.clamp(x, 0.0, 1.0).sqrt() * 255.0) }
+
+/// Three colors of 8 bits in one number that a float can hold.
+fn packed(c: math.Vec3) -> f32 { byte(c.x) + byte(c.y) * 256.0 + byte(c.z) * 65536.0 }
+
+const AIR_CODE: str = r"
+fn air_color(x: f32) -> vec3f {
+  let n = u32(x);
+  let c = vec3f(f32(n & 255u), f32((n >> 8u) & 255u), f32((n >> 16u) & 255u)) / 255.0;
+  return c * c;
+}
+// Light only adds. The blend of the scene is 'over', so it gets a very small alpha and a very large color.
+fn air_add(c: vec3f, a: f32) -> vec4f {
+  if (a <= 0.001) { return vec4f(0); }
+  return vec4f(c * max(a, 1.0) * 60.0, min(a, 1.0) / 60.0);
+}
+fn glow(in: SurfaceIn) -> vec4f {
+  let p = in.uv;
+  let kind = floor(in.data.x);
+  let seed = fract(in.data.x);
+  let u = in.data.y;
+  let k = in.data.w;
+  let c = air_color(in.data.z);
+  let r = length(p);
+  let rest = max(0.0, 1.0 - u);
+  if (kind < 0.5) {
+    // A puff: noise eats it while it gets thin. Its top takes the light of the sky.
+    if (r > 1.0) { return vec4f(0); }
+    let q = soft_noise(p * 1.6 + seed * 57.0) * 0.6 + soft_noise(p * 3.9 + seed * 131.0 - u) * 0.4;
+    var a = smoothstep(1.0, 0.1, r + (q - 0.5) * 0.75) * smoothstep(u * 0.75 - 0.2, u * 0.75 + 0.4, q + 0.14);
+    a *= smoothstep(0.0, 0.07, u) * pow(rest, 0.9) * k;
+    return vec4f(c * (0.72 + 0.5 * q + 0.24 * p.y), a);
+  }
+  if (kind < 1.5) {
+    let t = atan2(p.y, p.x);
+    let e = 0.72 + 0.1 * sin(t * 2.0 + seed * 30.0) + 0.08 * sin(t * 3.0 + seed * 50.0) + 0.07 * sin(t * 5.0 + seed * 70.0);
+    let w = fwidth(r) + 0.02;
+    return vec4f(c * (0.5 + 0.8 * smoothstep(-0.6, 0.8, p.y + p.x * 0.4)), (1.0 - smoothstep(e - w, e, r)) * (1.0 - smoothstep(0.85, 1.0, u)) * k);
+  }
+  if (kind < 2.5) { return vec4f(c * (1.0 + 1.2 * smoothstep(0.5, 0.0, r)), smoothstep(1.0, 0.3, r) * (1.0 - u * u) * k); }
+  if (kind < 3.5) {
+    return air_add(c, pow(max(0.0, 1.0 - r), 1.8) * pow(rest, 1.2) * (0.75 + 0.25 * sin(frame.time.x * 30.0 * (0.4 + seed) + seed * 40.0)) * k);
+  }
+  if (kind < 4.5) {
+    // A spark cools down: white, its color, then red.
+    let a = max(0.0, 1.0 - abs(p.y)) * smoothstep(-1.0, 0.7, p.x) * (1.0 - smoothstep(0.8, 1.0, p.x)) * pow(rest, 0.8);
+    return air_add(mix(mix(c, vec3f(1), 0.35 * (1.0 - smoothstep(0.0, 0.25, u))), c * vec3f(1.0, 0.42, 0.18), u), a * k);
+  }
+  if (kind < 5.5) {
+    // A thin front that breaks up while it gets larger.
+    let w = mix(0.09, 0.016, sqrt(u));
+    let q = abs(r - 0.9);
+    let torn = mix(1.0, smoothstep(0.2, 0.75, soft_noise(p * 5.0 + seed * 40.0)), u);
+    return air_add(c, (smoothstep(w, 0.0, q) * torn + 0.16 * smoothstep(0.3, 0.0, 0.9 - r) * step(r, 0.9)) * pow(rest, 1.6) * k);
+  }
+  if (kind < 6.5) {
+    let t = floor(frame.time.x * 30.0) + seed * 90.0;
+    let x = p.x * 4.0;
+    let i = floor(x);
+    let y = mix(hash21(vec2f(i, t)), hash21(vec2f(i + 1.0, t)), fract(x)) * 1.2 - 0.6;
+    let far = abs(p.y * 1.2 - y);
+    return air_add(c, (smoothstep(0.16, 0.02, far) + 0.25 * smoothstep(0.6, 0.0, far)) * smoothstep(1.0, 0.6, abs(p.x)) * k);
+  }
+  if (kind < 7.5) { return air_add(c, pow(max(0.0, 1.0 - r), 2.4) * rest * rest * k); }
+  if (kind < 8.5) { return air_add(c, max(0.0, 1.0 - abs(p.y)) * pow(max(0.0, 1.0 - abs(p.x)), 1.5) * sin(3.14159 * u) * k); }
+  if (kind < 9.5) { return air_add(c, max(0.0, 1.0 - abs(p.y)) * max(0.0, 1.0 - abs(p.x)) * smoothstep(0.0, 0.15, u) * (1.0 - smoothstep(0.85, 1.0, u)) * k); }
+  if (kind < 10.5) { return air_add(c, pow(max(0.0, 1.0 - r), 1.5) * k); }
+  if (kind < 11.5) {
+    let h = mix(u, k, p.x * 0.5 + 0.5);
+    let y = abs(p.y);
+    let wave = 0.5 + 0.5 * sin(in.world.x * 5.0 + frame.time.x * 40.0) * sin(in.world.x * 2.3 - frame.time.x * 23.0);
+    let core = smoothstep(0.35, 0.0, y) * h * h;
+    let body = pow(max(0.0, 1.0 - y), 1.6) * h * (0.5 + 0.5 * wave);
+    if (seed > 0.25) {
+      let y = min(1.0, abs(p.y) / mix(1.0, (seed - 0.5) / 0.49, p.x * 0.5 + 0.5));
+      // A flame: noise that runs back tears its edge, more where it is cool.
+      let q = soft_noise(vec2f(in.world.x * 1.3 + frame.time.x * 3.0, in.world.y * 5.0)) * 0.6 + soft_noise(vec2f(in.world.x * 3.7 + frame.time.x * 7.0, in.world.y * 11.0)) * 0.4;
+      let edge = smoothstep(1.0 - h * 0.75, 1.35 - h * 0.45, q + 0.75 * (1.0 - y));
+      let hot = smoothstep(0.55, 0.0, y + (q - 0.5) * 0.5) * h * h * h;
+      return air_add(mix(c, vec3f(1.0, 0.72, 0.4), hot), (edge * h * 1.1 + hot * 2.6) * (1.0 - y * y));
+    }
+    return air_add((mix(c, vec3f(1), 0.5) * core * 2.2 + c * body) / max(core + body, 0.001), (core + body) * 3.2);
+  }
+  // A mark of a tire: dark rubber with a tread, and it glows while it is hot.
+  let tread = 0.6 + 0.4 * step(0.35, fract((in.world.x) * 7.0 + abs(p.y) * 0.5));
+  let a = u * tread * (1.0 - smoothstep(0.7, 1.0, abs(p.y)));
+  return vec4f(vec3f(2.4, 0.8, 0.18) * k, a);
+}
+"

@@ -1,0 +1,174 @@
+/// The picture: it puts the parts together and changes nothing in the world.
+namespace afterglow
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    canvas: nullblood.r2d.Canvas
+    land: afterglow.land.Land
+    far: afterglow.far.Far
+    bike: afterglow.bike.Bike
+    gear: afterglow.gear.Gear
+    fx: afterglow.fx.Fx
+    ui: afterglow.ui.Ui = afterglow.ui.Ui.new()
+    voice: afterglow.voice.Voice = afterglow.voice.Voice.new()
+    frame: afterglow.art.Frame
+    ride: afterglow.ride.State = afterglow.ride.State {}
+    /// The best run, for the ghost.
+    best: afterglow.ride.State = afterglow.ride.State {}
+    reader: nullblood.feel.Reader = nullblood.feel.Reader {}
+    loads: u32 = 0
+    rides: u32 = 0
+    before: f64 = 0.0
+    /// The last picture was in a ride.
+    playing: bool = false
+    /// Where the bike was in the last picture.
+    seen: afterglow.ride.Pose = afterglow.ride.Pose {}
+}
+
+/// Meters in one picture that no ride can make.
+const JUMP: f64 = 5.0
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let one = gpu.graphics.level < 2 || gpu.caps.sample_shading
+        let s = nullblood.r3d.Scene.open_plain(mut gpu, true, if one { 1 } else { 4 }, gpu.graphics.level == 0)
+        s.grade.smooth = one && !gpu.caps.software
+        if gpu.graphics.level > 0 { s.widen_bloom(mut gpu) }
+        s.split = true
+        // The sheet of the land is the sky (`land/sky.blood`).
+        s.backdrop = false
+        let land = afterglow.land.Land.open(mut s, mut gpu)
+        let far = afterglow.far.Far.open(mut s, mut gpu)
+        let bike = afterglow.bike.Bike.open(mut s, mut gpu)
+        let gear = afterglow.gear.Gear.open(mut s, mut gpu)
+        let fx = afterglow.fx.Fx.open(mut s, mut gpu)
+        let frame = afterglow.art.Frame { quality: gpu.graphics.level, palette: afterglow.art.palette(w.level.theme), relight: afterglow.art.Relight.open(w.level) }
+        let p = Picture { land: move land, far: move far, bike: move bike, gear: move gear, fx: move fx, frame: move frame, scene: move s, canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64), true) }
+        p.load(w, mut gpu)
+        p
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.canvas.resize(mut gpu)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        let set = w.save.settings
+        p.voice.look(mut audio, w.level.theme, afterglow.voice.Desk { screen: w.screen, settings: w.menu.settings, row: w.menu.row, level: w.menu.level, music: set.music, sound: set.sound, ghost: w.save.ghost, shake: !set.calm })
+        p.voice.hear(mut audio, w.level, w.run.state, w.fresh, w.screen == .Ride || w.screen == .Result)
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        // Shaders compile in the menus. A ride waits one time, at its start, for those of its chapter.
+        let play = w.screen == .Ride
+        if play && (!p.playing || p.loads != w.loads) { p.scene.prepare() }
+        if play != p.playing { gpu.compile_rest(!play) }
+        p.playing = play
+        if p.loads != w.loads { p.load(w, mut gpu) } else if p.rides != w.rides {
+            // The same level again: the light goes out, and the camera does not travel back.
+            p.before = 0.0
+            p.frame.relight = afterglow.art.Relight.open(w.level)
+            p.frame.cut = true
+        }
+        p.rides = w.rides
+        w.show(alpha, mut p.ride)
+        let steps = w.clock_before + (w.clock - w.clock_before) * alpha.to_f64()
+        let f = p.frame
+        f.dt = std.f64.clamp((steps - p.before) * afterglow.ride.STEP, 0.0, 0.05).to_f32()
+        f.time += f.dt
+        p.before = steps
+        f.shake = !w.save.settings.calm
+        f.attract = w.screen == .Title || w.screen == .Levels
+        f.facts.clear()
+        while w.facts.next(mut p.reader) is .Some(e) {
+            f.facts.push(e.what)
+        }
+        // The fact of a respawn comes before the picture shows the new place, so the place itself decides.
+        let at = p.ride.chassis
+        if (at.x - p.seen.x).abs() + (at.y - p.seen.y).abs() > JUMP { f.cut = true }
+        p.seen = at
+        f.relight.advance(p.ride, f.dt)
+        let waves = f.relight.params()
+        p.scene.params[0] = waves[0]
+        p.scene.params[1] = waves[1]
+        // The land and the sky leave out their fine parts.
+        p.scene.params[3].x = if gpu.graphics.level == 0 { 1.0 } else { 0.0 }
+        p.scene.time = f.time
+        p.scene.cut = f.cut
+        p.scene.lights.clear()
+        p.fx.camera(mut p.scene, f, w.level, p.ride, gpu.width.to_f32() / gpu.height.to_f32())
+        p.land.step(mut p.scene, f, w.level, p.ride)
+        p.far.step(mut p.scene, f, w.level, p.ride)
+        p.gear.step(mut p.scene, f, w.level, p.ride)
+        p.bike.paint = w.save.paint
+        p.bike.step(mut p.scene, f, w.level, p.ride)
+        let best = w.ghost_state(alpha, mut p.best)
+        p.bike.ghost(mut p.scene, p.best, f.dt, best)
+        p.fx.step(mut p.scene, f, w.level, p.ride)
+        surge(mut p.scene, f)
+        f.cut = false
+        p.frame = move f
+        p.scene.draw(mut gpu)
+        p.canvas.begin(gpu, nullblood.r2d.Camera {})
+        draw_words(mut p.canvas, mut p.ui, w, p.ride, p.frame)
+        p.canvas.end_over(mut gpu)
+    }
+}
+
+/// Makes all of a level again. The shaders stay.
+priv fn Picture.load(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu) {
+    p.loads = w.loads
+    p.before = 0.0
+    let palette = afterglow.art.palette(w.level.theme)
+    p.frame.palette = palette
+    p.frame.relight = afterglow.art.Relight.open(w.level)
+    p.frame.cut = true
+    p.scene.wipe()
+    light(mut p.scene, palette)
+    p.scene.sun.shadow = gpu.graphics.level > 0
+    // Near things first and the sky last: the card then paints no pixel that a nearer thing covers.
+    p.bike.load(mut p.scene, mut gpu, w.level, palette)
+    p.gear.load(mut p.scene, mut gpu, w.level, palette)
+    p.land.load(mut p.scene, mut gpu, w.level, palette)
+    p.far.load(mut p.scene, mut gpu, w.level, palette)
+    p.land.backdrop(mut p.scene, w.level)
+    p.fx.load(mut p.scene, mut gpu, w.level, palette)
+}
+
+/// Sun, sky, fog and grade of a chapter. The land paints the sky that you see: this one is only its light.
+priv fn light(mut s: nullblood.r3d.Scene, p: afterglow.art.Palette) {
+    // The aurora and the neon are also in the light from above.
+    let dome = nullblood.r3d.rgb(p.ambient).scale(0.48).add(nullblood.r3d.rgb(p.accent).scale(if p.rain > 0.5 { 0.09 } else { 0.05 * p.aurora }))
+    let fill = nullblood.r3d.rgb(p.fill).scale(p.fill_power * 0.2)
+    s.sun = nullblood.r3d.Sun { to: math.Vec3.new(p.key[0], p.key[1], p.key[2]), color: nullblood.r3d.rgb(p.key_color), power: p.key_power, reach: 46.0, width: 0.02 }
+    s.sky = nullblood.r3d.Sky { gradient: true, top: dome, horizon: dome.scale(0.5).add(fill), ground: nullblood.r3d.rgb(p.near).scale(0.6), stars: 0.0, clouds: 0.0 }
+    s.fog = nullblood.r3d.Fog { density: p.haze * 0.6, color: nullblood.r3d.rgb(p.far).lerp(nullblood.r3d.rgb(p.fog), 0.45), from_sky: 0.0, falloff: 0.004, base: 0.0, glow: 0.15 }
+    s.exposure = p.exposure
+    s.bloom = p.glow
+    s.grade.threshold = 0.9
+    s.grade.halation = p.halation
+    s.grade.shadow = nullblood.r3d.rgb(p.shadow).scale(0.035)
+    s.grade.light = lights(p)
+    // The palette is the picture: no film curve over it.
+    s.grade.agx = false
+    s.grade.vignette = 0.4
+    s.grade.grain = 0.006
+    s.grade.contrast = 1.0 + (p.contrast - 1.0) * 0.3
+    s.grade.saturation = p.saturation
+}
+
+/// The color of the bright parts of a chapter.
+priv fn lights(p: afterglow.art.Palette) -> math.Vec3 { math.Vec3.ONE.lerp(nullblood.r3d.rgb(p.light), 0.5) }
+
+/// A relay and the finish: the eye gets a short flash, then the picture stays warm for some seconds.
+priv fn surge(mut s: nullblood.r3d.Scene, f: afterglow.art.Frame) {
+    let age = f.relight.params()[1].w
+    let p = f.palette
+    let on = age >= 0.0
+    let kick = if on { std.f32.smoothstep(0.0, 0.04, age) * (age * -6.0).exp() * (if f.shake { 1.0 } else { 0.3 }) } else { 0.0 }
+    let warm = if on { std.f32.smoothstep(0.0, 0.3, age) * (age * -0.9).exp() } else { 0.0 }
+    s.exposure = p.exposure * (1.0 + 0.38 * kick + 0.1 * warm)
+    s.bloom = p.glow * (1.0 + 0.6 * kick + 0.4 * warm)
+    s.grade.light = lights(p).lerp(math.Vec3.new(1.12, 0.94, 0.7), 0.8 * warm)
+}

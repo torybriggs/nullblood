@@ -1,0 +1,147 @@
+#!/usr/bin/env node
+// Measure how clear the moving picture of Slumberfell is: tools/clear [view...] [--size phone|square|WxH] [--quality 1] [--scale N] [--query name=value] [--hide N] [--out DIR] [--dist DIR] [--json]
+// Each view runs two times in one page: once as a phone draws it, and once with 4 times the pixels, made small again. The
+// second picture is the truth. `--scale` is the scale of the 3D picture (`Scene.scale`), and 0 is the scale of the quality.
+// The numbers are in steps of 0 to 255, over FRAMES pictures of a slow camera:
+//   shimmer  how much the error of a pixel changes from picture to picture. A true motion does not count.
+//   motion   how much a pixel changes, and in brackets the same in the truth.
+//   error    how far the picture is from the truth (root of the mean square).
+//   fine     the finest detail in parts of the truth. More than 1 is noise, less than 1 is blur.
+// `--dist` is the folder of another build. A change of this tool changes its numbers: then `tools/budget --reference` measures the reference again.
+// It writes <view>.png (the picture), <view>-map.png (white: much shimmer).
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { parseArgs } from 'node:util'
+import { underGPU } from './harness/run.mjs'
+
+const FRAMES = 30
+const VIEWS = {
+  title: { seed: 1, warm: 30 },
+  run: { seed: 77, warm: 60, keys: ['KeyA'] },
+  camp: { seed: 77, warm: 30, photo: [2.3, 2.36] },
+  // The flight along the first cliff: the rock is very near, and the low sun goes along it.
+  cliff: { seed: 1, warm: 430, keys: ['Enter', 'ShiftLeft', 'KeyW'] },
+  valley: { seed: 1, warm: 30, photo: [5.3, 5.33], hour: 9 },
+}
+const SIZES = { phone: [951, 537], square: [669, 819] }
+const { positionals, values: o } = parseArgs({ allowPositionals: true, options: { size: { type: 'string', default: 'phone' }, quality: { type: 'string', default: '1' }, hide: { type: 'string', default: '0' }, scale: { type: 'string', default: '0' }, query: { type: 'string', default: '' }, out: { type: 'string', default: '.build/clear' }, json: { type: 'boolean' }, game: { type: 'string', default: 'slumberfell' }, dist: { type: 'string' } } })
+const size = SIZES[o.size] ?? o.size.split('x').map((x) => Number(x) / 2)
+const names = positionals.length ? positionals : ['title', 'run', 'camp']
+await underGPU([], true)
+const { openGame } = await import('./lib/browser.mjs')
+mkdirSync(o.out, { recursive: true })
+
+// The sizes of the 3D picture: the truth is no truth if the scene has a limit.
+const init = () => {
+  const make = GPUDevice.prototype.createTexture
+  GPUDevice.prototype.createTexture = function (d) {
+    if (d.label === 'hdr') window.hdr = [d.size.width, d.size.height]
+    return make.call(this, d)
+  }
+  if (window === top) return
+  // The truth has no edge filter: only its small pixels make the edges smooth.
+  const shader = GPUDevice.prototype.createShaderModule, filter = 'if (c.part.z > 0)'
+  GPUDevice.prototype.createShaderModule = function (d) {
+    window.plain ||= d.code.includes(filter)
+    // Its pixels are half as wide. A detail that fades with the size of a pixel must fade at the same distance in the two pictures.
+    const texels = 'fn ground_texels(dx: vec3f, dy: vec3f) -> f32 { return '
+    window.fades ||= d.code.includes(texels)
+    return shader.call(this, { ...d, code: d.code.replace(filter, 'if (false)').replace(texels, texels + '2 * ') })
+  }
+}
+
+const measure = async ({ view, frames, hide, scale }) => {
+  const other = document.createElement('iframe')
+  const url = new URL(location.href)
+  url.searchParams.set('scale', 4)
+  other.src = url.href
+  other.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;border:0;opacity:0.01;pointer-events:none'
+  document.body.append(other)
+  await new Promise((f) => { other.onload = f })
+  const wins = [window, other.contentWindow]
+  for (let i = 0; i < 600 && !wins[1].nullblood; i++) await new Promise((f) => setTimeout(f, 50))
+  await wins[1].ready
+  await Promise.all(wins.map((w) => w.nullblood.settled))
+  const all = (f) => wins.forEach(f)
+  wins.forEach((w, i) => (i || scale) && w.nullblood.tune('scale', i ? 1 : scale))
+  all((w) => { w.nullblood.tune('hide', hide); if (view.hour) w.nullblood.tune('hour', view.hour); if (view.photo) w.nullblood.tune('photo', view.photo[0]) })
+  for (let i = 0; i < view.warm; i++) {
+    if (i === 10) for (const code of view.keys ?? []) all((w) => w.dispatchEvent(new w.KeyboardEvent('keydown', { code, bubbles: true })))
+    // A long way needs few pictures. The last ones are all there, for what the game keeps from picture to picture.
+    all((w) => { w.nullblood.step(1); if (i % 8 === 0 || i > view.warm - 30) w.nullblood.draw() })
+    if (i % 8 === 7) await Promise.all(wins.map((w) => w.nullblood.idle?.()))
+  }
+  await Promise.all(wins.map((w) => w.nullblood.capture()))
+  const canvas = wins.map((w) => w.document.querySelector('canvas'))
+  const [W, H] = [canvas[0].width, canvas[0].height], k = canvas[1].width / W
+  if (k !== 2) throw Error(`the truth is ${canvas[1].width} wide, and the picture is ${W}`)
+  if (!wins[1].fades) throw Error('the detail of the truth fades at another distance: ground_texels in engine/land/vale.blood is not the text in this tool')
+  if (!wins[1].plain) throw Error('the truth still has the edge filter: its text in engine/post/grade.blood is not the text in this tool')
+  const drawn = wins.map((w) => w.hdr)
+  if (drawn[1][0] !== W * 2) throw Error(`the scene of the truth is ${drawn[1][0]} wide, and it must be ${W * 2}`)
+  const pens = canvas.map((c) => new OffscreenCanvas(c.width, c.height).getContext('2d', { willReadFrequently: true }))
+  const line = new Float32Array(256).map((_, i) => { const x = i / 255; return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4 })
+  const code = new Float32Array(4097).map((_, i) => { const x = i / 4096; return 255 * (x <= 0.0031308 ? x * 12.92 : 1.055 * x ** (1 / 2.4) - 0.055) })
+  const N = W * H
+  const read = (i) => { pens[i].drawImage(canvas[i], 0, 0); return pens[i].getImageData(0, 0, canvas[i].width, canvas[i].height).data }
+  const flick = new Float32Array(N), wrong = new Float32Array(N), value = new Float32Array(N), color = new Float32Array(N)
+  let last, lastT, lastR, move = 0, moveR = 0, fine = 0, fineR = 0
+  for (let f = 0; f < frames; f++) {
+    if (view.photo) all((w) => w.nullblood.tune('photo', view.photo[0] + (view.photo[1] - view.photo[0]) * f / frames))
+    all((w) => { w.nullblood.step(1); w.nullblood.draw() })
+    const a = read(0), b = read(1), T = new Float32Array(N), R = new Float32Array(N), E = new Float32Array(N)
+    for (let y = 0, n = 0; y < H; y++) for (let x = 0; x < W; x++, n++) {
+      const p = n * 4, l = 0.2126 * a[p] + 0.7152 * a[p + 1] + 0.0722 * a[p + 2]
+      const q = (y * 2 * W * 2 + x * 2) * 4, r = q + W * 8
+      const s = (c) => code[((line[b[q + c]] + line[b[q + 4 + c]] + line[b[r + c]] + line[b[r + 4 + c]]) * 1024) | 0]
+      const m = 0.2126 * s(0) + 0.7152 * s(1) + 0.0722 * s(2)
+      T[n] = l; R[n] = m; E[n] = l - m
+      wrong[n] += (l - m) ** 2
+      value[n] += l
+      color[n] += Math.max(a[p], a[p + 1], a[p + 2]) - Math.min(a[p], a[p + 1], a[p + 2])
+      if (last) { flick[n] += Math.abs(E[n] - last[n]); move += Math.abs(l - lastT[n]); moveR += Math.abs(m - lastR[n]) }
+    }
+    if (f % 10 === 5) for (let y = 1; y < H - 1; y++) for (let n = y * W + 1; n < y * W + W - 1; n++) {
+      fine += Math.abs(4 * T[n] - T[n - 1] - T[n + 1] - T[n - W] - T[n + W]); fineR += Math.abs(4 * R[n] - R[n - 1] - R[n + 1] - R[n - W] - R[n + W])
+    }
+    last = E; lastT = T; lastR = R
+  }
+  const pairs = frames - 1
+  for (let n = 0; n < N; n++) { flick[n] /= pairs; wrong[n] /= frames; value[n] /= frames; color[n] /= frames }
+  const mean = (list, take) => { let s = 0, c = 0; for (let n = 0; n < N; n++) if (!take || take[n]) { s += list[n]; c++ } return c ? s / c : 0 }
+  const out = { width: W, height: H, drawn: drawn[0].join('x'), shimmer: mean(flick), motion: move / N / pairs, truth: moveR / N / pairs, error: Math.sqrt(mean(wrong)), fine: fine / fineR }
+  const paint = async (f) => {
+    const c = new OffscreenCanvas(W, H), g = c.getContext('2d'), d = g.createImageData(W, H)
+    for (let n = 0; n < N; n++) { const [r, gg, b] = f(n); d.data.set([r, gg, b, 255], n * 4) }
+    g.putImageData(d, 0, 0)
+    const bytes = new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer())
+    let s = ''; for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode(...bytes.subarray(i, i + 32768))
+    return btoa(s)
+  }
+  const now = read(0)
+  out.map = await paint((n) => { const x = Math.min(flick[n] * 6, 255); return [x, x, Math.min(now[n * 4 + 1] * 0.35 + x * 0.5, 255)] })
+  // Mean shimmer in a grid of 12 x 8 parts, so a text shows where it is.
+  out.grid = Array.from({ length: 8 }, (_, j) => Array.from({ length: 12 }, (_, i) => { let s = 0, c = 0; for (let y = (j * H / 8) | 0; y < ((j + 1) * H / 8 | 0); y += 2) for (let x = (i * W / 12) | 0; x < ((i + 1) * W / 12 | 0); x += 2) { s += flick[y * W + x]; c++ } return +(s / c).toFixed(1) }))
+  all((w) => w.nullblood.draw())
+  out.picture = canvas[0].toDataURL('image/png').split(',')[1]
+  return out
+}
+
+const results = {}
+for (const name of names) {
+  const view = VIEWS[name]
+  if (!view) throw Error(`unknown view ${name}: use ${Object.keys(VIEWS).join(', ')}`)
+  const { browser, page, errors } = await openGame(o.game, { dist: o.dist, size, scale: 1, init, query: `paused&seed=${view.seed}&quality=${o.quality}&scale=2&${o.query}` })
+  try {
+    const r = await page.evaluate(measure, { view, frames: FRAMES, hide: Number(o.hide), scale: Number(o.scale) })
+    writeFileSync(`${o.out}/${name}.png`, Buffer.from(r.picture, 'base64'))
+    writeFileSync(`${o.out}/${name}-map.png`, Buffer.from(r.map, 'base64'))
+    delete r.picture; delete r.map
+    results[name] = r
+    if (!o.json) {
+      console.log(`${name} ${r.width}x${r.height} drawn ${r.drawn}  shimmer ${r.shimmer.toFixed(2)}  motion ${r.motion.toFixed(2)} (${r.truth.toFixed(2)})  error ${r.error.toFixed(2)}  fine ${r.fine.toFixed(2)}`)
+      for (const row of r.grid) console.log('  ' + row.map((x) => x.toFixed(1).padStart(5)).join(''))
+    }
+    if (errors.length) console.log(errors[0])
+  } finally { await browser.close() }
+}
+if (o.json) console.log(JSON.stringify(results))

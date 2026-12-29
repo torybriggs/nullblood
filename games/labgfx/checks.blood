@@ -1,0 +1,105 @@
+/// Commands whose fault gives a wrong value, not an error. The GPU writes a list, and a read compares it.
+namespace labgfx
+
+pub struct Checks { read: nullblood.gfx.Readback, file: nullblood.gfx.Readback, done: bool, loaded: bool, bad: bool = false }
+
+/// The last two are the first and the last pixel of `assets/four.png`.
+const EXPECTED: [u32; 8] = [3, 11, 22, 33, 44, 0xff80_0001, 0xff00_00ff, 0x801e_140a]
+/// `assets/six.bin` has the bytes 1 to 6.
+const FILE: [u32; 2] = [0x0403_0201, 0x0605]
+
+pub fn Checks.start(mut gpu: nullblood.gfx.Gpu) -> Checks {
+    let value = gpu.buffer(nullblood.gfx.BufferDesc { label: "check value", size: 16, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let list = gpu.buffer(nullblood.gfx.BufferDesc {
+        label: "check list", size: 32
+        usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_SRC | nullblood.gfx.BUFFER_COPY_DST
+    })
+    let one = gpu.buffer(nullblood.gfx.BufferDesc { label: "check args", size: 12, usage: nullblood.gfx.BUFFER_INDIRECT | nullblood.gfx.BUFFER_COPY_DST })
+    let layout = gpu.bind_layout("check", [
+        nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_COMPUTE, "uniform"), nullblood.gfx.Slot.buffer(1, nullblood.gfx.STAGE_COMPUTE, "storage")
+    ])
+    let group = gpu.bind_group("check", layout, [nullblood.gfx.Bind.buffer(0, value, 0, 16), nullblood.gfx.Bind.buffer(1, list, 0, 32)])
+    let module = gpu.shader("check", CHECK.clone())
+    let pipeline = gpu.compute_pipeline("check", gpu.pipeline_layout([layout]), module, "main")
+    let pass = gpu.compute_pass("check")
+
+    // One buffer has a new value before each pass. The last pass takes its size from a buffer.
+    gpu.write_u32(one, 0, [1, 1, 1])
+    for x in [11u32, 22, 33] {
+        gpu.write_u32(value, 0, [x, 0, 0, 0])
+        gpu.begin_compute(pass)
+        gpu.use_compute(pipeline)
+        gpu.bind(0, group)
+        if x == 33 { gpu.dispatch_indirect(one, 0) } else { gpu.dispatch(1) }
+        gpu.end()
+    }
+    // The bits of a signaling NaN must survive the upload. The copy reads a buffer that is destroyed next.
+    let gone = gpu.buffer(nullblood.gfx.BufferDesc { label: "check copy", size: 8, usage: nullblood.gfx.BUFFER_COPY_SRC | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_u32(gone, 0, [44, 0xff80_0001])
+    gpu.copy_buffer(gone, 0, list, 16, 8)
+    gpu.destroy_buffer(gone)
+    picture(mut gpu, list)
+    Checks { read: gpu.read(list, 0, 32), file: gpu.load_file("six.bin"), done: false, loaded: false }
+}
+
+/// The browser puts a picture in a texture. A pass of `open` must see it.
+fn picture(mut gpu: nullblood.gfx.Gpu, list: nullblood.gfx.Buffer) {
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "check picture", size: nullblood.gfx.Extent { width: 2, height: 2 }, format: "rgba8unorm"
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | nullblood.gfx.TEXTURE_TARGET
+    })
+    gpu.load_image(texture, "four.png")
+    let layout = gpu.bind_layout("check picture", [
+        nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_COMPUTE, "float"), nullblood.gfx.Slot.buffer(1, nullblood.gfx.STAGE_COMPUTE, "storage")
+    ])
+    let view = gpu.view(nullblood.gfx.ViewDesc { texture })
+    let group = gpu.bind_group("check picture", layout, [nullblood.gfx.Bind.view(0, view), nullblood.gfx.Bind.buffer(1, list, 0, 32)])
+    let pipeline = gpu.compute_pipeline("check picture", gpu.pipeline_layout([layout]), gpu.shader("check picture", PICTURE.clone()), "main")
+    gpu.begin_compute(gpu.compute_pass("check picture"))
+    gpu.use_compute(pipeline)
+    gpu.bind(0, group)
+    gpu.dispatch(1)
+    gpu.end()
+}
+
+pub fn Checks.poll(mut c: Checks, mut gpu: nullblood.gfx.Gpu) {
+    // One frame after the fault, so that the text gets to the page before the trap.
+    assert !c.bad
+    if !c.loaded && gpu.result(c.file) is .Some(words) {
+        c.loaded = true
+        if words.len() == 2 && words[0] == FILE[0] && words[1] == FILE[1] { gpu.log("GPU checks: file ok") } else {
+            c.bad = true
+            gpu.log("GPU checks: six.bin gives ${words}")
+        }
+    }
+    if c.done { return }
+    if gpu.result(c.read) is .Some(words) {
+        c.done = true
+        let good = true
+        for i in 0..8 { if words[i] != EXPECTED[i] { good = false } }
+        if !good {
+            c.bad = true
+            gpu.log("GPU checks: got ${words}, see EXPECTED in checks.blood")
+            return
+        }
+        gpu.log("GPU checks: ok. first_instance ${gpu.caps.indirect_first_instance}, invocations ${gpu.caps.workgroup_invocations}, dpr ${gpu.dpr}")
+    }
+}
+
+const CHECK: str = r"
+@group(0) @binding(0) var<uniform> value: vec4u;
+@group(0) @binding(1) var<storage, read_write> list: array<u32, 8>;
+@compute @workgroup_size(1) fn main() {
+    list[0] += 1;
+    list[list[0]] = value.x;
+}
+"
+
+const PICTURE: str = r"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> list: array<u32, 8>;
+@compute @workgroup_size(1) fn main() {
+    list[6] = pack4x8unorm(textureLoad(picture, vec2u(0, 0), 0));
+    list[7] = pack4x8unorm(textureLoad(picture, vec2u(1, 1), 0));
+}
+"

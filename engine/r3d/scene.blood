@@ -1,0 +1,1675 @@
+/// The 3D scene. A game makes meshes, materials and groups one time, changes public fields and
+/// instances when they change, and calls `draw` one time for each frame.
+///
+///     let s = nullblood.r3d.Scene.open(mut gpu)
+///     let gold = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xE8B23A), metal: 1.0, rough: 0.25 })
+///     let ball = s.place(s.mesh(nullblood.r3d.sphere(0.5)), nullblood.r3d.Instance { at: math.Vec3.Y, material: gold })
+///     s.camera = nullblood.r3d.Camera { eye: math.Vec3.new(0.0, 2.0, 6.0) }
+///     s.draw(mut gpu)
+namespace nullblood.r3d
+
+/// Meters. The camera looks from `eye` to `target`.
+@derive(Copy)
+pub struct Camera {
+    pub eye: math.Vec3 = math.Vec3 { x: 0.0, y: 2.0, z: 8.0 }
+    pub target: math.Vec3 = math.Vec3.ZERO
+    /// Vertical field of view, radians.
+    pub fov: f32 = 0.8
+    pub roll: f32 = 0.0
+    pub near: f32 = 0.1
+}
+
+@derive(Copy)
+pub struct Sun {
+    /// Points to the sun. Any length.
+    pub to: math.Vec3 = math.Vec3 { x: 0.5, y: 0.7, z: 0.4 }
+    pub color: math.Vec3 = math.Vec3.ONE
+    /// Light above the air. The atmosphere makes a low sun red and weak. 0 is off.
+    pub power: f32 = 6.0
+    /// Half of its width in radians. More gives softer shadows. 0: a shadow has a clear edge at each distance, also at ultra. Set 0 before `lamp_shadows` and the first look.
+    pub width: f32 = 0.012
+    /// Shadows end at this distance. A smaller value gives sharper shadows.
+    pub reach: f32 = 80.0
+    /// The most shadow maps: each one draws the scene again. Quality 2 has 3 of them, quality 1 has 2.
+    pub maps: u32 = 3
+    pub shadow: bool = true
+}
+
+/// A real atmosphere, or a gradient if `gradient` is true (night, space, fantasy).
+@derive(Copy)
+pub struct Sky {
+    pub gradient: bool = false
+    pub top: math.Vec3 = math.Vec3 { x: 0.02, y: 0.05, z: 0.12 }
+    pub horizon: math.Vec3 = math.Vec3 { x: 0.10, y: 0.12, z: 0.16 }
+    /// The color of the ground below the horizon. It sends light up.
+    pub ground: math.Vec3 = math.Vec3 { x: 0.16, y: 0.14, z: 0.12 }
+    pub haze: f32 = 0.4
+    pub clouds: f32 = 0.0
+    pub stars: f32 = 0.0
+    /// Brightness of the atmosphere, and of all light from the sky.
+    pub bright: f32 = 1.0
+    pub ambient: f32 = 1.0
+}
+
+/// Fog that is thick near the ground.
+@derive(Copy)
+pub struct Fog {
+    /// Per meter. 0 is off, 0.01 is mist, 0.05 is thick.
+    pub density: f32 = 0.0
+    /// How fast it gets thin with height, per meter.
+    pub falloff: f32 = 0.12
+    pub base: f32 = 0.0
+    pub color: math.Vec3 = math.Vec3.ONE
+    /// 1: `color` multiplies the sky light. 0: `color` is the fog color.
+    pub from_sky: f32 = 1.0
+    /// Glow in the direction of the sun.
+    pub glow: f32 = 1.0
+}
+
+/// A lamp. It is a spot if `cone` (half angle, radians) is above 0. Up to 64.
+@derive(Copy)
+pub struct Light {
+    pub at: math.Vec3
+    pub color: math.Vec3 = math.Vec3.ONE
+    /// Light at 1 meter.
+    pub power: f32 = 10.0
+    pub range: f32 = 12.0
+    /// Size of the lamp: it makes the highlight larger. Things nearer than this make no shadow.
+    pub radius: f32 = 0.1
+    pub aim: math.Vec3 = math.Vec3.NEG_Y
+    pub cone: f32 = 0.0
+    /// Walls and things stop its light. It needs `lamp_shadows` in each frame. The nearest eight spots, or five lamps to
+    /// all sides, have a shadow.
+    pub shadow: bool = false
+}
+
+/// One copy of a mesh.
+@derive(Copy)
+pub struct Instance {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3.ONE
+    pub material: MaterialId = MaterialId { index: 0 }
+    /// Multiplies the color: 0 to 1.
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// Free values for `surface` code. `x` multiplies `Material.glow`.
+    pub data: math.Vec4 = math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+}
+
+@derive(Copy, Eq)
+pub struct MaterialId { index: u32 }
+
+/// Its place in `materials` of `surface` code. A look can then have a table in some materials, one after the other.
+pub fn MaterialId.number(m: MaterialId) -> f32 { m.index.to_f32() }
+
+@derive(Copy, Eq)
+pub struct Mesh { index: u32 }
+@derive(Copy, Eq)
+pub struct Group { index: u32 }
+/// Surface code of a game. `STANDARD` is the built-in one.
+@derive(Copy, Eq)
+pub struct Look { index: u32 }
+pub const STANDARD: Look = Look { index: 0 }
+
+/// Floats for each instance: three rows of the matrix, four ids, four free values.
+pub const INSTANCE_FLOATS: u32 = 20
+/// `fill` writes the look of the group here, and from `LOOK_BITS` the `back` of a skin.
+const LOOK_LANE: u64 = 14
+/// Also in `WGSL_WORLD`.
+const LOOK_BITS: u32 = 12
+const LIGHT_BYTES: u64 = 4096
+const HDR_FORMAT: str = "rgba16float"
+/// The light grid ends here. Lamps past it use the last slice.
+const GRID_FAR: f32 = 300.0
+
+/// `back` is above 0 for a skin: that many vertices before a vertex is its rest place. `dense` is above 0 for a dense mesh.
+@derive(Copy)
+struct MeshRange { first: u32, count: u32, base: u32, radius: f32, levels: u32 = 1, back: u32 = 0, dense: u32 = 0 }
+
+@derive(Copy)
+struct Batch {
+    mesh: u32
+    look: u32
+    first: u32
+    room: u32
+    count: u32 = 0
+    shadow: bool = true
+    /// `Scene.seen_in` at the time of its start.
+    views: u32 = 1
+    /// Uploads that remain. The two instance buffers take turns, so a change needs two.
+    dirty: u32 = 0
+    /// Instances with a place in the previous frame. The others start with no motion.
+    known: u32 = 0
+}
+
+@derive(Copy)
+struct Quality {
+    samples: u32, cascades: u32, shadow_size: u32, detail_size: u32, softness: u32
+    /// The level can have the passes of `ScreenPasses`. The scene makes them when it needs one of them.
+    screen: bool
+    /// Only diffuse light: `open_plain` with one sample.
+    plain: bool = false
+    /// The filter of `grade.smooth` runs in place of 4 samples.
+    filter: bool = false
+    /// The layer of broken rock for a land with cliffs.
+    crag: bool = false
+}
+
+priv fn quality_of(gpu: nullblood.gfx.Gpu) -> Quality {
+    let g = gpu.graphics
+    // Three maps of 4096 are 192 MiB, and the player can select ultra on a phone.
+    let shadow_size = if gpu.caps.handheld { std.num.min(g.shadow_size, 2048) } else { g.shadow_size }
+    Quality { samples: if g.screen { 1 } else { g.samples }, cascades: g.cascades, shadow_size, detail_size: g.detail_size, softness: g.shadow_soft, screen: g.screen }
+}
+
+pub struct Scene {
+    pub camera: Camera = Camera {}
+    pub sun: Sun = Sun {}
+    pub sky: Sky = Sky {}
+    pub fog: Fog = Fog {}
+    pub lights: Vec<Light> = []
+    /// Multiplies the light before the tone map.
+    pub exposure: f32 = 1.0
+    /// Glow around bright parts. 0 is off.
+    pub bloom: f32 = 0.12
+    /// Contrast, saturation, grain and more. `draw` sets its exposure, bloom and frame.
+    pub grade: nullblood.post.Settings = nullblood.post.Settings {}
+    /// The part of the canvas for this camera, for a split screen. Call `resize` after a change of its size.
+    pub part: nullblood.post.Part = nullblood.post.Part {}
+    /// Small shadows of the sun where objects touch: the reach in meters. 0 is off. The shadow maps are
+    /// too coarse for them. It needs quality 2 or 3.
+    pub touch: f32 = 0.35
+    /// Contact darkness in the light from the sky: its reach in meters. 0 is off. It needs quality 2 or 3.
+    pub contact: f32 = 1.0
+    /// Beams of sunlight in the fog, 0 to 1, at quality 2 or 3.
+    pub shafts: f32 = 0.0
+    /// Reflections of the scene on smooth surfaces, 0 to 1, at quality 2 or 3.
+    pub reflections: f32 = 0.0
+    /// Smooth edges from many frames, at quality 2 or 3.
+    pub smooth: bool = true
+    /// Set it to true for one frame when the camera jumps.
+    pub cut: bool = false
+    /// Seconds, for clouds and `surface` code.
+    pub time: f32 = 0.0
+    /// Free values for `surface` code: `frame.params[0]` to `[23]`.
+    pub params: [math.Vec4; 24] = [math.Vec4.ZERO; 24]
+    /// Render pixels for each canvas pixel. 0 selects it for the quality. `resize` applies a change.
+    /// At quality 2 and 3 TAA makes the canvas size again from a smaller image.
+    pub scale: f32 = 0.0
+    /// How `Scene.dense` meshes select their detail.
+    pub dense: DenseSettings = DenseSettings {}
+
+    quality: Quality
+    dense_parts: Dense = Dense {}
+    // Geometry and instances: a copy in memory, and the GPU buffers that `flush` fills.
+    vertices: Vec<u32> = []
+    indices: Vec<u32> = []
+    meshes: Vec<MeshRange> = []
+    materials: Vec<f32> = []
+    batches: Vec<Batch> = []
+    instances: Vec<f32> = []
+    /// The device permits this many instances in one buffer.
+    most: u32
+    uploaded: Uploaded = Uploaded {}
+    buffers: Buffers
+    world_layout: nullblood.gfx.BindLayout
+    light_layout: nullblood.gfx.BindLayout
+    worlds: Vec<nullblood.gfx.BindGroup> = []
+    light_group: nullblood.gfx.BindGroup
+    targets: Targets
+    detail: nullblood.gfx.TextureView
+    detail_sampler: nullblood.gfx.Sampler
+    /// The part of the light group that the background needs.
+    sky_group: nullblood.gfx.BindGroup
+    /// Only if the scene uses one of them: they need a prepass.
+    screen: Option<ScreenPasses> = .None
+    /// Only after `set_probes`.
+    glow: Option<ProbePass> = .None
+    /// An object changed since the last frame, so the voxels of `glow` are old.
+    moved: bool = true
+    looks: Vec<LookCode> = []
+    /// Each look that comes after this gets its own shader. In Safari a pixel pays for the longest look in its
+    /// shader, also if it does not run: with 14 looks the picture took half the time (measured). Each shader costs load
+    /// time, so the looks of the first level also share joint shaders. They draw until the own shader of a look is compiled.
+    /// Set it before the first look. A dense mesh does not work with it yet. Add all looks before the first `draw`: a later one
+    /// makes the joint shaders again, and the old ones stay in memory until the scene opens again.
+    pub split: bool = false
+    /// A part draws at `Moment.Over`.
+    pub over: bool = false
+    /// `depth_copy` has the depth of each frame, for layers with soft edges.
+    pub soft: bool = false
+    /// False: a thing of the game covers all of the sky, so the scene does not draw it. It is still the light.
+    pub backdrop: bool = true
+    /// The views that show the groups that start from now on, one bit each: 1 is the picture of the scene and the shadows. An `Eye` shows the
+    /// groups that have a bit of its `views`. So a small picture can have a few things only, and a simple form of a thing that the scene draws in full.
+    pub seen_in: u32 = 1
+    /// The fog has the color of the sky, now or before.
+    fog_sky: bool = false
+    /// `time` of the last frame.
+    last_time: f32 = 0.0
+    /// The next `draw` needs the shaders of all groups.
+    prepares: bool = false
+    kinds: Vec<Kind> = []
+    /// With `split`: the shaders that more than one kind shares.
+    joints: Vec<Kind> = []
+    /// `draw` compiles the looks.
+    stale: bool = true
+    background: Option<nullblood.gfx.RenderPipeline> = .None
+    /// Only after the debug menu showed the depth, the normals or a shadow map.
+    lens_pass: Option<LensPass> = .None
+    sky_layout: nullblood.gfx.BindLayout
+    sky_pass: SkyPass
+    shadow_pass: ShadowPass
+    /// Only with `screen`: the phone level does not compile it.
+    prepass: Option<PrePass> = .None
+    /// Neighbor groups that one draw call can show. A change of a group makes them again.
+    blocks: Vec<Block> = []
+    arranged: bool = false
+    culled: Culled = Culled {}
+    lamps: Lamps = Lamps {}
+    /// Culls the large blocks on the GPU. It has 0 or 1 entry.
+    cullers: Vec<nullblood.post.Culler> = []
+    skins: Skins = Skins {}
+    large: Vec<nullblood.post.Batch> = []
+    views: Vec<CullView> = []
+    clusters: ClusterPass
+    pub post: nullblood.post.Post
+    last_sky: Vec<f32> = []
+    /// The uniforms of this frame, as `WGSL_FRAME` has them.
+    packed: Vec<f32> = []
+    sky_now: Vec<f32> = []
+    /// Draw calls and triangles of this frame.
+    drawn: Drawn = Drawn {}
+    previous: math.Mat4 = math.Mat4.IDENTITY
+    frame: u32 = 0
+    /// The pixels of `targets` that this frame draws, from the top left corner. `gpu.pace` makes them fewer.
+    drawn_width: u32 = 0
+    drawn_height: u32 = 0
+}
+
+@derive(Copy)
+struct Drawn { calls: u64 = 0, triangles: u64 = 0 }
+
+/// The passes of `nullblood.post` that read the images of the prepass.
+@derive(Copy)
+struct ScreenPasses { ao: nullblood.post.Ao, reflections: nullblood.post.Reflections, shafts: nullblood.post.Shafts, taa: nullblood.post.Taa }
+
+/// What the GPU has: word counts, and buffer sizes in words.
+@derive(Copy)
+struct Uploaded { vertices: u64 = 0, indices: u64 = 0, materials: u64 = 0 }
+
+@derive(Copy)
+struct Buffers {
+    frame: nullblood.gfx.Buffer
+    lights: nullblood.gfx.Buffer
+    masks: nullblood.gfx.Buffer
+    mask_bytes: u64
+    vertices: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    vertex_room: u64 = 0
+    indices: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    index_room: u64 = 0
+    materials: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    material_room: u64 = 0
+    /// This frame and the previous frame take turns.
+    now: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    before: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    instance_room: u64 = 0
+}
+
+/// `screen`: also quality 0 and 1 use TAA in place of 4 samples and can have the screen passes. They keep
+/// their small shadow maps and textures. `crag`: `nullblood.land` needs it for its cliffs (1.4 MB at quality 1).
+pub fn Scene.open(mut gpu: nullblood.gfx.Gpu, screen: bool = false, crag: bool = false) -> Scene {
+    let quality = Quality { crag, ..quality_of(gpu) }
+    if screen { quality.screen = true; quality.samples = 1 }
+    Scene.with(mut gpu, quality)
+}
+
+/// Each quality draws one pass with 4 samples (1 and a filter in WebKit), with no prepass, no TAA and no screen passes. It keeps its
+/// shadow maps. Use it when most of the image comes from pipelines of the game (`own_look`). `detail`: the
+/// materials of the scene have fine patterns, which need 59 MB at quality 2. `samples`: 1 has hard edges: set `grade.smooth`.
+/// `plain`: only diffuse light from the vertices. `crag`: as in `Scene.open`.
+pub fn Scene.open_plain(mut gpu: nullblood.gfx.Gpu, detail: bool = true, samples: u32 = 4, plain: bool = false, crag: bool = false) -> Scene {
+    // The softest filter needs TAA.
+    let quality = quality_of(gpu)
+    Scene.with(mut gpu, Quality { screen: false, samples, plain, crag, softness: std.num.min(quality.softness, 1), detail_size: if detail { quality.detail_size } else { 8 }, ..quality })
+}
+
+priv fn Scene.with(mut gpu: nullblood.gfx.Gpu, asked: Quality) -> Scene {
+    // WebKit runs the pixel shader for each sample: Slumberfell took 40 ms with 4 samples and 4 ms with 1 (`docs/research/performance.md`).
+    let quality = if asked.samples > 1 && gpu.caps.sample_shading { Quality { samples: 1, filter: true, ..asked } } else { asked }
+    let stages = nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT
+    let pixel = nullblood.gfx.STAGE_FRAGMENT
+    let world_layout = gpu.bind_layout("world", [
+        nullblood.gfx.Slot.buffer(0, stages, "uniform"), nullblood.gfx.Slot.buffer(1, stages, "read-only-storage")
+        nullblood.gfx.Slot.buffer(2, nullblood.gfx.STAGE_VERTEX, "read-only-storage"), nullblood.gfx.Slot.buffer(3, stages, "read-only-storage")
+        // A dull look lights its vertices with the lamps.
+        nullblood.gfx.Slot.buffer(4, stages, "read-only-storage"), nullblood.gfx.Slot.buffer(5, pixel, "read-only-storage")
+        nullblood.gfx.Slot.buffer(6, nullblood.gfx.STAGE_VERTEX, "read-only-storage")
+    ])
+    let sky_layout = gpu.bind_layout("background", [
+        nullblood.gfx.Slot.texture(2, pixel, "float", "cube"), nullblood.gfx.Slot.texture(3, pixel, "float", "cube"), nullblood.gfx.Slot.sampler(4, pixel, "filtering")
+    ])
+    let uniform = nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST
+    let targets = Targets.open(mut gpu, quality.samples, false, targets_size(gpu, default_scale(gpu, quality) * room(default_scale(gpu, quality))))
+    let mask_bytes = cluster_bytes(targets.width, targets.height)
+    let buffers = Buffers {
+        frame: gpu.buffer(nullblood.gfx.BufferDesc { label: "frame", size: FRAME_BYTES, usage: uniform })
+        lights: gpu.buffer(nullblood.gfx.BufferDesc { label: "lights", size: LIGHT_BYTES, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+        masks: gpu.buffer(nullblood.gfx.BufferDesc { label: "light masks", size: mask_bytes, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+        mask_bytes
+    }
+    let sky_pass = SkyPass.open(mut gpu, buffers.frame)
+    let sky_group = gpu.bind_group("background", sky_layout, [
+        nullblood.gfx.Bind.view(2, sky_pass.air), nullblood.gfx.Bind.view(3, sky_pass.light), nullblood.gfx.Bind.sampler(4, sky_pass.sampler)
+    ])
+    let shadow_pass = ShadowPass.open(mut gpu, world_layout, quality.shadow_size, quality.cascades)
+    let detail = bake_detail(mut gpu, quality.detail_size, quality.crag)
+    let s = Scene {
+        quality, buffers, most: gpu.caps.storage_binding_bytes / 4 / INSTANCE_FLOATS
+        world_layout, sky_layout
+        light_layout: light_layout(mut gpu, false, false)
+        light_group: nullblood.gfx.BindGroup { id: 0 }
+        detail
+        detail_sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "detail", max_anisotropy: gpu.graphics.anisotropy })
+        sky_group
+        sky_pass: move sky_pass
+        shadow_pass: move shadow_pass
+        clusters: ClusterPass.open(mut gpu, buffers.frame, buffers.lights, buffers.masks, mask_bytes)
+        post: nullblood.post.Post.create(mut gpu, targets.hdr)
+        targets: move targets
+    }
+    s.link(mut gpu)
+    s.kinds.push(Kind {})
+    s.looks.push(LookCode { code: "", glass: false, kind: 0 })
+    let _ = s.material(Material {})
+    s
+}
+
+priv fn light_layout(mut gpu: nullblood.gfx.Gpu, screen: bool, probes: bool) -> nullblood.gfx.BindLayout {
+    let pixel = nullblood.gfx.STAGE_FRAGMENT
+    // A look of a game can light its vertices.
+    let both = nullblood.gfx.STAGE_VERTEX | pixel
+    let slots: Vec<nullblood.gfx.Slot> = [
+        nullblood.gfx.Slot.texture(0, both, "depth", "2d-array"), nullblood.gfx.Slot.sampler(1, both, "comparison")
+        nullblood.gfx.Slot.texture(2, both, "float", "cube"), nullblood.gfx.Slot.texture(3, both, "float", "cube")
+        nullblood.gfx.Slot.sampler(4, both, "filtering"), nullblood.gfx.Slot.buffer(5, both, "read-only-storage")
+        nullblood.gfx.Slot.texture(6, pixel, "float", "2d-array"), nullblood.gfx.Slot.sampler(7, pixel, "filtering")
+    ]
+    if screen {
+        slots.push(nullblood.gfx.Slot.texture(8, pixel, "float"))
+        slots.push(nullblood.gfx.Slot.texture(9, pixel, "depth"))
+    }
+    if probes {
+        slots.push(nullblood.gfx.Slot.buffer(11, pixel, "uniform"))
+        slots.push(nullblood.gfx.Slot.texture(12, pixel, "float"))
+        slots.push(nullblood.gfx.Slot.texture(13, pixel, "float"))
+    }
+    gpu.bind_layout("light", slots)
+}
+
+/// True if the level permits the screen passes and the scene uses one of them.
+priv fn Scene.needs_screen(s: Scene) -> bool {
+    let sun = s.sun.power > 0.0 && s.sun.shadow
+    s.quality.screen && (s.smooth || s.soft || s.contact > 0.0 || s.reflections > 0.0 || (sun && (s.touch > 0.0 || s.shafts > 0.0)))
+}
+
+/// Makes the light masks again for the size of the images. Call it after each change of `targets`.
+priv fn Scene.fit_masks(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    let bytes = cluster_bytes(s.targets.width, s.targets.height)
+    if bytes == s.buffers.mask_bytes { return }
+    gpu.destroy_buffer(s.buffers.masks)
+    s.buffers.mask_bytes = bytes
+    s.buffers.masks = gpu.buffer(nullblood.gfx.BufferDesc { label: "light masks", size: bytes, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+    s.clusters.link(mut gpu, s.buffers.frame, s.buffers.lights, s.buffers.masks, bytes)
+    s.unlink()
+}
+
+/// Makes the prepass and the passes that read it. They stay when the scene does not need them later.
+priv fn Scene.open_screen(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    s.targets.close(mut gpu)
+    s.targets = Targets.open(mut gpu, 1, true, targets_size(gpu, s.wanted_scale(gpu), s.part))
+    s.fit_masks(mut gpu)
+    s.prepass = .Some(PrePass.open(mut gpu, s.world_layout))
+    s.light_layout = light_layout(mut gpu, true, s.glow is .Some(_))
+    let t = s.targets
+    let ao = nullblood.post.Ao.create(mut gpu, t.depth, t.normal, t.width, t.height)
+    let taa = nullblood.post.Taa.create(mut gpu, t.hdr, t.depth, t.motion, t.width, t.height, s.part)
+    let shafts = nullblood.post.Shafts.create(mut gpu, t.hdr, t.depth, WGSL_FRAME, s.buffers.frame, FRAME_BYTES, s.shadow_pass.view, s.shadow_pass.sampler, t.width, t.height)
+    let reflections = nullblood.post.Reflections.create(mut gpu, t.hdr, t.depth, t.normal, t.mirror, WGSL_FRAME, s.buffers.frame, FRAME_BYTES, s.sky_pass.light, s.sky_pass.sampler, t.width, t.height)
+    s.post.resize(mut gpu, taa.view)
+    s.screen = .Some(ScreenPasses { ao, reflections, shafts, taa })
+    s.link(mut gpu)
+    s.background = .None
+    s.stale = true
+}
+
+/// Light that bounces between the surfaces in a volume, at each quality: call it before each `draw`, and
+/// the first time before `own_look`. The probes keep their memory when `power` goes back to 0.
+pub fn Scene.set_probes(mut s: Scene, mut gpu: nullblood.gfx.Gpu, probes: Probes) {
+    let old = std.mem.take(mut s.glow)
+    if old is .Some(pass) {
+        let p = move pass
+        if p.set.size == probes.size {
+            p.set = probes
+            s.glow = .Some(move p)
+            return
+        }
+        p.close(mut gpu)
+    } else {
+        if probes.power <= 0.0 { return }
+        s.light_layout = light_layout(mut gpu, s.screen is .Some(_), true)
+        s.stale = true
+    }
+    s.glow = .Some(ProbePass.open(mut gpu, probes, s.world_layout, s.buffers.frame, s.buffers.lights, s.sky_pass.light, s.sky_pass.sampler))
+    s.link(mut gpu)
+}
+
+/// The phone level uses 1.25 pixels for each CSS pixel, or with one sample up to 1920 x 1200 pixels. The canvas keeps its own size for sharp text.
+/// Quality 2 has no more pixels than 2560 x 1440.
+priv fn default_scale(gpu: nullblood.gfx.Gpu, q: Quality) -> f32 {
+    let g = gpu.graphics
+    // The images of the screen passes have the size of the picture. Without them `gpu.pace` draws in a part of the full images.
+    if g.live.size > 0.0 && q.screen { return std.f32.max(g.live.size, 0.1) }
+    let wanted = if g.most_pixels > 0.0 && (g.per_point == 0.0 || q.samples == 1 && !q.screen) {
+        (g.most_pixels / (gpu.width.to_f32() * gpu.height.to_f32())).sqrt()
+    } else if g.per_point > 0.0 { g.per_point / gpu.dpr } else { 1.0 }
+    std.f32.min(wanted, 1.0)
+}
+
+/// How much larger than its normal size `gpu.pace` can make the picture when there is time. 1 is never. The images have this
+/// size from the start, so a larger number needs more memory. With one sample a phone already draws all of its canvas.
+const GROWS: f32 = 1.0
+
+/// The room over the normal size `scale`: the canvas is the limit.
+priv fn room(scale: f32) -> f32 { std.f32.max(std.f32.min(GROWS, 1.0 / scale), 1.0) }
+
+/// The screen passes read full images, so a scene with them keeps its size.
+priv fn Scene.room(s: Scene, gpu: nullblood.gfx.Gpu) -> f32 { if s.screen is .None { room(s.wanted_scale(gpu)) } else { 1.0 } }
+
+fn Scene.wanted_scale(s: Scene, gpu: nullblood.gfx.Gpu) -> f32 { if s.scale > 0.0 { s.scale } else { default_scale(gpu, s.quality) } }
+
+/// Makes the images again for a new canvas size or a new `scale`. The scene data does not change.
+pub fn Scene.resize(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    s.post.part = s.part
+    s.targets.close(mut gpu)
+    s.targets = Targets.open(mut gpu, s.quality.samples, s.screen is .Some(_), targets_size(gpu, s.wanted_scale(gpu) * s.room(gpu), s.part))
+    s.fit_masks(mut gpu)
+    let shown = s.targets.hdr
+    if s.screen is .Some(passes) {
+        let t = s.targets
+        let p = passes
+        p.ao.resize(mut gpu, t.depth, t.normal, t.width, t.height)
+        p.shafts.resize(mut gpu, t.hdr, t.depth, WGSL_FRAME, s.buffers.frame, FRAME_BYTES, s.shadow_pass.view, s.shadow_pass.sampler, t.width, t.height)
+        p.reflections.resize(mut gpu, t.hdr, t.depth, t.normal, t.mirror, WGSL_FRAME, s.buffers.frame, FRAME_BYTES, s.sky_pass.light, s.sky_pass.sampler, t.width, t.height)
+        p.taa.resize(mut gpu, t.hdr, t.depth, t.motion, t.width, t.height, s.part)
+        shown = p.taa.view
+        s.screen = .Some(p)
+    }
+    s.post.resize(mut gpu, shown)
+    // Only the images of the prepass are new.
+    if s.screen is .Some(_) { s.link(mut gpu) }
+    s.unlink()
+}
+
+/// Makes the bind group with all light textures.
+fn Scene.link(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    s.light_group = s.light_with(mut gpu, if s.screen is .Some(passes) { passes.ao.view } else { nullblood.gfx.TextureView { id: 0 } })
+}
+
+/// `occlusion`: how open each pixel of the picture is.
+fn Scene.light_with(s: Scene, mut gpu: nullblood.gfx.Gpu, occlusion: nullblood.gfx.TextureView) -> nullblood.gfx.BindGroup {
+    let parts: Vec<nullblood.gfx.Bind> = [
+        nullblood.gfx.Bind.view(0, s.shadow_pass.view), nullblood.gfx.Bind.sampler(1, s.shadow_pass.sampler)
+        nullblood.gfx.Bind.view(2, s.sky_pass.air), nullblood.gfx.Bind.view(3, s.sky_pass.light)
+        nullblood.gfx.Bind.sampler(4, s.sky_pass.sampler), nullblood.gfx.Bind.buffer(5, s.sky_pass.diffuse, 0, 144)
+        nullblood.gfx.Bind.view(6, s.detail), nullblood.gfx.Bind.sampler(7, s.detail_sampler)
+    ]
+    if s.screen is .Some(_) {
+        parts.push(nullblood.gfx.Bind.view(8, occlusion))
+        parts.push(nullblood.gfx.Bind.view(9, s.targets.depth_copy))
+    }
+    if s.glow is .Some(p) {
+        parts.push(nullblood.gfx.Bind.buffer(11, p.grid, 0, PROBE_GRID_BYTES))
+        parts.push(nullblood.gfx.Bind.view(12, p.light))
+        parts.push(nullblood.gfx.Bind.view(13, p.distance))
+    }
+    gpu.bind_group("light", s.light_layout, parts)
+}
+
+// Content.
+
+pub fn Scene.material(mut s: Scene, m: Material) -> MaterialId {
+    pack_material(mut s.materials, m)
+    s.uploaded.materials = 0
+    MaterialId { index: s.materials.len().to_u32() / MATERIAL_FLOATS - 1 }
+}
+
+pub fn Scene.set_material(mut s: Scene, id: MaterialId, m: Material) {
+    let data: Vec<f32> = []
+    pack_material(mut data, m)
+    let at = (id.index * MATERIAL_FLOATS).to_u64()
+    for i in 0..data.len() { s.materials[at + i] = data[i] }
+    s.uploaded.materials = 0
+}
+
+pub fn Scene.mesh(mut s: Scene, shape: Shape) -> Mesh {
+    s.meshes.push(MeshRange {
+        first: s.indices.len().to_u32(), count: shape.indices.len().to_u32()
+        base: s.vertices.len().to_u32() / VERTEX_WORDS, radius: shape.radius()
+    })
+    s.vertices.append_copy(shape.words)
+    s.indices.append_copy(shape.indices)
+    Mesh { index: s.meshes.len().to_u32() - 1 }
+}
+
+/// One mesh with a lighter shape for each smaller size on the screen, best first: at most 4. The radius of
+/// the object in pixels selects the shape: below 60 the second, below 20 the third, below 7 the fourth.
+///
+///     s.mesh_levels([nullblood.r3d.sphere(1.0, 48), nullblood.r3d.sphere(1.0, 20), nullblood.r3d.sphere(1.0, 8)])
+pub fn Scene.mesh_levels(mut s: Scene, shapes: [Shape]) -> Mesh {
+    if shapes.is_empty() { return s.mesh(Shape.new()) }
+    let first = s.meshes.len()
+    for shape in shapes { let _ = s.mesh(shape) }
+    s.meshes[first].levels = std.num.min(shapes.len().to_u32(), 4)
+    Mesh { index: first.to_u32() }
+}
+
+/// A mesh that bends: `weigh` gives the bones of each vertex from its rest place. One skin has one pose,
+/// so make a skin for each creature. `skin.blood` explains it.
+pub fn Scene.skin(mut s: Scene, shape: Shape, weigh: math.Vec3 -> Hold) -> Mesh {
+    let holds: Vec<Hold> = []
+    for i in 0..shape.count() { holds.push(weigh(shape.position(i))) }
+    s.skin_with(shape, holds)
+}
+
+/// The same with the bones of each vertex in a list, for a model from a file.
+pub fn Scene.skin_with(mut s: Scene, shape: Shape, holds: [Hold]) -> Mesh {
+    let rest = s.vertices.len().to_u32() / VERTEX_WORDS
+    s.vertices.append_copy(shape.words)
+    let mesh = s.mesh(shape)
+    s.vertices.append_copy(shape.words)
+    assert shape.count() < 1 << (32 - LOOK_BITS)
+    s.meshes[mesh.index.to_u64()].back = shape.count()
+    s.skins.add(mesh.index, rest, shape, holds)
+    mesh
+}
+
+/// Bends a skin. Bone 0 is the first one; a bone that is not in the list keeps its place.
+pub fn Scene.pose(mut s: Scene, skin: Mesh, bones: [Bone]) {
+    let radius = s.skins.pose(skin.index, bones)
+    s.bound(skin, radius)
+}
+
+/// The same with matrices: joint in the model * inverse of the joint at rest. They can have scale.
+pub fn Scene.pose_matrices(mut s: Scene, skin: Mesh, bones: [math.Mat4]) {
+    let radius = s.skins.pose_matrices(skin.index, bones)
+    s.bound(skin, radius)
+}
+
+priv fn Scene.bound(mut s: Scene, mesh: Mesh, radius: f32) {
+    s.meshes[mesh.index.to_u64()].radius = radius
+    s.moved = true
+    s.arranged = false
+}
+
+/// Adds `fn surface(in: SurfaceIn, s: ptr<function, Surface>)` for groups that use it. It starts with
+/// the values of the built-in material. The types are in `WGSL_SURFACE` (`pass_scene.blood`). The code
+/// can call `sky_mirror`, `sky_diffuse`, `fbm` and `value_noise`, and read `frame`. It can bind its own
+/// resources in group 2. Set `alpha` below 1 in a `glass` look: it draws after the opaque groups.
+/// Clouds, flames and sparks have no material: write `fn glow(in: SurfaceIn) -> vec4f` in place of `surface`, and
+/// give the light and the alpha. It costs much less. For grass and leaves write `fn matte` with the parameters of `surface`:
+/// their light comes from the vertices and they have no gloss.
+/// All looks go into one shader at the next `draw`, or each into its own (`Scene.split`). Thus two looks can have a helper with the same name
+/// only if its code is the same. Looks with one `layout` use the last `group`.
+pub fn Scene.look(mut s: Scene, mut _gpu: nullblood.gfx.Gpu, code: str, glass: bool = false, layout: Option<nullblood.gfx.BindLayout> = .None, group: Option<nullblood.gfx.BindGroup> = .None) -> Look {
+    s.add_look(code, Form.of(code, false), 0.0, glass, layout, group)
+}
+
+/// A look with its own form, for leaves, flags and fences: `fn bend` moves the vertices, `fn cut` makes holes and `fn through`
+/// lets light through (`shape.blood`). `reach`: the most that `bend` moves a vertex, in meters of the mesh. `two_sided` draws the back too.
+pub fn Scene.leaf_look(mut s: Scene, mut _gpu: nullblood.gfx.Gpu, code: str, reach: f32 = 0.0, two_sided: bool = true, glass: bool = false, layout: Option<nullblood.gfx.BindLayout> = .None, group: Option<nullblood.gfx.BindGroup> = .None) -> Look {
+    s.add_look(code, Form.of(code, two_sided), reach, glass, layout, group)
+}
+
+priv fn Scene.add_look(mut s: Scene, code: str, form: Form, reach: f32, glass: bool, layout: Option<nullblood.gfx.BindLayout>, group: Option<nullblood.gfx.BindGroup>) -> Look {
+    let (air, matte) = (code.contains(GLOW), code.contains(MATTE))
+    // The holes of glass are its alpha.
+    assert !(glass && form.cut)
+    let kind: u64 = if s.split { s.kinds.len() } else { 0 }
+    while kind < s.kinds.len() && !s.kinds[kind].takes(layout, air, matte, form) { kind += 1 }
+    if kind == s.kinds.len() { s.kinds.push(Kind { air, matte, form }) }
+    if layout is .Some(own) {
+        s.kinds[kind].layout = .Some(own)
+        if group is .Some(g) { s.kinds[kind].group = .Some(g) }
+    }
+    assert s.looks.len() < 1 << LOOK_BITS.to_u64()
+    s.looks.push(LookCode { code: code.clone(), glass, kind: kind.to_u32(), reach })
+    s.stale = true
+    Look { index: s.looks.len().to_u32() - 1 }
+}
+
+priv fn Kind.takes(k: Kind, layout: Option<nullblood.gfx.BindLayout>, air: bool, matte: bool, form: Form) -> bool {
+    if k.air != air || k.matte != matte || k.form != form { return false }
+    if k.layout is .Some(own) && layout is .Some(new) { own.id == new.id } else { true }
+}
+
+/// Two kinds share a joint shader only with equal resources: a pipeline with group 2 does not draw without it.
+priv fn Kind.joins(j: Kind, k: Kind) -> bool { j.takes(k.layout, k.air, k.matte, k.form) && (j.layout is .None) == (k.layout is .None) }
+
+/// 2 finds the width of each shadow of the sun and of a lamp.
+fn Scene.softness(s: Scene) -> u32 { if s.sun.width > 0.0 { s.quality.softness } else { std.num.min(s.quality.softness, 1) } }
+
+fn Scene.format(s: Scene) -> SceneFormat {
+    let screen = s.screen is .Some(_)
+    SceneFormat { samples: s.quality.samples, equal_depth: screen, softness: s.softness(), mirror: screen, plain: s.quality.plain, fog_sky: s.fog_sky }
+}
+
+/// Compiles the looks after a change.
+priv fn Scene.compile(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    s.stale = false
+    let format = s.format()
+    extra(mut s, mut gpu, .Arrange)
+    if s.background is .None && s.backdrop { s.background = .Some(sky_pipeline(mut gpu, format, [s.world_layout, s.sky_layout])) }
+    let around = if s.glow is .Some(p) { p.code.clone() } else { PROBES_OFF.clone() }
+    // The host compiles the pipelines that the first picture does not use in this order: those of this level come first.
+    s.join(mut gpu, format, around)
+    let order: Vec<u64> = []
+    for here in [true, false] { for k in 0..s.kinds.len() { if s.shows(k) == here { order.push(k) } } }
+    for k in order {
+        let members: Vec<u64> = []
+        for i in 0..s.looks.len() { if s.looks[i].kind.to_u64() == k { members.push(i) } }
+        let dense = if s.dense_parts.kind == k.to_u32() { s.dense_parts.code.clone() } else { "" }
+        let module = make_kind(mut gpu, format, around, s.looks, members, [s.world_layout, s.light_layout], mut s.kinds[k], dense, s.lamps.text)
+        make_shape(mut gpu, format, module, [s.world_layout, s.shadow_pass.layout, s.light_layout], mut s.kinds[k])
+        extra(mut s, mut gpu, .Compile(module, k))
+    }
+}
+
+/// The joint shaders of a scene with `split`. They have only the looks of the first level: a joint shader of all looks
+/// needed more time than the own shaders of one level (measured).
+/// Only for WebKit, which compiles slowly: 2.5 s in place of 4.4 s to the first picture. In Chrome they cost more than they give.
+priv fn Scene.join(mut s: Scene, mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str) {
+    s.joints.clear()
+    for k in 0..s.kinds.len() { s.kinds[k].joint = .None }
+    if !s.split || !gpu.caps.sample_shading { return }
+    let members: Vec<Vec<u64>> = []
+    for k in 0..s.kinds.len() {
+        let kind = s.kinds[k]
+        if !s.shows(k) { continue }
+        let j: u64 = 0
+        while j < s.joints.len() && !s.joints[j].joins(kind) { j += 1 }
+        if j == s.joints.len() {
+            s.joints.push(Kind { air: kind.air, matte: kind.matte, form: kind.form })
+            members.push([])
+        }
+        if kind.layout is .Some(own) { s.joints[j].layout = .Some(own) }
+        s.kinds[k].joint = .Some(j)
+        for i in 0..s.looks.len() { if s.looks[i].kind.to_u64() == k { members[j].push(i) } }
+    }
+    for j in 0..s.joints.len() {
+        let _ = make_kind(mut gpu, format, around, s.looks, members[j], [s.world_layout, s.light_layout], mut s.joints[j], "", s.lamps.text)
+    }
+}
+
+/// The next `draw` waits for the shaders of all groups, also of groups with no instance now. Call it at the start of play,
+/// after you made all groups: then no thing that comes later stops a frame. A look with a joint shader needs no wait.
+pub fn Scene.prepare(mut s: Scene) { s.prepares = true }
+
+priv fn Scene.need_all(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    s.prepares = false
+    for b in s.batches {
+        let look = s.looks[b.look.to_u64()]
+        let kind = s.kinds[look.kind.to_u64()]
+        if kind.joint is .None { gpu.need(if look.glass { kind.glass } else { kind.solid }) }
+        for own in [kind.shadow, kind.depth, kind.holes] { if own.id > 0 && !look.glass { gpu.need(own) } }
+    }
+}
+
+/// True if a group has a look of this kind, also a group with no instance.
+priv fn Scene.shows(s: Scene, kind: u64) -> bool {
+    for b in s.batches { if s.looks[b.look.to_u64()].kind.to_u64() == kind { return true } }
+    false
+}
+
+/// Copies of one mesh. One group is one draw call, so put equal meshes together.
+pub fn Scene.group(mut s: Scene, mesh: Mesh, instances: [Instance], look: Look = STANDARD, shadow: bool = true) -> Group {
+    s.batches.push(Batch { mesh: mesh.index, look: look.index, first: 0, room: 0, shadow, views: s.seen_in })
+    let g = Group { index: s.batches.len().to_u32() - 1 }
+    s.set(g, instances)
+    g
+}
+
+pub fn Scene.place(mut s: Scene, mesh: Mesh, one: Instance, look: Look = STANDARD, shadow: bool = true) -> Group {
+    s.group(mesh, [one], look, shadow)
+}
+
+/// Replaces all instances of a group. The number can change.
+pub fn Scene.set(mut s: Scene, g: Group, instances: [Instance]) {
+    let count = instances.len().to_u32()
+    let from = s.take(g, count)
+    let look = s.look_word(g)
+    let out = s.instances.items.slice_mut(from, from + (count * INSTANCE_FLOATS).to_u64())
+    for i in 0..count { instances[i.to_u64()].pack(mut out, i, look) }
+}
+
+/// Lends the memory of `count` instances, `INSTANCE_FLOATS` for each. Use it for thousands of objects.
+/// Write each float, for example with `Instance.write`.
+pub fn Scene.fill(mut s: Scene, g: Group, count: u32, write: (mut [f32]) -> ()) {
+    let from = s.take(g, count)
+    write(mut s.instances.items.slice_mut(from, from + (count * INSTANCE_FLOATS).to_u64()))
+    let look = s.look_word(g)
+    for i in 0..count.to_u64() { s.instances[from + i * INSTANCE_FLOATS.to_u64() + LOOK_LANE] = look }
+}
+
+/// The value of `LOOK_LANE` for all instances of a group.
+priv fn Scene.look_word(s: Scene, g: Group) -> f32 {
+    let b = s.batches[g.index.to_u64()]
+    std.f32.from_bits(b.look | (s.meshes[b.mesh.to_u64()].back << LOOK_BITS))
+}
+
+/// Gives a group memory for `count` instances that will change. The answer is the first float.
+priv fn Scene.take(mut s: Scene, g: Group, count: u32) -> u64 {
+    let b = s.batches[g.index.to_u64()]
+    if count > b.room {
+        let total = s.instances.len().to_u32() / INSTANCE_FLOATS
+        if b.room > 0 && b.first + b.room == total {
+            // The last group grows in its place.
+            b.room = count
+        } else {
+            // The old place stays empty, so a group that grows gets spare room.
+            b.first = total
+            b.room = if b.room == 0 { count } else { count + count / 2 }
+            b.known = 0
+            s.arranged = false
+        }
+        if b.first + b.room > s.most { b = s.compact(g, count) }
+        else { for _ in total..(b.first + b.room) { for _ in 0..INSTANCE_FLOATS { s.instances.push(0.0) } } }
+    }
+    if b.count != count { s.arranged = false }
+    b.count = count
+    b.known = std.num.min(b.known, count)
+    b.dirty = 2
+    if b.shadow && b.views & 1 != 0 { s.moved = true }
+    s.batches[g.index.to_u64()] = b
+    (b.first * INSTANCE_FLOATS).to_u64()
+}
+
+/// Moves all groups together, with no spare room. `g` is the last one, with new memory for `count`.
+priv fn Scene.compact(mut s: Scene, g: Group, count: u32) -> Batch {
+    let made: Vec<f32> = []
+    s.arranged = false
+    for i in 0..s.batches.len() {
+        let b = s.batches[i]
+        if i == g.index.to_u64() { continue }
+        let from = (b.first * INSTANCE_FLOATS).to_u64()
+        s.batches[i] = Batch { first: made.len().to_u32() / INSTANCE_FLOATS, room: b.count, known: 0, dirty: 2, ..b }
+        for x in s.instances.view_of()[from..from + (b.count * INSTANCE_FLOATS).to_u64()] { made.push(x) }
+    }
+    let b = s.batches[g.index.to_u64()]
+    b = Batch { first: made.len().to_u32() / INSTANCE_FLOATS, room: count, known: 0, ..b }
+    for _ in 0..(count * INSTANCE_FLOATS) { made.push(0.0) }
+    s.instances = move made
+    b
+}
+
+/// Writes one instance to the memory that `Scene.fill` lends.
+pub fn Instance.write(i: Instance, mut out: [f32], index: u32) { i.pack(mut out, index, 0.0) }
+
+priv fn Instance.pack(i: Instance, mut out: [f32], index: u32, look: f32) {
+    let k = (index * INSTANCE_FLOATS).to_u64()
+    // One check here replaces twenty.
+    assert k + INSTANCE_FLOATS.to_u64() <= out.len()
+    let q = i.turn
+    let s = i.scale
+    out[k] = (1.0 - 2.0 * (q.y * q.y + q.z * q.z)) * s.x
+    out[k + 1] = 2.0 * (q.x * q.y - q.z * q.w) * s.y
+    out[k + 2] = 2.0 * (q.x * q.z + q.y * q.w) * s.z
+    out[k + 3] = i.at.x
+    out[k + 4] = 2.0 * (q.x * q.y + q.z * q.w) * s.x
+    out[k + 5] = (1.0 - 2.0 * (q.x * q.x + q.z * q.z)) * s.y
+    out[k + 6] = 2.0 * (q.y * q.z - q.x * q.w) * s.z
+    out[k + 7] = i.at.y
+    out[k + 8] = 2.0 * (q.x * q.z - q.y * q.w) * s.x
+    out[k + 9] = 2.0 * (q.y * q.z + q.x * q.w) * s.y
+    out[k + 10] = (1.0 - 2.0 * (q.x * q.x + q.y * q.y)) * s.z
+    out[k + 11] = i.at.z
+    out[k + 12] = std.f32.from_bits(i.material.index)
+    out[k + 13] = std.f32.from_bits(unorm8(i.tint.x) | (unorm8(i.tint.y) << 8) | (unorm8(i.tint.z) << 16) | 0xff00_0000)
+    out[k + 14] = look
+    out[k + 15] = std.f32.from_bits(scramble(index) & 0x00ff_ffff)
+    out[k + 16] = i.data.x
+    out[k + 17] = i.data.y
+    out[k + 18] = i.data.z
+    out[k + 19] = i.data.w
+}
+
+priv fn unorm8(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+@overflow(wrap)
+priv fn scramble(x: u32) -> u32 {
+    let h = (x + 1) * 2654435769
+    (h ^ (h >> 15)) * 2246822519
+}
+
+/// Removes all content: meshes, materials, groups and lamps. Looks and passes stay, so a new level needs no new shader.
+/// All ids from before are dead. Skins and dense meshes have no such removal.
+pub fn Scene.wipe(mut s: Scene) {
+    assert s.skins.list.is_empty() && s.dense_parts.parts.is_empty()
+    s.vertices.clear()
+    s.indices.clear()
+    s.meshes.clear()
+    s.batches.clear()
+    s.instances.clear()
+    s.lights.clear()
+    s.materials.clear()
+    s.uploaded = Uploaded {}
+    s.arranged = false
+    s.moved = true
+    s.cut = true
+    let _ = s.material(Material {})
+}
+
+// Drawing.
+
+/// Draws one frame to the canvas.
+pub fn Scene.draw(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    s.render(mut gpu, false, { mut _gpu => {} }, { mut _gpu, _i => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, no_part)
+}
+
+/// The same for a scene with dense meshes, skins or probes. `extra` names those parts: `extra.blood` explains it.
+pub fn Scene.draw_extra(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    s.render(mut gpu, false, { mut _gpu => {} }, { mut _gpu, _i => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, extra)
+}
+
+/// The same, with draw calls of the game in the HDR image after glass: particles and other thin layers.
+/// Upload before this call. The pass has one `rgba16float` target, `Scene.samples` samples and a
+/// `depth32float` depth with infinite reversed Z. Set `depth_write_enabled: false`. `extra` is as in
+/// `draw_extra`, or `no_part`.
+pub fn Scene.draw_with(mut s: Scene, mut gpu: nullblood.gfx.Gpu, layers: (mut nullblood.gfx.Gpu) -> (), extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    s.render(mut gpu, true, { mut _gpu => {} }, { mut _gpu, _i => {} }, { mut _gpu => {} }, layers, { mut _gpu => {} }, { mut _gpu => {} }, extra)
+}
+
+/// The same, with solid geometry of the game: `own_look` makes the pipelines. `prepare` runs before all
+/// passes, for compute shaders: `frame_buffer` has the values of this frame only from there. `shadow` runs
+/// in the shadow pass of each cascade, from 0, and for each view of a lamp with a shadow, from 3. `solid` runs in the scene pass before the sky. In these two,
+/// groups 0 and 1 are bound, so each part sets its pipeline, group 2 and its buffers. Upload before this call.
+pub fn Scene.draw_own(mut s: Scene, mut gpu: nullblood.gfx.Gpu, prepare: (mut nullblood.gfx.Gpu) -> (), shadow: (mut nullblood.gfx.Gpu, u32) -> (), solid: (mut nullblood.gfx.Gpu) -> (), layers: (mut nullblood.gfx.Gpu) -> (), extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    s.render(mut gpu, true, prepare, shadow, solid, layers, { mut _gpu => {} }, { mut _gpu => {} }, extra)
+}
+
+/// Pipelines for `Scene.draw_own`.
+@derive(Copy)
+pub struct OwnLook { pub solid: nullblood.gfx.RenderPipeline, pub shadow: nullblood.gfx.RenderPipeline }
+
+/// Makes the pipelines of geometry that is not in the scene. `code` has the entry points `vs`, `fs` and
+/// `vs_shadow`, and `layout` is its bind group 2. The light and shadow groups use 1 storage buffer in the
+/// vertex shader and 5 in the fragment shader; many phones permit 8 in total for each.
+///
+///     @vertex fn vs(..) -> Out                  // `frame.clip * vec4f(world, 1)`
+///     @vertex fn vs_shadow(..) -> @builtin(position) vec4f { return to_shadow(world); }
+///     @fragment fn fs(v: Out) -> @location(0) vec4f
+///
+/// `fs` can call `sun_shadow(world, normal, depth, pixel)`, `sky_diffuse(n)`, `sky_mirror(r, rough)`,
+/// `fogged(color, away, distance)`, `value_noise(p)`, `fbm(p, octaves)` and `hash21(p)`. `depth` is
+/// `dot(world - frame.eye.xyz, frame.ahead.xyz)` and `away` is the unit vector from the camera. The sun
+/// gives `frame.sunlight.rgb`. For the lamps read `lights[k]` and `masks[cluster_at(pixel, depth)]` (`WGSL_LIGHTS`), and multiply
+/// each by `lamp_shadow(k, world, normal, pixel)`. Keep the result below `frame.jitter.w`. `glass` is for the `layers` part: it
+/// blends (multiply the color by alpha yourself) and writes no depth. `over` is for `Moment.Over`: it blends too, and its place on the picture
+/// is `frame.clean * vec4f(world, 1)`. At quality 2 and 3 that pass has no depth test, so compare with `depth_copy`.
+pub fn Scene.own_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, label: str, code: str, buffers: [nullblood.gfx.VertexBuffer], layout: Option<nullblood.gfx.BindLayout> = .None, cull: str = "back", glass: bool = false, over: bool = false) -> OwnLook {
+    if s.screen is .None && s.needs_screen() { s.open_screen(mut gpu) }
+    let format = s.format()
+    let thin = glass || over
+    let lamps = code.contains("lamp_shadow(")
+    // This code needs one call of `lamp_shadows` before.
+    assert !lamps || !s.lamps.text.soft.is_empty()
+    let module = gpu.shader(label.clone(), shader_text([
+        WGSL_FRAME, WGSL_NOISE, WGSL_SKY_LIGHT, WGSL_LIGHT, SOFT_NOISE, WGSL_SUN, sun_filter(format.softness), WGSL_CASCADE
+        if code.contains("lights[") || lamps { WGSL_LIGHTS } else { "" }
+        if lamps { s.lamps.text.soft.clone() } else { "" }
+        code.clone()
+    ]))
+    let light: Vec<nullblood.gfx.BindLayout> = [s.world_layout, s.light_layout]
+    let dark: Vec<nullblood.gfx.BindLayout> = [s.world_layout, s.shadow_pass.layout]
+    if layout is .Some(own) { light.push(own); dark.push(own) }
+    OwnLook {
+        solid: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: label.clone()
+            layout: gpu.pipeline_layout(move light)
+            vertex: nullblood.gfx.VertexState { module, buffers: buffers.to_vec() }
+            fragment: .Some(nullblood.gfx.FragmentState { module, targets: targets_of(SceneFormat { mirror: format.mirror && !thin, ..format }, if thin { .Some(nullblood.gfx.Blend.over()) } else { .None }, false) })
+            primitive: nullblood.gfx.Primitive { cull_mode: cull.clone() }
+            depth_stencil: if over && s.screen is .Some(_) { .None } else { .Some(nullblood.gfx.DepthState { depth_write_enabled: !thin }) }
+            multisample: nullblood.gfx.Multisample { count: format.samples }
+        })
+        shadow: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "${label} shadow"
+            layout: gpu.pipeline_layout(move dark)
+            vertex: nullblood.gfx.VertexState { module, entry_point: "vs_shadow", buffers: buffers.to_vec() }
+            primitive: nullblood.gfx.Primitive { cull_mode: "none" }
+            depth_stencil: .Some(shadow_depth())
+        })
+    }
+}
+
+/// The `Frame` of `WGSL_FRAME`, `FRAME_BYTES` long, for the compute shaders in `prepare`.
+pub fn Scene.frame_buffer(s: Scene) -> nullblood.gfx.Buffer { s.buffers.frame }
+
+/// The same, with passes of the game. `before` runs after reflections and shafts, and `after` runs after
+/// TAA. `inputs` gives the images. `show` selects the image that goes to the canvas.
+pub fn Scene.draw_post(mut s: Scene, mut gpu: nullblood.gfx.Gpu, layers: (mut nullblood.gfx.Gpu) -> (), before: (mut nullblood.gfx.Gpu) -> (), after: (mut nullblood.gfx.Gpu) -> (), extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    s.render(mut gpu, true, { mut _gpu => {} }, { mut _gpu, _i => {} }, { mut _gpu => {} }, layers, before, after, extra)
+}
+
+/// What the passes of `draw_post` read. `resize` makes the images again.
+@derive(Copy)
+pub struct ScreenInputs {
+    pub hdr: nullblood.gfx.TextureView
+    pub depth: nullblood.gfx.TextureView
+    /// Octahedral normal in view space.
+    pub normal: nullblood.gfx.TextureView
+    pub motion: nullblood.gfx.TextureView
+    pub width: u32
+    pub height: u32
+    /// `Frame` of `WGSL_FRAME`, `FRAME_BYTES` long.
+    pub frame: nullblood.gfx.Buffer
+    pub lights: nullblood.gfx.Buffer
+    pub shadow: nullblood.gfx.TextureView
+    pub comparison: nullblood.gfx.Sampler
+    /// The smooth image.
+    pub taa: nullblood.post.Taa
+}
+
+/// `.None` at quality 0 and 1, because they have no prepass. `Scene.open(mut gpu, true)` gives them one.
+pub fn Scene.inputs(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> Option<ScreenInputs> {
+    if s.quality.screen && s.screen is .None { s.open_screen(mut gpu) }
+    if s.screen is .Some(passes) {
+        let t = s.targets
+        return .Some(ScreenInputs {
+            hdr: t.hdr, depth: t.depth, normal: t.normal, motion: t.motion, width: t.width, height: t.height
+            frame: s.buffers.frame, lights: s.buffers.lights, shadow: s.shadow_pass.view, comparison: s.shadow_pass.sampler, taa: passes.taa
+        })
+    }
+    .None
+}
+
+/// A wide bloom at each quality, and `rays` of the grade. Call it one time, after `open_plain`. A solid look with `glow`
+/// makes beams if its alpha is below 1: give `light / alpha`, because the scene multiplies the light by the alpha.
+pub fn Scene.widen_bloom(mut s: Scene, mut gpu: nullblood.gfx.Gpu)
+    requires !s.quality.screen
+{ s.post.widen(mut gpu, s.targets.hdr) }
+
+/// Where a direction from the camera is in the picture, in UV.
+pub fn Scene.spot(s: Scene, way: math.Vec3) -> (f32, f32) {
+    let (right, up, ahead) = s.axes()
+    let deep = way.dot(ahead) * (s.camera.fov * 0.5).tan()
+    let aspect = s.targets.width.to_f32() / s.targets.height.to_f32()
+    (0.5 + 0.5 * way.dot(right) / (deep * aspect), 0.5 - 0.5 * way.dot(up) / deep)
+}
+
+/// Bloom and the tone map read this image from now on. `resize` sets the normal image again.
+pub fn Scene.show(mut s: Scene, mut gpu: nullblood.gfx.Gpu, image: nullblood.gfx.TextureView) { s.post.resize(mut gpu, image) }
+
+priv fn Scene.render(
+    mut s: Scene, mut gpu: nullblood.gfx.Gpu, layered: bool
+    prepare: (mut nullblood.gfx.Gpu) -> (), shadow: (mut nullblood.gfx.Gpu, u32) -> (), solid: (mut nullblood.gfx.Gpu) -> ()
+    layers: (mut nullblood.gfx.Gpu) -> (), before: (mut nullblood.gfx.Gpu) -> (), after: (mut nullblood.gfx.Gpu) -> ()
+    extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()
+) {
+    if s.screen is .None && s.needs_screen() { s.open_screen(mut gpu) }
+    if !s.arranged {
+        s.arrange()
+        extra(mut s, mut gpu, .Arrange)
+    }
+    if s.fog.from_sky > 0.0 && !s.fog_sky {
+        s.fog_sky = true
+        s.stale = true
+    }
+    // A lamp with a shadow needs `lamp_shadows` in each frame.
+    if !s.lamps.ready {
+        for l in s.lights { assert !l.shadow }
+        s.lamps.squares.clear()
+        s.lamps.slots.clear()
+    }
+    if s.stale { s.compile(mut gpu, extra) }
+    if s.prepares { s.need_all(mut gpu) }
+    let own = s.lens(mut gpu)
+    s.flush(mut gpu)
+    // The screen passes read full images, so only a scene without them can change its size.
+    gpu.pace.used = s.screen is .None
+    if s.cut { gpu.pace.cut() }
+    gpu.pace.room = s.room(gpu)
+    let part = std.f32.min(gpu.pace.scale() / gpu.pace.room, 1.0)
+    s.drawn_width = std.num.max((s.targets.width.to_f32() * part).round().to_u32(), 1)
+    s.drawn_height = std.num.max((s.targets.height.to_f32() * part).round().to_u32(), 1)
+    gpu.pace.width = s.drawn_width
+    gpu.pace.height = s.drawn_height
+    s.grade.part_x = s.drawn_width.to_f32() / s.targets.width.to_f32()
+    s.grade.part_y = s.drawn_height.to_f32() / s.targets.height.to_f32()
+    let sky_changed = s.pack_frame(mut gpu)
+    s.cull(mut gpu, extra)
+    extra(mut s, mut gpu, .Upload)
+    s.drawn = Drawn {}
+    let camera = s.views.len() - 1
+    // In a capture and in the first frame the light is correct at once. In play it comes in some frames.
+    s.sky_pass.run(mut gpu, sky_changed, !gpu.pace.live || s.frame == 0 || s.cut)
+    s.grade.exposure = s.exposure
+    s.grade.bloom = s.bloom
+    s.grade.frame = s.frame
+    let screen = s.screen
+    if s.screen is .Some(passes) {
+        let p = passes
+        let (jitter_x, jitter_y) = s.jitter()
+        let lens = nullblood.post.Camera { near: s.camera.near, tan_half_y: (s.camera.fov * 0.5).tan(), jitter_x, jitter_y, cut: s.cut }
+        p.ao.enabled = s.contact > 0.0
+        p.ao.radius = s.contact
+        p.taa.enabled = s.smooth
+        p.ao.prepare(mut gpu, lens)
+        if s.reflections > 0.0 { p.reflections.prepare(mut gpu, s.reflections) }
+        if s.shafts > 0.0 { p.shafts.prepare(mut gpu, s.shafts) }
+        p.taa.prepare(mut gpu, lens)
+        screen = .Some(p)
+    }
+    s.post.prepare(mut gpu, nullblood.post.Settings { smooth: s.filters(), ..s.grade })
+    extra(mut s, mut gpu, .Bend)
+    if !s.large.is_empty() { s.cullers[0].run(mut gpu, s.frame % 2) }
+    extra(mut s, mut gpu, .Select)
+    prepare(mut gpu)
+    s.clusters.run(mut gpu, s.drawn_width, s.drawn_height, s.lights.len())
+
+    let world = s.worlds[(s.frame % 2).to_u64()]
+    extra(mut s, mut gpu, .Light(world))
+    if s.sun.power > 0.0 && s.sun.shadow {
+        for i in 0..s.sun_maps().to_u64() {
+            gpu.begin(s.shadow_pass.layers[i])
+            gpu.use_render(s.shadow_pass.pipeline)
+            gpu.bind(0, world)
+            gpu.bind_at(1, s.shadow_pass.group, i.to_u32() * 256)
+            s.draw_view(mut gpu, .Shadow, i)
+            extra(mut s, mut gpu, .Shadow(i.to_u32()))
+            shadow(mut gpu, i.to_u32())
+            gpu.end()
+        }
+    }
+    s.draw_lamps(mut gpu, world, shadow, extra)
+    extra(mut s, mut gpu, .Views)
+    if s.targets.prepass is .Some(pass) && s.prepass is .Some(pipes) {
+        gpu.begin(pass)
+        gpu.use_render(pipes.pipeline)
+        gpu.bind(0, world)
+        s.draw_view(mut gpu, .Depth, camera)
+        gpu.use_render(pipes.sky)
+        gpu.draw(3)
+        extra(mut s, mut gpu, .Prepass)
+        gpu.end()
+        extra(mut s, mut gpu, .Late)
+        if s.dense_parts.late && s.targets.prepass_more is .Some(more) {
+            gpu.begin(more)
+            gpu.bind(0, world)
+            extra(mut s, mut gpu, .PrepassLate)
+            gpu.end()
+        }
+    }
+    if screen is .Some(p) { p.ao.draw(mut gpu) }
+    if s.soft || (s.contact > 0.0 && s.sun.power > 0.0 && s.sun.shadow) { s.copy_depth(mut gpu) }
+    gpu.begin(s.targets.scene)
+    if s.drawn_width != s.targets.width || s.drawn_height != s.targets.height { gpu.viewport(0, 0, s.drawn_width, s.drawn_height) }
+    gpu.bind(0, world)
+    gpu.bind(1, s.light_group)
+    s.draw_view(mut gpu, .Solid, camera)
+    extra(mut s, mut gpu, .Solid)
+    solid(mut gpu)
+    if s.background is .Some(far) {
+        gpu.use_render(far)
+        gpu.bind(1, s.sky_group)
+        gpu.draw(3)
+    }
+    gpu.bind(1, s.light_group)
+    extra(mut s, mut gpu, .Between)
+    s.draw_view(mut gpu, .Glass, camera)
+    if s.targets.layers is .None {
+        if layered { layers(mut gpu) }
+        if s.over { s.draw_over(mut gpu, world, extra) }
+    }
+    gpu.end()
+
+    // What the game draws itself in `solid` is not in the first copy.
+    if s.over && s.soft && layered { s.copy_depth(mut gpu) }
+    if screen is .Some(passes) {
+        let p = passes
+        if s.reflections > 0.0 { p.reflections.draw(mut gpu) }
+        if s.shafts > 0.0 && s.sun.shadow { p.shafts.draw(mut gpu) }
+        before(mut gpu)
+        if layered && s.targets.layers is .Some(pass) {
+            gpu.begin(pass)
+            gpu.bind(0, world)
+            gpu.bind(1, s.light_group)
+            layers(mut gpu)
+            gpu.end()
+        }
+        p.taa.draw(mut gpu)
+        s.screen = .Some(p)
+        if s.over {
+            p.taa.begin_over(mut gpu, s.grade.part_x, s.grade.part_y)
+            s.draw_over(mut gpu, world, extra)
+            gpu.end()
+        }
+        after(mut gpu)
+    }
+    s.post.draw(mut gpu, s.grade)
+    if own is .Some(values) { s.unlens(mut gpu, values) }
+    s.cut = false
+    s.lamps.ready = false
+    s.frame += 1
+}
+
+/// One pass for each layer that has a square.
+priv fn Scene.draw_lamps(mut s: Scene, mut gpu: nullblood.gfx.Gpu, world: nullblood.gfx.BindGroup, shadow: (mut nullblood.gfx.Gpu, u32) -> (), extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    let part = s.shadow_pass.size / 4
+    let start = s.culled.ends[s.views.len() - 1]
+    let open: Option<u32> = .None
+    for i in 0..s.lamps.squares.len() {
+        let q = s.lamps.squares[i]
+        let layer = q.cell / LAYER_CELLS
+        if open is .Some(now) && now != layer { gpu.end(); open = .None }
+        if open is .None { gpu.begin(s.shadow_pass.lamps[layer.to_u64()]); open = .Some(layer) }
+        let (x, y) = cell_place(q.cell)
+        let size = part * if q.cells == 4 { 2 } else { 1 }
+        gpu.viewport(x * part, y * part, size, size)
+        gpu.use_render(s.shadow_pass.pipeline)
+        gpu.bind(0, world)
+        gpu.bind_at(1, s.shadow_pass.group, (MAX_CASCADES + i.to_u32()) * 256)
+        s.draw_batches(mut gpu, .Shadow, 0, start, q.end)
+        extra(mut s, mut gpu, .Shadow(MAX_CASCADES + i.to_u32()))
+        shadow(mut gpu, MAX_CASCADES + i.to_u32())
+        start = q.end
+    }
+    if open is .Some(_) { gpu.end() }
+}
+
+priv fn Scene.copy_depth(s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.targets.depth_images is .Some((from, to)) { gpu.copy_texture(from, to, nullblood.gfx.Extent { width: s.targets.width, height: s.targets.height }) }
+}
+
+/// `layers` can change the groups.
+priv fn Scene.draw_over(mut s: Scene, mut gpu: nullblood.gfx.Gpu, world: nullblood.gfx.BindGroup, extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    gpu.bind(0, world)
+    gpu.bind(1, s.light_group)
+    extra(mut s, mut gpu, .Over)
+}
+
+/// The depth of the solid things, `depth32float`: the distance along the view is `Camera.near / depth`. Set `soft` first. `.None` at quality
+/// 0 and 1. `resize` makes it again.
+pub fn Scene.depth_copy(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> Option<nullblood.gfx.TextureView> {
+    if s.screen is .None && s.needs_screen() { s.open_screen(mut gpu) }
+    if s.screen is .Some(_) { .Some(s.targets.depth_copy) } else { .None }
+}
+
+pub fn Scene.samples(s: Scene) -> u32 { s.quality.samples }
+/// The picture has one sample, and a filter makes its edges smooth.
+fn Scene.filters(s: Scene) -> bool { s.grade.smooth || s.quality.filter }
+
+/// World to clip for the next `draw`, with its jitter. Layers use it.
+pub fn Scene.view_projection(s: Scene) -> math.Mat4 {
+    let (x, y) = s.jitter()
+    math.Mat4.from_translation(math.Vec3.new(x * 2.0, y * -2.0, 0.0)).mul(s.clean_projection())
+}
+
+/// Unit vectors of the camera: right, up and ahead.
+pub fn Scene.axes(s: Scene) -> (math.Vec3, math.Vec3, math.Vec3) { s.camera.axes() }
+
+pub fn Camera.axes(c: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let ahead = c.target.sub(c.eye).normalize_or_zero()
+    let level = level_right(ahead)
+    let right = math.Quat.from_axis_angle(ahead, c.roll).mul_vec3(level)
+    (right, right.cross(ahead), ahead)
+}
+
+/// The level vector to the right. A view straight up or down has none, so it gets X.
+fn level_right(ahead: math.Vec3) -> math.Vec3 {
+    let side = math.Vec3.new(0.0 - ahead.z, 0.0, ahead.x)
+    if side.length() < 0.00001 { math.Vec3.X } else { side.normalize_or_zero() }
+}
+
+fn Scene.clean_projection(s: Scene) -> math.Mat4 {
+    let (_, up, ahead) = s.axes()
+    let aspect = s.targets.width.to_f32() / s.targets.height.to_f32()
+    math.Mat4.perspective_infinite_reverse_rh(s.camera.fov, aspect, s.camera.near).mul(math.Mat4.look_to_rh(s.camera.eye, ahead, up))
+}
+
+/// The part of a pixel that this frame moves, in UV. TAA collects the parts.
+priv fn Scene.jitter(s: Scene) -> (f32, f32) {
+    if !s.quality.screen || !s.smooth { return (0.0, 0.0) }
+    nullblood.post.jitter(s.frame, s.targets.width, s.targets.height)
+}
+
+@derive(Copy, Eq)
+enum Stage { Shadow, Depth, Solid, Holes, Leaves, Glass }
+
+priv fn Scene.draw_view(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64) {
+    s.draw_batches(mut gpu, stage, view, if view == 0 { 0 } else { s.culled.ends[view - 1] }, s.culled.ends[view])
+}
+
+/// The spans from `start` to `end` are those of `view`.
+fn Scene.draw_batches(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64, start: u64, end: u64) {
+    if start == end { return }
+    s.draw_stage(mut gpu, stage, view, start, end)
+    if stage != .Solid { return }
+    for k in s.kinds {
+        if k.holes.id == 0 { continue }
+        s.draw_stage(mut gpu, .Holes, view, start, end)
+        s.draw_stage(mut gpu, .Leaves, view, start, end)
+        return
+    }
+}
+
+priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64, start: u64, end: u64) {
+    gpu.vertex_buffer(0, s.buffers.vertices)
+    gpu.index_buffer(s.buffers.indices, true)
+    let current: u32 = 0xffff_ffff
+    let light = stage != .Shadow && stage != .Depth
+    // The caller has set the pipeline of the solid meshes for the depth stages.
+    let usual = if stage == .Shadow { s.shadow_pass.pipeline.id } else if s.prepass is .Some(p) { p.pipeline.id } else { 0 }
+    let used = usual
+    // Slot 1 has the list of the CPU.
+    let listed = false
+    for k in start..end {
+        let span = s.culled.spans[k]
+        let b = s.blocks[span.block.to_u64()]
+        if b.glass != (stage == .Glass) { continue }
+        let kind = b.kind.to_u64()
+        if light && !b.glass && (s.kinds[kind].holes.id > 0) == (stage == .Solid) { continue }
+        if b.kind != current {
+            current = b.kind
+            if light {
+                let own = s.kinds[kind].pipeline(stage)
+                if s.kinds[kind].joint is .Some(j) { gpu.use_render_or(own, s.joints[j].pipeline(stage)) } else { gpu.use_render(own) }
+            } else {
+                let own = if stage == .Shadow { s.kinds[kind].shadow.id } else { s.kinds[kind].depth.id }
+                let wanted = if own > 0 { own } else { usual }
+                if wanted != used { gpu.use_render(nullblood.gfx.RenderPipeline { id: wanted }) }
+                used = wanted
+                if own > 0 && stage == .Depth { gpu.bind(1, s.light_group) }
+            }
+            if (light || used != usual) && s.kinds[kind].group is .Some(own) { gpu.bind(2, own) }
+        }
+        let m = s.meshes[span.mesh.to_u64()]
+        if span.large {
+            // The culler has the camera first and then the cascades.
+            s.cullers[0].draw(mut gpu, if stage == .Shadow { view.to_u32() + 1 } else { 0 }, span.first)
+            listed = false
+        } else {
+            if !listed { gpu.vertex_buffer(1, s.culled.list) }
+            listed = true
+            gpu.draw_indexed(m.count, span.count, m.first, m.base, span.first)
+        }
+        s.drawn.calls += 1
+        s.drawn.triangles += (m.count / 3).to_u64() * span.count.to_u64()
+    }
+}
+
+/// Joins groups that are neighbors in memory and have the same mesh, shader and shadow.
+priv fn Scene.arrange(mut s: Scene) {
+    s.arranged = true
+    s.blocks.clear()
+    s.large.clear()
+    // Holes stop the early depth test, so what has holes comes after the others.
+    s.arrange_blocks(false)
+    s.arrange_blocks(true)
+    for b in mut s.blocks {
+        // Glass keeps its order and the CPU selects the level of a mesh.
+        let m = s.meshes[b.mesh.to_u64()]
+        if b.count <= CPU_LIMIT || b.glass || m.levels > 1 || b.views & 1 == 0 { continue }
+        b.large = .Some(s.large.len().to_u32())
+        s.large.push(nullblood.post.Batch { first_index: m.first, index_count: m.count, base_vertex: m.base, first: b.first, count: b.count, radius: m.radius + b.reach, shadow: b.shadow })
+    }
+}
+
+priv fn Scene.arrange_blocks(mut s: Scene, holes: bool) {
+    for i in 0..s.batches.len() {
+        let b = s.batches[i]
+        let look = s.looks[b.look.to_u64()]
+        if s.kinds[look.kind.to_u64()].form.cut != holes || b.count == 0 || s.meshes[b.mesh.to_u64()].count == 0 { continue }
+        let k = Block { mesh: b.mesh, kind: look.kind, glass: look.glass, shadow: b.shadow && !look.glass, reach: look.reach, first: b.first, count: b.count, views: b.views }
+        let n = s.blocks.len()
+        if n > 0 && s.blocks[n - 1].same(k) && s.blocks[n - 1].shadow == k.shadow && s.blocks[n - 1].first + s.blocks[n - 1].count == k.first {
+            s.blocks[n - 1].count += k.count
+            s.blocks[n - 1].reach = std.f32.max(s.blocks[n - 1].reach, k.reach)
+        } else { s.blocks.push(k) }
+    }
+}
+
+/// Finds the visible instances for each cascade and for the camera, in the order of `views`.
+priv fn Scene.cull(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
+    if !s.arranged { s.arrange() }
+    s.culled.numbers.clear()
+    s.culled.spans.clear()
+    let camera = s.views.len() - 1
+    let focal = s.drawn_height.to_f32() * 0.5 / (s.camera.fov * 0.5).tan()
+    for v in 0..s.views.len() {
+        if v == camera || (s.sun.power > 0.0 && s.sun.shadow) { s.cull_view(s.views[v], v < camera, true, focal) }
+        s.culled.ends[v] = s.culled.spans.len()
+    }
+    for i in 0..s.lamps.squares.len() {
+        s.cull_view(s.lamps.squares[i].view, true, false, focal)
+        s.lamps.squares[i].end = s.culled.spans.len()
+    }
+    extra(mut s, mut gpu, .Cull)
+    s.culled.upload(mut gpu)
+    if s.large.is_empty() { return }
+    let room = (s.buffers.instance_room / INSTANCE_FLOATS.to_u64()).to_u32()
+    if s.cullers.is_empty() || !s.cullers[0].holds(room, s.large.len().to_u32()) || s.cullers[0].views < s.views.len().to_u32() {
+        if !s.cullers.is_empty() { s.cullers[0].destroy(mut gpu) }
+        s.cullers.clear()
+        let culler = nullblood.post.Culler.create(mut gpu, room, std.num.max(s.large.len().to_u32() * 2, 8), s.views.len().to_u32())
+        culler.rebind(mut gpu, s.buffers.frame, [s.buffers.now, s.buffers.before])
+        s.cullers.push(move culler)
+    }
+    // The camera is the first view of the culler and the last one of `views`.
+    let limits: [f32; 8] = [0.0; 8]
+    for v in 0..s.views.len() {
+        let k = if v == camera { 0 } else { v * 2 + 2 }
+        limits[k] = s.views[v].least
+        limits[k + 1] = s.views[v].grow
+    }
+    s.cullers[0].prepare(mut gpu, s.large, limits)
+}
+
+/// Adds the spans of one view. `dark`: only what makes a shadow. `large`: the GPU culls the large blocks for this view. A lamp
+/// has no such view, so there the CPU does it.
+fn Scene.cull_view(mut s: Scene, view: CullView, dark: bool, large: bool, focal: f32, views: u32 = 1) {
+    let start = s.culled.spans.len()
+    for i in 0..s.blocks.len() {
+        let b = s.blocks[i]
+        if dark && !b.shadow || b.views & views == 0 { continue }
+        if large && b.large is .Some(index) {
+            s.culled.spans.push(Span { block: i.to_u32(), mesh: b.mesh, first: index, count: b.count, large: true })
+            continue
+        }
+        let m = s.meshes[b.mesh.to_u64()]
+        // Glass keeps the order of its instances, so the level cannot sort them.
+        let step = if b.glass && m.levels > 1 { 1 } else { b.count }
+        for part in 0..b.count / step {
+            for level in 0..m.levels {
+                // Blocks with the same mesh and shader share one draw.
+                let end = s.culled.spans.len()
+                let last = if end > start { s.culled.spans[end - 1] } else { Span { block: 0, mesh: b.mesh + level, first: 0, count: 0, large: true } }
+                let join = end > start && last.mesh == b.mesh + level && s.blocks[last.block.to_u64()].same(b)
+                // The camera selects the level in all views, so an object and its shadow agree.
+                let sizes: Option<Sizes> = if m.levels == 1 { .None } else {
+                    .Some(Sizes { eye: s.camera.eye, focal, from: if level + 1 == m.levels { 0.0 } else { LEVEL_SIZES[level.to_u64()] }, to: if level == 0 { 1.0e9 } else { LEVEL_SIZES[level.to_u64() - 1] } })
+                }
+                s.culled.add(view, i.to_u32(), b.mesh + level, b.first + part * step, step, m.radius + b.reach, s.instances, join, sizes)
+            }
+        }
+    }
+}
+
+/// Draw calls and triangles of the last frame, in all passes that draw the scene. A block that the GPU
+/// culls counts in full.
+pub fn Scene.load(s: Scene) -> (u64, u64) { (s.drawn.calls, s.drawn.triangles) }
+
+/// Sends new content to the GPU. A buffer that is too small gets a larger one.
+priv fn Scene.flush(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    let storage = nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
+    if s.vertices.len() != s.uploaded.vertices || s.buffers.vertex_room == 0 {
+        let old = s.buffers.vertex_room
+        s.buffers.vertices = grown(mut gpu, "vertices", s.buffers.vertices, mut s.buffers.vertex_room, std.num.max(s.vertices.len(), VERTEX_WORDS.to_u64()), nullblood.gfx.BUFFER_VERTEX | storage)
+        if s.buffers.vertex_room != old { s.unlink() }
+        let from = if s.buffers.vertex_room == old { s.uploaded.vertices } else { 0 }
+        if s.vertices.len() > from { gpu.write_u32(s.buffers.vertices, from.to_u32() * 4, s.vertices.view_of()[from..]) }
+        s.uploaded.vertices = s.vertices.len()
+    }
+    if s.indices.len() != s.uploaded.indices {
+        let old = s.buffers.index_room
+        s.buffers.indices = grown(mut gpu, "indices", s.buffers.indices, mut s.buffers.index_room, s.indices.len(), nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST)
+        let from = if s.buffers.index_room == old { s.uploaded.indices } else { 0 }
+        gpu.write_u32(s.buffers.indices, from.to_u32() * 4, s.indices.view_of()[from..])
+        s.uploaded.indices = s.indices.len()
+    }
+    if s.uploaded.materials == 0 {
+        let old = s.buffers.material_room
+        s.buffers.materials = grown(mut gpu, "materials", s.buffers.materials, mut s.buffers.material_room, s.materials.len(), storage)
+        if s.buffers.material_room != old { s.unlink() }
+        gpu.write_f32(s.buffers.materials, 0, s.materials)
+        s.uploaded.materials = s.materials.len()
+    }
+    let all = std.num.max(s.instances.len(), INSTANCE_FLOATS.to_u64())
+    if all > s.buffers.instance_room {
+        let room = s.buffers.instance_room
+        s.buffers.now = grown(mut gpu, "instances", s.buffers.now, mut room, all, storage)
+        room = s.buffers.instance_room
+        s.buffers.before = grown(mut gpu, "instances", s.buffers.before, mut room, all, storage)
+        s.buffers.instance_room = room
+        s.unlink()
+        for b in mut s.batches { b.known = 0 }
+    }
+    // Take turns: the buffer of the previous frame has the previous places.
+    let even = s.frame % 2 == 0
+    let now = if even { s.buffers.now } else { s.buffers.before }
+    let before = if even { s.buffers.before } else { s.buffers.now }
+    // Groups that are neighbors in memory share one upload.
+    let places = Run {}
+    let starts = Run {}
+    for b in mut s.batches {
+        if b.dirty == 0 && b.known == b.count { continue }
+        let from = (b.first * INSTANCE_FLOATS).to_u64()
+        let new = from + (b.known * INSTANCE_FLOATS).to_u64()
+        let to = from + (b.count * INSTANCE_FLOATS).to_u64()
+        if !places.join(from, to) {
+            places.send(mut gpu, now, s.instances)
+            places = Run { from, to }
+        }
+        if !starts.join(new, to) {
+            starts.send(mut gpu, before, s.instances)
+            starts = Run { from: new, to }
+        }
+        b.dirty = if b.dirty > 0 { b.dirty - 1 } else { 0 }
+        b.known = b.count
+    }
+    places.send(mut gpu, now, s.instances)
+    starts.send(mut gpu, before, s.instances)
+    if s.worlds.is_empty() {
+        s.worlds = s.world_groups(mut gpu, s.buffers.frame, s.buffers.masks, s.buffers.mask_bytes)
+    }
+}
+
+/// All data of the scene with the uniforms and the light masks of one camera. The two instance buffers take turns, so there are two.
+fn Scene.world_groups(s: Scene, mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, masks: nullblood.gfx.Buffer, mask_bytes: u64) -> Vec<nullblood.gfx.BindGroup> {
+    let out: Vec<nullblood.gfx.BindGroup> = []
+    for pair in [(s.buffers.now, s.buffers.before), (s.buffers.before, s.buffers.now)] {
+        let (a, b) = pair
+        out.push(gpu.bind_group("world", s.world_layout, [
+            nullblood.gfx.Bind.buffer(0, frame, 0, FRAME_BYTES)
+            nullblood.gfx.Bind.buffer(1, a, 0, s.buffers.instance_room * 4), nullblood.gfx.Bind.buffer(2, b, 0, s.buffers.instance_room * 4)
+            nullblood.gfx.Bind.buffer(3, s.buffers.materials, 0, s.buffers.material_room * 4)
+            nullblood.gfx.Bind.buffer(4, s.buffers.lights, 0, LIGHT_BYTES), nullblood.gfx.Bind.buffer(5, masks, 0, mask_bytes)
+            nullblood.gfx.Bind.buffer(6, s.buffers.vertices, 0, s.buffers.vertex_room * 4)
+        ]))
+    }
+    out
+}
+
+/// Floats of `instances` for one upload.
+@derive(Copy)
+struct Run { from: u64 = 0, to: u64 = 0 }
+
+/// True if the run now contains the part too.
+priv fn Run.join(mut r: Run, from: u64, to: u64) -> bool {
+    if from == to { return true }
+    if from != r.to || r.from == r.to { return false }
+    r.to = to
+    true
+}
+
+priv fn Run.send(r: Run, mut gpu: nullblood.gfx.Gpu, buffer: nullblood.gfx.Buffer, instances: [f32]) {
+    if r.to > r.from { gpu.write_f32(buffer, r.from.to_u32() * 4, instances[r.from..r.to]) }
+}
+
+/// A buffer of the bind groups is new.
+priv fn Scene.unlink(mut s: Scene) {
+    s.worlds.clear()
+    if !s.dense_parts.parts.is_empty() { s.dense_parts.parts[0].culls.clear() }
+}
+
+/// Gives the same buffer if it has room for `words`, or a new one of double size.
+priv fn grown(mut gpu: nullblood.gfx.Gpu, label: str, old: nullblood.gfx.Buffer, mut room: u64, words: u64, usage: u32) -> nullblood.gfx.Buffer {
+    if words <= room { return old }
+    if room > 0 { gpu.destroy_buffer(old) }
+    // The device has a limit for the size of a storage buffer in a bind group.
+    let most = gpu.caps.storage_binding_bytes.to_u64() / 4
+    if words > most { gpu.log("r3d: ${label} needs ${words * 4} bytes, but this device permits ${most * 4}") }
+    room = std.num.max(words, std.num.min(std.num.max(room * 2, 1024), most))
+    gpu.buffer(nullblood.gfx.BufferDesc { label: label.clone(), size: room * 4, usage })
+}
+
+fn Scene.sun_maps(s: Scene) -> u32 { std.num.min(s.shadow_pass.layers.len().to_u32(), std.num.max(s.sun.maps, 1)) }
+
+/// Writes the uniforms and the lights. The answer is true if the light of the sky changed.
+priv fn Scene.pack_frame(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> bool {
+    let c = s.camera
+    let (width, height) = (s.drawn_width.to_f32(), s.drawn_height.to_f32())
+    let aspect = s.targets.width.to_f32() / s.targets.height.to_f32()
+    let (right, up, ahead) = s.axes()
+    let tan_y = (c.fov * 0.5).tan()
+    let tan_x = tan_y * aspect
+    let clean = s.clean_projection()
+    if s.frame == 0 { s.previous = clean; s.last_time = s.time }
+
+    let to = s.sun.to.normalize_or_zero()
+    let space = s.sun.color.scale(s.sun.power)
+    let sunlight = if s.sky.gradient { space } else { space.mul(air_filter(to.y, s.sky.haze)) }
+    let count = s.sun_maps()
+    let splits = cascade_splits(c.near, s.sun.reach, count)
+    let texels: [f32; 3] = [1.0, 1.0, 1.0]
+
+    // The hardware makes one pixel from 4 samples. One very bright sample makes it white, and the edge
+    // gets steps. So these levels have a limit, a little above white.
+    let brightest = if s.quality.samples > 1 || s.filters() { 4.0 / std.f32.max(s.exposure, 0.001) } else { 4000.0 }
+    // `packed` keeps its memory, so a frame allocates nothing.
+    s.packed.clear()
+    let (jitter_x, jitter_y) = s.jitter()
+    push_mat(mut s.packed, s.view_projection())
+    push_mat(mut s.packed, clean)
+    push_mat(mut s.packed, s.previous)
+    s.views.clear()
+    let from = c.near
+    for k in 0..3 {
+        let i = k.to_u32()
+        if i < count {
+            let (m, texel) = cascade(c.eye, ahead, tan_x, tan_y, from, splits[k], to, s.shadow_pass.size)
+            push_mat(mut s.packed, m)
+            s.views.push(cull_view(m, false, texel * 0.7, 0.0))
+            texels[k] = texel
+            from = splits[k] * 0.85
+        } else { push_mat(mut s.packed, math.Mat4.IDENTITY) }
+    }
+    // Less than about one pixel across is too small to see.
+    s.views.push(cull_view(clean, true, 0.0, tan_y / height))
+    push_vec(mut s.packed, c.eye, c.near)
+    push_vec(mut s.packed, right, tan_x)
+    push_vec(mut s.packed, up, tan_y)
+    push_vec(mut s.packed, ahead, GRID_FAR)
+    for x in [width, height, 1.0 / width, 1.0 / height, jitter_x, jitter_y, s.touch, brightest] { s.packed.push(x) }
+    push_vec(mut s.packed, to, s.sun.width)
+    push_vec(mut s.packed, sunlight, if s.sun.power > 0.0 && s.sun.shadow { count.to_f32() } else { 0.0 })
+    push_vec(mut s.packed, space, s.sky.bright)
+    for x in [splits[0], splits[1], splits[2], s.shadow_pass.size.to_f32(), texels[0], texels[1], texels[2], s.last_time] { s.packed.push(x) }
+    for x in [s.fog.density, s.fog.falloff, s.fog.base, s.fog.glow] { s.packed.push(x) }
+    push_vec(mut s.packed, s.fog.color, s.fog.from_sky)
+    push_vec(mut s.packed, s.sky.top, if s.sky.gradient { 1.0 } else { 0.0 })
+    push_vec(mut s.packed, s.sky.horizon, s.sky.haze)
+    push_vec(mut s.packed, s.sky.ground, s.sky.clouds)
+    let lamps = std.num.min(s.lights.len(), MAX_LIGHTS.to_u64())
+    for x in [s.time, (s.frame % 4096).to_f32(), lamps.to_f32(), s.sky.stars] { s.packed.push(x) }
+    for x in [gpu.graphics.level.to_f32(), s.sky.ambient, if s.screen is .Some(_) { 1.0 } else { 0.0 }, if s.screen is .Some(_) && s.smooth { 1.0 } else { 0.0 }] { s.packed.push(x) }
+    for p in s.params { push_vec(mut s.packed, math.Vec3.new(p.x, p.y, p.z), p.w) }
+    gpu.write_f32(s.buffers.frame, 0, s.packed)
+    s.previous = clean
+    s.last_time = s.time
+
+    if lamps > 0 {
+        gpu.stage(s.buffers.lights, 0, lamps * 16) { mut out =>
+            for i in 0..lamps { s.lights[i].write(mut out, i * 16, if i < s.lamps.slots.len() { s.lamps.slots[i] } else { LampSlot {} }) }
+        }
+    }
+    // The sky needs new light when its own values change: sun, sky gradient, haze, ground and clouds.
+    s.sky_now.clear()
+    for v in [to, sunlight, space, s.sky.top, s.sky.horizon, s.sky.ground] { push_vec(mut s.sky_now, v, 0.0) }
+    for x in [s.sky.haze, s.sky.clouds, s.sky.bright, if s.sky.gradient { 1.0 } else { 0.0 }] { s.sky_now.push(x) }
+    let changed = s.sky_now.len() != s.last_sky.len()
+    if !changed {
+        for i in 0..s.sky_now.len() { if s.sky_now[i] != s.last_sky[i] { changed = true } }
+    }
+    if changed {
+        s.last_sky.clear()
+        for x in s.sky_now { s.last_sky.push(x) }
+    }
+    changed
+}
+
+priv fn Light.write(l: Light, mut out: [f32], k: u64, slot: LampSlot) {
+    let spot = l.cone > 0.0
+    let aim = l.aim.normalize_or_zero()
+    let values = [
+        l.at.x, l.at.y, l.at.z, l.range, l.color.x * l.power, l.color.y * l.power, l.color.z * l.power, l.radius
+        aim.x, aim.y, aim.z, if spot { l.cone.cos() } else { -2.0 }, if spot { (l.cone * 0.75).cos() } else { 0.0 }, slot.cell, slot.tan, slot.strength
+    ]
+    for i in 0..16 { out[k + i] = values[i] }
+}
+
+/// The part of the sunlight that comes through the air for the sine of the sun height. The same air
+/// as `WGSL_SKY`.
+priv fn air_filter(height: f32, haze: f32) -> math.Vec3 {
+    let earth: f32 = 6360000.0
+    let start = earth + 300.0
+    let b = start * height
+    if height < 0.0 && start * start - b * b < (earth - 8000.0) * (earth - 8000.0) { return math.Vec3.ZERO }
+    let top: f32 = 6420000.0
+    let step = ((b * b - start * start + top * top).sqrt() - b) / 24.0
+    let depth = math.Vec3.ZERO
+    for i in 0..24 {
+        let t = (i.to_f32() + 0.5) * step
+        let h = std.f32.max((start * start + t * t + 2.0 * start * height * t).sqrt() - earth, 0.0)
+        let thin = (0.0 - h / 8000.0).exp()
+        let mist = (0.0 - h / 1200.0).exp() * (4.0 + 24.0 * haze) * 1.1
+        let ozone = std.f32.max(0.0, 1.0 - (h - 25000.0).abs() / 15000.0)
+        depth = depth.add(math.Vec3.new(5.8 * thin + mist + 0.65 * ozone, 13.5 * thin + mist + 1.88 * ozone, 33.1 * thin + mist + 0.085 * ozone).scale(step * 0.000001))
+    }
+    math.Vec3.new((0.0 - depth.x).exp(), (0.0 - depth.y).exp(), (0.0 - depth.z).exp())
+}
+
+/// The far distance of each cascade: between equal steps and equal ratios.
+priv fn cascade_splits(near: f32, far: f32, count: u32) -> [f32; 3] {
+    let out: [f32; 3] = [far, far, far]
+    let start = std.f32.max(near, 1.0)
+    for i in 0..count {
+        let part = (i + 1).to_f32() / count.to_f32()
+        out[i.to_u64()] = std.f32.lerp(start + (far - start) * part, start * (far / start).pow(part), 0.8)
+    }
+    out
+}
+
+/// The sun matrix for a part of the view, and the size of one texel in meters. A sphere holds the part,
+/// so the size does not change when the camera turns, and the center moves in whole texels.
+priv fn cascade(eye: math.Vec3, ahead: math.Vec3, tan_x: f32, tan_y: f32, near: f32, far: f32, to: math.Vec3, pixels: u32) -> (math.Mat4, f32) {
+    let spread = tan_x * tan_x + tan_y * tan_y
+    let middle = std.f32.min((near + far) * 0.5 * (1.0 + spread), far)
+    let radius = ((far - middle) * (far - middle) + far * far * spread).sqrt() * 1.02
+    let texel = radius * 2.0 / pixels.to_f32()
+    let along = to.neg()
+    let right = along.cross(if along.y.abs() > 0.99 { math.Vec3.Z } else { math.Vec3.Y }).normalize_or_zero()
+    let up = right.cross(along)
+    let center = eye.add(ahead.scale(middle))
+    let x = (right.dot(center) / texel).floor() * texel
+    let y = (up.dot(center) / texel).floor() * texel
+    // Casters up to 150 m in front of the sphere count.
+    let span = radius * 2.0 + 150.0
+    let z = along.dot(center) - radius - 150.0
+    let (kx, kz) = (1.0 / radius, 1.0 / span)
+    let m = math.Mat4.from_cols(
+        math.Vec4.new(right.x * kx, up.x * kx, along.x * kz, 0.0), math.Vec4.new(right.y * kx, up.y * kx, along.y * kz, 0.0)
+        math.Vec4.new(right.z * kx, up.z * kx, along.z * kz, 0.0), math.Vec4.new(0.0 - x * kx, 0.0 - y * kx, 0.0 - z * kz, 1.0)
+    )
+    (m, texel)
+}

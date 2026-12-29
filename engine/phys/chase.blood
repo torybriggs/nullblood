@@ -1,0 +1,249 @@
+/// The camera of a walker, in the first or the third person. It has two parts:
+///
+/// - `Aim` is where the player looks. The rules need it, because the stick is relative to it. It is in `World`.
+/// - `Boom` is the arm that holds the camera. It gets shorter at a wall. It is in `Picture`.
+///
+///     w.aim.turn(w.look, turn.x, turn.y)                    // tick: from the mouse, a stick or a drag, in radians
+///     w.aim.follow(w.look, w.hero)                          // tick: goes behind the walker by itself, for one thumb
+///     let way = w.aim.way(stick)                            // tick: stick x right, y down
+///     p.boom.step(p.arm, w.room, w.hero, w.aim, alpha, dt)  // draw
+///     p.s.camera = nullblood.r3d.Camera { eye: p.boom.eye, target: p.boom.target }
+namespace nullblood.phys
+
+@derive(Copy)
+pub struct AimConfig {
+    /// The lowest and the highest place of the camera, radians. Above 0 it looks down.
+    pub low: f32 = -0.45
+    pub high: f32 = 1.2
+    /// How fast the camera goes behind a walker that runs across the view, radians a second. 0 is off.
+    pub follow: f32 = 1.7
+    /// For a thumb, which is never exactly straight: the view stays while the walker goes this near to straight ahead, radians. From there the turn
+    /// grows softly to three quarters of `follow`, and a walker that comes to the camera does not turn it. 0: each angle turns the view.
+    pub calm: f32 = 0.0
+    /// The height to which it goes back, and the ticks that it waits after the player turned it.
+    pub rest: f32 = 0.3
+    pub wait_ticks: u32 = 80
+}
+
+@derive(Copy)
+pub struct Aim {
+    /// The turn around y of the view: 0 looks along +z.
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.3
+    wait: nullblood.feel.Timer = nullblood.feel.Timer {}
+    was_yaw: f32 = 0.0
+    was_pitch: f32 = 0.3
+}
+
+pub fn Aim.new(yaw: f32, pitch: f32 = 0.3) -> Aim { Aim { yaw, pitch, was_yaw: yaw, was_pitch: pitch } }
+
+/// Call it one time in each tick, before `follow`. `right` and `down` are radians.
+pub fn Aim.turn(mut a: Aim, c: AimConfig, right: f32, down: f32) {
+    a.was_yaw = a.yaw
+    a.was_pitch = a.pitch
+    a.wait.tick()
+    if right != 0.0 || down != 0.0 { a.wait.start(c.wait_ticks) }
+    a.yaw = nullblood.feel.wrap_angle(a.yaw - right)
+    a.pitch = std.f32.clamp(a.pitch + down, c.low, c.high)
+}
+
+/// The view goes behind the walker. It does nothing while the walker stands, or runs to the camera.
+pub fn Aim.follow(mut a: Aim, c: AimConfig, hero: Walker) {
+    if a.wait.live() { return }
+    let speed = std.f32.hypot(hero.velocity.x, hero.velocity.z)
+    if speed < 0.5 { return }
+    let part = std.f32.min(speed / 5.0, 1.0) * nullblood.DT
+    let off = nullblood.feel.wrap_angle(hero.facing - a.yaw)
+    a.yaw = nullblood.feel.wrap_angle(a.yaw + c.follow * part * if c.calm > 0.0 { calm_turn(off, c.calm) } else { std.f32.sin(off) })
+    a.pitch += (c.rest - a.pitch) * std.f32.min(part * 1.2, 1.0)
+}
+
+/// How fast the view turns to a walker that goes `off` radians from straight ahead, -1 to 1: nothing before `calm`, the most at the side, and nothing from 115 degrees.
+fn calm_turn(off: f32, calm: f32) -> f32 {
+    let far = off.abs()
+    0.75 * off.signum() * std.f32.smoothstep(calm, 1.45, far) * (1.0 - std.f32.smoothstep(1.75, 2.0, far))
+}
+
+/// The way in the world for a stick: x is to the right and y is to the camera. Length 0 to 1, with a small dead zone.
+pub fn Aim.way(a: Aim, stick: math.Vec2) -> math.Vec3 {
+    let size = stick.length()
+    if size < 0.12 { return math.Vec3.ZERO }
+    let ahead = way_of(a.yaw)
+    let right = math.Vec3.new(-ahead.z, 0.0, ahead.x)
+    let part = std.f32.min((size - 0.12) / 0.8, 1.0) / size
+    right.scale(stick.x * part).sub(ahead.scale(stick.y * part))
+}
+
+/// The direction of the view.
+pub fn Aim.look(a: Aim) -> math.Vec3 { look_of(a.yaw, a.pitch) }
+
+priv fn look_of(yaw: f32, pitch: f32) -> math.Vec3 { way_of(yaw).scale(std.f32.cos(pitch)).add(xy(0.0, -std.f32.sin(pitch))) }
+
+@derive(Copy)
+pub struct BoomConfig {
+    /// Meters behind the walker. 0 is the first person.
+    pub distance: f32 = 4.6
+    /// The point that the camera looks at, above the feet. In the first person: the eyes.
+    pub height: f32 = 1.25
+    /// To the right of the walker, for a view over the shoulder.
+    pub side: f32 = 0.0
+    /// The camera stands this much around the walker, radians. A thing in front of the walker then shows at one side.
+    pub turn: f32 = 0.0
+    /// The room that the camera needs. Keep it above `Camera.near`.
+    pub radius: f32 = 0.2
+    /// True: the camera takes some pictures to come in front of a wall, and it is in the wall for that time. For an open land with single
+    /// rocks: a rock has no picture from its inside. False: at once, for rooms.
+    pub glides: bool = false
+    /// How fast it goes back after a wall, and how fast it takes a new height.
+    pub out: nullblood.feel.Spring = nullblood.feel.Spring { hz: 0.7 }
+    pub rise: nullblood.feel.Spring = nullblood.feel.Spring { hz: 1.6 }
+    /// A jump lower than this does not move the camera.
+    pub band: f32 = 0.9
+}
+
+@derive(Copy)
+pub struct Boom {
+    pub eye: math.Vec3 = math.Vec3.ZERO
+    pub target: math.Vec3 = math.Vec3.Z
+    /// The camera is in the walker or almost: do not draw it.
+    pub inside: bool = false
+    /// The part of the arm that is out, 0 to 1.
+    reach: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// Radians that the camera is higher, because the land behind the walker is steep.
+    lift: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    swing: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    height: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// Seconds in the air with land behind the walker.
+    closed: f32 = 0.0
+    started: bool = false
+}
+
+/// How fast the camera comes over land that is in the way, or to the near side of a wall if it `glides`: 1 / NEARER seconds for the most part of the way.
+const NEARER: f32 = 14.0
+
+/// Seconds in the air before the camera turns away from land behind the walker. A step from a ledge is past the edge sooner: there the arm
+/// only gets shorter, and the view stays level.
+const PATIENCE: f32 = 0.7
+
+/// Over an abyss the camera keeps this much more room above the land. So it is past the edge before the edge hides the walker.
+const OVER_EDGE: f32 = 0.9
+
+/// How a camera finds room: radians up, then radians to one side.
+const WAYS: [[f32; 2]; 10] = [[0.0, 0.0], [0.25, 0.0], [0.5, 0.0], [0.75, 0.0], [1.0, 0.0], [0.35, 0.8], [0.35, 1.2], [0.35, 1.5], [0.35, 1.8], [0.35, 2.3]]
+
+/// The next `step` starts at the walker. Use it after a jump to another place.
+pub fn Boom.cut(mut b: Boom) { b.started = false }
+
+/// One picture. `alpha` as in `View.draw`, `dt` from `ViewTime`.
+pub fn Boom.step(mut b: Boom, c: BoomConfig, w: World, hero: Walker, aim: Aim, alpha: f32, dt: f32) {
+    b.step_on(c, w, hero, aim, alpha, dt) { _, _ => NO_LAND }
+}
+
+/// The same above a land, as `Walker.tick_on`. `land` runs up to 47 times.
+pub fn Boom.step_on(mut b: Boom, c: BoomConfig, w: World, hero: Walker, aim: Aim, alpha: f32, dt: f32, land: (f32, f32) -> nullblood.land.Spot) {
+    let feet = hero.shown(alpha)
+    let yaw = aim.was_yaw + nullblood.feel.wrap_angle(aim.yaw - aim.was_yaw) * alpha + c.turn
+    let pitch = aim.was_pitch + (aim.pitch - aim.was_pitch) * alpha
+    // With a steep land behind the walker, a low arm has no room. The camera goes up. In a fall along a wall it also goes to one
+    // side. On the ground it does not: there the stick and the picture must agree.
+    if c.distance <= 0.0 || !b.started {
+        b.lift = nullblood.feel.Spring1 {}
+        b.swing = nullblood.feel.Spring1 {}
+    } else {
+        let head = feet.add(xy(0.0, c.height))
+        let side: f32 = if b.swing.x < 0.0 { -1.0 } else { 1.0 }
+        let (up, round): (f32, f32) = (1.0, 0.0)
+        for k in 0..(if hero.grounded { 5 } else { WAYS.len() * 2 - 5 }) {
+            // Behind the walker first, then each way on the side where the camera is, and on the other one.
+            let n = if k < 5 { k } else { 5 + (k - 5) / 2 }
+            let turn = WAYS[n][1] * (if k % 2 == 1 { side } else { -side })
+            let arm = look_of(yaw + turn, pitch + WAYS[n][0]).scale(-c.distance)
+            let clear = true
+            for part in [0.35f32, 0.7] {
+                let at = head.add(arm.scale(part))
+                let y = land(at.x, at.z).y
+                // Flat land is not in the way: there the arm gets shorter, and the player can look up.
+                if y > feet.y + 0.3 && at.y - c.radius < y { clear = false; break }
+            }
+            if clear { up = WAYS[n][0]; round = turn; break }
+        }
+        b.closed = if hero.grounded || up == 0.0 { 0.0 } else { b.closed + dt }
+        if hero.grounded || up == 0.0 || b.closed > PATIENCE { b.lift.to = up; b.swing.to = round }
+        let spring = nullblood.feel.Spring { hz: if hero.grounded { 2.2 } else { 3.6 } }
+        b.lift.step(spring, dt)
+        b.swing.step(spring, dt)
+    }
+    let view = yaw + b.swing.x
+    let look = look_of(view, std.f32.min(pitch + b.lift.x, std.f32.max(pitch, 1.4)))
+    if c.distance <= 0.0 {
+        b.eye = feet.add(xy(0.0, c.height))
+        b.target = b.eye.add(look)
+        b.inside = true
+        b.started = false
+        return
+    }
+    let first = !b.started
+    if first {
+        b.height = nullblood.feel.Spring1.at(feet.y)
+        b.reach = nullblood.feel.Spring1.at(1.0)
+        b.started = true
+    }
+    // The camera takes a new height on the ground. In a jump it stays, and in a long fall it follows.
+    if hero.grounded { b.height.to = feet.y }
+    b.height.step(c.rise, dt)
+    let near = std.f32.clamp(b.height.x, feet.y - c.band, feet.y + c.band)
+    if near != b.height.x { b.height.x = near; if !hero.grounded { b.height.to = near } }
+
+    // From the head, which is never in a wall, to the camera.
+    let ahead = way_of(view)
+    let target = math.Vec3.new(feet.x, b.height.x + c.height, feet.z).add(math.Vec3.new(-ahead.z, 0.0, ahead.x).scale(c.side))
+    let head = feet.add(xy(0.0, c.height))
+    let ball = sphere(c.radius)
+    let far = target.sub(look.scale(c.distance))
+    let wall: f32 = 1.0
+    if w.block(ball, head, far, hero.body, false) is .Some(hit) { wall = hit.fraction }
+    let room = c.radius + (if hero.grounded { 0.0 } else { OVER_EDGE * std.f32.smoothstep(1.0, 3.0, feet.y - land(feet.x, feet.z).y) })
+    // The arm goes above the land: the first step that is below it, then halves of that step.
+    let free: f32 = 1.0
+    let part: f32 = 0.0
+    let step: f32 = 1.0 / 11.0
+    let halves: u32 = 0
+    for _ in 0..16 {
+        if part + step > 1.0001 || halves > 4 { break }
+        let at = head.lerp(far, part + step)
+        if at.y - room >= land(at.x, at.z).y { part += step } else { free = std.f32.min(free, part + step); halves += 1 }
+        if halves > 0 { step *= 0.5 }
+    }
+    if halves > 0 { free = std.f32.min(free, part) }
+    // Fast to a near wall, softly away from it.
+    b.reach.step(c.out, dt)
+    let slow = if first { 0.0 } else { std.f32.exp(-NEARER * dt) }
+    if b.reach.x > wall { b.reach = nullblood.feel.Spring1 { x: wall + (b.reach.x - wall) * (if c.glides { slow } else { 0.0 }), to: 1.0 } }
+    // Land has a top. So when it comes between the two, as in a step from a cliff, the camera goes over it in some pictures.
+    if b.reach.x > free { b.reach = nullblood.feel.Spring1 { x: free + (b.reach.x - free) * slow, to: 1.0 } }
+    b.eye = head.lerp(far, b.reach.x)
+    let over = land(b.eye.x, b.eye.z).y + room
+    if b.eye.y < over {
+        b.eye.y = over
+        // A body on the land leaves no room above it: at once to the near side.
+        if w.block(ball, head, b.eye, hero.body, false) is .Some(_) {
+            b.reach = nullblood.feel.Spring1 { x: std.f32.min(b.reach.x, free), to: 1.0 }
+            // The steps of the arm can miss a narrow ridge, so the eye looks for free land here.
+            for _ in 0..16 {
+                b.eye = head.lerp(far, b.reach.x)
+                if b.eye.y - c.radius >= land(b.eye.x, b.eye.z).y { break }
+                b.reach.x *= 0.85
+            }
+        }
+    }
+    b.target = b.eye.add(look)
+    b.inside = b.reach.x * c.distance < 0.75
+}
+
+pub fn BoomConfig.knobs(mut c: BoomConfig, mut k: nullblood.feel.Knobs) {
+    k.number("camera_distance", mut c.distance, 0.0, 12.0)
+    k.number("camera_height", mut c.height, 0.2, 4.0)
+    k.number("camera_side", mut c.side, -2.0, 2.0)
+    k.number("camera_out_hz", mut c.out.hz, 0.2, 6.0)
+    k.number("camera_rise_hz", mut c.rise.hz, 0.2, 8.0)
+}

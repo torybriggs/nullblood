@@ -1,0 +1,210 @@
+namespace knell
+
+const LONGEST_RUN: u32 = 12000
+
+/// Plays until the win, or until the ticks are used.
+priv fn play(seed: u32, b: Bot) -> World {
+    let w = World.new(seed)
+    for _ in 0..LONGEST_RUN {
+        if w.phase == .Won { break }
+        w.step(b.press(w))
+    }
+    w
+}
+
+/// A verse with the given stars only, at tick 0.
+priv fn with(notes: Vec<Note>) -> World {
+    let w = World.new(1)
+    w.step(true)
+    w.notes = notes.clone()
+    // This player knows the game.
+    w.tally.burst = LEARN
+    w
+}
+priv fn at_line(due: i32) -> Note { Note { kind: .Star, spoke: 3, pitch: 3, due } }
+
+/// Strikes at one tick only and gives the fate of star 0 at the end.
+priv fn fate(notes: Vec<Note>, at: i32) -> Fate {
+    let w = with(notes)
+    for _ in 0..180 { w.step(w.now + 1 == at) }
+    w.notes[0].fate
+}
+
+test "two arrivals are together or 13 ticks or more apart, for each seed" {
+    for seed in 0..300 {
+        for verse in 0..VERSES {
+            let due: Vec<i32> = []
+            for n in compose(seed.to_u32(), verse) {
+                due.push(n.due)
+                if n.kind == .Giant { due.push(n.due + BOUNCE_STEPS * half_beat(verse)) }
+            }
+            due.sort()
+            for i in 1..due.len() {
+                let gap = due[i] - due[i - 1]
+                assert gap == 0 || gap >= 2 * window(verse)
+            }
+        }
+    }
+}
+
+test "no two stars that fall together share a spoke" {
+    for seed in 0..300 {
+        for verse in 0..VERSES {
+            let notes = compose(seed.to_u32(), verse)
+            for i in 1..notes.len() { assert notes[i].due != notes[i - 1].due || notes[i].spoke != notes[i - 1].spoke }
+        }
+    }
+}
+
+test "the exact bot wins with no miss" (seed: u64) {
+    let w = play(seed.to_u32(), Bot {})
+    assert w.phase == .Won && w.breaks == 0 && w.tally.missed == 0 && w.tally.hit == 0
+    assert w.medal() == .Gold
+}
+
+test "a bot that is 5 ticks late strikes each star and wins" (seed: u64) {
+    let w = play(seed.to_u32(), Bot { mean: 5.0 })
+    assert w.phase == .Won && w.breaks == 0 && w.tally.missed == 0 && w.tally.perfect == 0
+}
+
+test "a bot that is 5 ticks early wins" (seed: u64) {
+    let w = play(seed.to_u32(), Bot { mean: -5.0 })
+    assert w.phase == .Won && w.breaks == 0 && w.tally.missed == 0
+}
+
+test "mashing does not win" (seed: u64) {
+    let w = play(seed.to_u32(), Bot { mash: true })
+    assert w.phase != .Won
+}
+
+test "the window is 9 ticks in the first verse and the perfect window is 2" {
+    assert fate([at_line(150)], 141) == .Hit && fate([at_line(150)], 159) == .Hit
+    assert fate([at_line(150)], 140) == .Cracked && fate([at_line(150)], 160) == .Cracked
+    assert fate([at_line(150)], 148) == .Perfect && fate([at_line(150)], 152) == .Perfect
+    assert fate([at_line(150)], 147) == .Hit && fate([at_line(150)], 153) == .Hit
+    for verse in 1..VERSES { assert window(verse) <= window(verse - 1) && window(verse) >= 6 }
+}
+
+test "one strike takes each star in the window" {
+    let w = with([at_line(150), Note { spoke: 5, ..at_line(150) }])
+    for _ in 0..160 { w.step(w.now + 1 == 150) }
+    assert w.notes[0].fate == .Perfect && w.notes[1].fate == .Perfect
+    assert w.strikes == 1 && w.phase == .Rest
+}
+
+test "after a hit, a press in the last 9 ticks of the recovery is kept" {
+    for early in 1..10 {
+        let w = with([at_line(100), at_line(400)])
+        for _ in 0..100 { w.step(w.now + 1 == 100) }
+        assert w.strikes == 1 && w.recover == RECOVER_HIT
+        for i in 1..12 { w.step(i == early) }
+        assert w.strikes == if early > 10 - KEEP.to_u64() { 2 } else { 1 }
+    }
+}
+
+test "the second press in the recovery of an empty strike starts the recovery again" {
+    let w = with([at_line(400)])
+    w.step(true)
+    for _ in 0..10 { w.step(false) }
+    w.step(true)
+    assert w.strikes == 1 && w.recover == RECOVER_EMPTY - 11
+    w.step(true)
+    assert w.strikes == 1 && w.recover == RECOVER_EMPTY
+}
+
+test "a player who presses at a fixed rate and does not look never passes the first verse" {
+    // 24 ticks is on the beat of the first verse, so it is not in the list.
+    for every in [2u64, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 26, 28] {
+        for seed in 1u32..9 {
+            let w = World.new(seed)
+            for i in 0u64..900 { w.step(i % every == 0) }
+            assert w.verse == 0 && w.breaks > 0
+        }
+    }
+}
+
+test "a perfect hit bursts the stars behind it" {
+    let w = with([at_line(150), at_line(186), Note { spoke: 2, ..at_line(200) }])
+    for _ in 0..180 { w.step(w.now + 1 == 150) }
+    assert w.notes[1].fate == .Burst && w.notes[2].fate == .Falling
+    assert w.tally.burst == LEARN + 1
+}
+
+test "a giant needs two hits or one perfect hit" {
+    let giant = Note { kind: .Giant, ..at_line(150) }
+    let w = with([giant])
+    for _ in 0..155 { w.step(w.now + 1 == 154) }
+    assert w.notes[0].fate == .Falling && w.notes[0].due == 150 + BOUNCE_STEPS * half_beat(0)
+    let again = w.notes[0].due
+    for _ in 0..100 { w.step(w.now + 1 == again + 4) }
+    assert w.notes[0].fate == .Hit
+    assert fate([giant], 150) == .Perfect
+}
+
+test "the third crack breaks the bell, and the same verse starts again in less than a second" {
+    let w = World.new(3)
+    w.step(true)
+    let first = w.notes.clone()
+    while w.phase == .Play { w.step(w.learns() && first.any { n => n.due == w.now + 1 }) }
+    assert w.phase == .Broken && w.cracks == CRACKS
+    let ticks: u32 = 0
+    while w.phase == .Broken {
+        w.step(false)
+        ticks += 1
+    }
+    assert ticks < 60 && w.verse == 0 && w.cracks == 0 && w.score == 0 && w.breaks == 1 && w.sky.len() == 0
+    for i in 0..first.len() { assert w.notes[i].due == first[i].due && w.notes[i].spoke == first[i].spoke }
+}
+
+test "8 hits in a row mend one crack" {
+    let notes: Vec<Note> = []
+    for i in 0..9 { notes.push(Note { spoke: (i % 7).to_u32(), ..at_line(120 + i.to_i32() * 40) }) }
+    let w = with(notes)
+    for _ in 0..500 {
+        let b = Bot { mean: 4.0 }
+        w.step(w.now > 150 && b.press(w))
+        if w.now == 150 { assert w.cracks == 1 }
+    }
+    assert w.cracks == 0
+}
+
+test "the same seed and the same input give the same state" (seed: u64) {
+    let b = Bot.skill(0.7)
+    assert play(seed.to_u32(), b).json() == play(seed.to_u32(), b).json()
+}
+
+test "before the eighth star the bell gets one crack at most" {
+    let w = World.new(3)
+    w.step(true)
+    while w.phase == .Play {
+        w.step(false)
+        assert w.cracks <= 1
+    }
+    assert w.phase == .Broken && w.now > 500
+}
+
+test "a beginner with an error of 67 ms gets to the end" {
+    for corrects in [false, true] {
+        for seed in 1u32..21 {
+            let w = World.new(seed)
+            let b = Bot { spread: 4.0, miss: 0.02, seed, corrects }
+            for _ in 0..12000 {
+                w.step(b.press(w))
+                if w.phase == .Won { break }
+            }
+            assert w.phase == .Won
+        }
+    }
+}
+
+test "a full run to the win allocates nothing" {
+    let w = World.new(3)
+    let b = Bot.skill(1.0)
+    let before = std.perf.heap_allocs()
+    for _ in 0..LONGEST_RUN {
+        if w.phase == .Won { break }
+        w.step(b.press(w))
+    }
+    assert w.phase == .Won
+    assert std.perf.heap_allocs() == before
+}

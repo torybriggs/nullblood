@@ -1,0 +1,265 @@
+/// Takes tables of numbers from the binary part of a .glb file and makes parts, skins and clips from them.
+namespace nullblood.asset
+
+/// `left` is the count of numbers that it can still take.
+struct Reader { body: [u8], left: u64, notes: Vec<str> }
+
+/// A checked place in the binary part: `count` rows of `lanes` numbers. A read in it cannot fail.
+@derive(Copy)
+struct Table { at: u64, stride: u64, count: u64, lanes: u64, kind: u32, normalized: bool }
+
+const BYTE: u32 = 5120
+const UBYTE: u32 = 5121
+const SHORT: u32 = 5122
+const USHORT: u32 = 5123
+const UINT: u32 = 5125
+const FLOAT: u32 = 5126
+
+/// The first byte and the size of a view.
+fn Reader.span(r: Reader, doc: Doc, view: u32) -> (u64, u64) fails { BadGlb } {
+    if view.to_u64() >= doc.buffer_views.len() { fail bad("A view is not in the file.") }
+    let v = doc.buffer_views[view.to_u64()]
+    if v.buffer != 0 { fail bad("The data is outside the file.") }
+    let (from, size) = (v.byte_offset.to_u64(), v.byte_length.to_u64())
+    if from + size > r.body.len() { fail bad("The data is cut: a view ends after the file.") }
+    (from, size)
+}
+
+fn Reader.table(mut r: Reader, doc: Doc, index: u32, kind: str, lanes: u64) -> Table fails { BadGlb } {
+    if index.to_u64() >= doc.accessors.len() { fail bad("A table is not in the file.") }
+    let a = doc.accessors[index.to_u64()]
+    if a.kind != kind { fail bad("A table has the type ${a.kind}, but it must be ${kind}.") }
+    let .Some(view) = a.buffer_view else { fail bad("A table has no data.") }
+    if a.sparse is .Some(_) { fail bad("The file has sparse data, which this reader does not have.") }
+    let width: u64 = match a.component_type {
+        BYTE | UBYTE => 1, SHORT | USHORT => 2, UINT | FLOAT => 4
+        _ => fail bad("A table has an unknown number type.")
+    }
+    let (from, size) = r.span(doc, view)?
+    let row = width * lanes
+    let wide = doc.buffer_views[view.to_u64()].byte_stride.to_u64()
+    let stride = if wide == 0 { row } else { wide }
+    let count = a.count.to_u64()
+    if stride < row { fail bad("The rows of a table overlap.") }
+    if count > 0 && a.byte_offset.to_u64() + stride * (count - 1) + row > size { fail bad("The data is cut: a table ends after its view.") }
+    if count * lanes > r.left { fail bad("The file has too much data.") }
+    r.left -= count * lanes
+    Table { at: from + a.byte_offset.to_u64(), stride, count, lanes, kind: a.component_type, normalized: a.normalized }
+}
+
+priv fn Reader.whole(r: Reader, t: Table, row: u64, lane: u64) -> u32 {
+    let at = t.at + row * t.stride
+    match t.kind {
+        UBYTE => r.body[at + lane].to_u32()
+        USHORT => std.bytes.load_u16_le(r.body, at + lane * 2).to_u32()
+        _ => std.bytes.load_u32_le(r.body, at + lane * 4)
+    }
+}
+
+/// Integers in a table are parts of 1, if `normalized` is true.
+priv fn Reader.number(r: Reader, t: Table, row: u64, lane: u64) -> f32 {
+    let at = t.at + row * t.stride
+    match t.kind {
+        FLOAT => std.f32.from_bits(std.bytes.load_u32_le(r.body, at + lane * 4))
+        UBYTE => { let x = r.body[at + lane].to_f32(); if t.normalized { x / 255.0 } else { x } }
+        USHORT => { let x = std.bytes.load_u16_le(r.body, at + lane * 2).to_f32(); if t.normalized { x / 65535.0 } else { x } }
+        BYTE => { let x = r.body[at + lane].to_i8().to_f32(); if t.normalized { std.f32.max(x / 127.0, -1.0) } else { x } }
+        SHORT => { let x = std.bytes.load_i16_le(r.body, at + lane * 2).to_f32(); if t.normalized { std.f32.max(x / 32767.0, -1.0) } else { x } }
+        _ => std.bytes.load_u32_le(r.body, at + lane * 4).to_f32()
+    }
+}
+
+/// All numbers of a table. Each one is finite.
+fn Reader.numbers(mut r: Reader, doc: Doc, index: u32, kind: str, lanes: u64) -> Vec<f32> fails { BadGlb } {
+    let t = r.table(doc, index, kind, lanes)?
+    let out = Vec.with_capacity<f32>(t.count * lanes)
+    for row in 0..t.count {
+        for lane in 0..lanes {
+            let x = r.number(t, row, lane)
+            if !x.is_finite() { fail bad("A number in the data is not finite.") }
+            out.push(x)
+        }
+    }
+    out
+}
+
+fn Reader.part(mut r: Reader, doc: Doc, p: DocPart, materials: [Paint]) -> Part fails { BadGlb } {
+    if p.mode != 4 { fail bad("A mesh has points, lines or strips. Only triangles are possible.") }
+    let .Some(position) = p.attributes.position else { fail bad("A mesh has no positions.") }
+    let at = r.numbers(doc, position, "VEC3", 3)?
+    let count = at.len() / 3
+    if count > MAX_VERTICES { fail bad("A mesh has more than ${MAX_VERTICES} vertices.") }
+    let normal: Vec<f32> = []
+    if p.attributes.normal is .Some(i) { normal = r.numbers(doc, i, "VEC3", 3)? }
+    let uv: Vec<f32> = []
+    if p.attributes.uv is .Some(i) { uv = r.numbers(doc, i, "VEC2", 2)? }
+    if (!normal.is_empty() && normal.len() != at.len()) || (!uv.is_empty() && uv.len() != count * 2) { fail bad("The tables of a mesh have different lengths.") }
+
+    let indices: Vec<u32> = []
+    if p.indices is .Some(i) {
+        let t = r.table(doc, i, "SCALAR", 1)?
+        if t.kind != UBYTE && t.kind != USHORT && t.kind != UINT { fail bad("The indices of a mesh are not integers.") }
+        indices.reserve(t.count)
+        for row in 0..t.count {
+            let x = r.whole(t, row, 0)
+            if x.to_u64() >= count { fail bad("A triangle has a vertex that is not in its mesh.") }
+            indices.push(x)
+        }
+    } else { for i in 0..count { indices.push(i.to_u32()) } }
+    if indices.len() % 3 != 0 { fail bad("The last triangle of a mesh is not complete.") }
+
+    let held: Vec<nullblood.r3d.Hold> = []
+    let bones: u32 = 0
+    if p.attributes.joints is .Some(joints) {
+        let .Some(weights) = p.attributes.weights else { fail bad("A mesh has bones with no weights.") }
+        let who = r.table(doc, joints, "VEC4", 4)?
+        if who.kind != UBYTE && who.kind != USHORT { fail bad("The bones of a mesh are not small integers.") }
+        let part = r.numbers(doc, weights, "VEC4", 4)?
+        if who.count != count || part.len() != count * 4 { fail bad("The tables of a mesh have different lengths.") }
+        for v in 0..count {
+            let h = nullblood.r3d.Hold { bones: [0; 4], parts: [0.0; 4] }
+            let sum: f32 = 0.0
+            for k in 0..4 {
+                let w = std.f32.clamp(part[v * 4 + k], 0.0, 1.0)
+                if w == 0.0 { continue }
+                h.bones[k] = r.whole(who, v, k)
+                h.parts[k] = w
+                sum += w
+                bones = std.num.max(bones, h.bones[k] + 1)
+            }
+            if sum == 0.0 { h.parts[0] = 1.0; bones = std.num.max(bones, 1) } else { for k in 0..4 { h.parts[k] /= sum } }
+            held.push(h)
+        }
+        if bones.to_u64() > MAX_BONES { fail bad("A skin has more than ${MAX_BONES} bones.") }
+    }
+
+    let material = p.material ?? (materials.len() - 1).to_u32()
+    if material.to_u64() >= materials.len() { fail bad("A mesh has a material that is not in the file.") }
+    let color: Vec<f32> = []
+    let lanes: u64 = 3
+    if p.attributes.color is .Some(i) {
+        if i.to_u64() < doc.accessors.len() && doc.accessors[i.to_u64()].kind == "VEC4" { lanes = 4 }
+        color = r.numbers(doc, i, if lanes == 4 { "VEC4" } else { "VEC3" }, lanes)?
+        if color.len() != count * lanes { fail bad("The tables of a mesh have different lengths.") }
+    }
+    let plain = materials[material.to_u64()].plain()
+    // The two numbers of the UV and the edge of a vertex.
+    let paint = Vec.with_capacity<(f32, f32, f32)>(count)
+    for i in 0..count {
+        let (u, v) = if uv.is_empty() { (0.0f32, 0.0f32) } else { (uv[i * 2], uv[i * 2 + 1]) }
+        if color.is_empty() { paint.push((u, v, 0.0)); continue }
+        let c = point_of(color, i * lanes)
+        paint.push(if plain { (c.x, c.y, c.z) } else { (u, v, 1.0 - std.f32.clamp(c.dot(math.Vec3.new(0.21, 0.72, 0.07)), 0.0, 1.0)) })
+    }
+    let flat = normal.is_empty()
+    let shape = nullblood.r3d.Shape.new()
+    let holds: Vec<nullblood.r3d.Hold> = []
+    if flat {
+        // The format asks for a flat face where a mesh has no normals. So no vertex is shared.
+        if indices.len() > MAX_VERTICES { fail bad("A mesh has more than ${MAX_VERTICES} vertices.") }
+        let t: u64 = 0
+        while t < indices.len() {
+            let corners = [indices[t].to_u64(), indices[t + 1].to_u64(), indices[t + 2].to_u64()]
+            let a = point(at, corners[0])
+            let n = point(at, corners[1]).sub(a).cross(point(at, corners[2]).sub(a))
+            for c in corners {
+                let (u, v, edge) = paint[c]
+                let _ = shape.vertex(point(at, c), n, u, v, edge)
+                if !held.is_empty() { holds.push(held[c]) }
+            }
+            let base = t.to_u32()
+            shape.triangle(base, base + 1, base + 2)
+            t += 3
+        }
+    } else {
+        for i in 0..count {
+            let (u, v, edge) = paint[i]
+            let _ = shape.vertex(point(at, i), point(normal, i), u, v, edge)
+        }
+        let t: u64 = 0
+        while t < indices.len() {
+            shape.triangle(indices[t], indices[t + 1], indices[t + 2])
+            t += 3
+        }
+        holds = move held
+    }
+    Part { shape: move shape, holds: move holds, material, bones, dyed: !color.is_empty() }
+}
+
+priv fn point(list: [f32], i: u64) -> math.Vec3 { point_of(list, i * 3) }
+priv fn point_of(list: [f32], i: u64) -> math.Vec3 { math.Vec3.new(list[i], list[i + 1], list[i + 2]) }
+
+fn Reader.rig(mut r: Reader, doc: Doc, s: DocSkin) -> Rig fails { BadGlb } {
+    if s.joints.is_empty() || s.joints.len() > MAX_BONES { fail bad("A skin must have 1 to ${MAX_BONES} bones.") }
+    for j in s.joints { if j.to_u64() >= doc.nodes.len() { fail bad("A skin has a bone that is not in the file.") } }
+    let inverse: Vec<math.Mat4> = []
+    if s.inverse_bind_matrices is .Some(i) {
+        let list = r.numbers(doc, i, "MAT4", 16)?
+        if list.len() < s.joints.len() * 16 { fail bad("A skin has too few matrices.") }
+        for k in 0..s.joints.len() { inverse.push(matrix_at(list, k * 16)) }
+    } else { for _ in 0..s.joints.len() { inverse.push(math.Mat4.IDENTITY) } }
+    Rig { joints: s.joints.clone(), inverse: move inverse }
+}
+
+fn Reader.clip(mut r: Reader, doc: Doc, a: DocClip) -> Clip fails { BadGlb } {
+    let clip = Clip { name: a.name.clone(), seconds: 0.0, tracks: [] }
+    for c in a.channels {
+        let .Some(node) = c.target.node else { continue }
+        if node.to_u64() >= doc.nodes.len() { fail bad("A clip moves a node that is not in the file.") }
+        if c.sampler.to_u64() >= a.samplers.len() { fail bad("A clip has a sampler that is not in the file.") }
+        let (path, kind, lanes): (Path, str, u64) = match c.target.path {
+            "translation" => (.At, "VEC3", 3), "rotation" => (.Turn, "VEC4", 4), "scale" => (.Size, "VEC3", 3)
+            _ => { note(mut r.notes, "the track `${c.target.path}`"); continue }
+        }
+        let s = a.samplers[c.sampler.to_u64()]
+        let blend: Blend = match s.interpolation {
+            "STEP" => .Step, "LINEAR" => .Linear, "CUBICSPLINE" => .Cubic
+            _ => fail bad("A clip has an unknown interpolation.")
+        }
+        let times = r.numbers(doc, s.input, "SCALAR", 1)?
+        let values = r.numbers(doc, s.output, kind, lanes)?
+        let rows: u64 = if blend is .Cubic { 3 } else { 1 }
+        if times.is_empty() || values.len() != times.len() * rows * lanes { fail bad("The times and the values of a clip do not agree.") }
+        for i in 1..times.len() { if times[i] < times[i - 1] { fail bad("The times of a clip go back.") } }
+        clip.seconds = std.f32.max(clip.seconds, times[times.len() - 1])
+        clip.tracks.push(Track { node, path, blend, times: move times, values: move values })
+    }
+    clip
+}
+
+fn DocMaterial.paint(m: DocMaterial, doc: Doc, images: u64, mut notes: Vec<str>) -> Paint fails { BadGlb } {
+    let b = m.pbr_metallic_roughness
+    if !b.base_color_factor.is_empty() && b.base_color_factor.len() != 4 { fail bad("A color does not have 4 numbers.") }
+    let color = if b.base_color_factor.is_empty() { math.Vec3.ONE } else { vec3(b.base_color_factor[0..3], 1.0)? }
+    if m.alpha_mode == "BLEND" { note(mut notes, "soft transparency (it gives holes)") }
+    let rough = slot(doc, b.metallic_roughness_texture, images, mut notes)?
+    let shade = slot(doc, m.occlusion_texture, images, mut notes)?
+    let p = Paint {
+        material: nullblood.r3d.Material {
+            color, metal: std.f32.clamp(b.metallic_factor, 0.0, 1.0), rough: std.f32.clamp(b.roughness_factor, 0.0, 1.0)
+            glow: vec3(m.emissive_factor, 0.0)?.scale(m.extensions.light.emissive_strength), grain: 0.0
+        }
+        color: slot(doc, b.base_color_texture, images, mut notes)?
+        glow: slot(doc, m.emissive_texture, images, mut notes)?
+        rough
+        normal: slot(doc, m.normal_texture, images, mut notes)?
+    }
+    p.two_sided = m.double_sided
+    if m.alpha_mode != "OPAQUE" && p.color is .Some(_) { 
+        // The alpha of the color multiplies the picture, so a small one makes more holes. Above 1 all is a hole.
+        let alpha = if b.base_color_factor.is_empty() { 1.0f32 } else { b.base_color_factor[3] }
+        p.cut = std.f32.clamp((if m.alpha_mode == "MASK" { m.alpha_cutoff } else { 0.5 }) / std.f32.max(alpha, 0.01), 0.05, 1.5)
+    }
+    if m.normal_texture is .Some(n) { p.bump = n.scale }
+    if shade is .Some(s) { if rough == .Some(s) { p.shade = true } else { note(mut notes, "a separate occlusion picture") } }
+    p
+}
+
+priv fn slot(doc: Doc, s: Option<DocSlot>, images: u64, mut notes: Vec<str>) -> Option<u32> fails { BadGlb } {
+    let .Some(t) = s else { return .None }
+    if t.tex_coord != 0 { note(mut notes, "a picture on the second UV set"); return .None }
+    if t.index.to_u64() >= doc.textures.len() { fail bad("A material has a texture that is not in the file.") }
+    let .Some(image) = doc.textures[t.index.to_u64()].source else { note(mut notes, "a picture with an unknown format"); return .None }
+    if image.to_u64() >= images { fail bad("A texture has a picture that is not in the file.") }
+    .Some(image)
+}

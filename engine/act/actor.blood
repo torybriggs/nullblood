@@ -1,0 +1,348 @@
+/// A figure that walks: where its feet are, how it leans, what its arms and its face do. It is in the rules, it is small, and it
+/// asks for no memory, so a game can have hundreds. `Figure` (figure.blood) makes the bones from it, and `Cast` draws them.
+///
+///     let steps = a.tick(nullblood.act.Motion { at, facing, velocity, grounded: true }) { _ => 0.0 }   // the height of the floor
+///     if steps.any() { .. }                                                                      // a foot came down: sound, dust
+///     a.act(.Wave, 90)                                                                           // one arm, while it walks
+///     a.look_at(goal)
+///
+/// A foot on the floor does not move until it lifts. It goes to the place where the body will be, so there is no table of
+/// clips: idle, walk, run and turn are one rule with other numbers, and each change between them is smooth.
+namespace nullblood.act
+
+/// The sizes of the body, in meters, for a figure of about 1.5 m.
+@derive(Copy)
+pub struct Build {
+    /// The joints of the legs: height and half of the distance between them.
+    pub hip: f32 = 0.47
+    pub hips: f32 = 0.085
+    pub thigh: f32 = 0.22
+    pub shin: f32 = 0.22
+    /// From the sole to the ankle.
+    pub ankle: f32 = 0.06
+    /// The shoulders: height and half of the distance.
+    pub shoulder: f32 = 0.77
+    pub shoulders: f32 = 0.155
+    pub arm: f32 = 0.17
+    pub forearm: f32 = 0.16
+    /// The joint between the body and the head, and the center of the head above it.
+    pub neck: f32 = 0.84
+    pub head: f32 = 0.25
+}
+
+/// What the body did in this tick. `Walker` gives all of it.
+@derive(Copy)
+pub struct Motion {
+    /// The feet.
+    pub at: math.Vec3
+    /// The turn around y: 0 looks along +z.
+    pub facing: f32 = 0.0
+    /// Without the motion of the floor.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub grounded: bool = true
+    /// How far the floor moved and turned in this tick.
+    pub ride: math.Vec3 = math.Vec3.ZERO
+    pub turned: f32 = 0.0
+}
+
+/// What the arms can do on their own. The legs go on.
+@derive(Copy, Eq)
+pub enum Act { Wave, Cheer, Push, Point, Think, Talk }
+
+@derive(Copy)
+pub struct Steps { pub left: bool = false, pub right: bool = false }
+pub fn Steps.any(s: Steps) -> bool { s.left || s.right }
+
+/// All that the picture needs at one moment. Two of them mix number by number.
+@derive(Copy)
+pub struct Sway {
+    /// Left and right: the soles, and how far the heel is up (0 to 1).
+    pub feet: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    pub heels: [f32; 2] = [0.0; 2]
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub facing: f32 = 0.0
+    /// Turns of the legs. The left foot comes down at 0 and the right one at 0.5. It only gets larger.
+    pub phase: f32 = 0.0
+    /// 0 stands, 1 walks or runs. And 0 walks, 1 runs.
+    pub pace: f32 = 0.0
+    pub run: f32 = 0.0
+    pub air: f32 = 0.0
+    /// 1 goes up, -1 falls.
+    pub rise: f32 = 0.0
+    /// To the front and to the left, radians.
+    pub lean: math.Vec2 = math.Vec2.ZERO
+    /// How much shorter the body is, after a landing.
+    pub crouch: f32 = 0.0
+    /// The turn of the head from the body: to the left and up, radians.
+    pub look: math.Vec2 = math.Vec2.ZERO
+    /// The weight of each `Act`, 0 to 1.
+    pub acts: [f32; 6] = [0.0; 6]
+    /// Where each hand holds something in the world, and how much it does, 0 to 1.
+    pub hands: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    pub holds: [f32; 2] = [0.0; 2]
+    /// -1 is sad or angry, 1 is happy. And -1 is angry, 1 is worried or surprised.
+    pub smile: f32 = 0.25
+    pub brow: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Foot { down: bool = true, from: math.Vec3 = math.Vec3.ZERO, part: f32 = 0.0, wait: u32 = 0, early: bool = false }
+
+@derive(Copy)
+pub struct Actor {
+    pub build: Build = Build {}
+    /// It makes the blinks and the small motions of one figure different from the others.
+    pub seed: u32 = 0
+    pub now: Sway = Sway {}
+    pub was: Sway = Sway {}
+    feet: [Foot; 2] = [Foot {}; 2]
+    speed: math.Vec3 = math.Vec3.ZERO
+    lean: nullblood.feel.Spring2 = nullblood.feel.Spring2 {}
+    crouch: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    look: nullblood.feel.Spring2 = nullblood.feel.Spring2 {}
+    fall: f32 = 0.0
+    acts: [nullblood.feel.Timer; 6] = [nullblood.feel.Timer {}; 6]
+    grip: [bool; 2] = [false; 2]
+    /// Where each hand holds in the next tick.
+    reach: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    mood: math.Vec2 = math.Vec2 { x: 0.25, y: 0.0 }
+}
+
+pub fn Actor.new(seed: u32, at: math.Vec3, facing: f32 = 0.0, build: Build = Build {}) -> Actor {
+    let a = Actor { build, seed }
+    a.stand(at, facing)
+    a
+}
+
+/// At once at a new place, at rest.
+pub fn Actor.stand(mut a: Actor, at: math.Vec3, facing: f32) {
+    let s = Sway { at, facing, phase: a.now.phase, smile: a.now.smile, brow: a.now.brow }
+    for k in 0..2 { s.feet[k] = at.add(home(a.build, k, facing)) }
+    a = Actor { build: a.build, seed: a.seed, mood: a.mood, now: s, was: s }
+}
+
+/// Starts an act, or makes it longer. It comes and goes softly.
+pub fn Actor.act(mut a: Actor, what: Act, ticks: u32) { a.acts[number(what)].start(ticks) }
+pub fn Actor.acts_now(a: Actor, what: Act) -> bool { a.acts[number(what)].live() }
+
+/// The left (0) or the right (1) hand goes to a point in the world: an edge, a lever, the hand of a friend, the way of a sword.
+/// Call it in each tick before `tick`. Without it the hand goes back to the walk.
+pub fn Actor.hold(mut a: Actor, hand: u64, at: math.Vec3) {
+    a.grip[hand] = true
+    a.reach[hand] = at
+}
+
+/// `smile`: -1 to 1. `brow`: -1 is angry, 1 is worried or surprised.
+pub fn Actor.feel(mut a: Actor, smile: f32, brow: f32) { a.mood = math.Vec2.new(smile, brow) }
+
+/// The head and the eyes follow a point in the world. A point behind it is too far for the neck, and it looks ahead.
+pub fn Actor.look_at(mut a: Actor, goal: math.Vec3) {
+    let way = goal.sub(a.now.at.add(math.Vec3.Y.scale(a.build.neck + a.build.head)))
+    let side = nullblood.feel.wrap_angle(std.f32.atan2(way.x, way.z) - a.now.facing)
+    let up = std.f32.atan2(way.y, std.f32.hypot(way.x, way.z))
+    a.look.to = if side.abs() < 1.9 { math.Vec2.new(std.f32.clamp(side, -1.15, 1.15), std.f32.clamp(up, -0.6, 0.6)) } else { math.Vec2.ZERO }
+}
+pub fn Actor.look_ahead(mut a: Actor) { a.look.to = math.Vec2.ZERO }
+
+fn number(what: Act) -> u64 { match what { .Wave => 0u64, .Cheer => 1, .Push => 2, .Point => 3, .Think => 4, .Talk => 5 } }
+
+/// The place of a foot at rest, from the middle between the feet.
+priv fn home(b: Build, k: u64, facing: f32) -> math.Vec3 {
+    let side: f32 = if k == 0 { b.hips } else { -b.hips }
+    math.Quat.from_rotation_y(facing).mul_vec3(math.Vec3.new(side * 1.15, 0.0, 0.02))
+}
+
+const LEAN: nullblood.feel.Spring = nullblood.feel.Spring { hz: 2.2, damping: 0.7 }
+const CROUCH: nullblood.feel.Spring = nullblood.feel.Spring { hz: 3.4, damping: 0.5 }
+const LOOK: nullblood.feel.Spring = nullblood.feel.Spring { hz: 1.8, damping: 0.9 }
+
+/// The same body, `k` times as large.
+pub fn Build.sized(b: Build, k: f32) -> Build {
+    Build {
+        hip: b.hip * k, hips: b.hips * k, thigh: b.thigh * k, shin: b.shin * k, ankle: b.ankle * k
+        shoulder: b.shoulder * k, shoulders: b.shoulders * k, arm: b.arm * k, forearm: b.forearm * k, neck: b.neck * k, head: b.head * k
+    }
+}
+
+/// The numbers below are for a leg of 0.47 m. A longer leg takes longer steps, and it starts to run at a higher speed (the rule of Froude):
+/// lengths grow with this, speeds with its root.
+fn Build.scale(b: Build) -> f32 { b.hip / 0.47 }
+
+/// The meters of one step (from a left foot to a right foot), and the part of a turn that a foot is on the floor.
+priv fn stride(speed: f32) -> f32 { 0.34 + 0.125 * speed }
+priv fn standing(run: f32) -> f32 { 0.62 - 0.34 * run }
+
+/// One tick. `floor` gives the height of the floor at a place. It runs one time for each step.
+pub fn Actor.tick(mut a: Actor, m: Motion, floor: math.Vec3 -> f32) -> Steps {
+    let out = Steps {}
+    let s = a.now
+    a.was = s
+    s.at = m.at
+    s.facing = m.facing
+    let speed = std.f32.hypot(m.velocity.x, m.velocity.z)
+    let moving = speed > 0.35
+    let size = a.build.scale()
+    let quick = speed / size.sqrt()
+    let change = math.Vec3.new(m.velocity.x - a.speed.x, 0.0, m.velocity.z - a.speed.z)
+    a.speed = math.Vec3.new(m.velocity.x, 0.0, m.velocity.z)
+
+    // The feet go with the floor below them.
+    if m.ride != math.Vec3.ZERO || m.turned != 0.0 {
+        let turn = math.Quat.from_rotation_y(m.turned)
+        let middle = a.was.at
+        for k in 0..2 {
+            s.feet[k] = turn.mul_vec3(s.feet[k].sub(middle)).add(middle).add(m.ride)
+            a.feet[k].from = turn.mul_vec3(a.feet[k].from.sub(middle)).add(middle).add(m.ride)
+        }
+    }
+
+    let started = moving && a.was.pace < 0.02 && s.pace < 0.02
+    s.pace = nullblood.feel.approach(s.pace, if moving { std.f32.min(quick / 1.2, 1.0) } else { 0.0 }, 0.09)
+    s.run = nullblood.feel.approach(s.run, std.f32.smoothstep(2.2, 4.0, quick), 0.07)
+    s.air = nullblood.feel.approach(s.air, if m.grounded { 0.0 } else { 1.0 }, if m.grounded { 0.2 } else { 0.12 })
+
+    if m.grounded {
+        let landed = a.fall != 0.0
+        if landed {
+            // A landing: both feet are down, and the body goes on into the knees.
+            for k in 0..2 { a.feet[k] = Foot {}; s.feet[k].y = floor(s.feet[k]) }
+            a.crouch.v += std.f32.clamp(-a.fall * 0.35, 0.0, 3.0)
+            a.fall = 0.0
+            out.left = true
+            out.right = true
+        }
+        let long = stride(quick) * 2.0 * size
+        // A foot stays down only as long as the leg reaches it.
+        let stand = std.f32.min(standing(s.run), mix(0.7, 0.45, s.run) * size / long)
+        // From rest, the foot that is farther behind goes first, at once.
+        if started {
+            let first = if s.feet[0].sub(s.feet[1]).dot(a.speed) <= 0.0 { 0.0f32 } else { 0.5 }
+            s.phase = s.phase.floor() + 1.0 + stand + first
+        }
+        let ahead = if speed > 0.01 { a.speed.scale(1.0 / speed) } else { math.Vec3.ZERO }
+        // After a landing in a run the front foot stands, for as long as its place below the body gives it. The other one lifts.
+        if landed && moving {
+            let front: u64 = if s.feet[0].sub(s.feet[1]).dot(ahead) >= 0.0 { 0 } else { 1 }
+            let off = s.feet[front].sub(m.at.add(home(a.build, front, m.facing))).dot(ahead)
+            s.phase = s.phase.floor() + 1.0 + front.to_f32() * 0.5 + std.f32.clamp(stand * 0.5 - off / long, 0.0, stand)
+        }
+        let turns = if moving { speed * nullblood.DT / long } else { 0.0 }
+        s.phase += turns
+        for k in 0..2 {
+            let rest = m.at.add(home(a.build, k, m.facing))
+            let p = part_of(s.phase + k.to_f32() * 0.5)
+            let f = a.feet[k]
+            if f.down {
+                let off = math.Vec2.new(s.feet[k].x - rest.x, s.feet[k].z - rest.z).length()
+                let other = a.feet[1 - k].down
+                f.wait = if off > 0.03 * size { f.wait + 1 } else { 0 }
+                if p < 0.5 { f.early = false }
+                let lift = if moving { (p >= stand && !f.early) || off > 0.5 * size } else { other && (off > 0.14 * size || f.wait > 14) }
+                if lift { f = Foot { down: false, from: s.feet[k] } }
+            }
+            if !f.down {
+                // It comes down when its turn begins again, also if the speed changes in the air.
+                let part = if p >= stand { (1.0 - f.part) / std.f32.max(1.0 - p, turns) } else { 1.0 / (1.0 - stand) }
+                // A foot that lifts at the end of its turn needs 6 ticks too, so it never jumps to its place. If it is late, it hurries.
+                let rate = if moving { std.f32.clamp(turns * part, if p < stand { 0.12 } else { 0.03 }, 0.17) } else { 0.085 }
+                f.part = std.f32.min(f.part + rate, 1.0)
+                // Where the body will be in the middle of the time that this foot stands.
+                let left = (1.0 - f.part) * (1.0 - stand)
+                // The first and the last step of a walk grow and shrink with the pace and the speed, so the goal does not jump.
+                let goal = rest.add(ahead.scale((left + stand * 0.5) * long * std.f32.min(std.f32.min(s.pace * 3.4, speed / 0.35), 1.0)))
+                goal.y = floor(goal)
+                let q = f.part
+                let ease = q * q * (3.0 - 2.0 * q)
+                let high = (std.f32.PI * q).sin() * (0.05 + s.pace * (0.03 + 0.13 * s.run)) * size
+                s.feet[k] = f.from.lerp(goal, ease)
+                s.feet[k].y = std.f32.max(s.feet[k].y, (goal.y - f.from.y) * std.f32.min(q * 1.8, 1.0) + f.from.y) + high
+                s.heels[k] = (1.0 - q) * (1.0 - q) * s.pace * (0.6 + 0.4 * s.run) * std.f32.min(q * 6.0, 1.0)
+                if f.part >= 1.0 {
+                    // Down before its time, because the speed changed: it waits for its next turn.
+                    f = Foot { early: p > 0.5 }
+                    s.feet[k] = goal
+                    s.heels[k] = 0.0
+                    if k == 0 { out.left = true } else { out.right = true }
+                }
+            }
+            a.feet[k] = f
+        }
+    } else {
+        a.fall = std.f32.min(a.fall, std.f32.min(m.velocity.y, -0.01))
+        s.rise = nullblood.feel.approach(s.rise, std.f32.clamp(m.velocity.y / 5.0, -1.0, 1.0), 0.12)
+        // One knee goes up, the other leg hangs behind. In the fall both feet look for the floor.
+        let turn = math.Quat.from_rotation_y(m.facing)
+        let up = std.f32.max(s.rise, 0.0)
+        for k in 0..2 {
+            let front = k == 0
+            let hang = math.Vec3.new(
+                (if front { a.build.hips } else { -a.build.hips }) * 1.2
+                (if front { 0.10 + 0.10 * up } else { 0.02 + 0.08 * up }) * size
+                (if front { 0.10 + 0.08 * s.pace } else { -0.10 - 0.12 * s.pace }) * size)
+            let goal = m.at.add(turn.mul_vec3(hang))
+            // With the body, and softly to its place.
+            s.feet[k] = s.feet[k].add(m.at.sub(a.was.at)).lerp(goal, 0.22)
+            s.heels[k] = nullblood.feel.approach(s.heels[k], if front { 0.15 } else { 0.7 }, 0.08)
+            a.feet[k] = Foot { down: false, from: s.feet[k], part: 0.0 }
+        }
+    }
+
+    // It leans into a start and a turn, and back in a stop.
+    let around = math.Quat.from_rotation_y(-m.facing)
+    let push = around.mul_vec3(change.scale(1.0 / nullblood.DT))
+    let own = around.mul_vec3(a.speed)
+    a.lean.to = math.Vec2.new(std.f32.clamp(push.z * 0.008 + own.z / size.sqrt() * 0.032, -0.35, 0.45), std.f32.clamp(push.x * 0.010, -0.4, 0.4))
+    a.lean.step(LEAN, nullblood.DT)
+    s.lean = a.lean.x
+    a.crouch.step(CROUCH, nullblood.DT)
+    s.crouch = std.f32.clamp(a.crouch.x, -0.06, 0.2)
+    a.look.step(LOOK, nullblood.DT)
+    s.look = a.look.x
+    for i in 0..6 {
+        a.acts[i].tick()
+        s.acts[i] = nullblood.feel.approach(s.acts[i], if a.acts[i].live() { 1.0 } else { 0.0 }, 0.075)
+    }
+    for k in 0..2 {
+        s.holds[k] = nullblood.feel.approach(s.holds[k], if a.grip[k] { 1.0 } else { 0.0 }, 0.16)
+        if a.grip[k] { s.hands[k] = a.reach[k] }
+        a.grip[k] = false
+        // A hand that starts to hold has no old place.
+        if a.was.holds[k] == 0.0 { a.was.hands[k] = s.hands[k] }
+    }
+    s.smile = nullblood.feel.approach(s.smile, a.mood.x, 0.06)
+    s.brow = nullblood.feel.approach(s.brow, a.mood.y, 0.08)
+    a.now = s
+    out
+}
+
+priv fn part_of(x: f32) -> f32 { x - x.floor() }
+
+fn mix(a: f32, b: f32, part: f32) -> f32 { a + (b - a) * part }
+
+/// The moment of the picture between two ticks.
+pub fn Actor.at(a: Actor, alpha: f32) -> Sway {
+    let (x, y) = (a.was, a.now)
+    let s = y
+    for k in 0..2 {
+        s.feet[k] = x.feet[k].lerp(y.feet[k], alpha)
+        s.heels[k] = mix(x.heels[k], y.heels[k], alpha)
+    }
+    s.at = x.at.lerp(y.at, alpha)
+    s.facing = x.facing + nullblood.feel.wrap_angle(y.facing - x.facing) * alpha
+    s.phase = mix(x.phase, y.phase, alpha)
+    s.pace = mix(x.pace, y.pace, alpha)
+    s.run = mix(x.run, y.run, alpha)
+    s.air = mix(x.air, y.air, alpha)
+    s.rise = mix(x.rise, y.rise, alpha)
+    s.lean = x.lean.lerp(y.lean, alpha)
+    s.crouch = mix(x.crouch, y.crouch, alpha)
+    s.look = x.look.lerp(y.look, alpha)
+    for i in 0..6 { s.acts[i] = mix(x.acts[i], y.acts[i], alpha) }
+    for k in 0..2 {
+        s.hands[k] = x.hands[k].lerp(y.hands[k], alpha)
+        s.holds[k] = mix(x.holds[k], y.holds[k], alpha)
+    }
+    s.smile = mix(x.smile, y.smile, alpha)
+    s.brow = mix(x.brow, y.brow, alpha)
+    s
+}

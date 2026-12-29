@@ -1,0 +1,119 @@
+/// The debug menu in the loop of the game: `nullblood.debug`. Without it, `App.debug` is `.None` and none of this runs.
+namespace nullblood
+
+/// Gives the tick to the debug menu first. `.None`: the player has the game. A number: the World gets so many ticks, with nobody at the keys.
+fn App.probe<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) -> Option<u32> {
+    let .Some(d) = std.mem.replace(mut a.debug, .None) else { return .None }
+    if d.spot != "" {
+        let s = Save { way: .Read, text: std.mem.replace(mut d.spot, "") }
+        Sim.spot<S>(mut a.sim, mut s)
+    }
+    if a.gpu.pause.probe {
+        a.gpu.pause.probe = false
+        d.asked = true
+    }
+    d.tick(a.input, a.gpu, Sim.asks<S>(a.sim).pause != .Never)
+    if d.open {
+        let p = d.page(mut a.gpu)
+        if d.of_game() {
+            Sim.debug<S>(mut a.sim, mut p)
+            let k = nullblood.feel.Knobs.all()
+            Sim.knobs<S>(mut a.sim, mut k)
+            for (name, value) in d.knobs(mut p, k.rows) { let _ = a.tune(name, value) }
+        }
+        d.take(move p, mut a.gpu)
+        if d.resizes(a.gpu) { View.resize<V>(mut a.view, mut a.gpu) }
+    } else { d.steer(a.input, mut a.gpu) }
+    a.gpu.pause.hidden = d.open
+    a.gpu.lens.free = d.free(a.gpu)
+    let n = d.ticks(a.gpu.lens.fly)
+    a.debug = .Some(move d)
+    n
+}
+
+/// Ticks of the World with an input that has nothing.
+fn App.idle<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, ticks: u32) {
+    let nobody = Input { width: a.input.width, height: a.input.height, ..Input.new() }
+    a.audio.hold(ticks == 0 && a.debug is .Some(_) && a.stands())
+    for _ in 0..ticks {
+        Sim.tick<S>(mut a.sim, nobody)
+        View.hear<V>(mut a.view, a.sim, mut a.audio)
+    }
+}
+
+/// "New walk" made a new World, so what the menu changed in the old one is gone, and this run is saved.
+fn App.fresh_probe<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) {
+    let .Some(d) = std.mem.replace(mut a.debug, .None) else { return }
+    d.renew()
+    a.debug = .Some(move d)
+}
+
+/// The World changed from the debug menu, so nothing of this run is saved.
+fn App.unsaved<S: Sim + std.Storable, V: View<S> + std.Storable>(a: App<S, V>) -> bool { if a.debug is .Some(d) { d.dirty } else { false } }
+fn App.stands<S: Sim + std.Storable, V: View<S> + std.Storable>(a: App<S, V>) -> bool { if a.debug is .Some(d) { d.stands } else { false } }
+
+fn App.probes<S: Sim + std.Storable, V: View<S> + std.Storable>(a: App<S, V>) -> bool { if a.debug is .Some(d) { d.open } else { false } }
+
+/// A script sees the menu while it is open, and a changed World always.
+fn App.probe_state<S: Sim + std.Storable, V: View<S> + std.Storable>(a: App<S, V>, move state: str) -> str {
+    let .Some(d) = a.debug else { return state }
+    if !(d.open || d.dirty) || !state.starts_with("{") { return state }
+    let rest = state[1..state.len()]
+    if rest == "}" { "{\"debug\":${d.state()}}" } else { "{\"debug\":${d.state()},$rest" }
+}
+
+/// Draws the menu over the picture of the game, and counts what the picture had.
+fn App.draw_probe<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) {
+    let .Some(d) = std.mem.replace(mut a.debug, .None) else { return }
+    let .Some(c) = std.mem.replace(mut a.over, .None) else { return }
+    d.count(a.gpu.words)
+    let lens = a.gpu.lens
+    a.gpu.lens.hud = true
+    a.gpu.lens.free = [0.0; 4]
+    c.begin(a.gpu, nullblood.r2d.Camera {})
+    c.hud()
+    d.draw(mut c)
+    c.end_over(mut a.gpu)
+    a.gpu.lens = lens
+    a.debug = .Some(move d)
+    a.over = .Some(move c)
+}
+
+/// Starts the game with the values of the debug text.
+fn debugging<S: Sim + std.Storable, V: View<S> + std.Storable>(seed: u32, move g: nullblood.gfx.Gpu, text: str) -> App<S, V> {
+    let d = nullblood.debug.Debug.open(text, mut g)
+    let a = App.open<S, V>(d.seed_of(seed), move g)
+    a.over = .Some(nullblood.r2d.Canvas.open(mut a.gpu, nullblood.r2d.Atlas.new(16), true))
+    a.gpu.pause.debug = true
+    a.debug = .Some(move d)
+    move a
+}
+
+fn App.fit_probe<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>) {
+    let .Some(c) = std.mem.replace(mut a.over, .None) else { return }
+    c.resize(mut a.gpu)
+    a.over = .Some(move c)
+}
+
+/// Counts a displayed frame, and gives the speed of the clock.
+fn App.probe_frame<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, ms: f32) -> f64 {
+    let .Some(d) = std.mem.replace(mut a.debug, .None) else { return 1.0 }
+    d.frame(ms)
+    let speed = d.speed()
+    a.debug = .Some(move d)
+    speed
+}
+
+/// The host gives its facts, and gets what it must do and the text for it: `nullblood_debug`.
+pub fn App.debug_orders<S: Sim + std.Storable, V: View<S> + std.Storable>(mut a: App<S, V>, facts: str) -> (u32, str) {
+    let .Some(d) = std.mem.replace(mut a.debug, .None) else { return (0, "") }
+    d.hear(facts)
+    let (bits, text) = d.orders()
+    if bits & nullblood.debug.RESTART != 0 {
+        let s = Save { way: .Write }
+        Sim.spot<S>(mut a.sim, mut s)
+        text = d.carry(text, s.text)
+    }
+    a.debug = .Some(move d)
+    (bits, text)
+}

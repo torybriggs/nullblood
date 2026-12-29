@@ -1,0 +1,516 @@
+/// The paint of all far things. These looks have `glow`, so no lamp and no shadow costs time here: the look makes
+/// its own light from the sun of the chapter, the color of the layer, and the air between.
+///
+/// `Instance.data`: x is the color (24 bits), y a seed or delay (0 to 1), z the part of the haze that counts,
+/// w the chapter (0 to 3), plus 8 for a picture in the water.
+namespace afterglow.far
+
+@derive(Copy)
+struct Looks { land: nullblood.r3d.Look, tower: nullblood.r3d.Look, sign: nullblood.r3d.Look, halo: nullblood.r3d.Look, water: nullblood.r3d.Look }
+
+fn Looks.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Looks {
+    let air = "${afterglow.art.RELIGHT_WGSL}$AIR"
+    Looks {
+        land: s.look(mut gpu, "$air$RIPPLE$LAND"), tower: s.look(mut gpu, "$air$RIPPLE$TOWER"), sign: s.look(mut gpu, "$air$RIPPLE$SIGN")
+        halo: s.look(mut gpu, "$air$RIPPLE$HALO", true), water: s.look(mut gpu, "$air$RIPPLE$WATER", true)
+    }
+}
+
+/// The palette of the level as rows in `Scene.params`, after the rows of the land. Air near, middle and far, sun,
+/// lamp, accent, snow. The first row has the haze in W, the second one the quality.
+/// `clear`: how much more of its own color the middle distance keeps.
+const COLORS_AT: u64 = 15
+
+fn set_colors(mut s: nullblood.r3d.Scene, p: afterglow.art.Palette, quality: u32, clear: f32) {
+    let rows = [nullblood.r3d.rgb(p.near).lerp(nullblood.r3d.rgb(p.far), 0.3), nullblood.r3d.rgb(p.far).lerp(nullblood.r3d.rgb(p.fog), 0.45 - clear), nullblood.r3d.rgb(p.fog).lerp(nullblood.r3d.rgb(p.sky_low), 0.35), nullblood.r3d.rgb(p.sun), nullblood.r3d.rgb(p.lamp), nullblood.r3d.rgb(p.accent), nullblood.r3d.rgb(0x7c84c4)]
+    for i in 0..rows.len() { s.params[COLORS_AT + i] = math.Vec4.new(rows[i].x, rows[i].y, rows[i].z, if i == 0 { p.haze } else if i == 1 { quality.to_f32() } else { 0.0 }) }
+}
+
+/// Color, air and wave. `far_out` takes the fog of the engine off again: the air of this file is the only one.
+const AIR: str = r"
+fn far_theme(w: f32) -> i32 { return i32(w + 0.5) & 3; }
+fn far_color(k: i32) -> vec3f { return frame.params[15 + k].rgb; }
+fn far_ink(x: f32) -> vec3f {
+  let u = u32(x + 0.5);
+  let c = vec3f(f32((u >> 16u) & 255u), f32((u >> 8u) & 255u), f32(u & 255u)) / 255.0;
+  return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c < vec3f(0.04045));
+}
+fn far_ramp(f: f32) -> vec3f {
+  return mix(mix(far_color(0), far_color(1), min(f * 2.0, 1.0)), far_color(2), max(f * 2.0 - 1.0, 0.0));
+}
+fn far_amount(d: f32) -> f32 { return 1.0 - exp(-max(d - 20.0, 0.0) * frame.params[15].w); }
+// The share of light that gets through the fog of the engine. The same numbers as in `fogged`, without its texture.
+fn far_clear(in: SurfaceIn) -> f32 {
+  let fall = max(frame.fog.y, 1e-4);
+  let rise = -fall * in.view.y * in.distance;
+  let amount = select(in.distance, in.distance * (1.0 - exp(-clamp(rise, -30.0, 60.0))) / rise, abs(rise) > 1e-3);
+  return exp(-min(frame.fog.x * exp(-fall * clamp(frame.eye.y - frame.fog.z, -20.0, 1e4)) * amount, 4.6));
+}
+fn far_out(in: SurfaceIn, c: vec3f) -> vec4f {
+  // The alpha below 1 says that this is far: the beams of the sun can go in front of it.
+  if (frame.fog.x <= 0.0) { return vec4f(c, 0.98); }
+  return vec4f((c - fogged(vec3f(0), -in.view, in.distance)) / far_clear(in), 0.98);
+}
+"
+
+/// `code` is `Paint`: 0 body, 1 snow, 2 lamp, 3 accent, 4 rim, 5 blink, 6 water.
+const LAND: str = r"
+// The way from the disc of the sun or moon to this pixel, as in the sky. The eye sees more light in the air near it.
+fn land_sun(in: SurfaceIn) -> vec2f {
+  return vec2f(-in.view.x, -in.view.y) / max(in.view.z, 0.1) - vec2f(frame.params[8].w, frame.params[9].w + frame.params[2].x * 0.185);
+}
+// Still water: the sky upside down, the dark other bank, and the path of light under the sun.
+fn land_water(in: SurfaceIn, theme: i32, far: f32, air: vec3f, sun: vec3f) -> vec3f {
+  let t = frame.time.x;
+  let ice = theme == 3;
+  // The ice has large calm fields.
+  let p = in.world.xz * select(1.0, 0.35, ice);
+  let slow = select(1.0, 0.0, ice);
+  let a = soft_noise(vec2f(p.x * 0.11 + t * 0.12 * slow, p.y * 0.5 - t * 0.22 * slow));
+  let b = soft_noise(vec2f(p.x * 0.6 - t * 0.25 * slow, p.y * 1.9 + t * 0.5 * slow));
+  let wave = a * 0.6 + b * 0.4 - 0.5;
+  let v = vec2f(-in.view.x, in.view.y) / max(in.view.z, 0.1);
+  // Far water is calm in the picture.
+  let h = v.y + wave * select(min(0.1, 0.01 + 0.3 * v.y), 0.02, ice);
+  var c = mix(frame.params[6].rgb, frame.params[5].rgb, smoothstep(0.02, 0.2, h));
+  c = mix(c, frame.params[4].rgb, smoothstep(0.14, 0.4, h)) * 0.86;
+  c = mix(air * 0.72, c, smoothstep(in.edge - 0.012, in.edge + 0.016, h));
+  let dx = v.x - frame.params[8].w;
+  let path = exp(-dx * dx / (0.0006 + 0.012 * max(v.y, 0.0)));
+  c += sun * path * (0.22 + 2.4 * smoothstep(0.02, 0.2, wave));
+  if (ice) { c = mix(c, far_color(6) * 1.1, 0.7 * smoothstep(0.35, 0.8, a * 0.8 + b * 0.2 + 0.1 * in.uv.x)); }
+  // Mist over the far bank.
+  return mix(c, air, saturate(far * 0.35 + 0.45 * smoothstep(0.22, 0.0, in.uv.x)));
+}
+fn glow(in: SurfaceIn) -> vec4f {
+  let theme = far_theme(in.data.w);
+  // Dusk and the quarry keep more of their own colors: they have the most layers.
+  let far = far_amount(in.distance) * select(1.0, 0.8, theme < 2);
+  let ink = far_ink(in.data.x);
+  let code = i32(in.uv.y + 0.5);
+  let lamp = far_color(4);
+  let at = in.world.xz;
+  let age = max(relight_age(frame.params[1], at), relight_age(frame.params[0], at));
+  let on = relit(at);
+  if (code == 5) { return far_out(in, far_ramp(far) * 0.6 + vec3f(1.0, 0.1, 0.05) * on * (0.3 + 1.6 * smoothstep(0.4, 1.0, sin(frame.time.x * 1.9 + in.data.y * 20.0)))); }
+  if (code == 2 || code == 3) {
+    let wait = fract(in.edge + in.data.y) * 1.4;
+    var shine = on * smoothstep(wait, wait + 0.3, age + 0.05);
+    if (in.data.w > 7.5) { shine *= smoothstep(0.3, 0.6, far_ripple(in).y) * 1.4; }
+    let c = far_color(select(4, 5, code == 3));
+    return far_out(in, mix(mix(ink * 0.12, far_ramp(far), max(far, 0.25) * 0.8), c * mix(1.9, 1.3, far), shine));
+  }
+  let dawn = frame.params[2].x;
+  let high = theme == 3;
+  // The sun of the summit comes with the dawn. A moon has less light.
+  let power = select(mix(1.0, 0.45, frame.params[7].w), dawn, high);
+  let sun = mix(far_color(3), vec3f(1.0, 0.55, 0.28), select(0.0, 0.5, high));
+  let way = land_sun(in);
+  let near_sun = exp(-dot(way, way) * 9.0) * power;
+  var air = far_ramp(far) * mix(vec3f(1), vec3f(1.5, 1.0, 0.82), select(0.0, dawn * 0.6, high)) + sun * near_sun * far * 0.3;
+  if (code == 6) { return far_out(in, land_water(in, theme, far, air, sun * power)); }
+  let n = normalize(in.normal);
+  let haze = in.uv.x * in.data.z;
+  let land = in.data.z > 0.5;
+  let w = in.world.xy;
+  // The light rakes over the land from the side of the sun: one side of each fold is warm, the other one cool.
+  var rake = smoothstep(0.32, 0.92, dot(n, normalize(vec3f(frame.sun.x * 1.9, 0.62, 0.4))));
+  // Broad strokes that follow the form.
+  // On snow they run down the slope.
+  let stroke = select(vec2f(w.x * 0.35 + w.y * 0.2, w.y * 0.9 - w.x * 0.12), vec2f(w.x * 0.7 + w.y * 0.12, w.y * 0.17 + in.world.z * 0.1), code == 1);
+  let brush = soft_fbm(stroke * mix(1.0, 0.35, far), 3) - 0.44;
+  var base = ink * in.edge * 2.0;
+  var lit = sun * base * 1.3 * power;
+  // How the form shows in the air, and where the light of the lamps lies when they are on.
+  var form = 0.86 + 0.34 * rake;
+  var pool = 0.0;
+  if (code == 1) {
+    // Snow lies where the slope is not steep. The wind bares the ribs.
+    let hold = n.y * 0.62 + n.x * 0.12 - haze * 0.15 - 0.4 + brush * mix(0.36, 0.55, far);
+    let cover = smoothstep(-0.05, mix(0.16, 0.08, far), hold);
+    base *= 1.0 + brush;
+    let white = far_color(6);
+    base = mix(base, white * mix(0.2, 0.62, smoothstep(0.0, 0.75, far)), cover);
+    // The aurora is a large soft lamp above.
+    lit = mix(base * 0.5, white * mix(0.42, 0.75, far), cover) + frame.params[12].rgb * 0.09 * n.y * cover * (1.0 - dawn) + sun * power * 0.42 * cover;
+  } else if (land && theme == 0) {
+    // Fields: wheat, stubble, meadow and turned earth, each with its own rows.
+    let field = vec2f(w.x * 0.036 + in.world.z * 0.02, in.world.z * 0.1 + w.x * 0.009);
+    let id = floor(field);
+    let e = abs(fract(field) - 0.5);
+    let k = hash21(id);
+    let wheat = step(0.42, k);
+    let crop = mix(mix(vec3f(0.5, 0.42, 0.2), vec3f(0.62, 0.3, 0.2), step(0.2, k)), mix(vec3f(1.0, 0.62, 0.24), vec3f(0.95, 0.5, 0.22), step(0.75, k)), wheat);
+    let turn = (hash21(id + 7.0) - 0.5) * 1.6;
+    let row = sin(w.x * mix(8.5, 2.4, far) + in.world.z * turn * 2.0);
+    let fine = (1.0 - smoothstep(0.35, 0.7, far)) * smoothstep(0.45, 0.85, n.y);
+    // The wind goes over the wheat in long waves.
+    let wind = wheat * (soft_noise(vec2f(w.x * 0.09 - frame.time.x * 0.55, in.world.z * 0.16)) - 0.45);
+    base *= (0.8 + 0.45 * k) * (1.0 + 0.15 * row * fine) * (1.0 - 0.35 * smoothstep(0.465, 0.49, max(e.x, e.y)));
+    lit = sun * crop * (0.3 + 0.08 * row * fine + 0.3 * wind) * power;
+    form = 0.7 + 0.42 * rake;
+  } else if (land && theme == 1) {
+    // Beds and drill marks in the walls, gravel on the floors. The moon lies on each floor.
+    let floor_part = smoothstep(0.35, 0.75, n.y);
+    let marks = soft_noise(vec2f(w.x * 1.1, w.y * 0.07 + in.world.z * 0.02)) * 0.7 + 0.6 * soft_noise(vec2f(w.x * 0.05, w.y * 1.3));
+    base *= mix(mix(0.4 + 0.85 * marks, 1.0, smoothstep(0.25, 0.7, far)), 0.8 + brush, floor_part);
+    // Each bench has a bright lip and a dark foot, also far away.
+    rake = saturate(rake * 0.55 + (in.edge - 0.42) * 1.1);
+    lit = mix(base * 1.5, sun * 0.13 * (0.75 + brush), floor_part);
+    form = 0.52 + 0.74 * rake;
+    pool = smoothstep(-0.2, 0.3, brush) * 0.08 + 0.07;
+  }
+  var c = base * (0.66 + 0.3 * n.y + 0.1 * n.z + brush * 0.42) + lit * rake;
+  let toward = max(dot(n.xy, normalize(frame.sun.xy)), 0.0);
+  c += sun * power * pow(max(1.0 - abs(n.z), 0.0), 3.0) * toward * 0.2;
+  if (land) {
+    // The crest of each layer has a thin line of light, strong near the sun.
+    let crest = smoothstep(0.014, 0.0, in.uv.x) * (0.4 + 0.6 * smoothstep(0.3, 0.7, brush + 0.5));
+    c += (sun * power * (0.1 + 0.5 * near_sun) + base * 0.6) * crest * mix(0.8, 0.45, far);
+  }
+  if (code == 4) { c = far_color(2) * 1.5; }
+  c *= mix(vec3f(0.68, 0.76, 0.96), vec3f(1.12, 1.03, 0.92), on);
+  // The form stays in the air: a far hill is a light shape on a light air.
+  c = mix(c, air * form + lit * rake * 0.25, far);
+  // Dusk is darker where the power is still off.
+  if (theme == 0) { c *= mix(vec3f(0.8, 0.8, 0.9), vec3f(1), on); }
+  c += lamp * pool * on * (0.3 + 0.7 * rake);
+  c += lamp * vec3f(1.2, 0.8, 0.55) * relight_front(at) * (0.03 + 0.12 * max(n.y, 0.0) + 0.8 * base + 0.25 * c) * mix(1.0, 0.7, far);
+  // Mist lies at the foot of each layer, so it stands out from the next one. Slow banks move in it.
+  if (haze > 0.01) {
+    let bank = soft_noise(vec2f(w.x * 0.03 + frame.time.x * 0.05 + in.world.z * 0.07, w.y * 0.09)) - 0.5;
+    let mist = far_ramp(min(1.0, far + 0.3)) * mix(vec3f(1), vec3f(1.3, 1.0, 0.86), select(0.0, dawn, high)) + sun * near_sun * 0.25;
+    c = mix(c, mist * select(1.0, 0.86, theme == 0), saturate(haze * (1.0 + bank * 1.1)));
+  }
+  return far_out(in, c);
+}
+"
+
+/// A light in the water breaks into short bars. The place where the ray meets the water moves the picture.
+const RIPPLE: str = r"
+fn far_ripple(in: SurfaceIn) -> vec2f {
+  // The water is about 14 m below the eye. The true height changes only the size of the waves.
+  let p = frame.eye.xyz - in.view * 14.0 / max(in.view.y, 0.02);
+  let k = p.z * mix(1.4, 0.5, saturate(in.distance / 200.0));
+  let a = soft_noise(vec2f(p.x * 0.22 + frame.time.x * 0.22, k * 1.7 - frame.time.x * 0.5));
+  let b = soft_noise(vec2f(p.x * 0.7 - frame.time.x * 0.3, k * 4.1 + frame.time.x * 0.8));
+  return vec2f(a * 0.6 + b * 0.4 - 0.5, b);
+}
+"
+
+/// A tower: a box from -1 to 1, so the lower half is its picture in the water. `data.z`: meters between windows.
+/// With 4 in `data.w` it is a `Kit`: things on the roofs, bridges and landmarks, in the same air as the towers.
+const TOWER: str = r"
+// Each layer is dark on top and swims in lit mist below, so it stands out from the next one.
+// Without power it is darker and more blue than the roof below the bike.
+fn city_night(on: f32) -> vec3f { return mix(vec3f(0.5, 0.42, 0.72), vec3f(1.0), on); }
+fn city_air(far: f32, on: f32) -> vec3f { return mix(vec3f(0.0012, 0.0036, 0.0105), far_ramp(1.0) * 0.66 * city_night(on), pow(far, 1.8)); }
+fn city_mist(at: vec2f, far: f32, on: f32) -> vec3f {
+  let hue = 0.5 + 0.5 * sin(at.x * 0.021 + at.y * 0.37);
+  let street = mix(far_color(4) * vec3f(1.0, 0.5, 0.2), far_color(5) * vec3f(0.75, 0.5, 1.1), smoothstep(0.55, 0.95, hue));
+  // The lamps take the place of the moon light: teal and amber in one place would make gray.
+  return mix(far_ramp(min(1.0, far + 0.3)) * 0.8 * city_night(0.0) + street * 0.05 * smoothstep(0.35, 0.8, abs(hue * 2.0 - 1.0)), vec3f(0.012, 0.03, 0.062) * (0.6 + far) + street * mix(0.1, 0.22, far), on * 0.85);
+}
+fn glow(in: SurfaceIn) -> vec4f {
+  let far = far_amount(in.distance);
+  let seed = in.data.y;
+  let at = in.world.xz;
+  let on = relit(at);
+  let n = normalize(in.normal);
+  let sun = far_color(3);
+  let low = smoothstep(-0.03, 0.32, in.view.y);
+  // The moon stands in the middle of the picture: it lights the edge that looks to it.
+  let moon = sign(frame.eye.x + in.distance * 0.056 - in.world.x);
+  let mark = i32(in.data.w + 0.5);
+  if ((mark & 4) != 0) {
+    let code = i32(in.uv.y + 0.5);
+    if (code == 5) {
+      let beat = smoothstep(0.35, 1.0, sin(frame.time.x * mix(1.3, 2.1, on) + seed * 20.0));
+      return far_out(in, city_air(far, on) + vec3f(1.0, 0.07, 0.03) * (0.12 + beat * mix(0.7, 1.9, on)));
+    }
+    var c = far_ink(in.data.x) * in.edge * (1.3 + 0.7 * n.y + 0.2 * n.z);
+    c = mix(c, city_air(far, on), mix(0.45, 1.0, far));
+    c += sun * (0.16 * max(n.y, 0.0) + 0.1 * max(n.x * moon, 0.0)) * mix(0.7, 0.25, far) * (1.0 - in.data.z);
+    c = mix(c, city_mist(at, far, on), low * mix(0.3, 0.7, far));
+    if (code == 2 || code == 3) {
+      let age = max(relight_age(frame.params[1], at), relight_age(frame.params[0], at));
+      let wait = fract(in.edge + seed) * 1.4;
+      var shine = on * smoothstep(wait, wait + 0.2, age + 0.05);
+      if (mark > 8) { shine *= smoothstep(0.3, 0.6, far_ripple(in).y) * 1.3; }
+      c = mix(c, far_color(select(4, 5, code == 3)) * mix(1.7, 1.0, far), shine);
+    }
+    return far_out(in, c);
+  }
+  let below = in.object.y < 0.0;
+  let front = abs(in.object_normal.y) < 0.5;
+  let side = abs(in.object_normal.x) > 0.5;
+  var p = vec2f(select(in.object.x, in.object.z, side), abs(in.object.y));
+  let height = p.y / max(abs(in.uv.y), 0.001);
+  let edge = select(1e3, abs(in.object.x) * (1.0 / max(abs(in.uv.x), 0.3) - 1.0), !side && in.object.x * moon > 0.0 && abs(in.uv.x) > 0.5);
+  let pixel = in.distance * 0.0009;
+  let rim = max(1.0 - smoothstep(0.1, 0.1 + pixel * 1.5, edge), 1.0 - smoothstep(0.16, 0.16 + pixel * 1.5, height - p.y));
+  var shine = 1.0;
+  if (below) {
+    let r = far_ripple(in);
+    // Long waves pull each light down, short ones cut it.
+    p += vec2f(r.x * 2.4, r.x * 9.0) * (0.35 + in.distance * 0.006);
+    shine = smoothstep(0.2, 0.62, r.y) * 1.9;
+  }
+  let kind = fract(seed * 13.7);
+  // Windows. Each house has its own grid. They wake up in blocks of rooms.
+  let cell = in.data.zz * select(vec2f(1.0, 1.5), vec2f(0.8, 2.0), kind > 0.7);
+  let g = p / cell + vec2f(0.5 * fract(seed * 7.0), 0.0);
+  let id = floor(g);
+  let f = fract(g);
+  let wide = select(select(vec2f(0.24, 0.76), vec2f(0.3, 0.7), kind > 0.7), vec2f(0.05, 0.95), kind < 0.3);
+  let tall = select(vec2f(0.24, 0.74), vec2f(0.12, 0.86), kind > 0.7);
+  let step_of = abs(in.object_dx) + abs(in.object_dy);
+  let soft = clamp(vec2f(select(step_of.x, step_of.z, side), step_of.y) / cell * 0.7, vec2f(0.01), vec2f(0.45));
+  let hole = smoothstep(wide.x - soft.x, wide.x + soft.x, f.x) * (1.0 - smoothstep(wide.y - soft.x, wide.y + soft.x, f.x))
+    * smoothstep(tall.x - soft.y, tall.x + soft.y, f.y) * (1.0 - smoothstep(tall.y - soft.y, tall.y + soft.y, f.y));
+  let used = front && p.y < height - cell.y * 0.7;
+  let detail = (1.0 - far) * (1.0 - max(soft.x, soft.y) * 1.8);
+  var c = mix(far_ink(in.data.x) * (0.5 + 0.25 * n.z), city_air(far, on), mix(0.4, 1.0, far));
+  if (front) {
+    // Piers between the windows, ledges between the floors, dark glass with a little sky in it.
+    let pier = 1.0 - smoothstep(0.05, 0.16, min(f.x, 1.0 - f.x));
+    c *= 1.0 + (0.7 * pier * step(0.3, kind) + 0.9 * smoothstep(0.86, 0.98, f.y)) * detail;
+    if (used) { c = mix(c, c * 0.35 + far_ramp(1.0) * 0.16 * f.y * step(0.55, fract(seed * 3.0 + id.y * 0.37 + id.x * 0.21)), hole * detail); }
+  }
+  c += sun * (0.05 * max(n.x * moon, 0.0) + 0.09 * max(n.y, 0.0) + 0.42 * rim * f32(front)) * mix(0.8, 0.16, far);
+  // Light at the street comes up through the rain.
+  let bank = soft_noise(vec2f(in.world.x * 0.03 + frame.time.x * 0.06 + in.world.z, in.world.y * 0.07)) - 0.5;
+  let foot = saturate(1.0 - p.y / min(height, 30.0));
+  let mist = city_mist(at, far, on);
+  let veil = saturate(max(foot * foot * 0.85, low * 0.8) * (1.0 + bank * 1.1)) * mix(0.5, 1.0, far);
+  c = mix(c, mist, veil);
+  if (below) { c *= mix(0.4, 0.62, far); }
+  if (front && kind > 0.42 && on > 0.0) {
+    // Lamps at the foot of the crown shine up its piers.
+    let fall = height - p.y;
+    let up = exp(-fall * mix(0.32, 0.12, far)) * mix(0.35 + 0.65 * smoothstep(0.5, 0.05, min(f.x, 1.0 - f.x)), 1.0, far);
+    let hue = fract(seed * 41.0);
+    let tint = select(select(vec3f(0.12, 0.75, 0.7), far_color(5) * 0.75, hue > 0.88), far_color(4) * vec3f(1.0, 0.7, 0.42), hue < 0.5);
+    c += tint * up * on * shine * (0.35 + 0.65 * (1.0 - hole)) * mix(0.22, 0.26, far);
+  }
+  if (used) {
+    let h = hash21(id + seed * 311.0);
+    let group = hash21(floor(id / vec2f(4.0, 3.0)) + seed * 97.0);
+    let share = select(0.13, 0.74, group > 0.42) * smoothstep(1.0, 3.0, p.y);
+    // Before the light comes: a candle here and there, a floor with its own generator, red lamps in one stair.
+    let floor_on = hash21(vec2f(id.y * 0.37, seed * 57.0)) > 0.95;
+    let stair = id.x == floor((fract(seed * 53.0) - 0.5) * in.data.z * 5.0) && kind > 0.58;
+    if (h < share || floor_on || stair) {
+      let k = hash21(id.yx + seed * 173.0);
+      let age = max(relight_age(frame.params[1], at), relight_age(frame.params[0], at));
+      let wait = group * 1.5 + k * 0.25;
+      // A few people have a candle before the light comes.
+      let woke = on * smoothstep(wait, wait + 0.12, age);
+      let alone = select(select(0.0, 0.32 + 0.3 * k, floor_on), 0.8, h < 0.03);
+      // No light where the mist hides the house: it would float in the air.
+      let lit = max(woke, max(alone, select(0.0, 0.5, stair)) * smoothstep(0.55, 0.25, veil) * smoothstep(5.0, 9.0, p.y));
+      var warm = mix(far_color(4) * vec3f(1.0, 0.82, 0.6), vec3f(0.3, 0.85, 0.82), select(k * 0.2, 1.0 - k * 0.3, fract(seed * 29.0) > 0.72));
+      if (stair && woke < 0.5 && alone < 0.1) { warm = vec3f(1.0, 0.16, 0.05); }
+      // A room behind the glass: the lamp at the ceiling, a curtain, a person now and then.
+      let room = (0.55 + 0.6 * f.y) * select(1.0, 0.45, f.x > mix(0.3, 0.7, k) && k > 0.55);
+      c = mix(c, warm * room * mix(1.25, 0.95, far) * (0.45 + 1.9 * k * k), hole * lit * mix(1.0, 0.8, far) * shine);
+    }
+  }
+  return far_out(in, c);
+}
+"
+
+/// A neon sign: invented letters in cells, one above the other. `data.z` is the number of cells. From 101 on it is
+/// one of the pictures of `far_show`.
+const SIGN: str = r"
+fn far_stroke(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+  let d = b - a;
+  return length(p - a - d * saturate(dot(p - a, d) / dot(d, d)));
+}
+// A dark start, a flicker, and then steady light.
+fn far_start(at: vec2f, seed: f32) -> f32 {
+  let age = max(relight_age(frame.params[1], at), relight_age(frame.params[0], at)) - seed * 1.4;
+  let on = relit(at) * step(0.0, age) * select(1.0, step(0.35, hash21(vec2f(floor(age * 17.0), seed))), age < 1.2);
+  // Some have a battery that is almost empty.
+  let time = frame.time.x;
+  let weak = step(0.45, fract(seed * 7.7)) * step(0.22, fract(time * 0.13 + seed * 3.0)) * step(0.16, hash21(vec2f(floor(time * 9.0), seed)));
+  return max(on, weak * 0.34);
+}
+// What is no letter: 101 is a screen with moving pictures, 102 the lights of cars, 103 a clock, 104 a tube of neon.
+fn far_show(in: SurfaceIn, q: vec2f, far: f32) -> vec3f {
+  let show = i32(in.data.z + 0.5) - 100;
+  let time = frame.time.x;
+  let ink = far_ink(in.data.x);
+  let lamp = far_color(4);
+  let dark = mix(vec3f(0.002, 0.004, 0.007), far_ramp(far) * 0.6, far);
+  if (show == 2) {
+    // Two lanes. White lamps come, red lamps go. The camera keeps them open for long, so they draw lines.
+    let on = relit(in.world.xz);
+    let back = q.y < 0.5;
+    let x = select(-in.world.x, in.world.x, back) / 15.0 + time * select(0.9, 1.25, back) + in.data.y * 7.0;
+    let id = floor(x);
+    let h = hash21(vec2f(id, select(3.0, 9.0, back)));
+    let line = exp(-(1.0 - fract(x + h * 0.4)) * mix(9.0, 3.2, on)) * step(h, mix(0.36, 0.8, on));
+    let y = (fract(q.y * 2.0) - 0.5) * 2.0;
+    return dark + select(vec3f(1.0, 0.8, 0.5), vec3f(1.0, 0.07, 0.05), back) * (line * 2.6 + 0.09 * on) * exp(-y * y * 5.0);
+  }
+  let on = far_start(in.world.xz, in.data.y);
+  if (show == 4) { return dark + ink * (0.04 + on * mix(1.9, 1.1, far)) + vec3f(0.35 * on); }
+  if (show == 3) {
+    let v = q * 2.0 - 1.0;
+    let r = length(v);
+    let a = atan2(v.x, v.y) / 6.2832 + 0.5;
+    let tick = step(abs(fract(a * 12.0 + 0.5) - 0.5), 0.06) * step(0.74, r) * step(r, 0.9);
+    let m = time * 0.02; let u = time * 0.0017 + 1.1;
+    let hand = min(length(v - vec2f(sin(m), cos(m)) * clamp(dot(v, vec2f(sin(m), cos(m))), -0.1, 0.72)) - 0.03,
+      length(v - vec2f(sin(u), cos(u)) * clamp(dot(v, vec2f(sin(u), cos(u))), -0.1, 0.46)) - 0.05);
+    let face = 1.0 - max(max(tick, step(hand, 0.0)), step(0.94, r) * 0.7);
+    return mix(dark * 1.6, lamp * vec3f(1.5, 1.2, 0.8) * (1.15 - 0.35 * r * r) * face + ink * step(0.94, r) * 0.5, on * 0.95 + 0.05);
+  }
+  // The screen has large points of light. A new picture comes every five seconds.
+  let clockwork = time * 0.2 + in.data.y * 9.0;
+  let turn = floor(clockwork);
+  let v = q * 2.0 - 1.0;
+  var c = vec3f(0.0);
+  let pick = i32(turn) % 4;
+  let t = fract(clockwork);
+  if (pick == 0) {
+    // The sun comes up over a sea.
+    let r = length(v * vec2f(1.5, 1.0) - vec2f(0.0, -0.9 + t * 1.1));
+    c = mix(ink * 0.5, lamp * 0.7, saturate(0.5 - v.y * 0.6));
+    c = mix(c, lamp * 1.9, step(r, 0.55) * step(0.25, fract(v.y * 6.0 - time * 0.4) + step(0.0, v.y)));
+    c = mix(c, vec3f(0.02, 0.2, 0.24) + lamp * step(0.7, soft_noise(vec2f(v.x * 3.0, v.y * 26.0 + time * 1.4))), step(v.y, -0.42));
+  } else if (pick == 1) {
+    // Rings go out from a lamp.
+    let r = length(v * vec2f(1.5, 1.0));
+    c = ink * (0.18 + 1.2 * smoothstep(0.55, 0.9, sin(r * 11.0 - time * 5.0))) * exp(-r * 0.7) + lamp * 1.8 * step(r, 0.2);
+  } else if (pick == 2) {
+    // Arrows run to the right.
+    let s = fract((v.x - abs(v.y) * 0.5) * 1.4 - time * 0.9);
+    c = mix(vec3f(0.01, 0.05, 0.07), ink * 1.4, step(s, 0.42)) * (0.7 + 0.5 * v.x);
+  } else {
+    // Bars that dance.
+    let k = floor(q.x * 9.0);
+    let tall = 0.2 + 0.7 * soft_noise(vec2f(k * 3.3, time * 1.3));
+    c = mix(vec3f(0.01, 0.04, 0.06), mix(vec3f(0.1, 0.8, 0.78), ink * 1.5, q.y), step(q.y, tall) * step(0.16, fract(q.x * 9.0)));
+  }
+  let g = fract(q * vec2f(46.0, 30.0)) - 0.5;
+  let near = 1.0 - smoothstep(0.15, 0.6, (abs(in.uv_dx.x) + abs(in.uv_dy.x)) * 46.0);
+  c *= mix(0.85, 1.35 - 2.2 * dot(g, g), near);
+  c *= 0.75 + 0.25 * smoothstep(0.0, 0.06, abs(fract(q.y - time * 0.23) - 0.5));
+  c *= smoothstep(0.0, 0.03, min(t, 1.0 - t));
+  // Without power it is a poster in a frame. Work lamps below it still burn.
+  let rim = step(min(min(q.x, 1.0 - q.x) * 1.8, min(q.y, 1.0 - q.y)), 0.035);
+  let lamps = exp(-q.y * 3.2) * (0.35 + 0.65 * pow(abs(cos(q.x * 9.42)), 3.0));
+  let poster = (c + 0.1) * (0.05 + lamps * 0.42) * vec3f(1.0, 0.8, 0.6) + far_color(3) * 0.12 * rim;
+  return dark + mix(poster, c * mix(1.15, 0.75, far), on);
+}
+fn glow(in: SurfaceIn) -> vec4f {
+  let seed = in.data.y;
+  let far = far_amount(in.distance);
+  var q = in.uv;
+  let below = in.data.w > 7.5;
+  var shine = 1.0;
+  if (below) {
+    q.x = 1.0 - q.x;
+    let r = far_ripple(in);
+    q += vec2f(r.x * 0.9, r.x * 0.8);
+    shine = smoothstep(0.18, 0.6, r.y) * 1.5;
+  }
+  if (in.data.z > 99.0) { return far_out(in, far_show(in, q, far) * vec3f(select(1.0, shine, below))); }
+  let cell = floor(q.y * in.data.z);
+  let p = vec2f(q.x, fract(q.y * in.data.z));
+  var d = 9.0;
+  let l = 0.22; let r = 0.78; let b = 0.16; let t = 0.86; let m = 0.5;
+  let h = vec4f(hash21(vec2f(cell, seed * 83.0)), hash21(vec2f(cell, seed * 53.0)), hash21(vec2f(cell, seed * 37.0)), hash21(vec2f(cell, seed * 17.0)));
+  if (h.x < 0.6) { d = min(d, far_stroke(p, vec2f(l, b), vec2f(r, b))); }
+  if (h.y < 0.6) { d = min(d, far_stroke(p, vec2f(l, t), vec2f(r, t))); }
+  if (h.z < 0.6) { d = min(d, far_stroke(p, vec2f(l, m), vec2f(r, m))); }
+  if (h.w < 0.6) { d = min(d, far_stroke(p, vec2f(l, b), vec2f(l, t))); }
+  if (fract(h.x * 7.0) < 0.6) { d = min(d, far_stroke(p, vec2f(r, b), vec2f(r, t))); }
+  if (fract(h.y * 7.0) < 0.5) { d = min(d, far_stroke(p, vec2f(0.5, b), vec2f(0.5, t))); }
+  let at = in.world.xz;
+  let on = far_start(at, seed) * (1.0 - 0.6 * step(0.985, fract(frame.time.x * 0.13 + seed)) * step(0.5, fract(frame.time.x * 9.0)));
+  let ink = far_ink(in.data.x);
+  let tube = smoothstep(0.075, 0.03, d);
+  let edge = max(abs(in.uv.x - 0.5), abs(in.uv.y - 0.5));
+  var c = mix(vec3f(0.002, 0.004, 0.006), far_ramp(far), far * 0.8);
+  c += ink * 0.05 * (1.0 - on) * tube;
+  c += on * shine * (mix(ink, vec3f(1), 0.25) * tube * 2.6 + ink * exp(-d * 9.0) * 0.55) * mix(1.0, 0.65, far) * step(edge, 0.5);
+  return far_out(in, c);
+}
+"
+
+/// The soft light around a lamp, and the cone below it. It adds light: alpha is almost 0 and the light very large.
+const HALO: str = r"
+// The fog of the engine adds its color times 0.005 here: nobody sees it, so this needs no `fogged`.
+fn far_add(in: SurfaceIn, c: vec3f) -> vec4f { return vec4f(c * 200.0 * exp(-max(in.distance - 20.0, 0.0) * 0.0038) / far_clear(in), 0.005); }
+fn glow(in: SurfaceIn) -> vec4f {
+  let q = in.uv * 2.0 - 1.0;
+  let kind = i32(in.data.z + 0.5);
+  let r = length(q);
+  if (r > 1.0 && kind != 3) { return vec4f(0); }
+  let at = (in.world - in.object).xz;
+  let age = max(relight_age(frame.params[1], at), relight_age(frame.params[0], at)) - in.data.y * 1.4;
+  let relight = relit(at);
+  if (kind == 6) {
+    // A search light: the beam swings over its foot, which is the middle of the lower edge.
+    let a = sin(frame.time.x * 0.21 + in.data.y * 20.0) * 0.62;
+    let v = vec2f(q.x * 0.66, q.y + 1.0) * 0.5;
+    let along = v.x * sin(a) + v.y * cos(a);
+    let off = abs(v.x * cos(a) - v.y * sin(a)) / (0.012 + max(along, 0.0) * 0.1);
+    if (off > 1.0 || along < 0.0) { return vec4f(0); }
+    let tint = mix(far_color(3) * 0.8, far_color(4), relight);
+    return far_add(in, tint * in.data.w * (1.0 - off) * (1.0 - off) * smoothstep(1.0, 0.1, along) * smoothstep(0.0, 0.03, along) * 0.3);
+  }
+  var on = smoothstep(0.0, 0.3, age) * relight;
+  // These burn also in the dark.
+  if (kind == 5) { on = max(on, 0.8) * select(1.0, 0.72 + 0.28 * sin(frame.time.x * 9.0 + in.data.y * 40.0) * sin(frame.time.x * 5.3 + in.data.y * 90.0), abs(in.data.w) > 1.4); }
+  if (kind == 7) { on = 0.55 + 0.45 * relight; }
+  if (on <= 0.002) { return vec4f(0); }
+  on += 1.3 * relight_front(at);
+  if (kind == 1 || kind == 7) { on *= 0.15 + 0.85 * smoothstep(0.55, 1.0, sin(frame.time.x * 1.9 + in.data.y * 20.0)); }
+  if (kind == 2 && age < 1.2) { on *= step(0.4, hash21(vec2f(floor(age * 17.0), in.data.y))); }
+  var c = far_ink(in.data.x) * abs(in.data.w) * on;
+  if (in.data.w < 0.0) {
+    let k = far_ripple(in);
+    c *= smoothstep(0.35, 0.8, k.y) * 0.8;
+  }
+  if (kind == 3) {
+    let d = 0.5 - q.y * 0.5;
+    let w = 0.07 + d * 0.8;
+    let e = 1.0 - smoothstep(w * 0.35, w, abs(q.x));
+    return far_add(in, c * e * pow(max(1.0 - d, 0.0), 1.5) * 0.2);
+  }
+  let halo = pow(max(1.0 - r, 0.0), 2.6);
+  // A fire is wide light around a small, restless flame.
+  let fire = kind == 5 && abs(in.data.w) > 1.4;
+  let flame = length(vec2f(q.x * (1.5 + 9.0 * max(q.y + 0.03, 0.0)) + sin(frame.time.x * 7.0 + q.y * 14.0) * 0.4 * max(q.y, 0.0), min(q.y + 0.03, 0.0) + max(q.y + 0.03, 0.0) * 0.6));
+  let core = select(select(smoothstep(0.11, 0.03, r) * 2.4, 0.0, kind == 4), smoothstep(0.11, 0.03, flame) * 2.0, fire);
+  return far_add(in, c * halo * 0.34 + (c + 0.25 * dot(c, vec3f(0.33))) * core);
+}
+"
+
+/// Black water. The pictures of the houses stand below it, and it lets them through.
+const WATER: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+  let far = far_amount(in.distance);
+  let k = in.world.z * mix(1.4, 0.5, far);
+  let t = frame.time.x;
+  let a = soft_noise(vec2f(in.world.x * 0.22 + t * 0.22, k * 1.7 - t * 0.5)) * 0.6 + soft_noise(vec2f(in.world.x * 0.7 - t * 0.3, k * 4.1 + t * 0.8)) * 0.4;
+  var c = mix(far_color(0) * 0.25, far_ramp(far), 0.06 + far * 0.6);
+  // The light of the streets lies on the waves.
+  let warm = relit(in.world.xz) * soft_noise(vec2f(in.world.x * 0.045, 7.3 + in.world.z * 0.004));
+  c += (far_ramp(0.9) * 0.7 + far_color(4) * vec3f(1.0, 0.66, 0.42) * warm * 0.9) * pow(a, 5.0) + far_color(4) * vec3f(0.05, 0.026, 0.014) * warm;
+  // Rings of the rain, near the camera.
+  if (in.distance < 90.0) {
+    let g = in.world.xz * vec2f(0.8, 0.5);
+    let h = hash21(floor(g));
+    let life = fract(t * 1.3 + h);
+    let d = length(fract(g) - vec2f(0.3 + 0.4 * h, 0.5));
+    c += far_ramp(0.9) * smoothstep(0.05, 0.0, abs(d - life * 0.35)) * (1.0 - life) * 0.5 * (1.0 - in.distance / 90.0);
+  }
+  let alpha = mix(0.38, 0.22, far) + 0.3 * smoothstep(0.6, 0.9, a);
+  return vec4f(far_out(in, c).rgb, alpha);
+}
+"

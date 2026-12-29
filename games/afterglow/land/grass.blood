@@ -1,0 +1,202 @@
+/// Grass and loose stones beside the road. A tuft bends in the wind and away from the bike.
+namespace afterglow.land
+
+@derive(Copy)
+struct Tuft { x: f32, y: f32, z: f32, tall: f32, wide: f32, turn: f32, r: f32 }
+
+/// The tufts of one part of the road. Only the parts near the camera move.
+struct Patch { group: nullblood.r3d.Group, x: f32, first: u64, count: u32 }
+
+pub struct Grass { look: nullblood.r3d.Look, tufts: Vec<Tuft> = [], patches: Vec<Patch> = [], material: Option<nullblood.r3d.MaterialId> = .None }
+
+const PATCH: f32 = 8.0
+/// Behind this depth the tufts are simple.
+const SIMPLE: f32 = -3.2
+
+fn Grass.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Grass {
+    Grass { look: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${GRASS_WGSL}") }
+}
+
+/// Blades around a point, and a head of seeds. UV y goes from the foot to the tip. UV x is 2 on the head.
+/// Each edge of a triangle costs four times the shader, so there are few and wide blades. A tuft that is far from the
+/// road has one triangle for each blade.
+priv fn tuft_shape(far: bool) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let (blades, wide): (u32, f32) = if far { (4, 0.062) } else { (5, 0.048) }
+    for b in 0..blades {
+        let f = b.to_f32()
+        let a = f / blades.to_f32() * 6.2831853 + 0.4
+        let (sin, cos) = a.sin_cos()
+        let lean = 0.36 * (a * 1.7).cos()
+        let tall = 0.55 + 0.45 * ((b * 37) % 10).to_f32() / 10.0
+        for face in [1.0f32, -1.0] {
+            let foot = math.Vec3.new(cos * 0.13, 0.0, sin * 0.13)
+            let middle = foot.add(math.Vec3.new(lean * 0.3, tall * 0.514, 0.0))
+            let tip = foot.add(math.Vec3.new(lean, tall * 0.88, 0.0))
+            let n = math.Vec3.new(0.0 - lean * 0.6, 0.9, 0.35 * face)
+            let side = math.Vec3.new(wide * face, 0.0, 0.0)
+            let left = s.vertex(foot.sub(side), n, 0.0, 0.0)
+            let right = s.vertex(foot.add(side), n, 1.0, 0.0)
+            if !far {
+                let (a, b) = (left, right)
+                left = s.vertex(middle.sub(side.scale(0.72)), n, 0.0, 0.55)
+                right = s.vertex(middle.add(side.scale(0.72)), n, 1.0, 0.55)
+                s.triangle(a, b, right)
+                s.triangle(a, right, left)
+            }
+            s.triangle(left, right, s.vertex(tip, n, 0.5, 1.0))
+        }
+    }
+    // The head is a leaf that you see from both sides. Near the road it has a stalk.
+    let foot = math.Vec3.new(0.02, 0.0, 0.05)
+    let neck = math.Vec3.new(0.12, 0.92, 0.05)
+    for face in [1.0f32, -1.0] {
+        let n = math.Vec3.new(0.0, 0.8, 0.5 * face)
+        let half = (if far { 0.055 } else { 0.042 }) * face
+        let top = s.vertex(neck.add(math.Vec3.new(0.05, 0.24, 0.0)), n, 2.0, 1.0)
+        if far {
+            let a = s.vertex(neck.sub(math.Vec3.new(half, 0.04, 0.0)), n, 2.0, 0.85)
+            let b = s.vertex(neck.sub(math.Vec3.new(0.0 - half, 0.04, 0.0)), n, 2.0, 0.85)
+            s.triangle(a, b, top)
+            continue
+        }
+        let side = math.Vec3.new(0.016 * face, 0.0, 0.0)
+        s.triangle(s.vertex(foot.sub(side), n, 0.0, 0.0), s.vertex(foot.add(side), n, 1.0, 0.0), s.vertex(neck, n, 0.5, 0.9))
+        let low = s.vertex(neck.sub(math.Vec3.new(0.0, 0.05, 0.0)), n, 2.0, 0.8)
+        let right = s.vertex(neck.add(math.Vec3.new(0.012 + half, 0.1, 0.0)), n, 2.0, 0.95)
+        let left = s.vertex(neck.add(math.Vec3.new(0.012 - half, 0.1, 0.0)), n, 2.0, 0.95)
+        s.triangle(low, right, left)
+        s.triangle(left, right, top)
+    }
+    s
+}
+
+priv fn style(theme: afterglow.ride.Theme) -> (u32, u32, f32, f32) {
+    match theme {
+        .Dusk => (0x241c2a, 0xb8923e, 64.0, 0.8)
+        .Quarry => (0x283456, 0x6a7ab0, 16.0, 0.6)
+        .City => (0, 0, 0.0, 0.0)
+        .Summit => (0x565a94, 0xb0b6ee, 14.0, 0.5)
+    }
+}
+
+fn Grass.load(mut g: Grass, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, line: Line, quality: u32) {
+    g.tufts.clear()
+    g.patches.clear()
+    let (base, tip, dense, tall) = style(level.theme)
+    if dense == 0.0 { return }
+    g.material = .Some(s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(base), glow: nullblood.r3d.rgb(tip), rough: 0.8, relief: 0.0, grain: 0.0 }))
+    let meshes = [s.mesh(tuft_shape(false)), s.mesh(tuft_shape(true))]
+    let r = Rng.of(level, 2)
+    let part: f32 = if quality < 2 { 0.5 } else { 1.0 }
+    let x = line.x0 - 20.0
+    while x < line.x1 + 20.0 {
+        let lists: [Vec<Tuft>; 2] = [[], []]
+        for _ in 0..(PATCH * dense * part).to_u32() {
+            let at = x + PATCH * r.next()
+            let front = r.next() < 0.22
+            let z = if front { 1.02 + r.next() * 0.2 } else { -1.2 - 8.5 * r.next().pow(1.6) }
+            let (size, turn, luck) = (r.next(), r.next() * 6.2831853, r.next())
+            let thick = noise(at * 0.35 + 50.0, z * 0.3 + 50.0)
+            if thick < (if front { 0.5 } else { 0.34 }) { continue }
+            let (y, a, b) = (line.soil_at(at), line.soil_at(at - 0.3), line.soil_at(at + 0.3))
+            if y <= GAP || a <= GAP || b <= GAP || (a - b).abs() > 0.9 { continue }
+            let high = (if front { 0.2 } else { 0.42 + std.f32.min(1.0, (0.0 - z - 1.0) / 3.0) * 0.5 }) * tall * (0.55 + 0.85 * size) * (0.7 + 0.7 * thick)
+            let k: u64 = if z < SIMPLE { 1 } else { 0 }
+            lists[k].push(Tuft { x: at, y: line.back(at, y, z) - 0.03, z, tall: high, wide: 0.6 + high * 0.5, turn, r: luck })
+        }
+        for k in 0..2 {
+            if lists[k].len() == 0 { continue }
+            let group = s.group(meshes[k], [], g.look, quality >= 2 && k == 0)
+            g.patches.push(Patch { group, x: x + PATCH * 0.5, first: g.tufts.len(), count: lists[k].len().to_u32() })
+            for t in lists[k] { g.tufts.push(t) }
+            g.fill(mut s, g.patches.len() - 1, 0.0, afterglow.ride.State {})
+        }
+        x += PATCH
+    }
+}
+
+priv fn Grass.fill(g: Grass, mut s: nullblood.r3d.Scene, index: u64, time: f32, ride: afterglow.ride.State) {
+    let .Some(material) = g.material else { return }
+    let patch = g.patches[index]
+    let (bx, by) = (ride.chassis.x.to_f32(), ride.chassis.y.to_f32())
+    let speed = std.f32.min(ride.vx.to_f32().abs(), 20.0)
+    s.fill(patch.group, patch.count) { mut out =>
+        for i in 0..patch.count {
+            let t = g.tufts[patch.first + i.to_u64()]
+            let gust = (time * 1.3 - t.x * 0.35).sin() * 0.5 + (time * 3.7 + t.x * 1.9 + t.r * 6.0).sin() * 0.2
+            let bend = gust * 0.3 + 0.2
+            let dx = t.x - bx
+            if dx.abs() < 5.0 && (t.y - by).abs() < 1.8 {
+                // The bike pushes the grass to the sides, and its wind pulls the grass along behind it.
+                let near = std.f32.max(1.0 - dx.abs() / 1.6, 0.0) * std.f32.max(1.0 - (t.z.abs() - 0.9) / 1.6, 0.0)
+                let wake = if dx < 0.0 { std.f32.max(1.0 + dx / 5.0, 0.0) * speed * 0.05 * std.f32.max(1.0 - (t.z.abs() - 1.0) / 3.0, 0.0) } else { 0.0 }
+                bend += near * (if dx > 0.0 { 1.1 } else { -0.7 }) + wake * (1.0 + 0.6 * (time * 17.0 + t.r * 30.0).sin())
+            }
+            let (sin, cos) = (t.turn * 0.5).sin_cos()
+            nullblood.r3d.Instance {
+                at: math.Vec3.new(t.x, t.y, t.z), turn: math.Quat.from_xyzw(0.0, sin, 0.0, cos), scale: math.Vec3.new(t.wide, t.tall, t.wide)
+                material, data: math.Vec4.new(1.0, t.r, 0.0, 0.0)
+            }.write(mut out, i)
+            // Shear: the tip moves and the foot stays.
+            let k = i.to_u64() * nullblood.r3d.INSTANCE_FLOATS.to_u64()
+            for c in 0..3 { out[k + c] += bend * out[k + 4 + c] }
+        }
+    }
+}
+
+fn Grass.step(g: Grass, mut s: nullblood.r3d.Scene, time: f32, ride: afterglow.ride.State) {
+    let x = s.camera.eye.x
+    let reach = 8.0 + s.camera.eye.z * 1.1
+    for i in 0..g.patches.len() {
+        if (g.patches[i].x - x).abs() < reach { g.fill(mut s, i, time, ride) }
+    }
+}
+
+const GRASS_WGSL: str = r"
+fn matte(in: SurfaceIn, s: ptr<function, Surface>) {
+  let h = in.uv.y;
+  let lit = relit(in.world.xz);
+  // The field is dark, and only the tips are bright: the rider must stay clearer. It is darkest right behind the road.
+  let tip = (*s).glow * (0.85 + 0.3 * in.data.y);
+  let head = step(1.5, in.uv.x);
+  let bright = max(pow(h, 3.0) * 0.75, head * step(0.45, in.data.y));
+  var c = mix((*s).color * (0.6 + 0.5 * h), tip, bright * mix(0.6, 1.0, smoothstep(-2.0, -5.0, in.world.z)));
+  c *= mix(vec3f(0.62, 0.72, 0.95), vec3f(0.8, 0.78, 0.62), lit);
+  (*s).color = c;
+  (*s).rough = 1.0;
+  (*s).occlusion = 0.35 + 0.65 * h;
+  // The sun is behind the blades: they let its light through.
+  (*s).glow = c * (0.16 + frame.sunlight.rgb * (0.13 * h * h + 0.1 * smoothstep(0.75, 1.0, h)));
+}
+"
+
+// Stones.
+
+fn stones(mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, line: Line, palette: afterglow.art.Palette) {
+    if line.city { return }
+    let r = Rng.of(level, 3)
+    let shapes: Vec<nullblood.r3d.Mesh> = []
+    for k in 0..3 {
+        let rock = nullblood.r3d.sphere(1.0, 14)
+        let o = k.to_f32() * 9.0 + 20.0
+        rock.displace({ p => (fbm(p.x * 0.9 + o, p.y * 0.9 + p.z * 0.7 + o) - 0.45) * 0.9 })
+        shapes.push(s.mesh(rock))
+    }
+    let color = nullblood.r3d.rgb(palette.ground).lerp(nullblood.r3d.rgb(palette.ground_top), 0.2)
+    let stone = s.material(nullblood.r3d.Material { color, rough: 0.92, finish: .Stone, size: 0.7, relief: 1.4 })
+    let lists: [Vec<nullblood.r3d.Instance>; 3] = [[], [], []]
+    for i in 0..((line.x1 - line.x0) * 1.3).to_u32() {
+        let x = r.range(line.x0, line.x1)
+        let z = -1.75 - 7.0 * r.next().pow(1.3)
+        let (big, tall, wide, turn, tip) = (r.next().pow(4.0), r.range(0.55, 0.95), r.range(1.0, 1.6), r.range(0.0, 6.28), r.range(-0.4, 0.4))
+        let y = line.soil_at(x)
+        if y <= GAP { continue }
+        let size = 0.06 + 0.42 * big * (if z < -3.0 { 1.6 } else { 1.0 })
+        lists[(i % 3).to_u64()].push(nullblood.r3d.Instance {
+            at: math.Vec3.new(x, line.back(x, y, z) + size * 0.15, z), turn: math.Quat.from_rotation_y(turn).mul(math.Quat.from_rotation_z(tip))
+            scale: math.Vec3.new(size * wide, size * tall, size), material: stone
+        })
+    }
+    for i in 0..3 { if lists[i].len() > 0 { let _ = s.group(shapes[i], lists[i]) } }
+}

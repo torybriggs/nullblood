@@ -1,0 +1,116 @@
+namespace labdraw
+
+pub struct Picture { c: nullblood.r2d.Canvas, cast: Cast, wood: Wood, seconds: f32 = 0.0 }
+
+/// From the sky to the plants at the front. Layer 4 is the ground with all things on it.
+const DEPTH: [f32; 6] = [0.0, 0.18, 0.36, 0.62, 1.0, 1.35]
+const MIST: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xd9c9a4)
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(2048)
+        let (cast, wood) = (Cast.paint(mut atlas), Wood.paint(mut atlas))
+        let c = nullblood.r2d.Canvas.open(mut gpu, atlas)
+        for i in 0u64..6 { c.parallax[i] = DEPTH[i] }
+        c.ambient = nullblood.r2d.Color.hex(0xb9b4d6)
+        Picture { c: move c, cast, wood }
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.c.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let t = (w.t.to_f32() + alpha) * nullblood.DT
+        let x = w.x + if w.dazed() { 0.25 } else { SPEED } * alpha
+        let y = std.f32.max(w.y + if w.y > 0.0 { w.vy * alpha } else { 0.0 }, 0.0)
+        // The ground is always near the low border, so a tall screen shows more trees and not more earth.
+        let camera = nullblood.r2d.Camera { x: x + 34.0, see_w: 170.0, see_h: 130.0 }
+        let (_, half) = camera.half(gpu.width.to_f32(), gpu.height.to_f32())
+        let high = half - 25.0 - (half - 65.0) * 0.16
+        p.c.begin(gpu, nullblood.r2d.Camera { y: high, ..camera })
+        p.wood.back(mut p.c, high, t)
+        p.wood.ground(mut p.c, w, t)
+        p.c.ellipse(x, -0.6, 13.0 - y * 0.12, 1.8, nullblood.r2d.Style { fill: rgb(INK).alpha(0.5 - y * 0.007), soft: 1.0 })
+        let look = nullblood.r2d.Style { lit: true }
+        if w.dazed() { p.cast.hit.show(mut p.c, x, y, (w.t - w.hit).to_f32() * nullblood.DT, 1.0, 1.0, 0.0, look) }
+        else if y > 0.0 { p.cast.jump.show(mut p.c, x, y, (w.t - w.left).to_f32() * nullblood.DT, 1.0, 1.0, 0.0, look) }
+        else { p.cast.run.show(mut p.c, x, y, x / (SPEED * 60.0), 1.0, 1.0, 0.0, look) }
+        p.wood.front(mut p.c, t)
+        if w.touch == 0 && !w.dazed() { p.c.hint("TAP TO JUMP", t, std.f32.clamp(t - 1.0, 0.0, 1.0)) }
+        p.c.end(mut gpu)
+    }
+}
+
+/// Where the ground is in a layer. A slow layer goes up less with the camera, so its trees must stand lower.
+fn foot(high: f32, layer: u64) -> f32 { -high * (1.0 - DEPTH[layer]) - 2.0 }
+
+/// The sky and three rows of trees. Each row has less mist, more detail and more speed than the one behind it.
+fn Wood.back(g: Wood, mut c: nullblood.r2d.Canvas, high: f32, t: f32) {
+    c.on(0)
+    let (left, low, right, high) = c.bounds()
+    let (x, y) = ((left + right) * 0.5, (low + high) * 0.5)
+    c.rect(x, y, right - left, high - low, nullblood.r2d.Style { fill: rgb(0x4a6f8c), to: rgb(0xffd9a0), gradient: .Vertical, solid: true })
+    c.circle(x + 20.0, 34.0, 17.0, nullblood.r2d.Style { fill: rgb(0xfff0c4), glow: 60.0, glow_power: 0.5, edge: rgb(0xffc27a) })
+
+    c.on(1)
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 27.0, wide: 40.0, y: foot(high, 1), loose: 0.7, seed: 1 }) { mut c, s =>
+        g.trees[s.pick(2)].show(mut c, s.x, s.y, 0.0, s.side(), 0.55 + s.b * 0.25, 0.0, nullblood.r2d.Style.of(rgb(0xb9cdb4).times(0.9 + s.c * 0.2)))
+    }
+    g.haze(mut c, foot(high, 1), 0.8, 2, t)
+    c.on(2)
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 52.0, wide: 50.0, y: foot(high, 2), loose: 0.7, seed: 3 }) { mut c, s =>
+        let tone = if s.c > 0.7 { rgb(0xe0a068) } else { rgb(0x7fae9c) }
+        g.trees[s.pick(2)].show(mut c, s.x, s.y, 0.0, s.side(), 0.85 + s.b * 0.3, 0.0, nullblood.r2d.Style.of(tone.times(0.9 + s.c * 0.2)))
+    }
+    g.haze(mut c, foot(high, 2), 0.6, 4, t * 1.3)
+    c.on(3)
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 95.0, wide: 50.0, y: foot(high, 3), loose: 0.6, seed: 5 }) { mut c, s =>
+        g.trunks[s.pick(2)].show(mut c, s.x, s.y, 0.0, s.side(), 0.9 + s.b * 0.3, 0.0, nullblood.r2d.Style.of(rgb(0x4d7480)))
+    }
+    g.haze(mut c, foot(high, 3), 0.4, 6, t * 1.7)
+}
+
+priv fn Wood.haze(g: Wood, mut c: nullblood.r2d.Canvas, y: f32, alpha: f32, seed: i32, t: f32) {
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 46.0, wide: 80.0, y: y + 8.0, seed }) { mut c, s =>
+        g.mist.show(mut c, s.x + (t * 0.2 + s.a * TAU).sin() * 14.0, s.y + s.b * 8.0, 0.0, s.side(), 1.2 + s.c * 0.6, 0.0, nullblood.r2d.Style.of(MIST.alpha(alpha)))
+    }
+}
+
+/// The ground and what stands on it. The lamps give light to each thing with `lit`.
+fn Wood.ground(g: Wood, mut c: nullblood.r2d.Canvas, w: World, t: f32) {
+    let lit = nullblood.r2d.Style { lit: true }
+    c.on(4)
+    let (left, low, right, high) = c.bounds()
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 74.0, wide: 45.0, y: -1.0, loose: 0.8, seed: 7 }) { mut c, s =>
+        g.bushes[s.pick(2)].show(mut c, s.x, s.y, 0.0, s.side(), 0.7 + s.b * 0.35, 0.0, lit)
+    }
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 230.0, wide: 90.0, loose: 0.3, seed: 8 }) { mut c, s =>
+        let (x, y, warm): (f32, f32, f32) = (s.x + 14.0, 62.0, 1.0 + 0.05 * (t * 7.0 + s.a * 9.0).sin())
+        g.lamp.show(mut c, s.x, 0.0, 0.0, 1.0, 1.0, 0.0, lit)
+        g.halo.show(mut c, x, y, 0.0, 1.0, 4.6, 0.0, nullblood.r2d.Style { fill: rgb(0xffb45a).times(0.6 * warm), blend: .Add })
+        c.light(nullblood.r2d.Light { x, y: y - 4.0, radius: 120.0, color: rgb(0xffc070).times(1.5 * warm), size: 4.0, height: 34.0 })
+    }
+    let n = w.next(left - 20.0)
+    while w.cap(n) < right + 20.0 {
+        // A mushroom that Tuck hit bends for a moment.
+        let bend = if w.last == n && w.hit > 0 { let k = (w.t - w.hit).to_f32() * nullblood.DT; -0.5 * (k * 14.0).cos() * (-k * 4.0).exp() } else { 0.0 }
+        g.cap.show(mut c, w.cap(n), 0.0, 0.0, 1.0, 1.0, bend, lit)
+        n += 1
+    }
+    c.rect((left + right) * 0.5, (low - 5.0) * 0.5, right - left, std.f32.max(-5.0 - low, 0.0), nullblood.r2d.Style { fill: rgb(0x2b1d33), to: rgb(0x160f1e), gradient: .Vertical })
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 60.0, wide: 40.0, loose: 0.0, seed: 9 }) { mut c, s =>
+        g.turf[s.pick(2)].show(mut c, s.x, 0.0, 0.0, s.side(), 1.0, 0.0, lit)
+    }
+    // Leaves in the wind. They are behind Tuck, because a face must stay clear.
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 40.0, wide: 40.0, loose: 1.0, seed: 11 }) { mut c, s =>
+        let fall = (t * (0.07 + s.b * 0.05) + s.a).fract()
+        g.leaf.show(mut c, s.x + (t * 1.7 + s.c * TAU).sin() * 9.0 - fall * 30.0, std.f32.lerp(high + 6.0, 0.0, fall), 0.0, 1.0, 0.8 + s.b * 0.5, t * 2.0 * s.side() + s.a * TAU)
+    }
+}
+
+/// Dark bushes that go past quickly.
+fn Wood.front(g: Wood, mut c: nullblood.r2d.Canvas, t: f32) {
+    c.on(5)
+    let (_, low, _, _) = c.bounds()
+    nullblood.draw.spots(mut c, nullblood.draw.Field { step_x: 150.0, wide: 80.0, y: low - 6.0, loose: 0.8, seed: 12 }) { mut c, s =>
+        g.bushes[s.pick(2)].show(mut c, s.x, s.y, 0.0, s.side(), 1.1, 0.03 * (t + s.a * TAU).sin(), nullblood.r2d.Style.of(gray(0.16)))
+    }
+}

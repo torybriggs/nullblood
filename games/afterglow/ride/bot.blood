@@ -1,0 +1,278 @@
+/// A bot that proves that a level can be ridden. A simple rider keeps a target speed and a target pitch, and follows a plan.
+/// A random search with a seed changes the plan before the place where it failed.
+/// It rides with full keys at 60 Hz, as a person at a keyboard, so its log is a play that a script can press.
+namespace afterglow.ride
+
+/// Length of one part of the plan, and the number of parts before x = 0.
+const CELL: f64 = 5.0
+const BEFORE: i64 = 40
+
+/// What to do while the bike is in one cell of the track.
+@derive(Copy, Eq)
+pub struct Advice {
+    pub speed: f64 = 15.0
+    pub lean: f64 = 0.0
+    pub surge: bool = false
+    pub flip: f64 = 0.0
+    /// Stand still here until the bike has been in the cell for this many seconds.
+    pub wait: f64 = 0.0
+}
+
+pub struct Plan { cells: Vec<Option<Advice>> = [] }
+fn cell_of(x: f64) -> i64 { (x / CELL).floor().to_i64() }
+fn Plan.get(p: Plan, cell: i64) -> Advice {
+    let i = cell + BEFORE
+    if i >= 0 && i.to_u64() < p.cells.len() { p.cells[i.to_u64()] ?? Advice {} } else { Advice {} }
+}
+fn Plan.set(mut p: Plan, cell: i64, a: Advice) {
+    let i = cell + BEFORE
+    if i < 0 { return }
+    while p.cells.len() <= i.to_u64() { p.cells.push(.None) }
+    p.cells[i.to_u64()] = .Some(a)
+}
+
+pub struct Trip {
+    pub ok: bool
+    pub time: f64
+    /// How far it came.
+    pub x: f64
+    pub log: str
+    pub plan: Plan = Plan {}
+    pub tries: u32 = 1
+}
+
+/// Seeded random numbers from 0 to 1 (mulberry32).
+struct Dice { a: u32 }
+@overflow(wrap)
+fn Dice.roll(mut d: Dice) -> f64 {
+    d.a = d.a + 0x6d2b79f5
+    let t = (d.a ^ (d.a >> 15)) * (1 | d.a)
+    t = (t + (t ^ (t >> 7)) * (61 | t)) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+/// Width and height of the parts of a machine that carry a wheel.
+fn top_of(m: Machine) -> Vec2 {
+    match m {
+        .Platform { path: _, w, h, speed: _, pause: _, once: _ } => v(w, h)
+        .Faller { at: _, w, h, delay: _ } => v(w, h)
+        .Crate { at: _, w, h, mass: _ } => v(w, h)
+        .Seesaw { pivot: _, length, thickness, angle: _, max_angle: _ } => v(length, thickness)
+        .Bridge { a, b, planks, sag } => plank_size(a, b, planks, sag)
+        .Swing { pivot: _, length: _, w, h, amplitude: _ } => v(w, h)
+        .Swell { at: _, length, height: _, wave: _, speed: _ } => v(strip(length).dx * 1.06, SLAT_THICKNESS)
+        .Net { at: _, length } => v(strip(length).dx * 1.06, SLAT_THICKNESS)
+        _ => v(0.0, 0.0)
+    }
+}
+
+/// The highest surface at `x` that is under `top`: ground, decks and machines that move. `NOWHERE` over a gap.
+const NOWHERE: f64 = -1.0e9
+fn surface_under(level: Level, s: State, x: f64, top: f64) -> f64 {
+    let best = NOWHERE
+    for g in level.grounds {
+        let n = g.points.len()
+        if g.kind == .Rail || x < g.points[0].x || x > g.points[n - 1].x { continue }
+        for i in 1..n {
+            let (a, b) = (g.points[i - 1], g.points[i])
+            if x < a.x || x > b.x || b.x <= a.x { continue }
+            let y = a.y + ((b.y - a.y) * (x - a.x)) / (b.x - a.x)
+            if y <= top && y > best { best = y }
+        }
+    }
+    for i in 0..level.gadgets.len() {
+        let size = top_of(level.gadgets[i].what)
+        if size.x == 0.0 { continue }
+        for q in s.gadgets[i].poses {
+            let dx = x - q.x
+            if dx.abs() > (size.x / 2.0) * q.a.cos() + 0.01 { continue }
+            let y = q.y + q.a.tan() * dx + size.y / 2.0 / most(0.3, q.a.cos())
+            if y <= top && y > best { best = y }
+        }
+    }
+    best
+}
+fn slope_under(level: Level, s: State, x: f64, top: f64) -> Option<f64> {
+    let a = surface_under(level, s, x - 0.7, top)
+    let b = surface_under(level, s, x + 0.7, top)
+    if a == NOWHERE || b == NOWHERE || (b - a).abs() > 2.5 { .None } else { .Some(std.f64.atan2(b - a, 1.4)) }
+}
+
+/// What a rider sees about machines: stay on a lift until it arrives, wait for a lift that is away, leave a swing deck when it is up.
+/// The highest speed that makes sense now. 0 is stand still. Infinity: no machine matters.
+fn machine_speed(level: Level, s: State) -> f64 {
+    let (x, y) = (s.chassis.x, s.chassis.y)
+    let vel = most(0.0, s.vx)
+    let stop = (vel * vel) / 14.0 + 1.6
+    if s.air_time > 0.05 { return std.f64.INFINITY }
+    for i in 0..level.gadgets.len() {
+        if !s.gadgets[i].powered { continue }
+        match level.gadgets[i].what {
+            .Platform { path, w, h, speed: _, pause: _, once: _ } => {
+                let p = s.gadgets[i].poses[0]
+                let top = p.y + h / 2.0
+                let dx = x - p.x
+                let (first, last) = (path[0], path[path.len() - 1])
+                if dx.abs() < w / 2.0 && y > top && y < top + 1.3 {
+                    if std.f64.hypot(p.x - last.x, top - last.y) >= 0.25 && dx > least(-0.5, 1.8 - w / 2.0) { return 0.0 }
+                    continue
+                }
+                let edge = first.x - w / 2.0 - x
+                let level_with = (y - 0.7 - first.y).abs() < 1.5
+                if edge > 0.3 && edge < stop && level_with && std.f64.hypot(p.x - first.x, top - first.y) >= 0.25 { return 0.0 }
+                // Roll on slowly: a lift is short.
+                if edge > -0.5 && edge < stop && level_with { return 7.0 }
+            }
+            .Swing { pivot, length, w, h: _, amplitude } => {
+                // Roll down on the deck, brake on it, and leave when it is up on the far side.
+                let p = s.gadgets[i].poses[0]
+                let start = swing_top(pivot, length, -amplitude)
+                let edge = start.x - w / 2.0 - x
+                let up = p.x > swing_top(pivot, length, amplitude * 0.8).x
+                if (x - p.x).abs() < w / 2.0 && y > p.y && y < p.y + 2.2 { return if up || x < p.x - w / 2.0 + 2.2 { 5.0 } else { 0.0 } }
+                if edge > -1.0 && edge < stop + 2.0 && (y - start.y).abs() < 4.0 { return if edge > 0.3 && (p.x - start.x).abs() > 0.4 { 0.0 } else { 5.0 } }
+            }
+            _ => {}
+        }
+    }
+    std.f64.INFINITY
+}
+
+/// The hands of the bot for one tick.
+fn act(level: Level, s: State, advice: Advice, in_cell: f64) -> Hands {
+    let p = advice
+    let cap = if p.wait > in_cell { 0.0 } else { machine_speed(level, s) }
+    if cap < p.speed {
+        p.speed = cap
+        p.surge = false
+    }
+    let c = s.chassis
+    let flying = s.air_time > 0.05
+    let pitch: f64 = 0.0
+    if flying {
+        // Look along the flight path for the slope where the bike will land.
+        pitch = wrap(c.a) * 0.3
+        let t: f64 = 0.05
+        while t < 2.5 {
+            let x = c.x + s.vx * t
+            let y = c.y + s.vy * t - (GRAVITY * t * t) / 2.0
+            let g = surface_under(level, s, x, y + 1.2)
+            if g != NOWHERE && y - g < 0.6 {
+                pitch = slope_under(level, s, x, y + 1.2) ?? 0.0
+                break
+            }
+            t += 0.05
+        }
+    } else {
+        let n = if s.rear.grounded { s.rear.normal } else { s.front.normal }
+        let ahead: Option<f64> = if s.rear.stuff == .Mag || s.front.stuff == .Mag { .None } else { slope_under(level, s, c.x + s.vx * 0.08, c.y) }
+        pitch = ahead ?? std.f64.atan2(-n.x, n.y)
+    }
+    let err = wrap(c.a - pitch)
+    let fwd = s.vx * c.a.cos() + s.vy * c.a.sin()
+    let lean = if flying { err * 2.6 + s.w * 0.42 } else { err * 1.4 + s.w * 0.2 + p.lean }
+    if p.flip != 0.0 && flying && s.air_spin.abs() < 3.6 { lean = -p.flip }
+    let gas = fwd < p.speed && !(flying && err > 0.1)
+    let brake = fwd > p.speed + 3.0 || (p.speed == 0.0 && s.speed > 0.3 && fwd > 0.3)
+    Hands { throttle: if gas { 1.0 } else { 0.0 }, brake: if brake { 1.0 } else { 0.0 }, lean: if lean.abs() > 0.35 { sign(lean) } else { 0.0 }, surge: p.surge }
+}
+
+/// One ride from the relay `from` (-1: the start) to the relay `goal` (-1: the finish).
+pub fn ride_plan(level: Level, plan: Plan, from: i32, goal: i32, limit: f64) -> Trip {
+    let r = Run.open(level, from)
+    let log = Recorder {}
+    // The tick that loads the level.
+    log.note(Hands {})
+    r.step(level, Hands {})
+    r.step(level, Hands {})
+    let best = r.state.chassis.x
+    let best_time: f64 = 0.0
+    let cell: i64 = -1000000
+    let since: f64 = 0.0
+    while r.state.time < limit {
+        let at = cell_of(r.state.chassis.x)
+        if at != cell {
+            cell = at
+            since = r.state.time
+        }
+        let hands = act(level, r.state, plan.get(at), r.state.time - since)
+        log.note(hands)
+        r.step(level, hands)
+        r.step(level, hands)
+        let (x, time) = (r.state.chassis.x, r.state.time)
+        if x > best + 0.05 {
+            best = x
+            best_time = time
+        }
+        if r.state.phase == .Finished || (goal >= 0 && r.state.relay >= goal) { return Trip { ok: true, time, x: best, log: log.finish() } }
+        if r.state.phase == .Crashed || time - best_time > 9.0 { return Trip { ok: false, time, x: if r.state.phase == .Crashed { best } else { best - 1.0 }, log: log.finish() } }
+    }
+    Trip { ok: false, time: r.state.time, x: best, log: log.finish() }
+}
+
+/// Searches a plan for one part of a level, or for all of it.
+pub fn solve(level: Level, move first: Plan, from: i32, goal: i32, tries: u32, limit: f64) -> Trip {
+    let dice = Dice { a: 7 }
+    let machines = false
+    for g in level.gadgets { if waits_for(g.what) { machines = true } }
+    let plan = move first
+    let best = ride_plan(level, plan, from, goal, limit)
+    let n: u32 = 1
+    let stale: f64 = 0.0
+    while n < tries && !best.ok {
+        // Change a short window. The longer it does not help, the further back we look.
+        let back = (dice.roll() * (3.0 + stale / 12.0)).floor().to_i64()
+        let width = 1 + (dice.roll() * 4.0).floor().to_i64()
+        let kind = dice.roll()
+        let a = Advice { speed: 2.0 + dice.roll() * 20.0 }
+        if kind >= 0.5 { a.lean = dice.roll() * 2.0 - 1.0 }
+        a.surge = dice.roll() < 0.25
+        if dice.roll() < 0.06 { a.flip = if dice.roll() < 0.7 { 1.0 } else { -1.0 } }
+        if machines && dice.roll() < 0.3 { a.wait = dice.roll() * 7.0 }
+        if a.wait > 0.0 { a.speed = 5.0 + dice.roll() * 9.0 }
+        let next = Plan { cells: plan.cells.clone() }
+        let at = cell_of(best.x)
+        for i in 0i64..width {
+            next.set(at - back + i, a)
+            a.wait = 0.0
+        }
+        let r = ride_plan(level, next, from, goal, limit)
+        n += 1
+        let better = r.ok || r.x > best.x + 0.1
+        if better || (r.x > best.x - 0.5 && dice.roll() < 0.2) {
+            plan = move next
+            if better { stale = 0.0 }
+            if better || r.x > best.x - 0.2 { best = move r }
+        } else { stale += 1.0 }
+    }
+    best.plan = move plan
+    best.tries = n
+    best
+}
+fn waits_for(m: Machine) -> bool {
+    match m {
+        .Platform { path: _, w: _, h: _, speed: _, pause: _, once: _ } => true
+        .Swing { pivot: _, length: _, w: _, h: _, amplitude: _ } => true
+        .Rotor { center: _, radius: _, arms: _, thickness: _, speed: _ } => true
+        .Wind { at: _, w: _, h: _, force: _, period } => period > 0.0
+        _ => false
+    }
+}
+
+/// The proof that a level can be completed: one ride from the start to the finish with no crash and no respawn.
+/// First it solves each part from its relay. These plans are the first guess. Then the search repairs the places where the joined ride differs.
+pub fn solve_through(level: Level, tries: u32 = 3000) -> Trip {
+    let plan = Plan {}
+    let parts = level.relays.len().to_i32()
+    for i in 0i32..=parts {
+        let part = solve(level, Plan {}, i - 1, if i < parts { i } else { -1 }, tries, 120.0)
+        if !part.ok { return part }
+        let low = if i > 0 { level.relays[(i - 1).to_u64()].x } else { std.f64.NEG_INFINITY }
+        let high = if i < parts { level.relays[i.to_u64()].x } else { std.f64.INFINITY }
+        for k in 0..part.plan.cells.len() {
+            let cell = k.to_i64() - BEFORE
+            if part.plan.cells[k] is .Some(a) && (cell + 1).to_f64() * CELL > low && cell.to_f64() * CELL < high { plan.set(cell, a) }
+        }
+    }
+    solve(level, move plan, -1, -1, tries, 240.0)
+}

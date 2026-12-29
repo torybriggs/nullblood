@@ -1,0 +1,100 @@
+/// The view goes aside from a wall. With a wall behind the hero the arm of the camera has no room, and the only other place is above the head. So the
+/// view turns along the wall. It turns `World.aim`, so the stick and the picture agree. It is calm: it waits, it starts and ends softly, and it never
+/// works against the hand of the player.
+namespace slumberfell
+
+/// A place is free if the arm of the camera has this much room, meters. Below `WALL_SHORT` the view turns.
+const WALL_ROOM: f32 = 3.4
+const WALL_SHORT: f32 = 2.0
+/// The arm must be short for so many ticks without a break: a post that passes behind the hero does nothing.
+const WALL_WAIT: u32 = 18
+/// After a turn of the player the game waits for so many ticks.
+const WALL_HAND: u32 = 24
+/// A hero who goes faster, meters in a second, soon has another place, and a turn of the view would bend their way.
+const WALL_WALK: f32 = 2.0
+/// The steps of a search to each side, in radians, and how many there are.
+const WALL_STEP: f32 = 0.25
+const WALL_STEPS: u32 = 8
+/// The fastest turn is 2.5 radians in a second, and it takes 0.2 s to get there. Radians in a tick, and in a tick for each tick.
+const WALL_TURN: f32 = 2.5 * nullblood.DT
+const WALL_SOFT: f32 = WALL_TURN / 12.0
+
+@derive(Copy)
+struct Aside {
+    /// Ticks since the arm is short.
+    short: u32 = 0
+    /// How far the view still has to turn, and how fast it turns now.
+    left: f32 = 0.0
+    speed: f32 = 0.0
+    /// Ticks in which the arm comes out faster.
+    out: u32 = 0
+}
+
+/// How far a camera that looks to `yaw` can go back before it meets a wall, up to `WALL_ROOM`. It stands to the side as in `Follow.step`: less on an
+/// upright phone than on a wide screen. The rules do not know the screen, so both must have room.
+priv fn World.room_behind(w: World, yaw: f32) -> f32 {
+    let small = w.target is .Some(_) && !(w.target is .Some(.Warden))
+    let yaw = yaw + if small { 0.3 } else { 0.0 }
+    let head = w.hero.at().add(math.Vec3.Y.scale(1.62))
+    let ahead = nullblood.phys.way_of(yaw)
+    let (sin, cos) = w.aim.pitch.sin_cos()
+    let least = WALL_ROOM
+    for side in [0.1f32, 0.34] {
+        let side = side + if small { 1.0 } else { 0.0 }
+        let far = head.sub(ahead.scale(5.0 * cos)).add(math.Vec3.new(-ahead.z * side, 5.0 * sin, ahead.x * side))
+        if w.room.block(nullblood.phys.sphere(0.2), head, far, w.hero.walk.body, false) is .Some(hit) { least = std.f32.min(least, hit.fraction * far.distance(head)) }
+    }
+    least
+}
+
+/// After all other turns of a tick. `was`: the view before the turns that the game made.
+fn World.look_aside(mut w: World, was: f32) {
+    let a = w.aside
+    if a.out > 0 { a.out -= 1 }
+    // One turn at a time, or the two together are too fast.
+    if a.left != 0.0 { w.aim.yaw = was }
+    let room = w.room_behind(w.aim.yaw)
+    // The game does not turn the view to a wall.
+    if was != w.aim.yaw && room < WALL_ROOM {
+        let before = w.room_behind(was)
+        if before > room { w.aim.yaw = was; room = before }
+    }
+    a.short = if room < WALL_SHORT { a.short + 1 } else { 0 }
+    if w.still < WALL_HAND { w.aside = Aside { short: a.short }; return }
+    let v = w.hero.walk.velocity
+    if !w.hero.walk.grounded || w.target is .Some(.Warden) || std.f32.hypot(v.x, v.z) > WALL_WALK {
+        // It only comes to a soft stop.
+        let brake = a.speed * a.speed / (2.0 * WALL_SOFT)
+        a.left = std.f32.clamp(a.left, -brake, brake)
+    } else if a.left == 0.0 && a.short >= WALL_WAIT {
+        a.left = w.free_side(room)
+        // With no free side it looks again after a moment.
+        a.short = 0
+    }
+    if a.left != 0.0 {
+        // It brakes in time, so it stands still at its goal.
+        a.speed = std.f32.min(std.f32.min(a.speed + WALL_SOFT, WALL_TURN), std.f32.max((2.0 * WALL_SOFT * a.left.abs()).sqrt(), WALL_SOFT))
+        let turn = std.f32.clamp(a.left, -a.speed, a.speed)
+        w.aim.yaw = nullblood.feel.wrap_angle(w.aim.yaw + turn)
+        a.left -= turn
+        a.out = 60
+        if a.left == 0.0 { a.speed = 0.0 }
+    }
+    w.aside = a
+}
+
+/// The smallest turn to a view with room, or 0. If the two sides are the same, it is the one that shows more of the enemy.
+priv fn World.free_side(w: World, room: f32) -> f32 {
+    let foe = if w.target_at() is .Some(at) { at.sub(w.hero.at()) } else { nullblood.phys.way_of(w.aim.yaw + 0.1) }
+    let first: f32 = if nullblood.phys.way_of(w.aim.yaw + 0.5).dot(foe) >= nullblood.phys.way_of(w.aim.yaw - 0.5).dot(foe) { 1.0 } else { -1.0 }
+    let (best, turn): (f32, f32) = (room + 0.4, 0.0)
+    for k in 1u32..=WALL_STEPS {
+        for side in [first, -first] {
+            let off = side * WALL_STEP * k.to_f32()
+            let free = w.room_behind(w.aim.yaw + off)
+            if free > best { best = free; turn = off }
+        }
+        if best >= WALL_ROOM { break }
+    }
+    turn
+}

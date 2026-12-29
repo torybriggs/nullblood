@@ -1,0 +1,126 @@
+/// Loose rocks and low red bushes: at the cliff of the first picture, on steep land and beside the river.
+namespace slumberfell
+
+/// A rock. `size` is about half of its width in meters.
+@derive(Copy)
+pub struct Rock { pub at: math.Vec3, pub size: f32, pub turn: f32, form: u64 }
+
+/// The feet go over a smaller rock, and a larger one is solid.
+const SOLID_ROCK: f32 = 0.6
+
+/// The frame of the first picture: rocks and red bushes at the edge, right of the hero. x and z from BROW, and the size.
+const NEAR_ROCKS: [[f32; 3]; 7] = [[2.9, 1.7, 1.05], [1.15, 0.6, 0.58], [1.45, 1.9, 0.38], [2.0, 0.2, 0.55], [0.75, 1.7, 0.26], [3.5, -0.4, 0.58], [2.0, 2.5, 0.30]]
+/// These are for `Dress`.
+const NEAR_BUSHES: [[f32; 3]; 7] = [[2.3, 1.5, 0.75], [4.0, 2.3, 0.90], [3.5, 1.2, 0.70], [1.9, 1.3, 0.50], [-3.4, 0.4, 0.95], [-4.2, 1.6, 0.80], [2.6, 3.1, 0.65]]
+
+pub fn rocks(v: Valley) -> Vec<Rock> {
+    let out = loose_rocks(v)
+    for k in brook_stones(v) { rock(mut out, v, k.x, k.y, k.z, k.x * 5.0) }
+    out
+}
+fn loose_rocks(v: Valley) -> Vec<Rock> {
+    let r = nullblood.feel.Rand.stream(47, 3)
+    let out: Vec<Rock> = []
+    for n in NEAR_ROCKS { rock(mut out, v, BROW.x + n[0], BROW.z + n[1], n[2], r.range(0.0, std.f32.TAU)) }
+    for _ in 0..9000 {
+        if out.len() >= 420 { break }
+        let (x, z, pick, turn) = (r.range(-480.0, 480.0), r.range(-480.0, 480.0), r.unit(), r.range(0.0, std.f32.TAU))
+        let s = v.unworn(x, z)
+        let steep = (s.gx * s.gx + s.gz * s.gz).sqrt()
+        let dry = v.dry(x, z)
+        // They fall from steep land, and the river leaves them on its banks.
+        let bank = dry > -2.5 && dry < 5.0
+        if !(bank && pick < 0.22) && !(steep > 0.55 && pick < 0.6) && pick > 0.02 { continue }
+        if v.way(x, z) < 5.0 || v.open_ground(x, z) && !bank || on_giant(v, x, z) { continue }
+        rock(mut out, v, x, z, 0.35 + 1.5 * r.unit() * r.unit() * r.unit() + if steep > 0.55 { 0.4 } else { 0.0 }, turn)
+    }
+    out
+}
+
+priv fn rock(mut out: Vec<Rock>, v: Valley, x: f32, z: f32, size: f32, turn: f32) {
+    out.push(Rock { at: math.Vec3.new(x, v.at(x, z).y + size * 0.05, z), size, turn, form: out.len() % 3 })
+}
+
+/// Small trees with their wood in the ground, for the list of the woods.
+fn bushes(mut out: Vec<nullblood.land.Tree>, v: Valley) {
+    let r = nullblood.feel.Rand.stream(53, 3)
+    for _ in NEAR_BUSHES { let _ = r.unit() }
+    for _ in 0..2600 {
+        let (x, z, size, pick) = (r.range(-480.0, 480.0), r.range(-480.0, 480.0), r.range(0.6, 1.4), r.unit())
+        let group = (x * 0.05 + (z * 0.031).sin() * 2.0).sin() + (z * 0.047 + 0.7).sin()
+        if group < 0.5 || v.open_ground(x, z) || v.way(x, z) < 4.0 || on_giant(v, x, z) { continue }
+        if std.f32.hypot(x - EYE.x, z - EYE.z) < 30.0 || v.unworn(x, z).y < 1.2 { continue }
+        bush(mut out, v, x, z, size, pick)
+    }
+    // Red leaves along the top of the rock at the river.
+    for _ in 0..9000 {
+        let (x, z, size, pick) = (r.range(-480.0, 480.0), r.range(-480.0, 480.0), r.range(0.8, 1.7), r.unit())
+        if v.dry(x, z) > 44.0 || rocky_bank(v, x, z) || v.way(x, z) < 4.0 || on_giant(v, x, z) { continue }
+        let s = v.unworn(x, z)
+        let down = 4.0 / std.f32.max(std.f32.hypot(s.gx, s.gz), 0.05)
+        if s.y > 6.0 && rocky_bank(v, x - s.gx * down, z - s.gz * down) { bush(mut out, v, x, z, size, pick) }
+    }
+    root_shoots(mut out)
+}
+
+priv fn bush(mut out: Vec<nullblood.land.Tree>, v: Valley, x: f32, z: f32, size: f32, pick: f32) {
+    out.push(nullblood.land.Tree { x, y: v.at(x, z).y - size * 0.75, z, radius: size, height: size * 1.7, kind: 1, turn: pick * std.f32.TAU })
+}
+
+/// A ball that flat planes cut: the planes meet in soft edges. `seed` makes another rock.
+fn boulder(seed: f32, cell: f32 = 0.12) -> nullblood.r3d.Shape {
+    let r = nullblood.feel.Rand.stream(seed.to_u32(), 9)
+    let planes: [math.Vec4; 13] = [math.Vec4.ZERO; 13]
+    for i in 0..planes.len() {
+        // Evenly around the ball (a Fibonacci series), then moved a little.
+        let y = 1.0 - (i.to_f32() + 0.5) * 2.0 / 13.0
+        let (s, c) = (i.to_f32() * 2.39996 + seed).sin_cos()
+        let flat = (1.0 - y * y).sqrt()
+        let n = math.Vec3.new(flat * c + r.range(-0.25, 0.25), y + r.range(-0.2, 0.2), flat * s + r.range(-0.25, 0.25)).normalize_or_zero()
+        planes[i] = math.Vec4.new(n.x, n.y, n.z, r.range(0.66, 0.98) * (1.0 - 0.38 * n.y.abs()))
+    }
+    nullblood.model.solid(math.Vec3.splat(-1.35), math.Vec3.splat(1.35), cell) { p =>
+        let d = p.length() - 1.15
+        for q in planes { d = -nullblood.model.join(-d, -(p.x * q.x + p.y * q.y + p.z * q.z - q.w), 0.06) }
+        d + nullblood.r3d.bumps(p.scale(2.1)) * 0.05 + nullblood.r3d.bumps(p.scale(5.3)) * 0.018
+    }
+}
+
+/// The rocks are of the stone of the cliffs, `wall`. The water and the years made them round.
+fn show_rocks(mut s: nullblood.r3d.Scene, wall: nullblood.r3d.Look, v: Valley) {
+    let lists: [Vec<nullblood.r3d.Instance>; 3] = [[], [], []]
+    for k in rocks(v) {
+        // Each rock fell another way, so its layers lean another way.
+        let (lean, side) = (k.turn * 3.0).sin_cos()
+        lists[k.form].push(nullblood.r3d.Instance { at: k.at, turn: math.Quat.from_rotation_y(k.turn), scale: math.Vec3.new(k.size * 1.25, k.size, k.size), data: math.Vec4.new(0.0, 1.0, lean * 0.35, side * 0.35) })
+    }
+    for i in 0u64..3 {
+        let seed = i.to_f32() + 3.0
+        let _ = s.group(s.mesh_levels([boulder(seed), boulder(seed, 0.30)]), lists[i], wall)
+    }
+}
+
+/// Grey stone with thin layers.
+const ROCK_CODE: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.world;
+    // The layers of a rock lie at an angle, and each rock has its own.
+    let own = fract(in.data.x + 0.37) - 0.5;
+    let q = vec3f(p.x, p.y + p.x * own + p.z * (0.35 - own), p.z);
+    // The picture of the cliff alone looks like wood on a small rock: the grain of the limestone breaks its lines.
+    // Both are softer than a pixel needs: grains of one or two pixels are bright specks beside the calm ground. The cracks stay.
+    let line = ground_on(q / 3.4, in.world_dx / 2.4, in.world_dy / 2.4, in.normal, 1);
+    let grit = ground_on(p.zyx / 1.7, in.world_dx.zyx / 0.7, in.world_dy.zyx / 0.7, in.normal.zyx, 0);
+    let t = vec4f(line.rgb * vec3f(3.0, 2.6, 2.2) * (0.60 + 0.60 * grit.a) + grit.rgb * vec3f(0.17, 0.165, 0.155), 0.55 * line.a + 0.45 * grit.a);
+    let old = old_stone(in, t, 1.0, 0.0);
+    let high = 0.55 * ground_smooth(q / 3.4, ground_texels(in.world_dx / 3.4, in.world_dy / 3.4), in.normal, 1)
+        + 0.45 * ground_smooth(p.zyx / 1.7, ground_texels(in.world_dx / 1.7, in.world_dy / 1.7), in.normal.zyx, 0);
+    // Moss covers the bumps. It turns the normal back and does not change the height: its hard edge would be a step, and a line of dots.
+    (*s).normal = mix(ground_bump(old.normal, in.world_dx, in.world_dy, high * 0.16), old.normal, old.green);
+    (*s).color = old.color;
+    (*s).metal = 0;
+    (*s).air = vale_air(p);
+    (*s).occlusion = mix(0.45, 1.0, smoothstep(0.05, 0.6, t.a));
+    (*s).rough = mix(0.88, 0.40, old.wet * (1 - old.green));
+}
+"

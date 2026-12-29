@@ -1,0 +1,377 @@
+/// The rules: one drop breaks the pig. More drops push the gold off the plinth, until the time ends.
+/// The gold that leaves the plinth counts.
+namespace thrift
+
+const GRAVITY: f32 = 10.0
+/// Half of the size of the plinth.
+pub const PLINTH_X: f32 = 6.9
+pub const PLINTH_Z: f32 = 4.7
+pub const GOLD: f32 = 0.31
+pub const DROP: f32 = 0.75
+const ROOM: u64 = 2200
+/// Metres of crack for each second.
+const CRACK: f32 = 34.0
+const BLOW: f32 = 4.2
+/// Seconds after the hit when the first block turns to dust, and how long until the last one.
+const FADE: f32 = 2.7
+const FADES: f32 = 1.5
+const FADE_TIME: f32 = 0.35
+/// The gold waits behind the crack by this many metres, so the big pieces go first.
+const LATE: f32 = 4.0
+/// Seconds from the first hit to the end card.
+pub const TIME: f32 = 7.0
+/// Ticks from the end until a tap starts again: a player who taps fast must see the result first.
+pub const CARD: u32 = 100
+/// How far a drop pushes the gold around it.
+const PUSH: f32 = 3.6
+pub const PUFFS: u64 = 56
+
+@derive(Copy)
+pub struct Puff { pub at: math.Vec3 = math.Vec3.ZERO, pub size: f32 = 0.0, pub born: f32 = -9.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Ready, Fly, Break, Done }
+
+pub struct World {
+    pub seed: u32
+    pub t: u32 = 0
+    pub phase: Phase = .Ready
+    pub solid: nullblood.rigid.World
+    /// The first marble block, the first ball of gold, and the end of them.
+    pub marble: u32
+    pub gold: u32
+    pub piglet: u32
+    pub drop: u32
+    pub parts: Vec<Part>
+    pub eyes: [u32; 2]
+    pub clock: nullblood.feel.Clock = nullblood.feel.Clock {}
+    /// Seconds in the slow time of the picture.
+    pub time: f32 = 0.0
+    /// Seconds of the last step. 0 is a stop.
+    pub last: f32 = 0.0
+    pub hit_at: math.Vec3 = math.Vec3.ZERO
+    pub hit_time: f32 = -99.0
+    pub hit_t: u32 = 0
+    pub end_t: u32 = 0
+    pub throw_t: u32 = 0
+    /// A drop is in the air. A new one can start when it hits.
+    pub air: bool = false
+    pub shots: u32 = 0
+    pub struck_t: u32 = 0
+    pub crack: f32 = 0.0
+    pub free: u32 = 0
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    /// The speed of the drop at the hit, and where the piglet stands at the end.
+    pub speed: math.Vec3 = math.Vec3.ZERO
+    pub perch: math.Vec3 = math.Vec3.ZERO
+    pub puffs: [Puff; 56] = [Puff {}; 56]
+    puff: u64 = 0
+}
+
+pub fn World.of_gold(w: World) -> u32 { w.piglet - w.gold }
+
+priv fn fresh(seed: u32, best: u32) -> World {
+    let s = nullblood.rigid.World.new(math.Vec3.new(0.0, -GRAVITY, 0.0), ROOM)
+    s.spin_loss = 0.5
+    s.hit_speed = 2.0
+    let _ = s.box(math.Vec3.new(200.0, 1.0, 200.0), math.Vec3.new(0.0, -1.0, 0.0), math.Quat.IDENTITY, 0.0)
+    let _ = s.box(math.Vec3.new(PLINTH_X, STAND * 0.5, PLINTH_Z), math.Vec3.new(0.0, STAND * 0.5, 0.0), math.Quat.IDENTITY, 0.0)
+    let marble = s.bodies.len().to_u32()
+    let parts: Vec<Part> = []
+    let eyes: [u32; 2] = [0; 2]
+    let half = math.Vec3.splat(CELL * 0.5 - 0.004)
+    for y in 0i32..TALL {
+        for x in 0i32..WIDE * 2 {
+            for z in 0i32..DEEP * 2 {
+                let (cx, cz) = (x - WIDE, z - DEEP)
+                let part = part_at(cx, y, cz)
+                if part == .None || part == .Gold { continue }
+                let id = s.box(half, cell_at(cx, y, cz), math.Quat.IDENTITY, 1.0)
+                s.hold(id)
+                parts.push(part)
+                if cx == 12 && y == 13 && cz == 2 { eyes[0] = id }
+                if cx == 12 && y == 13 && cz == -2 { eyes[1] = id }
+            }
+        }
+    }
+    let gold = s.bodies.len().to_u32()
+    for y in 0i32..TALL {
+        for x in 0i32..WIDE * 2 {
+            for z in 0i32..DEEP * 2 {
+                let (cx, cz) = (x - WIDE, z - DEEP)
+                // The piglet sleeps in the middle of the gold.
+                if part_at(cx, y, cz) != .Gold || (y >= 8 && y <= 9 && cx.abs() <= 1 && cz.abs() <= 1) { continue }
+                let id = s.ball(GOLD, cell_at(cx, y, cz), 0.8)
+                s.bodies[id.to_u64()].friction = 0.25
+                s.hold(id)
+            }
+        }
+    }
+    let piglet = s.box(math.Vec3.new(0.75, 0.6, 0.55), cell_at(0, 9, 0), math.Quat.IDENTITY, 2.0)
+    s.hold(piglet)
+    let drop = s.ball(DROP, math.Vec3.new(0.0, -50.0, 0.0), 14.0)
+    s.hold(drop)
+    World { seed, best, solid: move s, marble, gold, piglet, drop, parts: move parts, eyes }
+}
+
+/// The place of the drop before the throw: low in the picture, near the camera.
+pub fn rest_place(c: nullblood.r3d.Camera, time: f32) -> math.Vec3 {
+    let ahead = c.target.sub(c.eye)
+    let far = ahead.length()
+    let f = ahead.scale(1.0 / far)
+    let up = math.Vec3.Y.sub(f.scale(f.y)).normalize_or_zero()
+    c.eye.add(f.scale(far * 0.55)).sub(up.scale(far * 0.55 * 0.155 - 0.1 * (time * 2.2).sin()))
+}
+
+/// The camera follows from the state, so that a tap finds the block that the player sees.
+pub fn World.camera(w: World, aspect: f32, alpha: f32) -> nullblood.r3d.Camera {
+    let tan: f32 = 0.3093
+    let wide = aspect > 1.15
+    // On a wide screen the title is above the ears, so the pig stands lower and smaller.
+    let near = std.f32.max(11.6 / tan, 10.4 / (tan * aspect))
+    let look: f32 = if wide { 10.9 } else { 9.4 }
+    let since = if w.phase == .Break || w.phase == .Done { ((w.t - w.hit_t).to_f32() + alpha) * nullblood.DT } else { 0.0 }
+    // First a push to the pig. After the hit the camera goes back and up, to show the river of gold.
+    let push = std.f32.smoothstep(0.0, 14.0, (w.t.to_f32() + alpha) * nullblood.DT) * 0.05
+    let back = std.f32.smoothstep(0.5, 5.0, since)
+    let end = if w.phase == .Done { std.f32.smoothstep(0.0, 2.4, ((w.t - w.end_t).to_f32() + alpha) * nullblood.DT) } else { 0.0 }
+    let far = near * (1.0 - push + 0.04 * back - (if wide { 0.20 } else { 0.06 }) * end)
+    let turn = 0.60 + 0.16 * back + 0.05 * ((w.t.to_f32() + alpha) * nullblood.DT * 0.25).sin() * (1.0 - back)
+    let tilt = 0.15 + 0.23 * back
+    let target = math.Vec3.new(0.6, look - (look - 5.0) * back - 1.2 * end, 0.0)
+    if wide {
+        // The card is at the left of a wide screen, so the gold goes to the right.
+        let side = math.Vec3.new(-turn.sin(), 0.0, turn.cos())
+        target = target.add(side.scale(far * tan * aspect * 0.26 * end))
+    } else { target.y -= far * tan * 0.30 * end }
+    let dir = math.Vec3.new(turn.cos() * tilt.cos(), tilt.sin(), turn.sin() * tilt.cos())
+    nullblood.r3d.Camera { eye: target.add(dir.scale(far)), target, fov: 0.6 }
+}
+
+/// The point of the pig below a finger. A tap beside the pig goes to its nearest block.
+priv fn World.aim(w: World, input: nullblood.Input, p: nullblood.Point) -> math.Vec3 {
+    let aspect = input.width / std.f32.max(input.height, 1.0)
+    let c = w.camera(aspect, 0.0)
+    let f = c.target.sub(c.eye).normalize_or_zero()
+    let right = f.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(f)
+    let tan: f32 = 0.3093
+    let ray = f.add(right.scale((2.0 * p.x - 1.0) * tan * aspect)).add(up.scale((1.0 - 2.0 * p.y) * tan)).normalize_or_zero()
+    let best = belly()
+    let least: f32 = 1.0e9
+    let end = if w.phase == .Ready { w.gold } else { w.piglet }
+    for i in w.marble.to_u64()..end.to_u64() {
+        if w.solid.bodies[i].at.y < -1.0 { continue }
+        let to = w.solid.bodies[i].at.sub(c.eye)
+        let along = to.dot(ray)
+        let miss = to.sub(ray.scale(along)).length()
+        // Far from the ray costs much more than far from the camera.
+        let cost = along + std.f32.max(miss - 0.4, 0.0) * 40.0
+        if cost < least {
+            least = cost
+            best = w.solid.bodies[i].at
+        }
+    }
+    best
+}
+
+priv fn belly() -> math.Vec3 { cell_at(2, 8, 7) }
+
+pub fn World.throw_at(mut w: World, target: math.Vec3, aspect: f32) {
+    let from = rest_place(w.camera(aspect, 0.0), w.t.to_f32() * nullblood.DT)
+    let time = 0.42
+    w.solid.place(w.drop, from, math.Quat.IDENTITY)
+    w.solid.free(w.drop)
+    let way = target.sub(from).scale(1.0 / time)
+    w.speed = way
+    w.solid.launch(w.drop, way.add(math.Vec3.new(0.0, 0.5 * GRAVITY * time, 0.0)), math.Vec3.new(9.0, 0.0, 0.0))
+    if w.phase == .Ready { w.phase = .Fly }
+    w.air = true
+    w.shots += 1
+    w.throw_t = w.t
+}
+
+priv fn World.dust(mut w: World, at: math.Vec3, size: f32) {
+    w.puffs[w.puff % PUFFS] = Puff { at, size, born: w.time }
+    w.puff += 1
+}
+
+priv fn World.crack_now(mut w: World, at: math.Vec3) {
+    w.phase = .Break
+    w.hit_at = at
+    w.hit_t = w.t
+    w.hit_time = w.time
+    w.crack = 1.2
+    w.clock.world.stop(5)
+    w.clock.world.slow_motion(84, 26, 50)
+    // The drop goes on into the pig.
+    w.solid.launch(w.drop, w.speed.scale(0.55), math.Vec3.ZERO)
+    for i in 0u32..9 {
+        let a = i.to_f32() * 0.698
+        w.dust(at.add(math.Vec3.new(a.cos() * 1.3, a.sin() * 1.3, a.cos() * 0.7)), 1.7)
+    }
+}
+
+/// The crack runs out from the hit. Each block and each ball that it passes can move.
+priv fn World.run_crack(mut w: World, dt: f32) {
+    if w.crack > 45.0 { return }
+    w.crack += CRACK * dt
+    let stone = w.crack * w.crack
+    let late = std.f32.max(w.crack - LATE, 0.0)
+    let coin = late * late
+    for i in w.marble.to_u64()..w.drop.to_u64() {
+        if !w.solid.bodies[i].fixed { continue }
+        let away = w.solid.bodies[i].at.sub(w.hit_at)
+        let s = away.length_sq()
+        if s > (if i < w.gold.to_u64() { stone } else { coin }) { continue }
+        let id = i.to_u32()
+        w.solid.free(id)
+        let d = s.sqrt()
+        if d < BLOW {
+            // The blow throws the blocks near it back out of the pig, and up.
+            let out = math.Vec3.new(w.hit_at.x * 0.10, 0.45, w.hit_at.z * 0.12).add(away.scale(0.5 / std.f32.max(d, 0.4)))
+            w.solid.launch(id, out.scale((BLOW - d) * 4.2), away.cross(math.Vec3.Y).scale(1.2))
+        }
+    }
+}
+
+/// A later drop throws the gold around it off the heap.
+priv fn World.push_gold(mut w: World, at: math.Vec3) {
+    w.struck_t = w.t
+    w.clock.world.stop(3)
+    w.dust(at, 1.6)
+    for i in w.marble.to_u64()..w.drop.to_u64() {
+        let b = w.solid.bodies[i]
+        let away = b.at.sub(at)
+        let d = away.length()
+        if b.fixed || d > PUSH { continue }
+        let force = (PUSH - d) / PUSH
+        // Away from the middle of the plinth, and up.
+        let out = math.Vec3.new(away.x + b.at.x * 0.35, 0.0, away.z + b.at.z * 0.5).normalize_or_zero()
+        w.solid.launch(i.to_u32(), b.velocity.add(out.scale(11.0 * force)).add(math.Vec3.new(0.0, 7.0 * force, 0.0)), b.spin)
+    }
+}
+
+/// How much of a marble block is there: 1 is all, 0 is dust.
+pub fn World.whole(w: World, block: u32) -> f32 {
+    if w.phase == .Ready || w.phase == .Fly { return 1.0 }
+    let lot = ((block * 7919) % 1024).to_f32() / 1024.0
+    std.f32.clamp(1.0 - (w.time - w.hit_time - FADE - lot * FADES) / FADE_TIME, 0.0, 1.0)
+}
+
+/// The marble turns to dust, and then the gold has all the room.
+priv fn World.fade(mut w: World) {
+    let since = w.time - w.hit_time
+    if since < FADE || since > FADE + FADES + FADE_TIME + 0.1 { return }
+    for i in 0..w.gold - w.marble {
+        let id = w.marble + i
+        if w.solid.bodies[id.to_u64()].at.y < -40.0 || w.whole(i) > 0.5 { continue }
+        if i % 9 == 0 { w.dust(w.solid.bodies[id.to_u64()].at, 1.1) }
+        w.solid.place(id, math.Vec3.new((i % 40).to_f32() * 2.0, -50.0 - (i / 40).to_f32() * 2.0, 0.0), math.Quat.IDENTITY)
+        w.solid.hold(id)
+    }
+}
+
+/// The piglet stands on the top of the gold, on the side of the player.
+priv fn World.find_perch(mut w: World) {
+    let at = math.Vec3.new(2.6, STAND, 2.2)
+    for i in w.gold.to_u64()..w.piglet.to_u64() {
+        let p = w.solid.bodies[i].at
+        if (p.x - at.x).abs() < 0.9 && (p.z - at.z).abs() < 0.9 && p.y + GOLD * 0.6 > at.y { at.y = p.y + GOLD * 0.6 }
+    }
+    w.perch = at
+}
+
+priv fn World.look_at_hits(mut w: World) {
+    let made: u32 = 0
+    for i in 0..w.solid.hits.len() {
+        let h = w.solid.hits[i]
+        let gold = h.a >= w.gold && h.a < w.piglet || h.b >= w.gold && h.b < w.piglet
+        if h.speed < 6.0 || gold || h.a > 1 || made >= 3 { continue }
+        made += 1
+        w.dust(h.at, 0.7 + std.f32.min(h.speed * 0.07, 1.1))
+    }
+}
+
+priv fn World.count(mut w: World) {
+    let n: u32 = 0
+    for i in w.gold.to_u64()..w.piglet.to_u64() {
+        let p = w.solid.bodies[i].at
+        if p.y < STAND && (p.x.abs() > PLINTH_X || p.z.abs() > PLINTH_Z) { n += 1 }
+    }
+    w.free = n
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { fresh(seed, 0) }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.t += 1
+        w.clock.tick()
+        let press = input.pressed(.Space)
+        let target = belly()
+        let aspect: f32 = if input.height > 0.0 { input.width / input.height } else { 1.6 }
+        for p in input.pointers {
+            if p.pressed {
+                press = true
+                if w.phase == .Ready || w.phase == .Break { target = w.aim(input, p.at) }
+            }
+        }
+        if w.phase == .Ready {
+            if press { w.throw_at(target, aspect) } else { return }
+        } else if w.phase == .Break && press && !w.air && w.time - w.hit_time < TIME - 0.6 {
+            w.throw_at(target, aspect)
+        } else if w.phase == .Done && press && w.t - w.end_t > CARD {
+            w.again()
+            return
+        }
+        let rate = w.clock.world.rate()
+        w.last = nullblood.DT * rate.to_f32() / nullblood.feel.FULL.to_f32()
+        if rate == 0 { return }
+        // Slow motion makes the step short. So each tick moves, and the picture is smooth.
+        let dt = w.last
+        w.time += dt
+        if w.phase != .Fly { w.run_crack(dt) }
+        if w.phase == .Break { w.fade() }
+        w.solid.step(dt)
+        if w.air {
+            let struck = w.t - w.throw_t > 90
+            let at = w.solid.bodies[w.drop.to_u64()].at
+            for h in w.solid.hits { if h.a == w.drop || h.b == w.drop { struck = true } }
+            if struck {
+                w.air = false
+                if w.phase == .Fly { w.crack_now(at) } else { w.push_gold(at) }
+            }
+        }
+        if w.phase == .Fly { return }
+        w.look_at_hits()
+        if w.phase == .Done { return }
+        w.count()
+        if w.time - w.hit_time > TIME {
+            w.phase = .Done
+            w.end_t = w.t
+            w.find_perch()
+            w.record = nullblood.keep_most(mut w.best, w.free)
+        }
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.phase == .Fly || w.phase == .Break { .Play } else { .Title } } }
+    fn again(mut w: World) { 
+        let t = w.t
+        w = fresh(w.seed, w.best)
+        w.t = t
+     }
+
+    fn state(w: World) -> str {
+        "{\"tick\":${w.t},\"phase\":\"${w.phase}\",\"free\":${w.free},\"shots\":${w.shots},\"best\":${w.best},\"gold\":${w.of_gold()},\"marble\":${w.gold - w.marble},\"crack\":${w.crack},\"time\":${w.time},\"clock\":${w.clock.world.rate()},\"bodies\":\"${w.solid.digest()}\"}"
+    }
+}
+
+/// The medal for the gold that left the plinth.
+pub fn World.medal(w: World) -> nullblood.r2d.Medal {
+    let part = w.free.to_f32() / w.of_gold().to_f32()
+    if part > 0.85 { .Gold } else if part > 0.7 { .Silver } else if part > 0.5 { .Bronze } else { .None }
+}

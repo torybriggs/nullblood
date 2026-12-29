@@ -1,0 +1,329 @@
+/// The key poses of the traveller, as data. The notes behind them are in `docs/showcase/slumberfell-motion.md`.
+/// A key has a time and a pose. All places are in meters and all angles in degrees.
+namespace slumberfell
+
+/// How the body gets to a key. `Flow` goes through it, `Stop` comes to rest there, and `Hit` arrives at full speed.
+@derive(Copy, Eq)
+enum Way { Flow, Stop, Hit }
+
+/// The body above the feet.
+@derive(Copy)
+struct Posture {
+    /// The hips from their place at rest: to the left, up, to the front.
+    hips: math.Vec3 = math.Vec3.ZERO
+    /// The turn of the hips and of the chest: to the front, to the right side, and a twist to the left.
+    pelvis: math.Vec3 = math.Vec3.ZERO
+    chest: math.Vec3 = math.Vec3.ZERO
+    /// The wrists in the space of the chest. The left one counts when it does not hold the staff.
+    right: math.Vec3 = math.Vec3 { x: -0.32, y: 0.92, z: 0.12 }
+    left: math.Vec3 = math.Vec3 { x: 0.30, y: 0.88, z: 0.12 }
+    /// The direction from the right hand to the hook, in the space of the body: z is the front.
+    blade: math.Vec3 = math.Vec3 { x: -0.05, y: 0.42, z: -0.9 }
+    /// The left hand holds the staff this far below the right one. 0: it does not hold it.
+    grip: f32 = 0.0
+}
+
+@derive(Copy)
+struct Key { at: f32, way: Way, pose: Posture }
+
+fn Posture.mix(a: Posture, b: Posture, k: f32) -> Posture {
+    Posture {
+        hips: a.hips.lerp(b.hips, k), pelvis: a.pelvis.lerp(b.pelvis, k), chest: a.chest.lerp(b.chest, k)
+        right: a.right.lerp(b.right, k), left: a.left.lerp(b.left, k), blade: arc(a.blade, b.blade, k), grip: a.grip + (b.grip - a.grip) * k
+    }
+}
+
+/// The same pose with the other foot first. The staff stays in the right hand.
+fn Posture.mirror(p: Posture) -> Posture {
+    let flip: fn(math.Vec3) -> math.Vec3 = { a => math.Vec3.new(-a.x, a.y, a.z) }
+    let turn: fn(math.Vec3) -> math.Vec3 = { a => math.Vec3.new(a.x, -a.y, -a.z) }
+    Posture { hips: flip(p.hips), pelvis: turn(p.pelvis), chest: turn(p.chest), right: flip(p.left), left: flip(p.right), ..p }
+}
+
+/// The staff goes around the hand, and not through it.
+fn arc(a: math.Vec3, b: math.Vec3, k: f32) -> math.Vec3 {
+    let (a, b) = (a.normalize_or_zero(), b.normalize_or_zero())
+    math.Quat.IDENTITY.slerp(math.Quat.from_rotation_arc(a, b), k).mul_vec3(a)
+}
+
+/// The speed of the body in a key: 1 is the mean speed of the way to it.
+priv fn Way.speed(w: Way) -> f32 { match w { .Flow => 1.0, .Stop => 0.0, .Hit => 2.0 } }
+
+/// The part of the way from key `a` to key `b` at the part `u` of the time.
+priv fn ease(a: Way, b: Way, u: f32) -> f32 {
+    let (m, n) = (a.speed(), b.speed())
+    let (u2, u3) = (u * u, u * u * u)
+    m * (u3 - 2.0 * u2 + u) + (3.0 * u2 - 2.0 * u3) + n * (u3 - u2)
+}
+
+/// The pose at the time `t`.
+fn at_time(keys: [Key], t: f32) -> Posture {
+    let last = keys[0]
+    if t <= last.at { return last.pose }
+    for k in keys {
+        if t < k.at { return last.pose.mix(k.pose, ease(last.way, k.way, (t - last.at) / (k.at - last.at))) }
+        last = k
+    }
+    last.pose
+}
+
+/// The hips start before the chest and the arms: they are `early` ahead.
+fn led(keys: [Key], t: f32, early: f32) -> Posture {
+    let (body, hips) = (at_time(keys, t), at_time(keys, t + early))
+    Posture { hips: hips.hips, pelvis: hips.pelvis, ..body }
+}
+
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// An enemy is near: the staff stands in front, in both hands, and the left side goes first.
+fn guard() -> Posture {
+    Posture { hips: v(0.0, -0.06, -0.02), pelvis: v(3.0, 0.0, -16.0), chest: v(7.0, 0.0, -24.0), right: v(-0.16, 1.22, 0.36), blade: v(-0.10, 0.97, 0.20), grip: 0.30 }
+}
+
+/// The three strikes. The time is 0 at the press, 1 at the contact and 2 at the end.
+/// The coil takes half of the way to the contact. The staff does the rest in two or three pictures.
+fn strike_keys(n: u32) -> [Key; 8] {
+    match n {
+        // From behind the right shoulder to the left. The left foot steps in.
+        0 => [
+            Key { at: 0.44, way: .Stop, pose: Posture { hips: v(-0.06, -0.19, -0.15), pelvis: v(0.0, 0.0, -36.0), chest: v(-3.0, 8.0, -66.0), right: v(-0.40, 1.31, 0.14), blade: v(0.25, 0.50, -0.81), grip: 0.26 } }
+            Key { at: 0.80, way: .Flow, pose: Posture { hips: v(0.0, -0.22, 0.03), pelvis: v(8.0, 0.0, 14.0), chest: v(18.0, 0.0, 6.0), right: v(-0.42, 1.42, 0.40), blade: v(-0.74, 0.66, -0.12), grip: 0.26 } }
+            Key { at: 1.0, way: .Hit, pose: Posture { hips: v(0.03, -0.33, 0.15), pelvis: v(20.0, 0.0, 34.0), chest: v(38.0, -4.0, 42.0), right: v(-0.43, 1.61, 0.36), blade: v(0.0, 0.02, 1.0), grip: 0.28 } }
+            Key { at: 1.14, way: .Stop, pose: Posture { hips: v(0.04, -0.37, 0.21), pelvis: v(18.0, 0.0, 46.0), chest: v(36.0, -8.0, 78.0), right: v(-0.12, 1.42, 0.46), blade: v(0.86, -0.30, -0.40), grip: 0.26 } }
+            Key { at: 1.40, way: .Stop, pose: Posture { hips: v(0.04, -0.34, 0.20), pelvis: v(16.0, 0.0, 46.0), chest: v(33.0, -8.0, 80.0), right: v(-0.10, 1.40, 0.45), blade: v(0.82, -0.26, -0.50), grip: 0.26 } }
+            Key { at: 1.72, way: .Flow, pose: Posture { hips: v(0.02, -0.16, 0.08), pelvis: v(6.0, 0.0, 10.0), chest: v(12.0, 0.0, 14.0), right: v(-0.02, 1.20, 0.42), blade: v(0.50, 0.75, 0.30), grip: 0.32 } }
+            Key { at: 2.0, way: .Stop, pose: guard() }
+            Key { at: 3.0, way: .Stop, pose: guard() }
+        ]
+        // And back, to the right. The right foot steps in.
+        1 => [
+            Key { at: 0.42, way: .Stop, pose: Posture { hips: v(0.05, -0.19, -0.12), pelvis: v(0.0, 0.0, 34.0), chest: v(-2.0, -7.0, 66.0), right: v(0.14, 1.30, 0.30), blade: v(0.40, -0.12, -0.91), grip: 0.26 } }
+            Key { at: 0.78, way: .Flow, pose: Posture { hips: v(0.0, -0.17, 0.04), pelvis: v(6.0, 0.0, 0.0), chest: v(10.0, 0.0, 28.0), right: v(0.12, 1.36, 0.40), blade: v(0.93, -0.30, 0.10), grip: 0.26 } }
+            Key { at: 1.0, way: .Hit, pose: Posture { hips: v(-0.03, -0.33, 0.15), pelvis: v(20.0, 0.0, -28.0), chest: v(38.0, 4.0, -20.0), right: v(0.06, 1.58, 0.36), blade: v(0.0, 0.02, 1.0), grip: 0.28 } }
+            Key { at: 1.14, way: .Stop, pose: Posture { hips: v(-0.04, -0.37, 0.21), pelvis: v(14.0, 0.0, -42.0), chest: v(38.0, 8.0, -60.0), right: v(-0.12, 1.48, 0.42), blade: v(-0.74, 0.56, -0.38), grip: 0.26 } }
+            Key { at: 1.40, way: .Stop, pose: Posture { hips: v(-0.04, -0.34, 0.20), pelvis: v(12.0, 0.0, -43.0), chest: v(24.0, 8.0, -64.0), right: v(-0.14, 1.46, 0.42), blade: v(-0.72, 0.56, -0.42), grip: 0.26 } }
+            Key { at: 1.72, way: .Flow, pose: Posture { hips: v(-0.02, -0.16, 0.08), pelvis: v(6.0, 0.0, -28.0), chest: v(12.0, 0.0, -42.0), right: v(-0.24, 1.22, 0.38), blade: v(-0.60, 0.75, 0.10), grip: 0.32 } }
+            Key { at: 2.0, way: .Stop, pose: guard() }
+            Key { at: 3.0, way: .Stop, pose: guard() }
+        ]
+        // From behind the back over the head. The body gets long, and then all of its weight goes down.
+        _ => [
+            Key { at: 0.20, way: .Stop, pose: Posture { hips: v(0.0, -0.17, -0.05), pelvis: v(8.0, 0.0, -10.0), chest: v(16.0, 0.0, -22.0), right: v(-0.20, 1.12, 0.28), blade: v(-0.70, 0.35, -0.60), grip: 0.30 } }
+            Key { at: 0.64, way: .Stop, pose: Posture { hips: v(0.0, 0.03, -0.07), pelvis: v(-10.0, 0.0, -8.0), chest: v(-22.0, 0.0, -14.0), right: v(-0.12, 1.90, 0.04), blade: v(0.05, 0.0, -1.0), grip: 0.26 } }
+            Key { at: 0.84, way: .Flow, pose: Posture { hips: v(0.0, -0.08, 0.03), pelvis: v(10.0, 0.0, 0.0), chest: v(20.0, 0.0, -4.0), right: v(-0.10, 1.86, 0.22), blade: v(0.0, 0.90, -0.35), grip: 0.28 } }
+            Key { at: 1.0, way: .Hit, pose: Posture { hips: v(0.02, -0.15, 0.10), pelvis: v(38.0, 0.0, 6.0), chest: v(70.0, 0.0, 8.0), right: v(-0.14, 1.62, 0.40), blade: v(0.0, -0.02, 1.0), grip: 0.28 } }
+            Key { at: 1.10, way: .Stop, pose: Posture { hips: v(0.02, -0.20, 0.10), pelvis: v(48.0, 0.0, 8.0), chest: v(88.0, 0.0, 10.0), right: v(-0.12, 1.56, 0.42), blade: v(0.0, -0.10, 0.99), grip: 0.28 } }
+            Key { at: 1.28, way: .Stop, pose: Posture { hips: v(0.02, -0.19, 0.10), pelvis: v(46.0, 0.0, 8.0), chest: v(85.0, 0.0, 10.0), right: v(-0.12, 1.54, 0.42), blade: v(0.0, -0.14, 0.99), grip: 0.28 } }
+            Key { at: 1.62, way: .Flow, pose: Posture { hips: v(0.0, -0.12, 0.08), pelvis: v(12.0, 0.0, -4.0), chest: v(34.0, 0.0, -6.0), right: v(-0.10, 1.24, 0.46), blade: v(-0.02, 0.10, 0.98), grip: 0.28 } }
+            Key { at: 2.0, way: .Stop, pose: guard() }
+        ]
+    }
+}
+
+/// The foot that steps into a strike (0 is the left one), and how far it lands in front of the hips at the contact.
+fn strike_step(n: u32) -> (u64, f32) { match n { 0 => (0u64, 0.74f32), 1 => (1u64, 0.74f32), _ => (0u64, 0.68f32) } }
+
+/// The side to which the hook bends in a strike: the way that the staff goes. `blade` is in the space of the body.
+fn strike_edge(n: u32, blade: math.Vec3) -> math.Vec3 {
+    match n { 0 => v(0.5, 0.85, 0.0).cross(blade), 1 => v(-0.5, -0.85, 0.0).cross(blade), _ => v(1.0, 0.0, 0.0).cross(blade) }
+}
+
+/// Eight poses of a walk for two steps, at equal parts of the round. At 0 the left heel comes down, at 0.5 the right one.
+/// The hips are lowest just after a foot comes down, and highest when the other leg passes.
+fn walk_keys() -> [Posture; 8] {
+    [
+        step_pose(v(0.012, -0.072, 0.0), v(2.0, 1.0, -6.0), v(5.0, -1.0, 7.0), v(-0.25, 1.00, 0.24), v(0.31, 1.00, 0.13))
+        step_pose(v(0.032, -0.070, 0.0), v(3.0, 4.0, -4.0), v(6.0, -2.0, 5.0), v(-0.27, 0.98, 0.18), v(0.31, 1.01, 0.14))
+        step_pose(v(0.038, -0.034, 0.0), v(2.0, 3.0, 0.0), v(4.0, -2.0, 1.0), v(-0.31, 0.95, 0.04), v(0.30, 0.99, 0.18))
+        step_pose(v(0.024, -0.036, 0.0), v(2.0, 1.0, 4.0), v(4.0, -1.0, -4.0), v(-0.32, 0.95, -0.09), v(0.30, 0.99, 0.21))
+        step_pose(v(-0.012, -0.072, 0.0), v(2.0, -1.0, 6.0), v(5.0, 1.0, -7.0), v(-0.32, 0.96, -0.15), v(0.30, 1.00, 0.22))
+        step_pose(v(-0.032, -0.070, 0.0), v(3.0, -4.0, 4.0), v(6.0, 2.0, -5.0), v(-0.32, 0.95, -0.11), v(0.30, 1.01, 0.21))
+        step_pose(v(-0.038, -0.034, 0.0), v(2.0, -3.0, 0.0), v(4.0, 2.0, -1.0), v(-0.31, 0.94, 0.02), v(0.30, 0.99, 0.18))
+        step_pose(v(-0.024, -0.036, 0.0), v(2.0, -1.0, -4.0), v(4.0, 1.0, 4.0), v(-0.27, 0.97, 0.16), v(0.31, 0.99, 0.14))
+    ]
+}
+
+/// The same for a run. The foot is down until 0.31. The free arm bends to a right angle and works against the legs.
+/// The arm with the lamp stays back, a little bent, and takes up the shocks.
+fn run_keys() -> [Posture; 8] {
+    [
+        step_pose(v(0.010, -0.060, 0.02), v(9.0, 1.0, -11.0), v(15.0, -1.0, 17.0), v(-0.13, 1.24, 0.33), v(0.37, 1.02, -0.12))
+        step_pose(v(0.022, -0.105, 0.02), v(11.0, 5.0, -5.0), v(19.0, -3.0, 9.0), v(-0.18, 1.18, 0.25), v(0.37, 1.05, -0.08))
+        step_pose(v(0.018, -0.065, 0.04), v(12.0, 3.0, 5.0), v(18.0, -2.0, -6.0), v(-0.29, 1.05, 0.08), v(0.36, 1.03, -0.01))
+        step_pose(v(0.004, -0.020, 0.03), v(8.0, 0.0, 11.0), v(14.0, 0.0, -15.0), v(-0.32, 1.02, -0.07), v(0.36, 1.00, 0.05))
+        step_pose(v(-0.010, -0.060, 0.02), v(9.0, -1.0, 11.0), v(15.0, 1.0, -17.0), v(-0.33, 1.00, -0.12), v(0.36, 1.02, 0.07))
+        step_pose(v(-0.022, -0.105, 0.02), v(11.0, -5.0, 5.0), v(19.0, 3.0, -9.0), v(-0.32, 1.01, -0.08), v(0.36, 1.05, 0.05))
+        step_pose(v(-0.018, -0.065, 0.04), v(12.0, -3.0, -5.0), v(18.0, 2.0, 6.0), v(-0.26, 1.09, 0.11), v(0.37, 1.03, -0.03))
+        step_pose(v(-0.004, -0.020, 0.03), v(8.0, 0.0, -11.0), v(14.0, 0.0, 15.0), v(-0.15, 1.22, 0.27), v(0.37, 1.00, -0.10))
+    ]
+}
+
+priv fn step_pose(hips: math.Vec3, pelvis: math.Vec3, chest: math.Vec3, right: math.Vec3, left: math.Vec3) -> Posture { Posture { hips, pelvis, chest, right, left } }
+
+/// The pose at the part `p` of a round. The curve goes through all keys. The chest comes after the hips, and the hands last.
+fn round_pose(keys: [Posture; 8], p: f32) -> Posture {
+    let (i, u) = round_part(p)
+    let (j, w) = round_part(p - 0.02)
+    let (k, t) = round_part(p - 0.045)
+    Posture {
+        hips: curve(keys[i[0]].hips, keys[i[1]].hips, keys[i[2]].hips, keys[i[3]].hips, u), pelvis: curve(keys[i[0]].pelvis, keys[i[1]].pelvis, keys[i[2]].pelvis, keys[i[3]].pelvis, u)
+        chest: curve(keys[j[0]].chest, keys[j[1]].chest, keys[j[2]].chest, keys[j[3]].chest, w)
+        right: curve(keys[k[0]].right, keys[k[1]].right, keys[k[2]].right, keys[k[3]].right, t), left: curve(keys[k[0]].left, keys[k[1]].left, keys[k[2]].left, keys[k[3]].left, t)
+    }
+}
+
+/// The four keys around the part `p` of a round, and the part of the way between the two in the middle.
+priv fn round_part(p: f32) -> ([u64; 4], f32) {
+    let x = (p + 1.0).fract() * 8.0
+    let n = std.num.min(x.to_u64(), 7)
+    ([(n + 7) % 8, n, (n + 1) % 8, (n + 2) % 8], x - n.to_f32())
+}
+
+/// The way of a foot in the air, from the toe that leaves the ground (0) to the heel that comes down (1).
+/// x: the part of the way, as the body sees it. The foot stays back first, and then it comes a little too far to the front.
+/// y: the height of the ankle in meters. z: how much the toe points down, in degrees.
+const WALK_AIR: [math.Vec3; 6] = [
+    math.Vec3 { x: 0.0, y: 0.17, z: 46.0 }, math.Vec3 { x: 0.05, y: 0.260, z: 54.0 }, math.Vec3 { x: 0.40, y: 0.200, z: 26.0 }
+    math.Vec3 { x: 0.76, y: 0.130, z: -4.0 }, math.Vec3 { x: 1.01, y: 0.125, z: -18.0 }, math.Vec3 { x: 1.0, y: 0.105, z: -20.0 }
+]
+const RUN_AIR: [math.Vec3; 6] = [
+    math.Vec3 { x: 0.0, y: 0.19, z: 56.0 }, math.Vec3 { x: 0.0, y: 0.43, z: 84.0 }, math.Vec3 { x: 0.27, y: 0.53, z: 84.0 }
+    math.Vec3 { x: 0.90, y: 0.37, z: 24.0 }, math.Vec3 { x: 1.10, y: 0.26, z: 2.0 }, math.Vec3 { x: 1.0, y: 0.10, z: -8.0 }
+]
+fn foot_air(keys: [math.Vec3; 6], t: f32) -> math.Vec3 {
+    let x = std.f32.clamp(t, 0.0, 0.9999) * 5.0
+    let n = x.to_u64()
+    curve(keys[if n > 0 { n - 1 } else { 0 }], keys[n], keys[n + 1], keys[std.num.min(n + 2, 5)], x - n.to_f32())
+}
+
+/// A jump has no clock, only the speed up: it goes from the push (7 m/s) over the top (0) to the fall (-7).
+/// One knee comes high and the other leg pushes until it is straight. At the top both knees are in front. In the fall both legs reach for the ground.
+/// The arms go up in the push, and they come down and back in the fall.
+fn jump_pose(rise: f32) -> Posture {
+    let push = step_pose(v(0.0, 0.02, 0.03), v(2.0, 0.0, 10.0), v(6.0, 0.0, -14.0), v(-0.26, 1.64, 0.34), v(0.42, 1.22, -0.12))
+    let top = step_pose(v(0.0, 0.0, -0.03), v(16.0, 0.0, 4.0), v(32.0, 0.0, -6.0), v(-0.46, 1.52, 0.26), v(0.48, 1.30, 0.14))
+    let fall = step_pose(v(0.0, 0.0, -0.05), v(-4.0, 0.0, 0.0), v(12.0, 0.0, 0.0), v(-0.54, 1.30, -0.14), v(0.54, 1.26, 0.00))
+    let k = std.f32.clamp(rise / 7.0, -1.0, 1.0)
+    if k > 0.0 { top.mix(push, std.f32.smoothstep(0.15, 0.9, k)) } else { top.mix(fall, std.f32.smoothstep(0.1, 0.8, -k)) }
+}
+/// The foot of a jump. x: ahead of the body, y: up, z: how much the toe points down. `run`: 0 for a jump on the spot, 1 for one from a run.
+fn foot_jump(lead: bool, rise: f32, run: f32) -> math.Vec3 {
+    let (push, top, fall) = if lead { (v(0.26, 0.46, 0.2), v(0.30, 0.48, 0.2), v(0.08 + 0.44 * run, 0.08, -0.30 * run)) } else { (v(-0.40, 0.10, 1.1), v(-0.06 + 0.16 * run, 0.42, 0.6), v(-0.08 + 0.26 * run, 0.10, 0.2 - 0.3 * run)) }
+    let k = std.f32.clamp(rise / 7.0, -1.0, 1.0)
+    if k > 0.0 { top.lerp(push, std.f32.smoothstep(0.35, 0.95, k)) } else { top.lerp(fall, std.f32.smoothstep(0.28, 0.82, -k)) }
+}
+
+/// Seconds of a stop from a run.
+const HALT: f32 = 0.60
+/// A stop from a run. The time is in seconds. The hips stay behind the foot that brakes and go low, the chest leans back.
+/// Then the weight comes onto that leg: the chest and both arms go on to the front, and the body comes up again. `k`: 1 if the left foot brakes, -1 if the right one does.
+fn halt_keys(k: f32) -> [Key; 5] {
+    [
+        Key { at: 0.0, way: .Flow, pose: step_pose(v(0.0, -0.06, -0.04), v(0.0, 0.0, -8.0 * k), v(2.0, 0.0, 10.0 * k), v(-0.34, 1.06, 0.06), v(0.38, 1.02, -0.06)) }
+        Key { at: 0.085, way: .Flow, pose: step_pose(v(0.0, -0.13, -0.13), v(-8.0, 0.0, -12.0 * k), v(-10.0, 0.0, 14.0 * k), v(-0.42, 1.14, 0.06), v(0.44, 1.06, 0.00)) }
+        Key { at: 0.21, way: .Stop, pose: step_pose(v(0.0, -0.17, -0.05), v(22.0, 0.0, -10.0 * k), v(48.0, 0.0, 8.0 * k), v(-0.34, 1.14, 0.36), v(0.42, 1.06, 0.28)) }
+        Key { at: 0.44, way: .Flow, pose: step_pose(v(0.01, -0.07, 0.01), v(6.0, 2.0, 0.0), v(15.0, 0.0, 0.0), v(-0.30, 1.02, 0.16), v(0.36, 1.00, 0.20)) }
+        Key { at: 0.60, way: .Stop, pose: step_pose(v(0.03, -0.01, 0.0), v(1.0, 4.0, 6.0), v(3.0, -3.0, -4.0), v(-0.24, 1.01, 0.15), v(0.31, 0.97, 0.14)) }
+    ]
+}
+
+/// A blow hits the hero. The time is in seconds. The throw of the chest comes from the way of the blow, in `Gait.step`.
+fn hurt_keys() -> [Key; 4] {
+    [
+        Key { at: 0.0, way: .Flow, pose: step_pose(v(0.0, -0.05, 0.0), v(0.0, 0.0, 0.0), v(4.0, 0.0, 0.0), v(-0.38, 1.12, 0.14), v(0.40, 1.08, 0.12)) }
+        Key { at: 0.17, way: .Stop, pose: step_pose(v(0.0, -0.21, 0.0), v(16.0, 0.0, 6.0), v(36.0, 0.0, 14.0), v(-0.10, 1.16, 0.26), v(0.38, 1.10, 0.10)) }
+        Key { at: 0.30, way: .Flow, pose: step_pose(v(0.0, -0.15, 0.0), v(10.0, 0.0, 2.0), v(24.0, 0.0, 6.0), v(-0.16, 1.14, 0.26), v(0.36, 1.06, 0.12)) }
+        Key { at: 0.45, way: .Stop, pose: step_pose(v(0.0, -0.07, 0.0), v(4.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(-0.26, 1.06, 0.20), v(0.34, 1.02, 0.12)) }
+    ]
+}
+
+/// The end of a walk. First the knees give way, then the arms go ahead, the hands take the ground, and the head goes down last.
+fn down_keys() -> [Key; 6] {
+    [
+        Key { at: 0.0, way: .Flow, pose: step_pose(v(0.0, -0.06, 0.0), v(0.0, 0.0, 0.0), v(-8.0, 0.0, 6.0), v(-0.42, 1.18, 0.10), v(0.42, 1.12, 0.08)) }
+        Key { at: 0.12, way: .Flow, pose: step_pose(v(0.0, -0.20, 0.04), v(2.0, 0.0, 6.0), v(4.0, 0.0, 10.0), v(-0.40, 1.24, 0.10), v(0.42, 1.18, 0.06)) }
+        Key { at: 0.32, way: .Hit, pose: step_pose(v(0.0, -0.50, 0.08), v(2.0, 0.0, 4.0), v(8.0, 0.0, 6.0), v(-0.38, 1.10, 0.20), v(0.42, 1.06, 0.16)) }
+        Key { at: 0.46, way: .Flow, pose: step_pose(v(0.0, -0.52, 0.08), v(12.0, 0.0, 2.0), v(26.0, 0.0, 4.0), v(-0.30, 1.22, 0.44), v(0.36, 1.20, 0.40)) }
+        Key { at: 0.74, way: .Hit, pose: step_pose(v(0.0, -0.52, 0.04), v(46.0, 0.0, 0.0), v(74.0, 0.0, 0.0), v(-0.26, 1.34, 0.50), v(0.42, 1.44, 0.14)) }
+        Key { at: 1.15, way: .Stop, pose: step_pose(v(0.0, -0.56, -0.04), v(56.0, 0.0, 4.0), v(92.0, 0.0, 6.0), v(-0.30, 1.46, 0.36), v(0.44, 1.48, 0.06)) }
+    ]
+}
+
+/// Seconds of the way up at a rest place.
+const RISE: f32 = 1.30
+/// It wakes on one knee, breathes in, puts the hand on the knee and comes up.
+fn rise_keys() -> [Key; 5] {
+    [
+        Key { at: 0.0, way: .Stop, pose: step_pose(v(0.0, -0.46, -0.08), v(10.0, 0.0, 6.0), v(44.0, 0.0, 4.0), v(-0.22, 1.02, 0.34), v(0.36, 1.18, 0.24)) }
+        Key { at: 0.42, way: .Stop, pose: step_pose(v(0.0, -0.45, -0.06), v(4.0, 0.0, 6.0), v(20.0, 0.0, 2.0), v(-0.24, 1.02, 0.30), v(0.36, 1.12, 0.26)) }
+        Key { at: 0.62, way: .Flow, pose: step_pose(v(0.02, -0.40, 0.04), v(18.0, 0.0, 4.0), v(38.0, 0.0, 4.0), v(-0.26, 1.06, 0.28), v(0.35, 1.14, 0.26)) }
+        Key { at: 1.02, way: .Stop, pose: step_pose(v(0.03, -0.05, 0.03), v(6.0, 2.0, 4.0), v(14.0, 0.0, 0.0), v(-0.26, 1.02, 0.18), v(0.30, 0.99, 0.18)) }
+        Key { at: 1.30, way: .Stop, pose: step_pose(v(0.03, 0.0, 0.0), v(1.0, 4.0, 6.0), v(2.0, -3.0, -4.0), v(-0.24, 1.01, 0.16), v(0.31, 0.97, 0.15)) }
+    ]
+}
+
+/// A climb over an edge, from 0 to 1. The body hangs, the arms pull, the chest folds over the edge, and the leg on it pushes. The hands count only at the end: before, they hold the edge.
+fn climb_keys() -> [Key; 5] {
+    let hang = (v(-0.20, 1.70, 0.36), v(0.20, 1.70, 0.36))
+    [
+        Key { at: 0.0, way: .Flow, pose: step_pose(v(0.0, -0.02, -0.05), v(-4.0, 0.0, 0.0), v(-8.0, 0.0, 4.0), hang.0, hang.1) }
+        Key { at: 0.24, way: .Flow, pose: step_pose(v(0.0, -0.08, -0.10), v(8.0, 3.0, 4.0), v(10.0, -3.0, -6.0), hang.0, hang.1) }
+        Key { at: 0.48, way: .Flow, pose: step_pose(v(-0.02, -0.24, -0.10), v(30.0, 4.0, 6.0), v(52.0, -3.0, -8.0), v(-0.30, 1.10, 0.30), v(0.32, 1.10, 0.28)) }
+        Key { at: 0.74, way: .Stop, pose: step_pose(v(-0.03, -0.36, 0.0), v(36.0, 3.0, 4.0), v(60.0, 0.0, 0.0), v(-0.34, 1.00, 0.22), v(0.36, 1.04, 0.12)) }
+        Key { at: 1.0, way: .Flow, pose: step_pose(v(-0.02, -0.24, 0.02), v(18.0, 0.0, -4.0), v(30.0, 0.0, 6.0), v(-0.33, 1.02, 0.02), v(0.36, 1.04, 0.16)) }
+    ]
+}
+
+/// A sip. The free hand goes to the belt, up to the mouth, and the body leans back. The rules heal at 0.43 s.
+fn sip_keys() -> [Key; 5] {
+    [
+        Key { at: 0.12, way: .Stop, pose: step_pose(v(0.01, -0.03, 0.0), v(3.0, 0.0, 6.0), v(14.0, 0.0, 12.0), v(-0.16, 0.98, 0.16), v(0.33, 0.98, 0.10)) }
+        Key { at: 0.32, way: .Stop, pose: step_pose(v(0.01, -0.01, 0.0), v(0.0, 0.0, 2.0), v(-2.0, 0.0, 2.0), v(-0.09, 1.38, 0.24), v(0.34, 0.98, 0.10)) }
+        Key { at: 0.46, way: .Stop, pose: step_pose(v(0.02, 0.0, 0.03), v(-5.0, 0.0, 0.0), v(-15.0, 0.0, 0.0), v(-0.05, 1.42, 0.21), v(0.35, 0.99, 0.08)) }
+        Key { at: 0.56, way: .Flow, pose: step_pose(v(0.02, 0.0, 0.02), v(-3.0, 0.0, 2.0), v(-8.0, 0.0, 4.0), v(-0.11, 1.34, 0.25), v(0.34, 0.98, 0.10)) }
+        Key { at: 0.74, way: .Stop, pose: step_pose(v(0.03, -0.01, 0.0), v(1.0, 3.0, 6.0), v(4.0, -2.0, -2.0), v(-0.23, 1.02, 0.17), v(0.31, 0.97, 0.14)) }
+    ]
+}
+
+/// The hero stands. The weight is on one leg, that hip is high, and the other knee bends. In 8 s it goes to the other leg and back.
+/// A breath takes 4 s: the chest comes up and back, and the shoulders and hands follow late.
+fn stand_pose(time: f32) -> Posture {
+    let (breath, late) = ((time * 1.57).sin(), (time * 1.57 - 0.7).sin())
+    let on_left = Posture { hips: v(0.052, -0.012, 0.0), pelvis: v(1.0, 6.0, 9.0), chest: v(4.5, -4.0, -6.0), right: v(-0.24, 1.01, 0.16), left: v(0.32, 0.97, 0.13), blade: UPRIGHT }
+    let on_right = Posture { hips: v(-0.040, -0.014, 0.004), pelvis: v(2.0, -5.0, 3.0), chest: v(5.5, 4.0, -1.0), right: v(-0.27, 0.99, 0.12), left: v(0.30, 0.98, 0.17), blade: UPRIGHT }
+    let p = on_right.mix(on_left, std.f32.smoothstep(-0.55, 0.55, (time * 0.785 + 0.9).sin()))
+    p.hips.y += 0.005 * breath
+    p.chest.x -= 2.4 * breath
+    p.right.y += 0.014 * late
+    p.left.y += 0.012 * late
+    p
+}
+/// The staff in the hand of a hero that stands.
+const UPRIGHT: math.Vec3 = math.Vec3 { x: -0.12, y: 1.0, z: 0.10 }
+/// The right hand takes the staff from the back (`k` near 0.5) and rests on it (1), while its lower end stands on the ground.
+fn prop_hand(right: math.Vec3, k: f32, time: f32) -> math.Vec3 {
+    let up = 4.0 * k * (1.0 - k)
+    right.lerp(v(-0.53, 1.14 + 0.008 * (time * 1.57 - 0.7).sin(), 0.17), k).add(v(0.04, 0.40, -0.26).scale(up))
+}
+
+// The quiet motions: a rest at a knot. The notes are in `docs/motions.md`.
+
+/// The hero goes down on one knee and holds the hands to the knot. `t`: seconds since the start.
+/// The hips go down between the feet. A hand takes the weight on the front knee, and the chest stays upright until the back knee is on the ground.
+/// Then the weight goes back to the heel, the hands go to the warmth, and with a long breath out the shoulders sink.
+fn rest_pose(t: f32) -> Posture {
+    let deep = step_pose(v(0.0, -0.455, -0.26), v(12.0, 0.0, 6.0), v(29.0, 0.0, 2.0), v(-0.13, 1.19, 0.41), v(0.11, 1.23, 0.40))
+    let p = at_time([
+        Key { at: 0.0, way: .Flow, pose: stand_pose(0.0) }
+        Key { at: 0.40, way: .Flow, pose: step_pose(v(-0.02, -0.235, -0.20), v(12.0, 0.0, 10.0), v(19.0, 0.0, 6.0), v(-0.18, 1.06, 0.30), v(0.33, 0.98, 0.16)) }
+        Key { at: 0.92, way: .Stop, pose: step_pose(v(-0.01, -0.425, -0.21), v(8.0, 0.0, 8.0), v(14.0, 0.0, 5.0), v(-0.13, 1.07, 0.33), v(0.30, 0.98, 0.20)) }
+        Key { at: 1.60, way: .Stop, pose: step_pose(v(0.0, -0.435, -0.24), v(9.0, 0.0, 6.0), v(17.0, 0.0, 2.0), v(-0.13, 1.23, 0.42), v(0.11, 1.27, 0.41)) }
+        Key { at: 2.70, way: .Stop, pose: deep }
+    ], t)
+    let still = std.f32.smoothstep(2.4, 3.6, t)
+    let breath = (t * 1.35).sin() * still
+    p.chest.x -= 1.6 * breath
+    p.right = p.right.add(v(0.012 * (t * 0.8).sin() * still, 0.008 * breath, 0.0))
+    p.left = p.left.add(v(-0.010 * (t * 0.7).sin() * still, 0.007 * breath, 0.010 * (t * 0.9).sin() * still))
+    p
+}

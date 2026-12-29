@@ -1,0 +1,197 @@
+namespace nullblood.post
+
+/// One indexed mesh range and its candidate instances. Units are indices,
+/// vertices and instances. Radius is the mesh bound about its local origin.
+@derive(Copy)
+pub struct Batch {
+    pub first_index: u32
+    pub index_count: u32
+    pub base_vertex: u32
+    pub first: u32
+    pub count: u32
+    pub radius: f32
+    pub shadow: bool = true
+}
+
+/// Frame starts with three camera matrices and three cascade matrices.
+/// Instances use the 80-byte row layout from r3d. Bind the output as a
+/// per-instance uint32 vertex attribute at slot 1. No optional feature is used.
+pub struct Culler {
+    pub visible: nullblood.gfx.Buffer
+    pub commands: nullblood.gfx.Buffer
+    pass: nullblood.gfx.ComputePass
+    pipe: nullblood.gfx.ComputePipeline
+    layout: nullblood.gfx.BindLayout
+    groups: Vec<nullblood.gfx.BindGroup> = []
+    jobs: nullblood.gfx.Buffer
+    smallest: nullblood.gfx.Buffer
+    limits: [f32; 8] = [0.0; 8]
+    tasks: Vec<u32> = []
+    args: Vec<u32> = []
+    starts: Vec<u32> = []
+    capacity: u32
+    batches: u32
+    views: u32
+}
+
+/// Capacity includes gaps between batches. Views are the camera followed by
+/// up to three cascades. Use rebind when either instance buffer grows.
+pub fn Culler.create(mut g: nullblood.gfx.Gpu, capacity: u32, batches: u32, views: u32) -> Culler {
+    assert views >= 1 && views <= 4 && batches > 0 && capacity > 0
+    let compute = nullblood.gfx.STAGE_COMPUTE
+    let layout = g.bind_layout("frustum", [
+        nullblood.gfx.Slot.buffer(0, compute, "uniform")
+        nullblood.gfx.Slot.buffer(1, compute, "read-only-storage")
+        nullblood.gfx.Slot.buffer(2, compute, "read-only-storage")
+        nullblood.gfx.Slot.buffer(3, compute, "storage")
+        nullblood.gfx.Slot.buffer(4, compute, "storage")
+        nullblood.gfx.Slot.buffer(5, compute, "uniform")
+    ])
+    let module = g.shader("frustum", CULL.clone())
+    let pipeline = g.pipeline_layout([layout])
+    let storage = nullblood.gfx.BUFFER_STORAGE
+    let jobs = g.buffer(nullblood.gfx.BufferDesc {
+        label: "cull groups", size: (capacity/128 + batches).to_u64()*32
+        usage: storage | nullblood.gfx.BUFFER_COPY_DST
+    })
+    let smallest = g.buffer(nullblood.gfx.BufferDesc {
+        label: "smallest", size: 32, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST
+    })
+    let visible = g.buffer(nullblood.gfx.BufferDesc {
+        label: "visible", size: capacity.to_u64()*views.to_u64()*4
+        usage: storage | nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_SRC
+    })
+    let commands = g.buffer(nullblood.gfx.BufferDesc {
+        label: "indexed draws", size: batches.to_u64()*views.to_u64()*20
+        usage: storage | nullblood.gfx.BUFFER_INDIRECT | nullblood.gfx.BUFFER_COPY_DST | nullblood.gfx.BUFFER_COPY_SRC
+    })
+    Culler {
+        visible, commands, layout, jobs, smallest, capacity, batches, views
+        pass: g.compute_pass("frustum"), pipe: g.compute_pipeline("frustum", pipeline, module, "cull")
+    }
+}
+
+pub fn Culler.rebind(mut c: Culler, mut g: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, instances: [nullblood.gfx.Buffer]) {
+    c.groups.clear()
+    for buffer in instances {
+        c.groups.push(g.bind_group("frustum", c.layout, [
+            nullblood.gfx.Bind.buffer(0, frame, 0, 384)
+            nullblood.gfx.Bind.buffer(1, buffer, 0, c.capacity.to_u64()*80)
+            nullblood.gfx.Bind.buffer(2, c.jobs, 0, (c.capacity/128+c.batches).to_u64()*32)
+            nullblood.gfx.Bind.buffer(3, c.visible, 0, c.capacity.to_u64()*c.views.to_u64()*4)
+            nullblood.gfx.Bind.buffer(4, c.commands, 0, c.batches.to_u64()*c.views.to_u64()*20)
+            nullblood.gfx.Bind.buffer(5, c.smallest, 0, 32)
+        ]))
+    }
+}
+
+/// Use disjoint ranges and transforms with no shear. Submit once per frame. `limits` has two values for each
+/// view: an object is too small to draw if its radius is below the first + the second * its distance.
+pub fn Culler.prepare(mut c: Culler, mut g: nullblood.gfx.Gpu, batches: [Batch], limits: [f32; 8] = [0.0; 8]) {
+    assert batches.len() <= c.batches.to_u64()
+    if limits != c.limits {
+        c.limits = limits
+        g.write_f32(c.smallest, 0, c.limits)
+    }
+    c.args.clear()
+    c.tasks.clear()
+    c.starts.clear()
+    for b in batches {
+        assert b.first <= c.capacity && b.count <= c.capacity-b.first && b.radius >= 0.0
+        let index = c.starts.len().to_u32()
+        c.starts.push(b.first)
+        let flags: u32 = if b.shadow { 1 } else { 0 }
+        for i in 0..((b.count+127)/128) {
+            for word in [b.first,b.count,i*128,index,b.radius.to_bits(),flags,c.capacity,batches.len().to_u32()] {
+                c.tasks.push(word)
+            }
+        }
+        for word in [b.index_count,0,b.first_index,b.base_vertex,0] { c.args.push(word) }
+    }
+    let count = c.tasks.len()/8
+    assert count <= 65535 && count <= (c.capacity/128+c.batches).to_u64()
+    if count > 0 { g.write_u32(c.jobs, 0, c.tasks) }
+    for view in 0..c.views {
+        if !c.args.is_empty() { g.write_u32(c.commands, view*c.args.len().to_u32()*4, c.args) }
+    }
+}
+
+pub fn Culler.run(c: Culler, mut g: nullblood.gfx.Gpu, slot: u32 = 0) {
+    if c.tasks.is_empty() { return }
+    g.begin_compute(c.pass)
+    g.use_compute(c.pipe)
+    g.bind(0, c.groups[slot.to_u64()])
+    g.dispatch(c.tasks.len().to_u32()/8, c.views)
+    g.end()
+}
+
+pub fn Culler.draw(c: Culler, mut g: nullblood.gfx.Gpu, view: u32, batch: u32) {
+    assert view < c.views
+    if c.args[batch.to_u64()*5] == 0 || c.starts[batch.to_u64()] == c.capacity { return }
+    g.vertex_buffer(1, c.visible, (view*c.capacity + c.starts[batch.to_u64()])*4)
+    g.draw_indexed_indirect(c.commands, (view*c.starts.len().to_u32()+batch)*20)
+}
+
+/// True if it has room for this many instances and batches.
+pub fn Culler.holds(c: Culler, capacity: u32, batches: u32) -> bool { capacity == c.capacity && batches <= c.batches }
+
+pub fn Culler.destroy(c: Culler, mut g: nullblood.gfx.Gpu) {
+    g.destroy_buffer(c.jobs)
+    g.destroy_buffer(c.smallest)
+    g.destroy_buffer(c.visible)
+    g.destroy_buffer(c.commands)
+}
+
+const CULL: str = r"
+struct Views { clip: array<mat4x4f,6> }
+struct Model { r0: vec4f, r1: vec4f, r2: vec4f, ids: vec4u, data: vec4f }
+struct Task {
+    first: u32, count: u32, offset: u32, batch: u32,
+    radius: f32, casts: u32, capacity: u32, stride: u32,
+}
+struct Draw { indices: u32, count: atomic<u32>, start: u32, base: i32, first: u32 }
+@group(0) @binding(0) var<uniform> views: Views;
+@group(0) @binding(1) var<storage,read> models: array<Model>;
+@group(0) @binding(2) var<storage,read> jobs: array<Task>;
+@group(0) @binding(3) var<storage,read_write> ids: array<u32>;
+@group(0) @binding(4) var<storage,read_write> draws: array<Draw>;
+
+@group(0) @binding(5) var<uniform> smallest: array<vec4f,2>;
+fn outside(plane: vec4f, center: vec4f, radius: f32) -> bool {
+    return dot(plane,center) < -radius*length(plane.xyz);
+}
+fn visible(id: u32, view: u32, radius: f32) -> bool {
+    let m = models[id];
+    let lengths = m.r0.xyz*m.r0.xyz+m.r1.xyz*m.r1.xyz+m.r2.xyz*m.r2.xyz;
+    let r = radius*sqrt(max(lengths.x,max(lengths.y,lengths.z)));
+    let p = vec4f(m.r0.w,m.r1.w,m.r2.w,1);
+    let rows = transpose(views.clip[select(view+2u,0u,view==0u)]);
+    let w = rows[3];
+    // The distance from the first plane of the view, the same as on the CPU.
+    let first = select(w-rows[2],w,view==0u);
+    let limits = select(smallest[view/2u].xy,smallest[view/2u].zw,(view&1u)==1u);
+    if (r < limits.x+limits.y*dot(first,p)/length(first.xyz)) { return false; }
+    // The sun vertex shader clamps near-plane casters. Do not reject those.
+    return !(outside(w+rows[0],p,r) || outside(w-rows[0],p,r) ||
+             outside(w+rows[1],p,r) || outside(w-rows[1],p,r) ||
+             outside(w-rows[2],p,r) || (view==0u && outside(rows[2],p,r)));
+}
+
+var<workgroup> survivors: atomic<u32>;
+var<workgroup> start: u32;
+@compute @workgroup_size(128) fn cull(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let job = jobs[group.x];
+    let local = job.offset+lane;
+    let id = job.first+local;
+    let keep = local < job.count && (group.y == 0u || job.casts!=0u) && visible(id,group.y,job.radius);
+    var rank = 0u;
+    if (keep) { rank = atomicAdd(&survivors,1u); }
+    workgroupBarrier();
+    if (lane == 0u) {
+        let count = atomicLoad(&survivors);
+        if (count>0u) { start = atomicAdd(&draws[group.y*job.stride+job.batch].count,count); }
+    }
+    workgroupBarrier();
+    if (keep) { ids[group.y*job.capacity+job.first+start+rank] = id; }
+}
+"

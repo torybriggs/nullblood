@@ -1,0 +1,99 @@
+/// The lamps of the valley: the lamp of the hero, the fire of the camp, the wells, and what burns in a fight.
+namespace slumberfell
+
+/// The size of the fire. It makes the light on the near ground soft, and nothing in it makes a shadow.
+const HEARTH: f32 = 0.85
+/// The night takes color away (`Land.prepare`), so these colors are strong.
+const ORANGE: math.Vec3 = math.Vec3 { x: 1.0, y: 0.36, z: 0.07 }
+const GOLDEN: math.Vec3 = math.Vec3 { x: 1.0, y: 0.50, z: 0.09 }
+
+/// 1 for a lamp in the shrine, and 0 for one that is far from it.
+priv fn in_hall(flame: math.Vec3) -> f32 { 1.0 - std.f32.smoothstep(HALL + 6.0, HALL + 24.0, std.f32.hypot(flame.x - SHRINE.x, flame.z - SHRINE.z)) }
+
+/// The lamp that lights the mist over the lake (`Vale.halo`).
+fn World.halo(w: World, flame: math.Vec3, eye: math.Vec3, flicker: f32) -> math.Vec4 {
+    // Near the lamp a person looks at it, and not through its glow.
+    let away = 0.15 + 0.85 * std.f32.smoothstep(4.0, 18.0, eye.distance(flame))
+    math.Vec4.new(flame.x, flame.y + 0.5, flame.z, 0.26 * away * in_hall(flame) * (1.0 - std.f32.smoothstep(0.04, 0.34, w.air().sun.y)) * flicker)
+}
+
+/// `flame`: the lamp of the hero. `warm`: 1 when the hero rests, and the light goes to the knot. `flicker`: about 1. A phone has only the first four lamps, and no shadow of a lamp.
+fn World.lamps(w: World, mut out: Vec<nullblood.r3d.Light>, flame: math.Vec3, warm: f32, flicker: f32, rich: bool) {
+    out.clear()
+    // The sun makes a small flame pale.
+    let dim = 1.0 - 0.8 * std.f32.smoothstep(0.04, 0.34, w.air().sun.y)
+    let floor = in_hall(flame) * w.pool.shine()
+    let knot = if w.knot is .Some(k) { w.wild.knots[k.to_u64()].add(math.Vec3.Y.scale(0.75)) } else { flame }
+    out.push(nullblood.r3d.Light {
+        at: flame.add(math.Vec3.Y.scale(0.9 * floor)).lerp(knot, warm), color: math.Vec3.new(1.0, 0.50, 0.13)
+        power: (5.0 + 17.0 * floor) * dim * (1.0 - warm) + 15.0 * flicker * (0.5 + 0.5 * dim) * warm, range: 9.0 + 3.0 * floor + 2.0 * warm, radius: 0.35 + floor
+    })
+    out.push(nullblood.r3d.Light { at: w.wild.fire.at.add(math.Vec3.Y.scale(1.25)), color: ORANGE, power: 40.0 * flicker, range: 14.0, radius: HEARTH, shadow: rich })
+    // In the shrine the lamp shines over all of the water, as in `lit`. Its light comes from above the flame, or the edge of the
+    // floor would hide the water.
+    // A lamp that stays there gives its place to the Warden when the hero is at the hand.
+    let storm = w.storm()
+    let hall = in_hall(flame) * (1.0 - std.f32.smoothstep(0.0, 0.3, storm))
+    if hall > 0.0 { out.push(nullblood.r3d.Light { at: flame.add(math.Vec3.Y.scale(2.0)), color: GOLDEN, power: (14.0 + 18.0 * w.pool.shine()) * dim * hall * flicker, range: w.pool.reach, radius: 2.5, shadow: rich }) }
+    // The gold water sends light back up to the arches. This light is below the water, so it is not on the water.
+    if hall > 0.0 {
+        let toward = math.Vec3.new(flame.x - SHRINE.x, 0.0, flame.z - SHRINE.z).normalize_or_zero()
+        out.push(nullblood.r3d.Light { at: math.Vec3.new(SHRINE.x + toward.x * 12.5, -1.6, SHRINE.z + toward.z * 12.5), color: math.Vec3.new(1.0, 0.70, 0.30), power: (18.0 + 28.0 * w.pool.shine()) * dim * hall * flicker, range: 24.0, radius: 1.0 })
+    }
+    // The hole in the storm is behind the Warden: a line of cold light on its edges, and a little on its front from the wet stone.
+    if storm > 0.0 {
+        let behind = math.Vec3.new(GAP.x, 0.0, GAP.z).normalize_or_zero()
+        out.push(nullblood.r3d.Light { at: w.warden.at.add(behind.scale(1.5)).add(math.Vec3.Y.scale(7.6)), color: math.Vec3.new(0.72, 0.88, 1.0), power: 85.0 * storm, range: 12.0, radius: 1.5 })
+    }
+    // The chest of the Warden gets bright before a blow.
+    // On its knee the open chest gives light: strike now.
+    if w.warden.stand == .Kneel {
+        let t = w.warden.since.to_f32()
+        let on = std.f32.smoothstep(12.0, 24.0, t) * (1.0 - std.f32.smoothstep(110.0, 140.0, t)) * (1.0 + 0.18 * (t * 0.26).sin())
+        out.push(nullblood.r3d.Light { at: w.warden.at.add(nullblood.phys.way_of(w.warden.facing).scale(1.5)).add(math.Vec3.Y.scale(1.7)), color: ORANGE, power: 34.0 * on, range: 11.0, radius: 0.5 })
+    }
+    if w.warden.stand == .Wind {
+        let t = std.f32.min(w.warden.since.to_f32() / BLOWS[w.warden.blow].wind.to_f32(), 1.0)
+        let ahead = math.Vec3.new(w.warden.facing.sin() * 1.6, 2.6, w.warden.facing.cos() * 1.6)
+        out.push(nullblood.r3d.Light { at: w.warden.at.add(ahead), color: ORANGE, power: 40.0 * t * t, range: 10.0, radius: 0.5 })
+    }
+    // The lamp at the end of the way. From the hand nobody sees its light.
+    if w.hero.at().distance(EYE.at()) < 60.0 { out.push(nullblood.r3d.Light { at: ledge_lamp(w.valley).add(math.Vec3.Y.scale(0.35)), color: ORANGE, power: 48.0 * flicker, range: 17.0, radius: 0.5 }) }
+    if !rich { return }
+    for i in 0..w.wells.len() {
+        out.push(nullblood.r3d.Light { at: w.wild.wells[i].add(math.Vec3.Y.scale(1.1)), color: GOLDEN, power: if w.wells[i] { 22.0 } else { 4.0 }, range: 11.0, radius: 0.5 })
+    }
+    for k in w.wicks {
+        if k.awake() { out.push(nullblood.r3d.Light { at: k.fire(), color: ORANGE, power: 9.0 * flicker, range: 8.0, radius: 0.3 }) }
+    }
+}
+
+/// The shadow of the columns on the water without a map, as `lit` sees it. The way of the light crosses the circle of the
+/// columns two times at most, and only the nearest column of each place can hide the lamp.
+const COLUMN_SHADE: str = r"
+fn lamp_shade(k: u32, world: vec3f) -> f32 {
+    let a = lights[k].at.xz - HALL_AT;
+    let d = world.xz - lights[k].at.xz;
+    if (dot(a, a) > 1700 || dot(d, d) < 0.01) { return 1; }
+    let long = length(d);
+    let way = d / long;
+    let b = dot(a, way);
+    let root = b * b - dot(a, a) + COLUMN_FAR * COLUMN_FAR;
+    if (root < 0) { return 1; }
+    var shade = 1.0;
+    for (var side = -1.0; side < 2; side += 2) {
+        let t = -b + side * sqrt(root);
+        if (t < 0 || t > long) { continue; }
+        let p = a + way * t;
+        let i = floor(atan2(p.x, p.y) / COLUMN_STEP);
+        let turn = (i + 0.5) * COLUMN_STEP;
+        let c = vec2f(sin(turn), cos(turn)) * COLUMN_FAR - a;
+        let soft = 0.03 + 0.012 * (long - t);
+        shade *= smoothstep(COLUMN_WIDE - soft, COLUMN_WIDE + soft, abs(c.x * way.y - c.y * way.x));
+    }
+    return shade;
+}
+"
+fn column_shade() -> str {
+    "const HALL_AT = vec2f(${SHRINE.x}, ${SHRINE.z});\nconst COLUMN_FAR: f32 = ${COLUMN_AT};\nconst COLUMN_WIDE: f32 = ${COLUMN_RADIUS};\nconst COLUMN_STEP: f32 = ${std.f32.TAU / COLUMNS.to_f32()};\n${COLUMN_SHADE}"
+}

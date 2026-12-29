@@ -1,0 +1,114 @@
+#!/usr/bin/env node
+// One run that stays open: step, look, go back and try again, with no new start. Each command prints JSON.
+//   tools/session open GAME [--device phone] [--seed 1] [--quality 0..3] [--saved best=9] [--built]
+//   tools/session open --report ID        continues where a player sent a report (tools/reports)
+//   tools/session do '30 right; 1 jump'   the lines of a play script, from now on. `changed` tells what they did
+//        --until 'score >= 3'             stops at the first tick where this is true
+//   tools/session look [--out FILE.png]   a picture of now. Read the file
+//   tools/session state [player.x]        the state, or one field of it
+//   tools/session back 60                 goes back 60 ticks. What came after it is gone
+//   tools/session to 240                  goes back to tick 240
+//   tools/session screen phone-large-land   another size in play: a turn of the phone, or a split screen
+//   tools/session tune speed=1.2          sets a knob (docs/feel.md). `back` takes it away again
+//   tools/session reload                  builds the changed code and runs the same inputs to the same tick
+//   tools/session save FILE.json          the run for `tools/play GAME --replay FILE.json`
+//   tools/session list | close
+// `--in GAME` selects a session if more than one is open. A session ends after 30 minutes with no command.
+import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { connect, createServer } from 'node:net'
+import { setPriority, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+import { list as reports } from './lib/reports.mjs'
+
+const IDLE = 30 * 60_000
+const text = { type: 'string' }
+const { values: o, positionals: [verb = 'list', ...rest] } = args(import.meta.url, {
+  allowPositionals: true,
+  options: { device: text, seed: text, quality: text, saved: text, report: text, until: text, out: text, in: text, built: { type: 'boolean' } },
+})
+// A socket has a short path at most, so it is not in the checkout.
+const folder = join(tmpdir(), `nullblood-${createHash('sha256').update(root).digest('hex').slice(0, 10)}`)
+const socket = (game) => join(folder, `${game}.sock`)
+const stop = (message) => { console.error(`session: ${message}`); process.exit(2) }
+const whole = (value, name) => /^\d+$/.test(value ?? '') ? Number(value) : stop(`${name} needs a number of ticks`)
+mkdirSync(folder, { recursive: true })
+
+/** Sends one command. The answer is undefined if nobody listens. */
+const ask = (game, command) => new Promise((done, fail) => {
+  const line = connect(socket(game))
+  let answer = ''
+  line.on('error', () => done(undefined))
+  line.on('data', (part) => { answer += part })
+  line.on('end', () => { try { done(JSON.parse(answer)) } catch { fail(Error('the session ended')) } })
+  line.end(JSON.stringify(command))
+})
+const open = () => readdirSync(folder).filter((f) => f.endsWith('.sock')).map((f) => f.slice(0, -5))
+
+if (verb === 'serve') await serve(JSON.parse(rest[0]))
+else {
+  let answer
+  if (verb === 'open') {
+    const report = o.report === undefined ? undefined : reports().find((r) => r.id.includes(o.report)) ?? stop(`no report ${o.report}`)
+    const game = report?.log.game ?? rest[0] ?? stop('open needs a game')
+    if (await ask(game, { verb: 'close' })) while (existsSync(socket(game))) await new Promise((done) => setTimeout(done, 10))
+    const start = { game, device: o.device, seed: o.seed && Number(o.seed), quality: o.quality && Number(o.quality), saved: o.saved && o.saved.replaceAll(',', '\n') + '\n', report: report?.id, built: o.built }
+    const file = join(folder, `${game}.log`), log = openSync(file, 'w')
+    const server = spawn(process.execPath, [import.meta.filename, 'serve', JSON.stringify(start)], { cwd: root, detached: true, stdio: ['ignore', log, log] })
+    let ended = false
+    server.on('exit', () => { ended = true })
+    while (!(answer = await ask(game, { verb: 'first' }))) {
+      if (ended) stop(readFileSync(file, 'utf8').trim().split('\n').slice(-15).join('\n'))
+      await new Promise((done) => setTimeout(done, 100))
+    }
+    server.unref()
+  } else {
+    const all = open()
+    if (verb === 'list') answer = Object.fromEntries((await Promise.all(all.map(async (g) => [g, await ask(g, { verb: 'now' })]))).filter(([, a]) => a))
+    else {
+      const game = o.in ?? (all.length === 1 ? all[0] : stop(all.length ? `use --in with one of ${all.join(', ')}` : 'no session is open: tools/session open GAME'))
+      const command = {
+        do: () => ({ text: rest.join(' '), until: o.until }), state: () => ({ field: rest[0] }), look: () => ({ out: o.out && resolve(o.out) }),
+        back: () => ({ ticks: whole(rest[0], 'back') }), to: () => ({ tick: whole(rest[0], 'to') }), reload: () => ({ built: o.built }),
+        tune: () => { const [name, value] = (rest[0] ?? '').split('='); return value === undefined ? stop('use tune name=value') : { name, value: Number(value) } },
+        screen: () => ({ device: rest[0] ?? stop('screen needs a device') }), save: () => ({ out: resolve(rest[0] ?? stop('save needs a file')) }), close: () => ({}),
+      }[verb] ?? stop(`unknown command ${verb}. Try tools/session --help`)
+      answer = await ask(game, { verb, ...command() }) ?? stop(`the session of ${game} is not there any more`)
+    }
+  }
+  console.log(JSON.stringify(answer, null, verb === 'state' || verb === 'open' ? 1 : 0))
+  if (answer.error || answer.failed || answer.met === false) process.exitCode = 1
+}
+
+async function serve(start) {
+  const { createSession } = await import('./lib/session.mjs')
+  const session = await createSession(Object.fromEntries(Object.entries(start).filter(([, v]) => v !== undefined)))
+  const path = socket(session.first.game)
+  const end = async () => {
+    rmSync(path, { force: true })
+    await session.close()
+    process.exit(0)
+  }
+  let idle = setTimeout(end, IDLE), last = Promise.resolve()
+  const run = async ({ verb, ...command }) => {
+    clearTimeout(idle)
+    idle = setTimeout(end, IDLE)
+    if (verb === 'first') return session.first
+    if (verb === 'now') { const { state, ...now } = session.state({}); return now }
+    if (verb === 'close') { setTimeout(end, 20); return { closed: true } }
+    return session[verb](command)
+  }
+  rmSync(path, { force: true })
+  setPriority(10) // The run and its Chrome give way to the programs of the person at this computer.
+  createServer({ allowHalfOpen: true }, (line) => {
+    let ask = ''
+    line.on('error', () => {})
+    line.on('data', (part) => { ask += part })
+    // One command at a time.
+    line.on('end', () => { last = last.then(() => run(JSON.parse(ask))).catch((e) => ({ error: e.message })).then((answer) => line.end(JSON.stringify(answer))) })
+  }).listen(path)
+  for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, end)
+}

@@ -1,0 +1,109 @@
+/// The buttons, the meter and the sound. The page has a second synth that gets the same commands:
+/// it does not play, but its samples move the meter.
+namespace labaudio
+
+pub struct Picture {
+    canvas: nullblood.r2d.Canvas
+    desk: nullblood.audio.Audio
+    synth: nullblood.audio.Synth
+    left: Vec<f32>
+    right: Vec<f32>
+    peak: f32 = 0.0
+    loops: [Option<nullblood.audio.Loop>; 44]
+    /// Plays so far. It moves up the ladder and around the ear.
+    count: u32 = 0
+}
+
+const INK: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x0b0a10)
+const STONE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x3a3550)
+const MARBLE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xc9c4d6)
+const GOLD: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xffc24a)
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(64)
+        Picture {
+            canvas: nullblood.r2d.Canvas.open(mut gpu, atlas), desk: nullblood.audio.Audio.new(), synth: nullblood.audio.Synth.new(1)
+            left: Vec.filled<f32>(800, 0.0), right: Vec.filled<f32>(800, 0.0), loops: [.None; 44]
+        }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.canvas.resize(mut gpu) }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        p.desk.tick = audio.tick
+        p.desk.intensity(w.amount)
+        p.desk.music(match w.song { 0 => nullblood.audio.Song.calm(), 1 => nullblood.audio.Song.drive(), 2 => nullblood.audio.Song.dark(), _ => nullblood.audio.Song.silence() })
+        for i in w.pressed { p.press(i, w.amount) }
+        // About 160 layers: 32 sounds at a time.
+        if w.load && w.ticks % 6 == 0 {
+            for k in 0..4u32 { p.desk.play(nullblood.audio.impact(.Metal, 0.3 + 0.15 * k.to_f32()), 0.12, 1.0, -0.6 + 0.4 * k.to_f32()) }
+        }
+        audio.state.append_copy(p.desk.state)
+        audio.cues.append_copy(p.desk.cues)
+        p.synth.feed(p.desk.state)
+        p.synth.feed(p.desk.cues)
+        p.desk.state.clear()
+        p.desk.cues.clear()
+        p.synth.render(mut p.left, mut p.right)
+        p.peak *= 0.93
+        for x in p.left { p.peak = std.f32.max(p.peak, x.abs()) }
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, _alpha: f32) {
+        p.canvas.dpr = gpu.dpr
+        p.canvas.begin(gpu, nullblood.r2d.Camera {})
+        p.canvas.rect(0.0, 0.0, 4000.0, 4000.0, nullblood.r2d.Style.of(INK))
+        p.canvas.hud()
+        let (wide, high) = p.canvas.hud_size()
+        bar(mut p.canvas, SLIDER, w.amount, 0.8, "INTENSITY AND SIZE", GOLD)
+        let db = 20.0 * std.f32.max(p.peak, 0.001).ln() / 2.302585
+        bar(mut p.canvas, Box { x: 0.04, y: 0.12, w: 0.92, h: 0.032 }, 1.0 + db / 60.0, 0.9, "", if db > -2.0 { nullblood.r2d.Color.hex(0xe2503a) } else { MARBLE })
+        for i in 0..NAMES.len() {
+            let on = (i.to_u32() >= SONGS && w.song == i.to_u32() - SONGS) || (i.to_u32() == LOAD && w.load) || p.loops[i] is .Some(_)
+            button(mut p.canvas, place(i.to_u32(), wide > high), NAMES[i], if on { 1.0 } else { std.f32.exp(-0.12 * w.age[i].to_f32()) })
+        }
+        p.canvas.end(mut gpu)
+    }
+}
+
+priv fn Picture.press(mut p: Picture, i: u32, amount: f32) {
+    p.count += 1
+    let name = NAMES[i]
+    if name == "drone" || name == "wind" || name == "room-tone" {
+        if p.loops[i] is .Some(l) {
+            p.desk.stop(l, 0.6)
+            p.loops[i] = .None
+        } else if nullblood.audio.by_name(name, amount) is .Some(sound) { p.loops[i] = .Some(p.desk.start(sound)) }
+        return
+    }
+    // The notes go up with each press. The slider sets the size of the other sounds.
+    let ladder = name == "pickup" || name == "bell" || name == "bell-perfect" || name == "star-burst" || name == "pluck"
+    let .Some(sound) = nullblood.audio.by_name(name, if ladder { (p.count % 8).to_f32() } else { amount }) else { return }
+    if name == "pickup" { return p.desk.play_on(.Sixteenth, sound) }
+    if name == "explosion" {
+        let (s, c) = (p.count.to_f32() * 1.3).sin_cos()
+        return p.desk.play_at(sound, math.Vec3.new(s * 5.0, 0.0, -c * 5.0), 2.0)
+    }
+    p.desk.play(sound)
+}
+
+priv fn bar(mut c: nullblood.r2d.Canvas, b: Box, value: f32, fill: f32, label: str, hue: nullblood.r2d.Color) {
+    let (wide, high) = c.hud_size()
+    let (x, y, w, h) = (b.x * wide, (b.y + b.h * 0.5) * high, b.w * wide, b.h * high * fill)
+    let part = std.f32.clamp(value, 0.0, 1.0) * w
+    c.round_rect(x + w * 0.5, y, w, h, 6.0, nullblood.r2d.Style.of(STONE.times(0.5)))
+    if part > 1.0 { c.round_rect(x + part * 0.5, y, part, h, 6.0, nullblood.r2d.Style.of(hue)) }
+    let _ = c.text(label, x + w * 0.5, y + 5.0, nullblood.r2d.Type { size: 14.0, align: .Center, weight: 0.12, track: 0.12, look: nullblood.r2d.Style { fill: nullblood.r2d.WHITE, edge: INK, outline: 1.5 } })
+}
+
+/// The name of a sound has one or two words. Each word has its own line.
+priv fn button(mut c: nullblood.r2d.Canvas, b: Box, name: str, lit: f32) {
+    let (wide, high) = c.hud_size()
+    let (x, y) = ((b.x + b.w * 0.5) * wide, (b.y + b.h * 0.5) * high)
+    c.round_rect(x, y, b.w * wide - 6.0, b.h * high - 6.0, 8.0, nullblood.r2d.Style.of(STONE.mix(GOLD, lit)))
+    let type = nullblood.r2d.Type { size: 13.0, align: .Center, weight: 0.12, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE.mix(INK, lit)) }
+    let words = name.split("-")
+    let line = y + 5.0 - 8.0 * (words.len().to_f32() - 1.0)
+    for i in 0..words.len() { let _ = c.text(words[i], x, line + 16.0 * i.to_f32(), type) }
+}

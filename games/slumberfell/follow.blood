@@ -1,0 +1,144 @@
+/// The camera that follows the hero. It reads the world and draws nothing, so a test can look through it.
+namespace slumberfell
+
+pub struct Follow {
+    pub boom: nullblood.phys.Boom = nullblood.phys.Boom {}
+    fov: nullblood.feel.Spring1 = nullblood.feel.Spring1 { x: 0.92, to: 0.92 }
+    far: nullblood.feel.Spring1 = nullblood.feel.Spring1 { x: 4.7, to: 4.7 }
+    /// 1 in the fight with the Warden: over the shoulder and higher, so that both arms of the Warden are in the picture.
+    duel: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// 1 near a small enemy: to one side and higher, so that the hero does not hide its arm.
+    brawl: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// 1 in a dodge: the camera goes down after the body, late and soft, and comes up after it.
+    low: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// 1 with a rock close behind the hero: the camera is above and looks down.
+    above: f32 = 0.0
+    /// Radians down, so that a hero who falls below the camera stays in the picture.
+    tilt: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// Radians that the camera goes up and over a hero who falls off an edge.
+    over: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// Meters to the side, past the column of the lily shrine. The camera also goes around the hero, so that they stay in the picture.
+    past: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// 1: the camera of the title. It goes to 0 when the walk begins.
+    title: f32 = 1.0
+}
+
+/// Behind the hero. It goes farther back at speed, and it opens in the glide. `wide` is the width of the screen divided by its height.
+pub fn Follow.step(mut f: Follow, w: World, wide: f32, motion: f32, part: f32, dt: f32) -> nullblood.r3d.Camera {
+    let tall = std.f32.clamp(1.25 - wide, 0.0, 0.7)
+    let h = w.hero
+    let fast = std.f32.smoothstep(6.0, 8.4, h.speed())
+    f.over.to = w.over_edge(f.far.x)
+    // Over an edge the view opens, so that the hero below and the horizon are both in the picture.
+    let edge = f.over.to > 0.0
+    f.fov.to = 0.90 + 0.22 * tall + (if edge { FALL_WIDE } else if h.walk.gliding { 0.16 } else { 0.08 * fast })
+    f.far.to = 4.5 + 1.2 * tall + (if h.walk.gliding { 1.6 } else if w.target is .Some(.Warden) { 3.0 } else if w.target is .Some(_) { 0.35 } else { 0.5 * fast })
+    f.fov.step(nullblood.feel.Spring { hz: if edge { 1.5 } else { 0.9 } }, dt)
+    f.far.step(nullblood.feel.Spring { hz: 0.8 }, dt)
+    f.duel.to = if w.target is .Some(.Warden) { 1.0 } else { 0.0 }
+    f.duel.step(nullblood.feel.Spring { hz: 0.7 }, dt)
+    f.brawl.to = if w.target is .Some(_) { 1.0 - f.duel.to } else { 0.0 }
+    f.brawl.step(nullblood.feel.Spring { hz: 0.8 }, dt)
+    f.low.to = if h.act == .Step { motion } else { 0.0 }
+    f.low.step(nullblood.feel.Spring { hz: 1.7, damping: 0.9 }, dt)
+    f.past.to = w.past_column()
+    f.past.step(nullblood.feel.Spring { hz: 0.7 }, dt)
+    let v = w.valley
+    // A low camera is nearer, and it looks a little up over the hero. It glides to a rock, but not into the Warden.
+    let c = nullblood.phys.BoomConfig { distance: f.far.x, height: 1.62 - 0.34 * f.low.x + 0.75 * f.duel.x + 0.08 * f.brawl.x, side: (0.34 + 1.5 * f.duel.x) * (1.0 - tall) + 1.0 * f.brawl.x + f.past.x, turn: 0.3 * f.brawl.x + 0.17 * f.past.x, glides: h.at().distance(w.warden.at) > 14.0, out: nullblood.feel.Spring { hz: if w.aside.out > 0 { 2.2 } else { 0.7 } } }
+    f.over.step(nullblood.feel.Spring { hz: if f.over.to > f.over.x { 1.6 } else { 1.2 } }, dt)
+    let aim = w.aim
+    aim.pitch += f.over.x
+    aim.was_pitch += f.over.x
+    f.boom.step_on(c, w.room, h.walk, aim, part, dt) { x, z => v.floor(x, z) }
+    // The camera does not go into the Sleeper.
+    let head = h.walk.shown(part).add(math.Vec3.Y.scale(1.6))
+    if head.x > 90.0 && head.z < 160.0 && giant_at(v, head) < 12.0 {
+        let away = f.boom.eye.sub(head)
+        for k in 1..9 {
+            if giant_at(v, head.add(away.scale(k.to_f32() / 8.0))) < 0.35 {
+                // Then halves of that step, so that the arm does not jump.
+                let (part, step) = ((k.to_f32() - 1.0) / 8.0, 0.0625f32)
+                for _ in 0..4 {
+                    if giant_at(v, head.add(away.scale(part + step))) >= 0.35 { part += step }
+                    step *= 0.5
+                }
+                let free = away.scale(part)
+                f.boom.target = f.boom.target.sub(away).add(free)
+                f.boom.eye = head.add(free)
+                break
+            }
+        }
+    }
+    // With a rock close behind the hero the arm is short. Then the camera goes up and looks down at the hero, so it stays about 2.5 m away.
+    // In the air this does not start: a step from a ledge makes the arm short for a moment, and the view must stay level.
+    let short = std.f32.clamp((2.6 - f.boom.eye.distance(head)) / 1.2, 0.0, if h.walk.grounded { 1.0 } else { f.above })
+    // The hero is at the foot of the picture, and the ground before them is above. The view turns aside from a wall too (`World.look_aside`).
+    f.above = short
+    if short > 0.0 {
+        let look = f.boom.target.sub(f.boom.eye)
+        let up = math.Vec3.Y.scale(2.2 * short)
+        let free = if w.room.block(nullblood.phys.sphere(0.2), f.boom.eye, f.boom.eye.add(up), h.walk.body, false) is .Some(hit) { hit.fraction } else { 1.0 }
+        f.boom.eye = f.boom.eye.add(up.scale(free))
+        let down = head.add(nullblood.phys.way_of(w.aim.yaw)).sub(math.Vec3.Y.scale(0.8)).sub(f.boom.eye).normalize_or_zero()
+        f.boom.target = f.boom.eye.add(look.lerp(down.scale(look.length()), short))
+    }
+    // Over a ledge the arm slides on the land above the hero. Then the view goes down a little, to where the fall takes the hero.
+    let (look, to) = (f.boom.target.sub(f.boom.eye), head.sub(math.Vec3.Y.scale(1.1 - 0.10 * std.f32.min(h.walk.velocity.y, 0.0))).sub(f.boom.eye))
+    let low = std.f32.atan2(-to.y, std.f32.hypot(to.x, to.z)) - std.f32.atan2(-look.y, std.f32.hypot(look.x, look.z))
+    f.tilt.to = if h.walk.grounded { 0.0 } else { std.f32.clamp(low - 0.22 * f.fov.x, 0.0, 0.34) }
+    f.tilt.step(nullblood.feel.Spring { hz: 3.0 }, dt)
+    let side = math.Vec3.new(-look.z, 0.0, look.x).normalize_or_zero()
+    // Over an edge the horizon stays in the picture: the view goes down less than the camera goes up. With a rock
+    // close behind the hero it looks at the hero.
+    let dip = std.f32.atan2(-look.y, std.f32.hypot(look.x, look.z))
+    let most = std.f32.max(LOOK_DOWN, w.aim.pitch) + 1.5 * std.f32.max(std.f32.clamp(3.4 - f.boom.eye.distance(head), 0.0, 1.0), 1.0 - std.f32.clamp(f.over.x / 0.1, 0.0, 1.0))
+    f.boom.target = f.boom.eye.add(math.Quat.from_axis_angle(side, -(std.f32.min(dip + f.tilt.x, most) - dip)).mul_vec3(look))
+    let own = nullblood.r3d.Camera { eye: f.boom.eye, target: f.boom.target, fov: f.fov.x, near: 0.08 }
+    // On the first cliff the title has its own view. When the walk begins, the camera goes behind the hero. It moves with the
+    // hero and stays above the land, so a jump from the cliff does not pull it through the rock.
+    let first = w.phase == .Title && w.hero.at().distance(w.wild.start) < 3.0
+    f.title = if first { 1.0 } else if w.phase == .Title { 0.0 } else { std.f32.max(f.title - dt / 1.2, 0.0) }
+    if f.title <= 0.0 { return own }
+    let c = first_view(v, 0.5 + 0.5 * (w.tick.to_f32() * nullblood.DT * 0.12 * motion).sin(), tall)
+    let k = std.f32.smoothstep(0.0, 1.0, f.title)
+    let to = c.target.sub(c.eye).normalize_or_zero()
+    let eye = own.eye.lerp(c.eye.add(h.walk.shown(part)).sub(w.wild.start), k)
+    eye.y = std.f32.max(eye.y, v.height(eye.x, eye.z) + 0.6 * k)
+    let ahead = own.target.sub(own.eye)
+    nullblood.r3d.Camera { eye, target: eye.add(ahead.lerp(to.scale(ahead.length()), k)), fov: own.fov + (c.fov - own.fov) * k, near: 0.08 }
+}
+
+/// Seconds: where the hero is then decides where the camera goes now. So it starts before the edge.
+const EDGE_SOON: f32 = 0.3
+/// How far up a camera `far` meters behind the hero must go, so that the ground that the hero leaves is not between the two. 0 on the ground.
+priv fn World.over_edge(w: World, far: f32) -> f32 {
+    let walk = w.hero.walk
+    let (_, gravity) = w.feel.walk.jump()
+    let at = walk.at.add(walk.velocity.scale(EDGE_SOON))
+    if !walk.gliding { at.y -= 0.5 * gravity * w.feel.walk.fall_gravity * EDGE_SOON * EDGE_SOON }
+    // A steep wall below the feet is no ground: the hero slides down along it.
+    let (below, spot) = (at.y - 1.0, w.valley.floor(at.x, at.z))
+    let wall = std.f32.hypot(spot.gx, spot.gz) > 1.2 && !walk.grounded
+    if walk.climbed > 0.0 || spot.y > below && !wall || w.room.ray(math.Vec3.new(at.x, walk.at.y + 0.5, at.z), math.Vec3.new(at.x, below, at.z)) is .Some(_) { return 0.0 }
+    at.y = std.f32.max(at.y, spot.y)
+    let head = at.add(math.Vec3.Y.scale(1.6))
+    let most = std.f32.max(OVER_MOST - w.aim.pitch, 0.0)
+    for k in 0u32..OVER_STEPS {
+        let up = most * k.to_f32() / OVER_STEPS.to_f32()
+        let (sin, cos) = (w.aim.pitch + up).sin_cos()
+        let arm = nullblood.phys.way_of(w.aim.yaw).scale(-cos * far).add(math.Vec3.Y.scale(sin * far))
+        let free = w.room.block(nullblood.phys.sphere(0.2), head, head.add(arm), walk.body, false) is .None
+        for part in [0.3f32, 0.55, 0.8, 1.0] {
+            let p = head.add(arm.scale(part))
+            free = free && w.valley.height(p.x, p.z) < p.y - 0.5
+        }
+        if free { return up }
+    }
+    most
+}
+const OVER_STEPS: u32 = 5
+/// Radians: how steep the camera is over the hero at most, and how far down it looks in the air. The horizon is above that.
+const OVER_MOST: f32 = 0.55
+const LOOK_DOWN: f32 = 0.44
+const FALL_WIDE: f32 = 0.34

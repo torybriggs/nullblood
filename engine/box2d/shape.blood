@@ -1,0 +1,274 @@
+namespace nullblood.box2d
+
+/// No index.
+const NONE: u32 = 4294967295
+const MAX_POINTS: u64 = 12
+
+@derive(Copy, Eq)
+enum Form { Circle, Polygon, Edge, Chain }
+
+pub struct Shape {
+    priv form: Form = .Circle
+    priv radius: f64 = 0.0
+    /// The center of a circle or a polygon.
+    priv center: V2 = V2 {}
+    priv count: u64 = 0
+    priv points: [V2; 12] = [V2 {}; 12]
+    priv normals: [V2; 12] = [V2 {}; 12]
+    /// The points of a chain. A closed chain has its first point also at the end.
+    priv chain: Vec<V2> = []
+    priv closed: bool = false
+}
+
+pub fn Shape.circle(radius: f64) -> Shape { Shape.circle_at(V2 {}, radius) }
+pub fn Shape.circle_at(center: V2, radius: f64) -> Shape {
+    let s = Shape { form: .Circle, radius, center, count: 1 }
+    s.points[0] = center
+    s
+}
+/// Half width and half height.
+pub fn Shape.rect(hx: f64, hy: f64) -> Shape {
+    let s = Shape { form: .Polygon, radius: POLYGON_RADIUS, count: 4 }
+    s.points[0] = v2(hx, -hy)
+    s.points[1] = v2(hx, hy)
+    s.points[2] = v2(-hx, hy)
+    s.points[3] = v2(-hx, -hy)
+    s.normals[0] = v2(1.0, 0.0)
+    s.normals[1] = v2(0.0, 1.0)
+    s.normals[2] = v2(-1.0, 0.0)
+    s.normals[3] = v2(0.0, -1.0)
+    s
+}
+pub fn Shape.rect_at(hx: f64, hy: f64, center: V2, angle: f64) -> Shape {
+    let s = Shape.rect(hx, hy)
+    s.center = center
+    let m = Xf { p: center, q: Rot.of(angle) }
+    for i in 0..4 {
+        s.points[i] = m.out(s.points[i])
+        s.normals[i] = m.q.turn(s.normals[i])
+    }
+    s
+}
+/// 3 to 12 points in any order: the convex hull of them. Points without an area give a box of 2 x 2, as in planck.
+pub fn Shape.polygon(points: [V2]) -> Shape {
+    let ps: [V2; 12] = [V2 {}; 12]
+    let n: u64 = 0
+    for i in 0..if points.len() < MAX_POINTS { points.len() } else { MAX_POINTS } {
+        let same = false
+        for j in 0..n {
+            if points[i].dist2(ps[j]) < 0.25 * (LINEAR_SLOP * LINEAR_SLOP) { same = true }
+        }
+        if !same {
+            ps[n] = points[i]
+            n += 1
+        }
+    }
+    if n < 3 { return Shape.rect(1.0, 1.0) }
+    let first: u64 = 0
+    for i in 1..n {
+        if ps[i].x > ps[first].x || (ps[i].x == ps[first].x && ps[i].y < ps[first].y) { first = i }
+    }
+    let s = Shape { form: .Polygon, radius: POLYGON_RADIUS }
+    let at = first
+    while s.count < MAX_POINTS {
+        let from = ps[at]
+        s.points[s.count] = from
+        s.count += 1
+        let next: u64 = 0
+        for j in 1..n {
+            if next == at {
+                next = j
+                continue
+            }
+            let r = ps[next].sub(from)
+            let v = ps[j].sub(from)
+            let c = r.cross(v)
+            if c < 0.0 || (c == 0.0 && v.len2() > r.len2()) { next = j }
+        }
+        at = next
+        if at == first { break }
+    }
+    if s.count < 3 { return Shape.rect(1.0, 1.0) }
+    let area = 0.0
+    let sum = V2 {}
+    for i in 0..s.count {
+        let p = s.points[i]
+        let q = s.points[s.after(i)]
+        s.normals[i] = q.sub(p).right().unit_or_same()
+        let part = 0.5 * p.cross(q)
+        area += part
+        sum = sum.add(p.add(q).scale(part * (1.0 / 3.0)))
+    }
+    s.center = sum.scale(1.0 / area)
+    s
+}
+pub fn Shape.edge(a: V2, b: V2) -> Shape {
+    let s = Shape { form: .Edge, radius: POLYGON_RADIUS, count: 2 }
+    s.points[0] = a
+    s.points[1] = b
+    s
+}
+/// A line of points with ghost vertices. `closed` joins the last point to the first.
+pub fn Shape.chain(points: [V2], closed: bool) -> Shape {
+    let s = Shape { form: .Chain, radius: POLYGON_RADIUS, count: 2, closed }
+    s.chain.reserve(points.len() + 1)
+    for p in points { s.chain.push(p) }
+    if closed { s.chain.push(points[0]) }
+    s
+}
+
+/// The index after `i` on the outline of a polygon.
+fn Shape.after(s: Shape, i: u64) -> u64 { if i + 1 < s.count { i + 1 } else { 0 } }
+fn Shape.children(s: Shape) -> u32 { if s.form == .Chain { (s.chain.len() - 1).to_u32() } else { 1 } }
+/// Edges come first in a contact, then polygons, then circles.
+fn Shape.rank(s: Shape) -> u32 {
+    match s.form {
+        .Edge => 0
+        .Chain => 0
+        .Polygon => 1
+        .Circle => 2
+    }
+}
+
+/// One line of an edge or a chain, with its neighbours.
+@derive(Copy)
+struct Line { a: V2, b: V2, before: V2 = V2 {}, after: V2 = V2 {}, has_before: bool = false, has_after: bool = false }
+fn Shape.line(s: Shape, child: u32) -> Line {
+    if s.form != .Chain { return Line { a: s.points[0], b: s.points[1] } }
+    let i = child.to_u64()
+    let n = s.chain.len()
+    let l = Line { a: s.chain[i], b: s.chain[i + 1], has_before: i > 0 || s.closed, has_after: i + 2 < n || s.closed }
+    if l.has_before { l.before = s.chain[if i > 0 { i - 1 } else { n - 2 }] }
+    if l.has_after { l.after = s.chain[if i + 2 < n { i + 2 } else { 1 }] }
+    l
+}
+
+/// The points without the skin: `DistanceProxy` in planck.
+@derive(Copy)
+struct Core { points: [V2; 12], count: u64, radius: f64 }
+fn Shape.core(s: Shape, child: u32) -> Core {
+    let c = Core { points: s.points, count: s.count, radius: s.radius }
+    if s.form == .Chain {
+        c.points[0] = s.chain[child]
+        c.points[1] = s.chain[child + 1]
+    }
+    c
+}
+
+fn Shape.aabb(s: Shape, m: Xf, child: u32) -> Aabb {
+    match s.form {
+        // Planck does not grow the box of a chain with its radius.
+        .Chain => Aabb.of(m.out(s.chain[child]), m.out(s.chain[child + 1]))
+        .Edge => Aabb.of(m.out(s.points[0]), m.out(s.points[1])).grow(s.radius)
+        .Circle => {
+            let p = m.out(s.center)
+            Aabb { lo: p, hi: p }.grow(s.radius)
+        }
+        .Polygon => {
+            let p = m.out(s.points[0])
+            let box = Aabb { lo: p, hi: p }
+            for i in 1..s.count {
+                let q = m.out(s.points[i])
+                box = box.join(Aabb { lo: q, hi: q })
+            }
+            box.grow(s.radius)
+        }
+    }
+}
+
+fn Shape.mass(s: Shape, density: f64) -> MassData {
+    match s.form {
+        .Edge => MassData { mass: 0.0, center: mix(0.5, s.points[0], 0.5, s.points[1]), inertia: 0.0 }
+        .Chain => MassData { mass: 0.0, inertia: 0.0 }
+        .Circle => {
+            let mass = density * std.f64.PI * s.radius * s.radius
+            MassData { mass, center: s.center, inertia: mass * (0.5 * s.radius * s.radius + s.center.len2()) }
+        }
+        .Polygon => {
+            let inv3 = 1.0 / 3.0
+            let middle = V2 {}
+            for i in 0..s.count { middle = middle.add(s.points[i]) }
+            middle = middle.scale(1.0 / s.count.to_f64())
+            let area = 0.0
+            let center = V2 {}
+            let inertia = 0.0
+            for i in 0..s.count {
+                let a = s.points[i].sub(middle)
+                let b = s.points[s.after(i)].sub(middle)
+                let d = a.cross(b)
+                let part = 0.5 * d
+                area += part
+                center = center.add(mix(part * inv3, a, part * inv3, b))
+                let x2 = a.x * a.x + b.x * a.x + b.x * b.x
+                let y2 = a.y * a.y + b.y * a.y + b.y * b.y
+                inertia += 0.25 * inv3 * d * (x2 + y2)
+            }
+            let mass = density * area
+            center = center.scale(1.0 / area)
+            let from = center.add(middle)
+            MassData { mass, center: from, inertia: density * inertia + mass * (from.dot(from) - center.dot(center)) }
+        }
+    }
+}
+
+@derive(Copy)
+struct RayHit { fraction: f64, normal: V2 }
+fn Shape.ray(s: Shape, m: Xf, child: u32, a: V2, b: V2, limit: f64) -> Option<RayHit> {
+    match s.form {
+        .Circle => s.ray_circle(m, a, b, limit)
+        .Polygon => s.ray_polygon(m, a, b, limit)
+        .Edge => ray_line(s.line(child), m, a, b, limit)
+        .Chain => ray_line(s.line(child), m, a, b, limit)
+    }
+}
+fn Shape.ray_circle(shape: Shape, m: Xf, a: V2, b: V2, limit: f64) -> Option<RayHit> {
+    let s = a.sub(m.p.add(m.q.turn(shape.center)))
+    let r = b.sub(a)
+    let c = s.dot(r)
+    let rr = r.dot(r)
+    let sigma = c * c - rr * (s.dot(s) - shape.radius * shape.radius)
+    if sigma < 0.0 || rr < EPSILON { return .None }
+    let t = -(c + sigma.sqrt())
+    if !(0.0 <= t && t <= limit * rr) { return .None }
+    t /= rr
+    .Some(RayHit { fraction: t, normal: s.add(r.scale(t)).unit_or_same() })
+}
+fn Shape.ray_polygon(s: Shape, m: Xf, a: V2, b: V2, limit: f64) -> Option<RayHit> {
+    let p = m.into(a)
+    let d = m.into(b).sub(p)
+    let low = 0.0
+    let high = limit
+    let side = s.count
+    for i in 0..s.count {
+        let up = s.normals[i].dot(s.points[i].sub(p))
+        let down = s.normals[i].dot(d)
+        if down == 0.0 {
+            if up < 0.0 { return .None }
+        } else if down < 0.0 && up < low * down {
+            low = up / down
+            side = i
+        } else if down > 0.0 && up < high * down {
+            high = up / down
+        }
+        if high < low { return .None }
+    }
+    if side == s.count { return .None }
+    .Some(RayHit { fraction: low, normal: m.q.turn(s.normals[side]) })
+}
+fn ray_line(l: Line, m: Xf, a: V2, b: V2, limit: f64) -> Option<RayHit> {
+    let p = m.into(a)
+    let d = m.into(b).sub(p)
+    let along = l.b.sub(l.a)
+    let normal = along.right().unit_or_same()
+    let up = normal.dot(l.a.sub(p))
+    let down = normal.dot(d)
+    if down == 0.0 { return .None }
+    let t = up / down
+    if t < 0.0 || limit < t { return .None }
+    let rr = along.dot(along)
+    if rr == 0.0 { return .None }
+    let s = p.add(d.scale(t)).sub(l.a).dot(along) / rr
+    if s < 0.0 || 1.0 < s { return .None }
+    let n = m.q.turn(normal)
+    .Some(RayHit { fraction: t, normal: if up > 0.0 { n.neg() } else { n } })
+}

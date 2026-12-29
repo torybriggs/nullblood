@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+import { parseArgs } from 'node:util'
+import { advance, segments, build, nodeGame, save, underGPU } from './harness/run.mjs'
+import { media } from './harness/media.mjs'
+import { plan, compare, checkExpectations } from './harness/replay.mjs'
+import { against, explain, until } from './harness/find.mjs'
+
+const usage = `tools/play GAME [--headless] [--script '60 right; 1 jump; 30 right+jump; 10 tap .5,.8' | FILE]
+  [--device desktop|phone-large-land|...] [--seed N] [--quality 0..3] [--scale N] [--built]
+  [--shots 0,30,60|every:6] [--sheet FILE.png] [--state FILE.json] [--frames DIR] [--video FILE.mp4]
+  [--eye x,y,z,x,y,z,fov]  (a game with levels: from this place to this target)
+  [--crop left,top,width]  (a part of the picture for the video, from 0 to 1)
+  [--clean]  (no words and no numbers of the game in the picture)
+  [--record FILE.json] [--replay FILE.json] [--compare] [--native]
+  One tick: [--at N | --until 'score >= 3; won == true' | --against OLD.wasm] [--explain]`
+
+async function main() {
+  const options = {}
+  for (const key of ['script', 'device', 'seed', 'quality', 'scale', 'shots', 'sheet', 'state', 'video', 'frames', 'crop', 'eye', 'record', 'replay', 'at', 'until', 'against']) options[key] = { type: 'string' }
+  for (const key of ['headless', 'built', 'help', 'compare', 'native', 'explain', 'clean']) options[key] = { type: 'boolean' }
+  const { positionals, values: o } = parseArgs({ options, allowPositionals: true })
+  if (o.help) return console.log(usage)
+  if (positionals.length !== 1) throw Error(usage)
+  const [game] = positionals
+  if (o.native) o.headless = true
+  if (o.crop) {
+    const [left, top, width] = o.crop.split(',').map(Number)
+    if (!(left >= 0 && top >= 0 && width > 0 && Math.max(left, top) + width <= 1)) throw Error('--crop left,top,width: the part must be in the picture, from 0 to 1')
+  }
+  if ([o.until, o.against, o.shots].filter(Boolean).length > 1) throw Error('use one of --shots, --until and --against')
+  // Chrome runs this command again under the GPU lock. Then `--at` has the tick already.
+  if (o.at === undefined && (o.until || o.against)) {
+    build(game, o.built)
+    o.built = true
+    const { info, events } = plan(game, o)
+    if (o.until) o.at = String(await until(info, events, o.until.split(';').map((x) => x.trim()).filter(Boolean)))
+    else {
+      const found = await against(info, events, o.against)
+      console.log(JSON.stringify(found ?? { same: info.ticks + 1 }))
+      if (!found) return
+      o.at = String(found.tick)
+    }
+  }
+  const { saved, shots, events, expects, info } = plan(game, o)
+  const { device, seed, quality, scale, ticks } = info
+  if (o.headless && (o.sheet || o.video || o.frames)) throw Error('remove --headless to capture images')
+  if (!o.headless && !o.sheet && !o.frames && !o.video) o.sheet = `.build/${game}/${o.at === undefined ? 'sheet' : `at-${o.at}`}.png`
+  build(game, o.built)
+  if (!o.headless) await underGPU([...(o.built ? [] : ['--built']), ...(o.at === undefined ? [] : ['--at', o.at])], true)
+  const states = [], trace = [], stops = new Set([...shots, ticks])
+  if (o.video) for (let tick = 0; tick < ticks; tick += 2) stops.add(tick)
+  // Each tick is drawn. After 700 pictures in one task of the page, Chrome gave a black one for a large scene. So the page rests in between.
+  if (!o.headless) for (let tick = 200; tick < ticks; tick += 200) stops.add(tick)
+  const both = o.compare || (!o.headless && !!saved)
+  const sim = (o.headless || both) && await nodeGame(info)
+  const parts = segments(events, [...stops].sort((a, b) => a - b), !!(o.record || saved?.trace || both))
+  let errors = [], gpuErrors = [], perf, final
+  function accept(part, result) {
+    const { snapshot, samples, hash } = result
+    const node = both && advance(part, sim)
+    for (const [i, sample] of samples.entries()) {
+      if (both) compare(node.samples[i], sample, 'Node vs Chrome')
+      if (saved?.trace) compare(saved.trace[sample.tick], sample, 'Recording vs replay')
+      if (o.record) trace.push(sample)
+    }
+    final = { ...snapshot, hash }
+    if (shots.includes(snapshot.tick)) states.push(final)
+  }
+
+  if (o.headless) {
+    const start = performance.now()
+    let expected
+    try {
+      for (const part of parts) accept(part, advance(part, sim))
+      perf = { stepsPerSecond: Math.round(ticks * 1000 / (performance.now() - start)) }
+      if (o.native) expected = sim.rawState()
+    } finally {
+      if (o.native) (await import('./harness/native.mjs')).native(info, events, expected)
+    }
+  } else {
+    const { openGame } = await import('./lib/browser.mjs')
+    const session = await openGame(game, { device, query: `paused&seed=${seed}&quality=${quality}&scale=${scale}`, init: o.clean ? `(${noHud})()` : undefined })
+    const { page, browser } = session
+    errors = session.errors
+    try {
+      if (o.eye) await page.evaluate((list) => nullblood.eye(list), o.eye.split(',').map(Number))
+      const capture = await media(page, shots, o)
+      try {
+        for (const part of parts) {
+          accept(part, await page.evaluate(advance, part))
+          await page.evaluate(() => nullblood.idle())
+          const flat = await capture.take(part.stop, !!o.video && part.stop < ticks && !(part.stop % 2))
+          if (flat) errors.push(`picture at tick ${part.stop} has only one color: a fault of the picture, or a lost GPU`)
+        }
+      } finally { await capture.finish() }
+      await page.evaluate(() => nullblood.idle())
+      gpuErrors = await page.evaluate(() => nullblood.errors)
+      perf = await page.evaluate(() => nullblood.perf())
+    } finally { await browser.close() }
+  }
+  const report = { ...info, shots: states, hash: final.hash, state: final.state, errors, gpuErrors, perf }
+  report.gpu = o.headless ? 'not checked' : 'checked'
+  if (o.native) report.native = 'matched'
+  if (both) report.compared = ticks + 1
+  if (o.explain) report.explain = await explain(info, events, ticks)
+  if (o.state) save(o.state, JSON.stringify(report, null, 2) + '\n')
+  if (saved?.final) {
+    const { hash, ...snapshot } = final
+    compare(saved.final, snapshot, 'Live vs replay')
+  }
+  if (saved?.hash && saved.hash !== final.hash) throw Error(`hash at tick ${ticks}: expected ${saved.hash}, got ${final.hash}`)
+  if (o.record) save(o.record, JSON.stringify({ version: 2, ...info, events, hash: final.hash, trace }) + '\n')
+  checkExpectations(expects, final)
+  console.log(JSON.stringify({ ...report, shots: o.state ? o.state : states, sheet: o.sheet, video: o.video }))
+  if (errors.length || gpuErrors.length) process.exitCode = 1
+}
+
+/** Runs in the page: the pass with the words of the game draws nothing. */
+function noHud() {
+  const begin = GPUCommandEncoder.prototype.beginRenderPass
+  GPUCommandEncoder.prototype.beginRenderPass = function (desc) {
+    const pass = begin.call(this, desc)
+    if (desc.label === '2D HUD') for (const name of ['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect']) pass[name] = () => {}
+    return pass
+  }
+}
+
+main().catch(error => { console.error(`play: ${error.message}`); process.exitCode = 1 })

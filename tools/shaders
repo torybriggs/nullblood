@@ -1,0 +1,76 @@
+#!/usr/bin/env node
+// Do all WGSL shaders of the built games compile? tools/shaders [game...] (default: each game in dist/)
+// It opens each game in Node at quality 1 and 2, for a small and for a full device, plays one second and collects the text of each shader.
+// Then one page of Chrome compiles the texts that are new. It draws nothing, so it needs no turn at the GPU. `tools/prove` runs it.
+// It does not see a fault that needs a pipeline, a fault of WebKit only, or a shader that a game makes later in its play.
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { loadGame } from '../host/wasm.js'
+import { args } from './lib/args.mjs'
+import { openChrome } from './lib/browser.mjs'
+import { root } from './lib/files.mjs'
+import { keep, known, textKey } from './lib/proved.mjs'
+
+const { positionals } = args(import.meta.url, { allowPositionals: true })
+const dist = join(root, 'dist'), built = (g) => existsSync(join(dist, g, 'game.wasm'))
+const games = positionals.length ? positionals : readdirSync(dist).filter(built)
+const text = new TextDecoder()
+const CREATE = 1, SHADER = 4 // An op and a kind of `host/gpu.js`.
+const FULL = [0b11111, ...Array(8).fill(1 << 28)]
+
+/** The shaders of one game: their text, to the names. */
+async function shaders(name, wasm) {
+  const found = new Map()
+  const submit = (memory, at, count) => {
+    const u = new Uint32Array(memory, at, count)
+    for (let i = 0; i < count && u[i] >>> 8; i += u[i] >>> 8) {
+      if ((u[i] & 255) !== CREATE || u[i + 2] !== SHADER) continue
+      const { label, code } = JSON.parse(text.decode(new Uint8Array(memory, at + (i + 4) * 4, u[i + 3])))
+      if (!found.has(code)) found.set(code, `${name} "${label}"`)
+    }
+  }
+  for (const [quality, caps] of [[1, []], [1, FULL], [2, []], [2, FULL]]) {
+    const g = await loadGame(wasm, submit)
+    g.open(1, quality, [764, 1160, 2, 0, 0, 0, 0], caps)
+    for (const ticks of [1, 60]) { g.step(ticks); g.draw(0) }
+  }
+  return found
+}
+
+const start = performance.now(), all = new Map()
+const whole = [] // The games of this run: they are good if all their shaders are.
+for (const game of games) {
+  const wasm = readFileSync(join(dist, game, 'game.wasm')), key = textKey('shaders of 2 ' + textKey(wasm))
+  if (known(key)) continue
+  whole.push(key)
+  for (const [code, name] of await shaders(game, wasm)) if (!all.has(code)) all.set(code, name)
+}
+const open = [...all].filter(([code]) => !known(textKey('shader ' + code)))
+let bad = 0
+if (open.length) {
+  const browser = await openChrome(['--enable-unsafe-webgpu'])
+  try {
+    const page = await browser.newPage()
+    await page.route('http://localhost/', (route) => route.fulfill({ body: '<!doctype html>', contentType: 'text/html' }))
+    await page.goto('http://localhost/')
+    const answers = await page.evaluate(async (codes) => {
+      const adapter = await navigator.gpu.requestAdapter()
+      const device = await adapter.requestDevice({ requiredFeatures: [...adapter.features] })
+      const answers = []
+      for (const code of codes) {
+        device.pushErrorScope('validation')
+        const { messages } = await device.createShaderModule({ code }).getCompilationInfo()
+        await device.popErrorScope()
+        const e = messages.find((m) => m.type === 'error')
+        answers.push(e && `${e.lineNum}:${e.linePos} ${e.message}\n    ${code.split('\n')[e.lineNum - 1]?.trim()}`)
+      }
+      return answers
+    }, open.map(([code]) => code))
+    for (const [i, [code, name]] of open.entries()) {
+      if (answers[i]) { bad++; console.log(`FAIL shader of ${name}, line ${answers[i]}`) } else keep(textKey('shader ' + code), name)
+    }
+  } finally { await browser.close() }
+}
+if (!bad) for (const key of whole) keep(key, 'ok')
+console.log(`shaders=${all.size} new=${open.length} games=${whole.length} of ${games.length} failed=${bad} in ${((performance.now() - start) / 1000).toFixed(1)} s`)
+process.exitCode = bad ? 1 : 0

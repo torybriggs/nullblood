@@ -1,0 +1,252 @@
+/// The shaders. They write colors as the screen shows them, multiplied by alpha, so that lines and edges mix as in a paint program.
+namespace drop
+
+const FRAME: str = r"
+struct Frame {
+    eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f,
+    turn: mat3x3f,
+    grow: f32, cut: f32, level: f32, shown: f32,
+    age: f32, ripple: f32, light: f32, line: f32,
+    size: vec2f, faint: f32, spark: f32,
+    wire: vec4f, gold: vec4f, middle: vec4f,
+    rim: array<vec4f, 36>,
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+const N = vec3f(-0.70710678, 0.70710678, 0);
+const U = vec3f(0.70710678, 0.70710678, 0);
+fn to_clip(p: vec3f) -> vec4f {
+    let q = p - frame.eye.xyz;
+    return vec4f(dot(frame.right.xyz, q) * frame.right.w, dot(frame.up.xyz, q) * frame.up.w, frame.eye.w, dot(frame.ahead.xyz, q));
+}
+fn hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(12.98, 78.2))) * 43758.5); }
+"
+
+/// What the corners of the body give to a pixel. `each`: the light runs for each sample. Else it runs one time for a pixel, and it takes four
+/// directions where the surface turns more than `THIN` in it.
+fn body_input(each: bool) -> str {
+    let (at, thin) = if each { ("sample", "1000.0") } else { ("centroid", "0.06") }
+    "const THIN = $thin;
+struct Varying { @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) @interpolate(perspective, $at) normal: vec3f, @location(2) @interpolate(perspective, $at) flat_at: vec3f, @location(3) object: vec3f, @location(4) even: vec3f }"
+}
+const BODY_CODE: str = r"
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) q: vec3f) -> Varying {
+    let world = frame.turn * (p + frame.gold.xyz);
+    return Varying(to_clip(world), world, frame.turn * n, q, p, frame.turn * n);
+}
+/// How much the direction changes to the next pixel. A light gets softer by this, so a small round edge does not flicker.
+var<private> spread: f32;
+/// A long studio light: its middle, its half size and how soft its sides are. It gets narrow and weak to its ends.
+fn lamp(d: vec3f, c: vec3f, s: vec2f, edge: f32) -> f32 {
+    let soft = edge + spread;
+    let z = normalize(c);
+    let x = normalize(cross(vec3f(0, 1, 0), z));
+    let t = dot(d, z);
+    if (t <= 0) { return 0; }
+    let q = abs(vec2f(dot(d, x), dot(d, cross(z, x))) / t);
+    let end = saturate(q.y / s.y);
+    return smoothstep(soft, -soft, q.x - s.x * (1 - 0.8 * end * end)) * smoothstep(1.0, 0.35, end);
+}
+/// The room: dark, with four boxes of light and a warm glow behind.
+fn room(way: vec3f) -> vec3f {
+    let a = frame.light * 0.32;
+    let d = vec3f(way.x * cos(a) - way.z * sin(a), way.y, way.x * sin(a) + way.z * cos(a));
+    var c = mix(vec3f(0.012, 0.008, 0.02), vec3f(0.10, 0.055, 0.05), smoothstep(-0.6, 0.9, d.y));
+    c += vec3f(5.2, 4.6, 3.7) * lamp(d, vec3f(-1.1, 0.9, 0.9), vec2f(0.28, 1.1), 0.08);
+    c += vec3f(3.0, 2.3, 1.5) * lamp(d, vec3f(1.6, 0.35, 0.35), vec2f(0.17, 1.7), 0.06);
+    c += vec3f(0.95, 0.60, 0.28) * lamp(d, vec3f(0.5, -1.0, 0.5), vec2f(0.75, 0.75), 0.6);
+    c += vec3f(2.2, 1.9, 1.6) * lamp(d, vec3f(0.1, 1.0, -0.4), vec2f(0.8, 0.5), 0.2);
+    c += vec3f(0.9, 0.35, 0.12) * smoothstep(0.2, 1.0, dot(d, normalize(vec3f(0.6, -0.1, -1.0))));
+    return c;
+}
+fn screen(c: vec3f) -> vec3f { return pow(saturate(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14)), vec3f(1 / 2.2)); }
+/// The gold is hot where it rises.
+fn front_glow(above: f32) -> vec3f { return vec3f(3.2, 1.25, 0.16) * exp(above * 34.0) * f32(frame.level < 0.5); }
+fn gold(n: vec3f, look: vec3f) -> vec3f {
+    let fresnel = pow(1 - saturate(dot(-look, n)), 5);
+    let tint = mix(vec3f(1.0, 0.60, 0.17), vec3f(1.0, 0.93, 0.75), fresnel);
+    return room(reflect(look, n)) * tint + vec3f(0.13, 0.06, 0.010) * (0.6 + 0.4 * n.y);
+}
+/// The top of the gold while it rises. It is flat, so it fills each place where the eye looks into the half.
+fn pool(v: Varying, look: vec3f) -> vec3f {
+    let ray = look * frame.turn;
+    let q = v.object + ray * ((frame.level - v.object.y) / min(ray.y, -0.02));
+    let n = normalize(vec3f(0.05 * cos(q.x * 9 + frame.level * 14), 1, 0.05 * cos(q.z * 8 - frame.level * 11)));
+    let hot = vec3f(1.0, 0.46, 0.09) * (0.55 + 0.45 * sin(q.x * 5 + q.z * 4 + frame.level * 9));
+    return room(reflect(look, frame.turn * n)) * vec3f(1.0, 0.62, 0.20) + hot * smoothstep(0.62, 0.1, frame.level);
+}
+/// The red in the cut. `q` is the place on it from its middle, `n` its direction with the ripple, `edge` the way to the rim.
+fn red(q: vec2f, n: vec3f, edge: f32, ring: f32, look: vec3f) -> vec3f {
+    let fresnel = pow(1 - saturate(dot(-look, n)), 5);
+    let deep = smoothstep(0.0, 0.55, edge);
+    var c = mix(vec3f(0.055, 0.0, 0.004), vec3f(0.42, 0.004, 0.014), deep);
+    // The light that went in at the upper left comes out again at the far side.
+    let glow = max(0.0, 1 - length((q - vec2f(0.20, -0.06)) * vec2f(0.95, 1.25)));
+    c += vec3f(0.85, 0.022, 0.018) * glow * glow * (0.62 + ring * 0.8);
+    let back = reflect(look, n);
+    // Only the red sees this window: it makes the red a liquid.
+    let window = lamp(back, frame.turn * vec3f(-0.22, 0.62, -0.75), vec2f(0.06, 0.85), 0.035);
+    c += (room(back) * vec3f(1.0, 0.18, 0.13) + vec3f(3.8, 0.42, 0.28) * window) * (0.03 + 0.7 * fresnel);
+    // Gold shines into the red at the edge.
+    c += vec3f(0.75, 0.16, 0.02) * exp(-edge * 70.0) * 0.45;
+    return c;
+}
+/// The bowl full of liquid gold.
+fn full(q: vec2f, n: vec3f, edge: f32, look: vec3f) -> vec3f {
+    // It stands a little above the rim, and long slow waves run over it. Without them a flat mirror has only one color.
+    let t = 3.2 + frame.light * 1.4;
+    let a = q.x * 2.6 + q.y * 5.2 + 0.7 * sin(q.x * 3.4 - q.y * 1.3 + t);
+    let b = q.x * 5.6 - q.y * 3.1 + 0.8 * sin(q.y * 4.1 + q.x * 1.1 - t);
+    let lean = q / max(length(q), 0.001) * exp(-edge * 16.0) * 0.5 + vec2f(0.45, 0.9) * cos(a + t) * 0.12 + vec2f(0.87, -0.48) * cos(b - t) * 0.06;
+    // It is deeper than the gold around it, so the rim and the wire stay clear in front of it.
+    return gold(normalize(n + frame.turn * (U * lean.x + vec3f(0, 0, 1) * lean.y)), look) * vec3f(0.80, 0.72, 0.55) * (1 - 0.6 * exp(-edge * 45.0));
+}
+@fragment fn fs(v: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let right = dpdx(v.even);
+    let down = dpdy(v.even);
+    let wave = sin(v.object.x * 7.0 + v.object.z * 5.0) * 0.02 + sin(v.object.z * 11.0 - v.object.x * 3.0) * 0.012;
+    let above = v.object.y - frame.level + wave;
+    if (above > 0) { discard; }
+    let look = normalize(v.world - frame.eye.xyz);
+    var n = normalize(v.normal);
+    let edge = v.flat_at.z;
+    spread = length(abs(right) + abs(down)) * 1.4;
+    var c: vec3f;
+    if (!front) {
+        c = pool(v, look);
+    } else if (edge < 0 && spread > THIN) {
+        // A thin round edge: four directions in each pixel, so that its light has no steps.
+        var sum = vec3f(0);
+        for (var i = 0; i < 4; i++) {
+            let at = array(vec2f(-0.125, -0.375), vec2f(0.375, -0.125), vec2f(0.125, 0.375), vec2f(-0.375, 0.125))[i];
+            sum += screen(gold(normalize(v.normal + right * at.x + down * at.y), look) + front_glow(above));
+        }
+        return vec4f(sum / 4 + (hash(v.clip.xy) - 0.5) / 255, 1);
+    } else if (edge < 0) {
+        c = gold(n, look);
+    } else {
+        // The ripple: rings that run from the middle to the edge.
+        let q = v.flat_at.xy - frame.middle.xy;
+        let r = length(q);
+        let front = frame.age * 1.5;
+        let ring = frame.ripple * sin((r - front) * 26.0) * exp(-abs(r - front * 0.6) * 2.2) * smoothstep(front + 0.1, front - 0.1, r);
+        let away = (U * q.x + vec3f(0, 0, 1) * q.y) / max(r, 0.001);
+        n = normalize(n + frame.turn * away * ring * 0.32);
+        if (frame.gold.w < 1) { c = red(q, n, edge, ring, look); }
+        if (frame.gold.w > 0) { c = mix(c, full(q, n, edge, look), frame.gold.w); }
+    }
+    if (front) { c += front_glow(above); }
+    return vec4f(screen(c) + (hash(v.clip.xy) - 0.5) / 255, 1);
+}
+"
+
+const LINE_CODE: str = r"
+struct Varying { @builtin(position) clip: vec4f, @location(0) across: f32, @location(1) @interpolate(flat) half: f32, @location(2) color: vec4f, @location(3) way: f32, @location(4) @interpolate(flat) kind: f32 }
+fn tint(y: f32) -> vec3f { return mix(vec3f(1.0, 0.90, 0.72), vec3f(1.0, 0.76, 0.36), smoothstep(0.9, -0.5, y)); }
+/// How strong a line is. The back is weak. At the outline many lines are near each other, so each one is weaker.
+fn strength(p: vec3f, n: vec3f) -> f32 {
+    let facing = dot(normalize(frame.eye.xyz - p), frame.turn * n);
+    return mix(0.30, 1.0, smoothstep(-0.10, 0.16, facing)) * mix(0.62, 1.0, smoothstep(0.0, 0.35, abs(facing)));
+}
+/// The place of a half. The wire that turns to gold is one piece with the other wire until the halves part.
+fn moved(goes: bool) -> vec3f { return select(frame.wire.xyz, mix(frame.wire.xyz, frame.gold.xyz, frame.wire.w), goes); }
+/// The cut glows until the halves part.
+fn cutting() -> f32 { return smoothstep(0.7, 0.0, frame.wire.w); }
+fn pixels(c: vec4f) -> vec2f { return c.xy / c.w * frame.size * 0.5; }
+/// Corner `i` of the line from `a` to `b`, which already have their place in the open drop. `lift` keeps it in front of the gold it lies on. `along` is the direction of the edge at this end.
+fn corner(i: u32, a: vec3f, b: vec3f, along: vec3f, alpha: f32, s: vec3f, lift: f32) -> Varying {
+    let head = to_clip(frame.turn * a);
+    let tail = to_clip(frame.turn * b);
+    let end = f32(i & 1);
+    let side = f32((i >> 1) & 1) * 2 - 1;
+    let straight = normalize(pixels(tail) - pixels(head) + vec2f(1e-5, 0));
+    let here = mix(a, b, end);
+    let curve = normalize(pixels(to_clip(frame.turn * (here + along * 0.004))) - pixels(to_clip(frame.turn * (here - along * 0.004))) + vec2f(1e-5, 0));
+    // An edge that turns back at the outline has no use for its own direction.
+    let way = select(straight, curve, dot(straight, curve) > 0.7);
+    let knife = f32(s.z == 2) * cutting();
+    let half = frame.line * (0.5 + 0.6 * knife) * 7.0 / head.w;
+    var c = mix(head, tail, end);
+    c.z *= 1 + lift;
+    c += vec4f(vec2f(-way.y, way.x) * side * (half + 1) / frame.size * 2 * c.w, 0, 0);
+    return Varying(c, side * (half + 1), half, vec4f(tint(here.y), alpha * frame.faint), mix(s.x, s.y, end), s.z);
+}
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec3f, @location(1) b: vec3f, @location(2) at_a: vec3f, @location(3) at_b: vec3f, @location(4) n: vec3f, @location(5) s: vec3f) -> Varying {
+    let goes = s.z == 1;
+    let shift = moved(goes);
+    let alpha = strength(frame.turn * (mix(a, b, f32(i & 1)) + shift), n) * select(1.0, frame.shown, goes);
+    return corner(i, a + shift, b + shift, select(at_a, at_b, (i & 1) == 1), alpha, s, f32(goes) * 0.004);
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let head = select(frame.grow, frame.cut, v.kind == 2) * 1.02;
+    if (v.way >= head || head <= 0) { discard; }
+    var a = saturate(v.half + 0.5 - abs(v.across)) * v.color.a;
+    let hot = select(exp((v.way - head) * 26.0) * smoothstep(1.02, 0.80, head), exp((v.way - head) * 2.0) * cutting(), v.kind == 2);
+    a = mix(a, saturate(v.half + 0.5 - abs(v.across)), hot);
+    return vec4f(mix(v.color.rgb, vec3f(1, 0.97, 0.88), hot) * a, a);
+}
+"
+
+/// The same lines again as the red mirrors them. A pixel shows only where the red is.
+const MIRROR_CODE: str = r"
+fn mirrored(a: vec3f) -> vec3f {
+    let p = a + frame.wire.xyz;
+    return p - 2 * (dot(p - frame.gold.xyz, N) - frame.middle.w) * N;
+}
+@vertex fn vs_mirror(@builtin(vertex_index) i: u32, @location(0) a: vec3f, @location(1) b: vec3f, @location(2) at_a: vec3f, @location(3) at_b: vec3f, @location(5) s: vec3f) -> Varying {
+    let along = select(at_a, at_b, (i & 1) == 1);
+    return corner(i, mirrored(a), mirrored(b), along - 2 * dot(along, N) * N, f32(s.z != 1), s, 0);
+}
+struct Mirrored { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }
+@fragment fn fs_mirror(v: Varying) -> Mirrored {
+    // The point of the red at this pixel.
+    let at = (v.clip.xy / frame.size * 2 - 1) * vec2f(1, -1);
+    let ray = (frame.ahead.xyz + frame.right.xyz * at.x / frame.right.w + frame.up.xyz * at.y / frame.up.w) * frame.turn;
+    let eye = frame.eye.xyz * frame.turn - frame.gold.xyz;
+    let level = frame.middle.w;
+    let toward = dot(ray, N);
+    if (dot(eye, N) < level || toward > -0.001) { discard; }
+    let far = (level - dot(eye, N)) / min(toward, -0.001);
+    let p = eye + ray * far;
+    let q = vec2f(dot(p, U) + frame.middle.z, p.z) - frame.middle.xy;
+    let k = fract(atan2(q.y, q.x) / 6.2831853) * 144;
+    let i = u32(k);
+    let rim = mix(frame.rim[i / 4 % 36][i % 4], frame.rim[(i + 1) / 4 % 36][(i + 1) % 4], fract(k));
+    let inside = rim - length(q);
+    if (inside < 0.0 || p.y > frame.level || v.way >= frame.grow * 1.02) { discard; }
+    let a = saturate(v.half + 0.5 - abs(v.across)) * v.color.a * 0.26 * smoothstep(0.0, 0.10, inside) * (1 - frame.ripple * smoothstep(0.0, 0.2, frame.age));
+    return Mirrored(vec4f(mix(vec3f(1.0, 0.42, 0.24), vec3f(1.0, 0.84, 0.50), frame.gold.w) * a, a), frame.eye.w / far + 0.0002);
+}
+"
+
+const DOT_CODE: str = r"
+struct Dot { @builtin(position) clip: vec4f, @location(0) at: vec2f, @location(1) @interpolate(flat) radius: f32, @location(2) @interpolate(flat) color: vec4f, @location(3) @interpolate(flat) glow: f32 }
+@vertex fn vs_dot(@builtin(vertex_index) i: u32, @location(0) a: vec3f, @location(1) n: vec3f, @location(2) s: vec2f) -> Dot {
+    let goes = s.y == 1;
+    let p = frame.turn * (a + moved(goes));
+    let glow = frame.spark * f32(s.x == 0);
+    let radius = frame.line * 1.45 * 7.0 / to_clip(p).w * (smoothstep(-0.05, 0.22, length(a.xz)) + glow);
+    let at = (vec2f(f32(i & 1), f32((i >> 1) & 1)) * 2 - 1) * (radius + 1 + glow * 60);
+    var c = to_clip(p);
+    c += vec4f(at / frame.size * 2 * c.w, 0, 0);
+    var alpha = strength(p, n) * frame.faint * smoothstep(0.0, 0.03, frame.grow * 1.02 - s.x);
+    alpha = max(alpha, glow);
+    if (goes) { alpha *= frame.shown; }
+    return Dot(c, at, radius, vec4f(tint(a.y), alpha), glow);
+}
+@fragment fn fs_dot(v: Dot) -> @location(0) vec4f {
+    let a = saturate(v.radius + 0.5 - length(v.at)) * v.color.a;
+    // The point that starts the drop shines. Its light has no edge.
+    let halo = v.glow * 0.4 * pow(saturate(1 - length(v.at) / (v.radius * 9)), 3.0);
+    return vec4f(v.color.rgb * a, a) + vec4f(1.0, 0.62, 0.28, 1.0) * halo * (1 - a);
+}
+"
+
+/// The canvas takes light and makes screen colors from it. So this turns the finished screen colors back into light.
+const SHOW: str = r"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32((i << 1) & 2) * 2 - 1, f32(i & 2) * 2 - 1, 0, 1); }
+@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let c = textureLoad(picture, vec2u(at.xy), 0);
+    return vec4f(select(pow((c.rgb + 0.055) / 1.055, vec3f(2.4)), c.rgb / 12.92, c.rgb <= vec3f(0.04045)), c.a);
+}
+"

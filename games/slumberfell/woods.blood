@@ -1,0 +1,95 @@
+/// Solid trees with few bodies: the trunks next to the hero get the bodies, and all other trees are only in a list.
+namespace slumberfell
+
+const CELL: f32 = 8.0
+const ROWS: i32 = 128
+/// Bodies for the trunks: no 9 cells have more trees than this, and a test counts them.
+pub const TRUNKS: u64 = 28
+/// The radius of a trunk for the rules.
+const TRUNK: f32 = 0.34
+
+pub struct Woods {
+    trees: Vec<math.Vec3> = []
+    /// The first tree of each cell. The trees of a cell are together in the list.
+    first: Vec<u32> = []
+    /// The first body.
+    body: u32 = 0
+    at: [i32; 2] = [-9999, 0]
+}
+
+priv fn cell(x: f32) -> i32 { std.num.clamp(((x + HALF) / CELL).floor().to_i32(), 0, ROWS - 1) }
+
+pub fn Woods.plant(mut room: nullblood.phys.World, all: [nullblood.land.Tree]) -> Woods {
+    let w = Woods { body: room.bodies.len().to_u32() }
+    let counts: Vec<u32> = []
+    for _ in 0..ROWS * ROWS + 1 { counts.push(0) }
+    for t in all { counts[(cell(t.z) * ROWS + cell(t.x)).to_u64() + 1] += 1 }
+    for i in 1..counts.len() { counts[i] += counts[i - 1] }
+    w.first = counts.clone()
+    for _ in all { w.trees.push(math.Vec3.ZERO) }
+    for t in all {
+        let c = (cell(t.z) * ROWS + cell(t.x)).to_u64()
+        w.trees[counts[c].to_u64()] = math.Vec3.new(t.x, t.y, t.z)
+        counts[c] += 1
+    }
+    for _ in 0..TRUNKS {
+        let b = room.add(nullblood.phys.capsule3(math.Vec3.new(0.0, -3.0, 0.0), math.Vec3.new(0.0, 3.0, 0.0), TRUNK), math.Vec3.new(0.0, -200.0, 0.0), 0.0)
+        room.bodies[b].thin = true
+    }
+    w
+}
+
+/// Puts the bodies at the trees in the 9 cells around the hero.
+pub fn Woods.follow(mut w: Woods, mut room: nullblood.phys.World, hero: math.Vec3) {
+    let (cx, cz) = (cell(hero.x), cell(hero.z))
+    if w.at[0] == cx && w.at[1] == cz { return }
+    w.at = [cx, cz]
+    let used: u64 = 0
+    for z in std.num.max(cz - 1, 0)..std.num.min(cz + 2, ROWS) {
+        for x in std.num.max(cx - 1, 0)..std.num.min(cx + 2, ROWS) {
+            let c = (z * ROWS + x).to_u64()
+            for i in w.first[c]..w.first[c + 1] {
+                if used >= TRUNKS { break }
+                let t = w.trees[i.to_u64()]
+                let b = w.body.to_u64() + used
+                room.bodies[b].position = math.Vec3.new(t.x, t.y + 3.0, t.z)
+                room.bodies[b].enabled = true
+                used += 1
+            }
+        }
+    }
+    for k in used..TRUNKS { room.bodies[w.body.to_u64() + k].enabled = false }
+}
+
+/// The number of trees in the 9 cells around a place: 0 in the open, and about 10 in the forest.
+pub fn Woods.near(w: Woods, at: math.Vec3) -> u32 {
+    let (cx, cz) = (cell(at.x), cell(at.z))
+    let sum: u32 = 0
+    for z in std.num.max(cz - 1, 0)..std.num.min(cz + 2, ROWS) {
+        let row = z * ROWS
+        sum += w.first[(row + std.num.min(cx + 2, ROWS)).to_u64()] - w.first[(row + std.num.max(cx - 1, 0)).to_u64()]
+    }
+    sum
+}
+
+/// A way that goes past the trunks ahead. `want` is in meters each second.
+pub fn Woods.around(w: Woods, at: math.Vec3, want: math.Vec3) -> math.Vec3 {
+    let fast = want.length()
+    if fast < 0.01 { return want }
+    let ahead = want.scale(1.0 / fast)
+    let side = math.Vec3.new(ahead.z, 0.0, -ahead.x)
+    let reach = 2.0 + fast * 0.8
+    let (cx, cz) = (cell(at.x + ahead.x * reach * 0.5), cell(at.z + ahead.z * reach * 0.5))
+    let (near, push): (f32, f32) = (reach, 0.0)
+    for z in std.num.max(cz - 1, 0)..std.num.min(cz + 2, ROWS) {
+        for x in std.num.max(cx - 1, 0)..std.num.min(cx + 2, ROWS) {
+            let c = (z * ROWS + x).to_u64()
+            for i in w.first[c]..w.first[c + 1] {
+                let t = w.trees[i.to_u64()].sub(at)
+                let (along, off) = (t.dot(ahead), t.x * side.x + t.z * side.z)
+                if along > -0.3 && along < near && off.abs() < 1.5 { near = along; push = if off > 0.0 { -1.0 } else { 1.0 } }
+            }
+        }
+    }
+    if push == 0.0 { want } else { ahead.add(side.scale(push * (0.25 + 0.9 * (1.0 - near / reach)))).normalize_or_zero().scale(fast) }
+}

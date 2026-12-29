@@ -1,0 +1,402 @@
+namespace nullblood.r2d
+
+test "half floats keep the value" {
+    assert half(0.0) == 0
+    assert half(1.0) == 0x3c00
+    assert half(-2.0) == 0xc000
+    assert half(65504.0) == 0x7bff
+    // Too large gives the largest value, and too small gives 0.
+    assert half(1000000.0) == 0x7bff
+    assert half(0.00000001) == 0
+    assert half2(1.0, -2.0) == 0xc000_3c00
+}
+
+test "the camera shows its rectangle on each screen shape" {
+    let sizes: [(f32, f32); 4] = [(764.0, 1160.0), (1902.0, 1074.0), (1920.0, 1080.0), (400.0, 2000.0)]
+    for (w, h) in sizes {
+        let (hw, hh) = Camera { see_w: 330.0, see_h: 300.0, area: 215000.0 }.half(w, h)
+        assert hw * 2.0 >= 329.9 && hh * 2.0 >= 299.9
+        assert hw * hh * 4.0 >= 214000.0
+    }
+}
+
+test "a touch point gives the world point below it, also with a turn" {
+    let c = Camera { x: 10.0, y: 20.0, see_w: 100.0, see_h: 100.0, turn: std.f32.PI * 0.5 }
+    let (x, y) = c.world_at(200.0, 200.0, 100.0, 100.0)
+    assert (x - 10.0).abs() < 0.001 && (y - 20.0).abs() < 0.001
+    // The right side of the screen shows the world above the center.
+    let (x, y) = c.world_at(200.0, 200.0, 200.0, 100.0)
+    assert (x - 10.0).abs() < 0.001 && (y - 70.0).abs() < 0.001
+}
+
+priv fn scene(mut gpu: nullblood.gfx.Gpu) -> (Canvas, Sprite, Tiles) {
+    let atlas = Atlas.new(128)
+    let dot = atlas.paint(8, 8) { x, y => WHITE.alpha(1.0 - x * x - y * y) }
+    let map = Tiles.new(500, 400, 10.0, [dot])
+    for i in 0i32..500 { for j in 0i32..400 { map.set(i, j, 1) } }
+    (Canvas.open(mut gpu, atlas), dot, move map)
+}
+
+test "a tile map draws only the visible cells" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let (c, _, map) = scene(mut gpu)
+    c.begin(gpu, Camera { x: 2500.0, y: 2000.0, see_w: 640.0, see_h: 360.0 })
+    c.tiles(map, Style {})
+    let shown = c.buckets[0].len() / STRIDE
+    assert shown >= 64 * 36 && shown <= 66 * 38
+    // Far away from the map there is nothing to draw.
+    c.begin(gpu, Camera { x: 9000.0, y: -900.0, see_w: 640.0, see_h: 360.0 })
+    c.tiles(map, Style {})
+    assert c.buckets[0].len() == 0
+}
+
+priv fn Atlas.texel(a: Atlas, x: u32, y: u32) -> u32 { a.texels[(y * a.side + x).to_u64()] }
+
+test "the border of an atlas image repeats in the gap" {
+    let atlas = Atlas.new(64)
+    let _ = atlas.paint(8, 8) { x, _ => Color { r: if x < 0.0 { 1.0 } else { 0.0 }, g: 0.0, b: 0.0 } }
+    assert atlas.texel(GAP - 1, GAP) == atlas.texel(GAP, GAP) && atlas.texel(GAP - 4, GAP - 4) == atlas.texel(GAP, GAP)
+    assert atlas.texel(GAP + 8, GAP + 7) == atlas.texel(GAP + 7, GAP + 7)
+    assert atlas.texel(GAP - 5, GAP) == 0
+}
+
+priv struct Dots { x: Vec<f32> }
+impl Crowd for Dots {
+    fn count(d: Dots) -> u64 { d.x.len() }
+    fn quad(d: Dots, looks: [Look], i: u64) -> Quad { Quad { look: looks[0], x: d.x[i], y: 0.0, size: 8.0 } }
+}
+
+test "large plain shapes take the short pipelines and keep their order" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, dot, map) = scene(mut gpu)
+    c.begin(gpu, Camera { see_w: 640.0, see_h: 360.0 })
+    c.rect(0.0, 0.0, 640.0, 360.0, Style { solid: true })
+    c.rect(0.0, 0.0, 4.0, 4.0, Style {})
+    c.circle(0.0, 0.0, 200.0, Style {})
+    c.sprite(dot, 0.0, 0.0, 8.0, 8.0, Style {})
+    c.rect(0.0, 0.0, 300.0, 200.0, Style {})
+    c.rect(0.0, 0.0, 4.0, 4.0, Style {})
+    c.rect(0.0, 0.0, 300.0, 200.0, Style { soft: 4.0 })
+    c.tiles(map, Style { solid: true })
+    let ways: Vec<u32> = []
+    let firsts: Vec<u32> = []
+    for r in c.runs {
+        ways.push(r.way)
+        firsts.push(r.first)
+    }
+    assert ways.len() == 5
+    assert ways[0] == WAY_PLAIN_SOLID && ways[1] == WAY_ANY && ways[2] == WAY_PLAIN && ways[3] == WAY_ANY && ways[4] == WAY_IMAGE_SOLID
+    assert firsts[0] == 0 && firsts[1] == 1 && firsts[2] == 4 && firsts[3] == 6 && firsts[4] == 7
+    c.end(mut gpu)
+}
+
+test "a solid shape that adds light or is clear still blends" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, dot, _) = scene(mut gpu)
+    c.begin(gpu, Camera { see_w: 640.0, see_h: 360.0 })
+    let looks: [(Style, u32); 5] = [
+        (Style { solid: true }, WAY_PLAIN_SOLID)
+        (Style { solid: true, blend: .Add }, WAY_PLAIN)
+        (Style { solid: true, fill: WHITE.alpha(0.5) }, WAY_PLAIN)
+        (Style { solid: true, to: WHITE.alpha(0.0), gradient: .Vertical }, WAY_PLAIN)
+        (Style { solid: true, soft: 1.0 }, WAY_ANY)
+    ]
+    for (s, way) in looks {
+        c.rect(0.0, 0.0, 300.0, 200.0, s)
+        assert c.ways[0] == way
+    }
+    c.sprite(dot, 0.0, 0.0, 300.0, 200.0, Style { solid: true, fill: WHITE.alpha(0.5) })
+    assert c.ways[0] == WAY_IMAGE
+    let words = c.buckets[0].len()
+    c.ridge(5.0, 5.0, 0.0, [1.0, 2.0], Style {})
+    c.ridge(0.0, 0.00001, 0.0, [1.0, 2.0], Style {})
+    assert c.buckets[0].len() == words
+    c.end(mut gpu)
+}
+
+test "numbers and cells at the limit draw, and a resize gives the HUD size at once" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, dot, _) = scene(mut gpu)
+    c.begin(gpu, Camera { see_w: 640.0, see_h: 360.0 })
+    let map = Tiles.new(1, 1, 8.0, [dot])
+    map.set(0, 0, 255)
+    c.tiles(map, Style {})
+    assert c.buckets[0].is_empty()
+    c.hud()
+    let _ = c.number(std.i64.MIN, 10.0, 40.0, Type {})
+    assert c.buckets[WORLD_LAYERS].len() == STRIDE * 26
+    c.end(mut gpu)
+    gpu.set_screen([1080.0, 1920.0, 3.0, 0.0, 0.0, 0.0, 0.0])
+    c.resize(mut gpu)
+    assert c.hud_size() == (360.0, 640.0)
+}
+
+test "a small solid shape is hard in each pipeline" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, _, _) = scene(mut gpu)
+    c.begin(gpu, Camera { see_w: 640.0, see_h: 360.0 })
+    c.rect(0.0, 0.0, 8.5, 48.5, Style { solid: true })
+    assert c.ways[0] == WAY_ANY
+    c.rect(9999.0, 0.0, 640.0, 360.0, Style { solid: true })
+    c.rect(0.0, 0.0, 8.5, 48.5, Style { solid: true })
+    assert c.ways[0] == WAY_PLAIN_SOLID
+    for i in 0..STRIDE { assert c.buckets[0][i] == c.buckets[0][STRIDE * 2 + i] }
+    c.end(mut gpu)
+}
+
+/// One frame with each kind of drawing.
+priv fn draw_all(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, dot: Sprite, map: Tiles, dots: Dots) {
+    c.begin(gpu, Camera { x: 100.0, y: 100.0, see_w: 640.0, see_h: 360.0 })
+    c.tiles(map, Style { lit: true, bevel: 2.0 })
+    c.on(3)
+    c.push(10.0, 20.0, 0.3, 1.1, 0.9)
+    c.round_rect(0.0, 0.0, 20.0, 10.0, 3.0, Style { outline: 1.0 })
+    c.ellipse(0.0, 0.0, 20.0, 10.0, Style.neon(WHITE, 4.0))
+    c.star(0.0, 0.0, 20.0, 5, 0.5, Style {})
+    c.polygon([0.0, 0.0, 20.0, 0.0, 10.0, 20.0], Style {})
+    c.path([0.0, 0.0, 20.0, 0.0, 10.0, 20.0], 2.0, Style {})
+    c.ridge(0.0, 90.0, -20.0, [0.0, 9.0, 4.0], Style {})
+    c.rect(0.0, 0.0, 400.0, 300.0, Style { solid: true })
+    c.pop()
+    c.arc(0.0, 0.0, 20.0, 3.0, 0.0, 2.0, Style {})
+    c.taper(0.0, 0.0, 9.0, 9.0, 3.0, 1.0, Style {})
+    c.sprite(dot, 0.0, 0.0, 8.0, 8.0, Style {})
+    c.crowd(mut gpu, dots, [Look { image: dot, ink: WHITE.ink() }], .Add)
+    c.light(Light { x: 0.0, y: 0.0, radius: 100.0, color: WHITE })
+    c.block_rect(20.0, 0.0, 5.0, 5.0)
+    c.block_line(0.0, 9.0, 9.0, 9.0, 1.0)
+    c.hud()
+    let _ = c.text("Score", 10.0, 10.0, Type { size: 20.0 })
+    let _ = c.number(-1234567, 10.0, 40.0, Type { size: 20.0 })
+    let _ = c.text_box("Où est la clé ? Elle est cachée là-bas.", 10.0, 60.0, 120.0, Type { size: 20.0, align: .Center }, 2)
+    c.cover(Cover { amount: 0.5 })
+    c.end(mut gpu)
+    gpu.clear()
+}
+
+test "the menu takes the dark cover away" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let (c, _, _) = scene(mut gpu)
+    c.cover(Cover { amount: 0.5 })
+    c.fade_hud(0.5)
+    assert c.cover is .Some(now) && now.amount == 0.25
+    c.fade_hud(0.0)
+    assert c.cover is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_frame(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, dot: Sprite, map: Tiles, dots: Dots) { draw_all(mut c, mut gpu, dot, map, dots) }
+
+test "a warm frame makes no heap allocation" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let (c, dot, map) = scene(mut gpu)
+    let dots = Dots { x: Vec.filled<f32>(5000, 1.0) }
+    for _ in 0..3 { draw_all(mut c, mut gpu, dot, map, dots) }
+    check_frame(mut c, mut gpu, dot, map, dots)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_light(r: Radiance, mut gpu: nullblood.gfx.Gpu) { r.run(mut gpu, 0.5) }
+
+test "warm radiance makes no heap allocation" {
+    assert Radiance.fit(1) == 64
+    assert Radiance.fit(128) == 128
+    assert Radiance.fit(1000) == 1024
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let r = Radiance.open(mut gpu, 320, 192)
+    for _ in 0..3 {
+        r.run(mut gpu)
+        gpu.clear()
+    }
+    warm_light(r, mut gpu)
+}
+
+/// How many letters the canvas drew in the HUD, and the place of letter `i`.
+fn Canvas.drawn(c: Canvas, layer: u64) -> u64 { c.buckets[layer].len() / STRIDE }
+fn Canvas.place(c: Canvas, layer: u64, i: u64) -> (f32, f32) {
+    (std.f32.from_bits(c.buckets[layer][i * STRIDE]), std.f32.from_bits(c.buckets[layer][i * STRIDE + 1]))
+}
+
+test "a text box breaks between words and stays in its room" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, _, _) = scene(mut gpu)
+    let t = Type { size: 20.0, track: 0.1 }
+    let text = "one two three four"
+    // Exactly the first two words, without the space after the last letter.
+    let room = c.text_width("one two", t) - 2.0
+    let l = c.next_line(text, 0, room + 0.01, t, false)
+    assert l.to == 7 && l.next == 8 && (l.width - room).abs() < 0.01
+    let all = c.text_size(text, room + 0.01, t)
+    assert all.lines == 3 && !all.cut && all.w <= room + 0.01
+    assert (all.h - 3.0 * 20.0 * 1.35).abs() < 0.01
+    // One line when there is room, and none for no text.
+    assert c.text_size(text, 9999.0, t).lines == 1
+    assert c.text_size("", 100.0, t) == TextSize {}
+    // A new line, also an empty one, and more than one space.
+    assert c.text_size("a\n\nb", 100.0, t).lines == 3
+    assert c.next_line("one   two", 0, c.text_width("one t", t), t, false) == Line { to: 3, next: 6, width: c.text_width("one", t) - 2.0 }
+    // A hyphen stays on its line, and a space that must not break does not break.
+    assert c.next_line("well-known", 0, c.text_width("well-kn", t), t, false).to == 5
+    assert c.next_line("a b\u{a0}c", 0, c.text_width("a b c", t) - 8.0, t, false).to == 1
+}
+
+test "a word that is wider than the box breaks, and a very small box still ends" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, _, _) = scene(mut gpu)
+    let t = Type { size: 20.0 }
+    let room = c.text_width("Donau", t) + 0.01
+    assert c.next_line("Donaudampfschiff", 0, room, t, false).to == 5
+    assert c.text_size("Donaudampfschiff", 0.0, t).lines == 16
+    assert c.text_size("ab cd", 0.0, t, 2).lines == 2
+}
+
+test "a text with too many lines ends with dots, and the measure is what is drawn" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, _, _) = scene(mut gpu)
+    c.begin(gpu, Camera {})
+    c.hud()
+    let text = "The lamp is in the window and the bread is warm"
+    for align in [Align.Left, Align.Center, Align.Right] {
+        for lines in 0u32..5 {
+            let t = Type { size: 20.0, align }
+            let size = c.text_box(text, 100.0, 50.0, 130.0, t, lines)
+            assert size == c.text_size(text, 130.0, t, lines) && size.w <= 130.0
+            assert size.cut == (lines > 0) && (lines == 0 || size.lines == lines)
+        }
+    }
+}
+
+test "lines go down in the HUD and in the world" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, _, _) = scene(mut gpu)
+    c.begin(gpu, Camera {})
+    let t = Type { size: 20.0 }
+    let _ = c.text_box("n\nn", 0.0, 100.0, 50.0, t)
+    let ((_, a), (_, b)) = (c.place(0, 0), c.place(0, 1))
+    assert a < 100.0 && (a - b - 27.0).abs() < 0.01
+    c.hud()
+    let _ = c.text_box("n\nn", 0.0, 100.0, 50.0, t)
+    let ((_, a), (_, b)) = (c.place(WORLD_LAYERS, 0), c.place(WORLD_LAYERS, 1))
+    assert a > 100.0 && (b - a - 27.0).abs() < 0.01
+}
+
+test "the font has each letter of western and central Europe" {
+    let f = Font.bake()
+    let texts: [str; 18] = [
+        "Voix ambiguë d’un cœur qui au zéphyr préfère les jattes de kiwis. ÇÀÉÈÊËÎÏÔÛÙÜŸÆŒ « » æçàéèêëîïôûùüÿ"
+        "Zwölf Boxkämpfer jagen Viktor quer über den großen Sylter Deich. ÄÖÜẞ „ “ ‚ ‘"
+        "El pingüino Wenceslao hizo kilómetros bajo exhaustiva lluvia. ¿Qué? ¡Ñandú, él, así, tú! ÁÉÍÓÚÜÑ ªº"
+        "Pranzo d’acqua fa volti sghembi: è, é, à, ì, ò, ù. ÀÈÉÌÒÙ"
+        "À noite, vovô Kowalsky vê o ímã cair no pé do pinguim. ãõâêôáéíóúàç ÃÕÂÊÔ"
+        "Høj bly gom vandt fræk sexquiz på wc. ÆØÅæøå"
+        "Flygande bäckasiner söka hwila på mjuka tuvor. ÅÄÖ"
+        "Kæmi ný öxi hér, ykist þjófum nú bæði víl og ádrepa. ÐÞÝ"
+        "Zażółć gęślą jaźń. ZAŻÓŁĆ GĘŚLĄ JAŹŃ"
+        "Příliš žluťoučký kůň úpěl ďábelské ódy. ŘŠŽČĚŮŇŤĎ Vypätá dcéra grófa Maxwella s IQ nižším ako kôň núti čeľaď hrýzť. ŔŕĹĺĽ"
+        "Árvíztűrő tükörfúrógép. ÁRVÍZTŰRŐ TÜKÖRFÚRÓGÉP"
+        "Muzicologă în bej vând whisky și tequila, preț fix. ĂÂÎȘȚ ŞşŢţ"
+        "Pijamalı hasta yağız şoföre çabucak güvendi. İĞŞÇ"
+        "Gojazni đačić s biciklom drži hmelj i finu vatu. ČĆŽŠĐ"
+        "Glāžšķūņa rūķīši dzērumā čiepj Baha koncertflīģeļu vākus. ĀĒĢĪĶĻŅŖŌŪ ŗ"
+        "Įlinkdama fechtuotojo špaga sublykčiojusi pragręžė apvalų arbūzą. ĄČĘĖĮŠŲŪŽ"
+        "Ġifunna ħażin, ċara. ĠĦĊŻ Eĥoŝanĝo ĉiuĵaŭde. ĤŜĜĈĴŬ Ŵŵ Ŷŷ Ĕĕ Ŏŏ Ĩĩ Ũũ Ĭĭ Ŋŋ Ŧŧ ő"
+        "– — … ‹ › · € £ © ÷ − ”"
+    ]
+    for text in texts {
+        for code in text.chars() {
+            if space_of(code) > 0.0 { continue }
+            let at = f.slot(code)
+            assert at != UNKNOWN || code == 63
+            assert f.glyph(at).size != 0
+        }
+    }
+    // All of them are there, so there is still room.
+    assert f.rows <= SHEET_MOST
+}
+
+test "a letter that is new goes on the sheet one time, and English text needs no more than the start" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let (c, _, _) = scene(mut gpu)
+    c.begin(gpu, Camera {})
+    let _ = c.text("Hello", 0.0, 0.0, Type {})
+    assert c.font.fresh == CLEAN
+    let _ = c.text("Größe", 0.0, 0.0, Type {})
+    let (x, y) = (c.font.x, c.font.y)
+    assert c.font.fresh != CLEAN
+    c.end(mut gpu)
+    assert c.font.fresh == CLEAN && c.gl.letters.rows == c.font.rows
+    c.begin(gpu, Camera {})
+    let _ = c.text("Größe", 0.0, 0.0, Type {})
+    assert c.font.fresh == CLEAN && c.font.x == x && c.font.y == y
+}
+
+test "images of all sizes fill the atlas, and none lies on another" {
+    let atlas = Atlas.new(512)
+    let all: Vec<Sprite> = []
+    let r = nullblood.feel.Rand.at(5, 0, 0)
+    let area: u32 = 0
+    while area < 512 * 512 * 6 / 10 {
+        let (w, h) = (20 + r.below(60), 10 + r.below(90))
+        all.push(atlas.keep(w, h))
+        area += (w + GAP) * (h + GAP)
+    }
+    for i in 0..all.len() {
+        for j in 0..i {
+            let (a, b) = (all[i], all[j])
+            let (ax, ay, bx, by) = (a.at & 0xffff, a.at >> 16, b.at & 0xffff, b.at >> 16)
+            assert ax >= bx + (b.size & 0xffff) + GAP || bx >= ax + (a.size & 0xffff) + GAP || ay >= by + (b.size >> 16) + GAP || by >= ay + (a.size >> 16) + GAP
+        }
+    }
+}
+
+test "a sheet from a file has free places in the atlas, and it plays" {
+    let atlas = Atlas.new(256)
+    let _ = atlas.paint(5, 5) { _, _ => WHITE }
+    let sheet = atlas.sheet("hero.png", 3, 2, 30, 20)
+    assert sheet.frames.len() == 6
+    for s in sheet.frames { assert (s.at & 0xffff) % 8 == 0 && (s.at >> 16) % 8 == 0 && s.size == 30 | (20 << 16) }
+    // The next row starts below the first one.
+    let next = atlas.sheet("big.png", 1, 3, 200, 30)
+    for i in 1..3 { assert next.frames[i].at >> 16 >= (next.frames[i - 1].at >> 16) + 30 + GAP }
+
+    assert sheet.play(0.0, 10.0) == sheet.frames[0] && sheet.play(0.25, 10.0) == sheet.frames[2]
+    assert sheet.play(0.65, 10.0) == sheet.frames[0]
+    assert sheet.play(0.25, 10.0, 4, 2) == sheet.frames[4]
+    assert sheet.play(9.0, 10.0, 1, 3, true) == sheet.frames[3]
+    assert sheet.play(-1.0) == sheet.frames[0]
+}
+
+test "the canvas copies each cell of a file to four levels of the atlas" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let atlas = Atlas.new(256)
+    let _ = atlas.sheet("hero.png", 3, 2, 30, 20)
+    let c = Canvas.open(mut gpu, atlas)
+    c.begin(gpu, Camera {})
+    assert atlas.files[0].width == 90 && atlas.files[0].height == 40
+}
+
+test "a panel has nine parts, and its corners keep their size" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let atlas = Atlas.new(64)
+    let image = atlas.paint(12, 10) { _, _ => WHITE }
+    let c = Canvas.open(mut gpu, atlas)
+    c.begin(gpu, Camera {})
+    c.panel(image, 4, 10.0, 20.0, 100.0, 50.0, 8.0, Style {})
+    assert c.drawn(0) == 9
+    // The first part is the top left corner, and the last part is the bottom right corner.
+    assert c.place(0, 0) == (-36.0, 41.0) && c.place(0, 8) == (56.0, -1.0)
+}
+
+test "the font finds each of its recipes, and no other letter" {
+    let f = Font.bake()
+    for i in 0..f.recipes.len() { assert f.has(f.recipes[i].code) }
+    for code in [0x416u32, 0x3a9, 0x5d0, 0x4e2d, 0x1f600] { assert !f.has(code) }
+}
+
+test "a canvas without letters at the start makes each one at its first use" {
+    let (a, b) = (Font.bake(), Font.bake(false))
+    let slot = a.slot(65)
+    assert a.glyphs[slot].size != 0 && b.glyphs[slot].size == 0
+    let (x, y) = (a.glyph(slot), b.glyph(slot))
+    assert x.size == y.size && x.advance == y.advance && x.hw == y.hw
+}

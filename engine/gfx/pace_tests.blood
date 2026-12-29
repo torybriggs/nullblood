@@ -1,0 +1,570 @@
+/// A false phone: `full` is the GPU time of a picture of normal size, and `fixed` is the part that the size does not change.
+namespace nullblood.gfx
+
+priv fn interval(p: Pace, full: f32, fixed: f32) -> f32 { std.f32.max(16.67, fixed + (full - fixed) * p.scale() * p.scale()) }
+
+/// Runs `seconds` and gives the number of changes of the size.
+priv fn play(mut p: Pace, seconds: u32, full: f32, fixed: f32 = 1.0) -> u32 {
+    let changes: u32 = 0
+    for _ in 0..seconds * 60 {
+        let old = p.scale()
+        p.frame(interval(p, full, fixed))
+        if p.scale() != old { changes += 1 }
+    }
+    changes
+}
+
+test "a phone in time keeps the full size" {
+    let p = Pace { used: true }
+    assert play(mut p, 120, 15.0) == 0
+    assert p.scale() == 1.0
+}
+
+test "the size follows the load down and up" {
+    let p = Pace { used: true }
+    let _ = play(mut p, 6, 22.0)
+    assert interval(p, 22.0, 1.0) < 17.2
+    let low = p.scale()
+    assert low < 0.95 && low > 0.7
+    let _ = play(mut p, 90, 9.0)
+    assert p.scale() == 1.0
+}
+
+test "a large load gets a small size in two seconds" {
+    let p = Pace { used: true }
+    let _ = play(mut p, 2, 34.0)
+    assert p.scale() <= 0.72
+}
+
+test "it does not swing at the limit" {
+    let p = Pace { used: true }
+    let _ = play(mut p, 10, 19.0)
+    // Each try of a larger size fails, and the next one waits two times longer.
+    assert play(mut p, 300, 19.0) <= 10
+    assert play(mut p, 300, 19.0) <= 6
+    assert interval(p, 19.0, 1.0) < 17.2
+}
+
+test "late callbacks of taps do not change the size" {
+    // From the phone: one callback is about 12 ms late in each eight, and the next one is early.
+    let p = Pace { used: true }
+    for i in 0..7200 {
+        p.frame(if i % 8 == 0 { 28.7f32 } else if i % 8 == 1 { 4.64 } else { 16.67 })
+        assert p.scale() == 1.0
+    }
+}
+
+test "one long stop and a hidden page do not change the size" {
+    let p = Pace { used: true }
+    for i in 0..3600 {
+        p.frame(if i % 200 == 100 { 120.0f32 } else if i % 777 == 5 { 4000.0 } else { 16.67 })
+        assert p.scale() == 1.0
+    }
+}
+
+test "a display with 30 pictures in a second gets the good picture again" {
+    // Low power mode of a phone. One smaller size does not help, so the control goes back to the size before.
+    let p = Pace { used: true }
+    let small: u32 = 0
+    for _ in 0..60 * 30 {
+        p.frame(33.3)
+        if p.scale() < 1.0 { small += 1 }
+    }
+    assert p.scale() == 1.0
+    assert small < 150
+}
+
+test "a game that waits for the display does not stay at 30 pictures in a second" {
+    // The same even 33.3 ms, but the GPU is the cause: each picture waits for the next beat.
+    for full in [20.0f32, 25.0, 30.0] {
+        let p = Pace { used: true }
+        let late: u32 = 0
+        for _ in 0..60 * 60 {
+            let ms = (interval(p, full, FEW) / 16.67 - 0.001).ceil() * 16.67
+            if ms > 17.2 { late += 1 }
+            p.frame(ms)
+        }
+        assert late < 180
+        assert p.scale() < 1.0
+    }
+}
+
+test "the first size comes from the first picture" {
+    let p = Pace { used: true }
+    p.start(11.5)
+    assert p.scale() == 1.0
+    p.start(19.0)
+    assert p.scale() == 0.78
+    p.start(52.5)
+    assert p.scale() == 0.66
+    p.start(-1.0)
+    let _ = play(mut p, 10, 40.0)
+    assert p.scale() == 1.0
+}
+
+test "the smallest size is only for the time when the size before it is late" {
+    let p = Pace { used: true }
+    p.start(26.0) // 0.72 needs 14.9 ms: over the aim of 14 ms, but in time.
+    assert p.scale() == 0.72
+    p.start(32.0)
+    assert p.scale() == 0.66
+}
+
+test "with room, the picture grows over its normal size, slowly" {
+    for (room, end) in [(1.0f32, 1.0f32), (1.26, 1.26), (1.6, 1.6)] {
+        let p = Pace { used: true, room }
+        p.start(4.0)
+        assert p.scale() == 1.0
+        let _ = play(mut p, 19, 4.0)
+        assert p.scale() == 1.0
+        let _ = play(mut p, 60, 4.0)
+        assert p.scale() == end
+    }
+}
+
+/// Plays `load` (seconds, full ms, fixed ms) and gives the changes and the seconds late at a size below 1.
+priv fn places(mut p: Pace, load: [(f32, f32, f32)]) -> (u32, f32) {
+    let changes: u32 = 0
+    let soft: f32 = 0.0
+    for (seconds, full, fixed) in load {
+        let clock: f32 = 0.0
+        while clock < seconds {
+            let ms = interval(p, full, fixed)
+            let old = p.scale()
+            if old < 1.0 && ms > 17.2 { soft += ms / 1000.0 }
+            p.frame(ms)
+            clock += ms / 1000.0
+            if p.scale() != old { changes += 1 }
+        }
+    }
+    (changes, soft)
+}
+
+test "when the pixels are not the cause, the full size comes back" {
+    // 90% of 30 ms do not follow the size.
+    for first_ms in [0.0f32, 30.0] {
+        let p = Pace { used: true }
+        p.start(first_ms)
+        // The test comes after a minute. An earlier one gave a full size to a phone whose load still grew.
+        let (changes, soft) = places(mut p, [(75.0, 30.0, 27.0)])
+        assert p.scale() == 1.0
+        assert changes <= 3 && soft < 70.0
+        // The answer is known, so there is no new test at the same frame time.
+        let (more, _) = places(mut p, [(120.0, 30.0, 27.0)])
+        assert more == 0
+    }
+}
+
+test "from a place with a fixed cost to a place with many pixels" {
+    let p = Pace { used: true }
+    let _ = places(mut p, [(75.0, 30.0, 27.0)])
+    assert p.scale() == 1.0
+    let _ = places(mut p, [(3.0, 40.0, FEW)])
+    assert p.scale() == 0.66
+    assert places(mut p, [(60.0, 40.0, FEW)]).0 <= 1
+}
+
+test "a scene that gets heavy during the comparison does not give the full size for long" {
+    let p = Pace { used: true }
+    let _ = places(mut p, [(1.8, 26.0, FEW)])
+    let low = p.scale()
+    assert low < 1.0
+    let _ = places(mut p, [(8.0, 45.0, FEW)])
+    assert p.scale() <= low
+}
+
+/// Plays `seconds` with the interval that `time` gives for a scale. It gives the number of changes.
+priv fn drive(mut p: Pace, seconds: f32, time: fn(f32) -> f32) -> u32 {
+    let clock: f32 = 0.0
+    let changes: u32 = 0
+    while clock < seconds {
+        let old = p.scale()
+        let ms = time(old)
+        p.frame(ms)
+        clock += ms / 1000.0
+        if p.scale() != old { changes += 1 }
+    }
+    changes
+}
+
+test "a restart during the proof of a larger size starts again" {
+    let p = Pace { used: true }
+    p.start(32.0)
+    let _ = drive(mut p, 20.2, { _s => 16.67 })
+    p.start(32.0)
+    assert p.scale() == 0.66
+    let _ = drive(mut p, 4.0, { _s => 20.0 })
+    assert p.scale() <= 0.72
+}
+
+test "when only the smallest size is in time, a waiting display does not hide it" {
+    let p = Pace { used: true }
+    p.start(26.0)
+    let _ = drive(mut p, 12.0, { s => if s > 0.7 { 33.34 } else { 16.67 } })
+    assert p.scale() == 0.66
+}
+
+test "a small picture does not stay soft when another thing gets slow" {
+    let p = Pace { used: true }
+    let _ = drive(mut p, 5.0, { s => if s > 0.7 { 33.34 } else { 16.67 } })
+    assert p.scale() == 0.66
+    let _ = drive(mut p, 75.0, { _s => 25.0 })
+    assert p.scale() == 1.0
+}
+
+test "a display that is fast again counts as fast" {
+    let p = Pace { used: true }
+    let _ = drive(mut p, 8.0, { _s => 33.34 })
+    assert p.scale() == 1.0
+    p.frame(0.0)
+    let _ = drive(mut p, 4.0, { s => if s == 1.0 { 28.0 } else { 16.67 } })
+    assert p.scale() < 1.0
+}
+
+test "many camera cuts do not change the size each time" {
+    let p = Pace { used: true }
+    let changes: u32 = 0
+    for _ in 0..40 {
+        changes += drive(mut p, 1.3, { s => if s == 1.0 { 33.34 } else { 16.67 } })
+        p.cut()
+    }
+    assert changes <= 4
+}
+
+test "one missed picture in 14 is late" {
+    let p = Pace { used: true }
+    for i in 0..300 { p.frame(if p.scale() == 1.0 && i % 14 == 13 { 33.34f32 } else { 16.67 }) }
+    assert p.scale() < 1.0
+}
+
+test "a slow processor keeps the good picture" {
+    let p = Pace { used: true, work: 20.0 }
+    for _ in 0..60 * 40 {
+        p.frame(25.0)
+        assert p.scale() == 1.0
+    }
+}
+
+test "a larger size comes early when the camera jumps" {
+    let p = Pace { used: true }
+    p.start(17.0)
+    let _ = play(mut p, 3, 12.0)
+    let old = p.scale()
+    p.cut()
+    assert p.scale() == old
+    let _ = play(mut p, 4, 12.0)
+    p.cut()
+    assert p.scale() > old
+}
+
+test "a game with no 3D picture keeps scale 1" {
+    let p = Pace {}
+    p.start(40.0)
+    for _ in 0..600 { p.frame(30.0) }
+    assert p.scale() == 1.0
+}
+
+/// The model of the phone: time = `FEW` + the part of the pixels. The rows of Slumberfell give it: 23.8 ms at size 1 (03:42:14
+/// UTC) and 12.5 ms at 0.66 ten seconds later. So 3.8 ms do not follow the size, and 20 ms do. The row at 0.72 (18.7 ms,
+/// after 31.7 ms at size 1) gives 4.7 ms. The scene moved between the rows, so this is not exact.
+const FEW: f32 = 3.8
+
+/// Plays the GPU times `load` (seconds, ms at full size) and gives: seconds late at full size, the number of changes, and
+/// the second of the last change in the first 20 s.
+priv fn replay(mut p: Pace, load: [(f32, f32)], stops: bool = true) -> (f32, u32, f32) {
+    let (clock, end, wrong, first) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let changes: u32 = 0
+    let frame: u32 = 0
+    for (seconds, full) in load {
+        end += seconds
+        while clock < end {
+            // `stops`: the first two seconds have long stops, as on the phone in the first builds: p99 was 91 to 130 ms.
+            let ms = interval(p, full, FEW) + (if stops && clock < 2.0 && frame % 12 == 5 { 80.0 } else { 0.0 })
+            if p.scale() == 1.0 && ms > 17.2 { wrong += ms / 1000.0 }
+            let old = p.scale()
+            p.frame(ms)
+            clock += ms / 1000.0
+            frame += 1
+            if p.scale() != old {
+                changes += 1
+                if clock < 20.0 { first = clock }
+            }
+        }
+    }
+    (wrong, changes, first)
+}
+
+/// Slumberfell on the phone at 1902x1074, 2026-12-28 03:39 to 03:42 UTC: 52 ms for the first picture, then 25 to 49 ms.
+const PHONE: [(f32, f32); 12] = [(10.0, 38.3), (10.0, 26.2), (10.0, 26.7), (10.0, 37.9), (10.0, 37.6), (10.0, 35.5), (10.0, 27.4), (10.0, 31.7), (20.0, 36.7), (30.0, 43.1), (10.0, 28.5), (30.0, 23.8)]
+
+test "a slow phone never plays at full size and keeps its size" {
+    let p = Pace { used: true }
+    p.start(52.5)
+    let (wrong, changes, first) = replay(mut p, PHONE)
+    assert wrong == 0.0
+    assert changes <= 8
+    assert first < 3.0 || first >= 19.0
+}
+
+/// 04:01:08 UTC: 52.2 ms for the first picture, then 32.5 ms of GPU. The control of that day was at full size after 10 s.
+test "the start of the phone has its size after 3 seconds" {
+    for first_ms in [0.0f32, 52.2] {
+        let p = Pace { used: true }
+        p.start(first_ms)
+        let (_, changes, last) = replay(mut p, [(14.0, 32.5)])
+        assert changes <= 2 && last < 3.0
+        assert interval(p, 32.5, FEW) < 17.2
+    }
+}
+
+test "slow builds in the first two seconds do not give the full size" {
+    let p = Pace { used: true }
+    p.start(52.2)
+    let (wrong, changes, _) = replay(mut p, [(2.0, 80.0), (12.0, 32.5)])
+    assert wrong == 0.0 && changes == 0
+}
+
+test "with no first picture, a slow phone has its size after 3 seconds" {
+    let p = Pace { used: true }
+    let (wrong, _, first) = replay(mut p, PHONE)
+    assert wrong < 2.0
+    assert first < 3.0 || first >= 19.0
+    let still = Pace { used: true }
+    let (_, changes, last) = replay(mut still, [(170.0, 43.1)])
+    // One change down, then one short test with one step up.
+    assert still.scale() == 0.66 && changes <= 3 && last < 3.0
+}
+
+/// The frames of `seconds`. The host works in the frames that `odd` names. Below 0 the host says so.
+priv fn disturbed(mut p: Pace, seconds: u32, full: f32, odd: u32 -> bool) {
+    for i in 0..seconds * 60 {
+        p.work = if odd(i) { -1.0 } else { 3.0 }
+        p.frame(interval(p, full, 1.0))
+    }
+}
+
+test "a compile that never ends does not keep a late picture large" {
+    let p = Pace { used: true }
+    disturbed(mut p, 2, 26.0) { _ => true }
+    assert p.scale() == 1.0
+    disturbed(mut p, 6, 26.0) { _ => true }
+    assert p.scale() < 0.9
+}
+
+test "short compiles do not hide a late picture" {
+    let p = Pace { used: true }
+    disturbed(mut p, 6, 26.0) { i => i % 20 == 7 }
+    assert p.scale() < 0.9
+}
+
+test "the stops of a compile do not make the picture smaller" {
+    let p = Pace { used: true }
+    for i in 0..600 {
+        let stop = i > 100 && i < 110
+        p.work = if stop { -1.0 } else { 3.0 }
+        p.frame(if stop { 200.0f32 } else { 16.67 })
+        assert p.scale() == 1.0
+    }
+}
+
+test "a picture that grows during a compile can go back during it" {
+    let p = Pace { used: true, step: 6 }
+    disturbed(mut p, 40, 9.0) { _ => true }
+    let large = p.scale()
+    disturbed(mut p, 6, 34.0) { _ => true }
+    assert p.scale() < large && p.scale() <= 0.72
+}
+
+test "a turn of the phone tests again if the display shows only 30 pictures in a second" {
+    let p = Pace { used: true }
+    for _ in 0..60 * 30 { p.frame(33.34) }
+    assert p.beat == SLOW_BEAT && p.scale() == 1.0
+    p.turn()
+    let _ = play(mut p, 6, 33.3)
+    assert p.scale() <= 0.72
+}
+
+/// Slumberfell on the phone at 1902x1074, 2026-12-29 06:18 to 06:22 UTC, sessions 54093c76 and bf0873b9: 15 ms for the first
+/// picture. Each row is the GPU time of a row there, calculated for the full size with `FEW`. The place changes the load.
+const WALK: [(f32, f32); 12] = [(8.0, 10.4), (10.0, 15.6), (10.0, 13.1), (10.0, 17.8), (10.0, 20.4), (10.0, 16.8), (10.0, 17.0), (10.0, 15.5), (10.0, 10.9), (10.0, 11.8), (10.0, 16.8), (5.0, 30.3)]
+const HARD: [(f32, f32); 11] = [(10.0, 7.8), (10.0, 15.8), (10.0, 11.4), (10.0, 12.4), (10.0, 44.7), (10.0, 35.2), (10.0, 49.0), (10.0, 39.2), (10.0, 30.8), (10.0, 54.8), (10.0, 52.1)]
+
+test "a walk through places near the limit has 5 changes in 2 minutes" {
+    for first_ms in [0.0f32, 15.0] {
+        let p = Pace { used: true }
+        p.start(first_ms)
+        let (_, changes, _) = replay(mut p, WALK, false)
+        // One of them is the early try of the full size, and it fails.
+        assert changes <= 5
+    }
+}
+
+test "a hard place makes the picture smaller and it stays there" {
+    let start = [(10.0f32, 7.8f32), (10.0, 15.8), (10.0, 11.4), (10.0, 12.4), (5.0, 25.0), (5.0, 44.7)]
+    let short = Pace { used: true }
+    short.start(15.0)
+    let (_, few, _) = replay(mut short, start, false)
+    // One change up in the easy place, then down.
+    assert few <= 3 && short.scale() == 0.66
+    let p = Pace { used: true }
+    p.start(15.0)
+    let (_, all, _) = replay(mut p, HARD, false)
+    // No early try of the full size: the load came back at the smallest size.
+    assert all <= 3 && p.scale() == 0.66
+}
+
+test "one missed picture in 17 is late" {
+    let p = Pace { used: true }
+    for i in 0..1200 { p.frame(if p.scale() == 1.0 && i % 17 == 8 { 33.34f32 } else { 16.67 }) }
+    assert p.scale() < 1.0
+}
+
+test "a camera that jumps each second does not swing a late picture" {
+    let p = Pace { used: true }
+    let changes: u32 = 0
+    for _ in 0..120 {
+        changes += drive(mut p, 1.0, { _s => 25.0 })
+        p.cut()
+    }
+    assert changes <= 6
+}
+
+test "a jump of the camera while a frame is late gives no larger picture" {
+    let p = Pace { used: true }
+    p.start(15.0)
+    let _ = drive(mut p, 9.0, { _s => 16.67 })
+    let old = p.scale()
+    let _ = drive(mut p, 1.1, { _s => 25.0 })
+    p.cut()
+    assert p.scale() <= old
+}
+
+test "a pause ends the second look" {
+    let p = Pace { used: true }
+    let _ = drive(mut p, 1.25, { _s => 25.0 })
+    p.frame(0.0)
+    let _ = drive(mut p, 0.7, { _s => 25.0 })
+    assert p.scale() == 1.0
+}
+
+test "a slow processor does not keep a small picture" {
+    let p = Pace { used: true }
+    p.start(32.0)
+    p.work = 20.0
+    let _ = drive(mut p, 150.0, { _s => 25.0 })
+    assert p.scale() == 1.0
+}
+
+/// Slumberfell on the phone, 2026-12-29 07:05 UTC, session e6d09f: the ms after the first picture and the length of each late frame. Our work was small
+/// (3 ms of the processor, 9 ms of the GPU), and the next visit, 11 s later, had 2 late frames. So another thing held the phone.
+const STALL: [(f32, f32); 40] = [
+    (1909.0, 35.4), (2033.0, 33.4), (2058.0, 25.1), (2133.0, 25.0), (2158.0, 25.0), (2206.0, 27.1), (2308.0, 41.4), (2348.0, 40.3),
+    (2408.0, 25.1), (2778.0, 48.5), (2814.0, 36.1), (3037.0, 41.8), (3112.0, 33.3), (3154.0, 25.0), (3212.0, 33.4), (3287.0, 33.4),
+    (3338.0, 33.4), (3379.0, 25.1), (3412.0, 33.3), (3686.0, 110.7), (3731.0, 44.8), (3758.0, 27.2), (3908.0, 33.4), (4010.0, 26.7),
+    (4159.0, 26.0), (4208.0, 25.0), (4234.0, 25.8), (4283.0, 25.0), (4481.0, 42.9), (4516.0, 35.3), (4754.0, 33.3), (4788.0, 33.4),
+    (4838.0, 33.5), (4887.0, 33.2), (4938.0, 33.3), (4983.0, 29.2), (5033.0, 33.1), (5075.0, 25.0), (5109.0, 33.4), (5154.0, 29.2)
+]
+
+/// Plays the late frames of `STALL`, all others in time, and then `seconds` in time.
+priv fn stall(mut p: Pace, seconds: f32) { let _ = visit(mut p, STALL, 0.0, 5.2 + seconds) }
+
+/// Plays the late frames of a visit between two times in s. All others are in time: a row of the phone has only the frames above 25 ms.
+/// It gives the time in s of the last change, and the number of changes.
+priv fn visit(mut p: Pace, late: [(f32, f32)], from: f32, to: f32) -> (f32, u32) {
+    let clock = from * 1000.0
+    let next: u64 = 0
+    let last: f32 = 0.0
+    let changes: u32 = 0
+    while clock < to * 1000.0 {
+        // The time in a row is the end of the frame.
+        let ms = if next < late.len() && clock + late[next].1 >= late[next].0 - 8.0 { next += 1; late[next - 1].1 } else { 16.67f32 }
+        let old = p.scale()
+        p.frame(ms)
+        clock += ms
+        if p.scale() != old { last = clock / 1000.0; changes += 1 }
+    }
+    (last, changes)
+}
+
+test "a busy phone in the first seconds does not make the picture smaller" {
+    let p = Pace { used: true }
+    p.start(13.7)
+    stall(mut p, 0.0)
+    assert p.scale() == 1.0
+    stall(mut p, 20.0)
+    // The same frames later in play are late, so the control works again.
+    assert p.scale() < 1.0
+}
+
+test "a heavy place after a fast first picture gets its size after 10 seconds" {
+    let p = Pace { used: true }
+    p.start(13.7)
+    let (_, changes, last) = replay(mut p, [(19.0, 32.5)], false)
+    assert changes <= 2 && last > 8.0 && last < 12.0
+    assert interval(p, 32.5, FEW) < 17.2
+}
+
+/// Slumberfell on the phone, 2026-12-29 08:05 UTC, session eae22bdb: 16 frames stopped for 157 to 334 ms in 4.4 s, after 2 minutes in time at full size.
+/// Then the only late frames were taps. The control of that day went to 0.66 and had 0.92 after 3 minutes.
+const BURST: [(f32, f32); 24] = [
+    (153558.0, 334.4), (153762.0, 190.5), (153951.0, 188.7), (154141.0, 189.9), (154334.0, 192.9), (154560.0, 186.1), (154750.0, 190.0), (156475.0, 301.1),
+    (156669.0, 177.9), (156852.0, 183.0), (157034.0, 182.1), (157202.0, 167.6), (157373.0, 157.4), (157535.0, 161.9), (157696.0, 161.3), (157853.0, 156.6),
+    (167166.0, 25.3), (171133.0, 25.1), (175352.0, 26.8), (192885.0, 25.1), (193402.0, 25.5), (194052.0, 25.5), (194452.0, 25.3), (201385.0, 25.1)
+]
+
+test "long stops in a burst do not make the picture smaller" {
+    let p = Pace { used: true }
+    p.start(10.1)
+    let _ = visit(mut p, [], 0.0, 150.0)
+    let (_, changes) = visit(mut p, BURST, 150.0, 230.0)
+    assert changes == 0 && p.scale() == 1.0
+}
+
+test "after one short burst of late frames the full size is back in 20 seconds" {
+    let p = Pace { used: true }
+    p.start(13.7)
+    let _ = visit(mut p, [], 0.0, 40.0)
+    stall(mut p, 0.0)
+    assert p.scale() < 1.0
+    let (last, changes) = visit(mut p, [], 0.0, 200.0)
+    assert p.scale() == 1.0 && changes == 1 && last < 20.0
+}
+
+test "a load that stays gets one early try, and then the picture is quiet" {
+    for full in [19.0f32, 22.0, 28.0, 40.0] {
+        let p = Pace { used: true }
+        p.start(13.7)
+        let _ = replay(mut p, [(40.0, 12.0)], false)
+        let (wrong, changes, _) = replay(mut p, [(55.0, full)], false)
+        // Down, one try of 2 seconds, down.
+        assert changes <= 4 && p.scale() < 1.0 && wrong < 4.5
+        let (more, late, _) = replay(mut p, [(300.0, full)], false)
+        assert more < 2.5 && late <= 6
+    }
+}
+
+test "a device that needs 150 ms for each picture gets the smallest one" {
+    let p = Pace { used: true }
+    let _ = drive(mut p, 8.0, { s => 3.0 + 147.0 * s * s })
+    assert p.scale() == 0.66
+}
+
+test "stops that do not end make the picture smaller, also with a fast frame after each one" {
+    let p = Pace { used: true }
+    p.start(10.1)
+    let _ = visit(mut p, [], 0.0, 20.0)
+    for i in 0..100 { p.frame(if i % 2 == 0 { 150.0f32 } else { 16.67 }) }
+    assert p.scale() == 0.66
+}
+
+test "a size that a person selected stays in a burst and in a heavy place" {
+    for size in [0.5f32, 1.0, 1.3] {
+        let p = Pace { used: true, fixed: size }
+        p.start(40.0)
+        stall(mut p, 5.0)
+        stall(mut p, 20.0)
+        let _ = visit(mut p, BURST, 150.0, 230.0)
+        let _ = drive(mut p, 60.0, { _s => 40.0 })
+        assert p.scale() == size
+    }
+}

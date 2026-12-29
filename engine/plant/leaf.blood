@@ -1,0 +1,167 @@
+/// Leaves and wind for any renderer: the picture of the leaves, and WGSL that a game can use in its own shader.
+/// `Plants` uses them too, and a game with trees from `Plants` needs nothing here.
+///
+///     let layout = gpu.bind_layout("forest", nullblood.plant.leaf_slots())           // Group 2, bindings 0 and 1. Add your own from 2.
+///     let group = gpu.bind_group("forest", layout, nullblood.plant.leaf_binds(mut gpu))
+///     let look = s.leaf_look(mut gpu, "${nullblood.plant.WIND}${nullblood.plant.LEAF}$MY_CODE", 1.5, true, false, .Some(layout), .Some(group))
+namespace nullblood.plant
+
+/// `gust`: a wave of stronger wind that goes over the land, 0 to 1. `plant_bend`: a tree or a stem leans with the square of the
+/// height, and its tip goes down as it leans. `tall` is its height. `leaf_flutter`: a card with leaves turns around its middle:
+/// `on` is the place on the card from -0.5 to 0.5, and `card` is a number for each card. Add the answers to the place of the vertex.
+pub const WIND: str = r"
+fn gust(at: vec2f, wind: vec2f, time: f32) -> f32 {
+    let way = wind / max(length(wind), 1e-3);
+    return value_noise(at * 0.11 - way * time * 0.9) * 0.7 + value_noise(at * 0.4 - way * time * 1.7) * 0.3;
+}
+fn plant_bend(world: vec3f, root: vec3f, wind: vec2f, tall: f32, time: f32, seed: f32) -> vec3f {
+    let k = clamp((world.y - root.y) / tall, 0.0, 1.2);
+    let force = length(wind);
+    let blow = gust(root.xz, wind, time);
+    let own = sin(time * (5.2 / sqrt(tall + 0.5)) + seed * 6.28 + root.x);
+    var lean = wind * (0.2 + 0.8 * blow + 0.25 * own * blow) + vec2f(-wind.y, wind.x) * 0.22 * sin(time * 1.3 + seed * 17.0);
+    lean *= k * k * tall * 0.075;
+    return vec3f(lean.x, -dot(lean, lean) / max(tall, 0.1) * 0.7, lean.y);
+}
+fn leaf_flutter(on: vec2f, card: vec2f, normal: vec3f, at: vec3f, wind: vec2f, time: f32) -> vec3f {
+    let pace = time * (5 + 3 * hash21(card + 0.5)) + hash21(card.yx + 1.5) * 6.28;
+    let blow = (on.x * sin(pace) + on.y * cos(pace * 0.8)) * length(wind) * (0.12 + 0.5 * gust(at.xz + at.y, wind, time * 1.4));
+    return normal * blow * 0.4 - vec3f(0, 0.12, 0) * abs(blow);
+}
+"
+
+/// The leaves. `kind` is the layer of the picture: 0 broad leaves, 1 small round ones, 2 needles, 3 long ones on a strand, 4 maple.
+/// `leaf_texel`: red is light and veins, green is a number for each leaf, alpha is the shape. `leaf_cover`: the answer for `cut`; far
+/// leaves get wider, so a crown does not get thin, and a card that stands edge-on goes away. `leaf_light`: the light of the sun on both sides, 0 to 1, with a warm glow through the leaf.
+pub const LEAF: str = r"
+@group(2) @binding(0) var leaf_picture: texture_2d_array<f32>;
+@group(2) @binding(1) var leaf_sampler: sampler;
+fn leaf_texel(uv: vec2f, dx: vec2f, dy: vec2f, kind: i32) -> vec4f { return textureSampleGrad(leaf_picture, leaf_sampler, fract(uv), kind, dx, dy); }
+fn leaf_cover(texel: vec4f, dx: vec2f, dy: vec2f) -> f32 {
+    let long = max(length(dx), length(dy));
+    // A card that the camera sees from its edge would be a thin line.
+    let open = smoothstep(0.05, 0.2, abs(determinant(mat2x2f(dx, dy))) / max(long * long, 1e-12));
+    return texel.a * (1 + max(log2(long * 256), 0.0) * 0.22) * open;
+}
+fn leaf_light(color: vec3f, normal: vec3f, view: vec3f, sun: vec3f) -> vec3f {
+    let facing = dot(normal, sun);
+    let behind = saturate(-dot(view, sun));
+    return color * saturate(facing) + color * sqrt(color) * (0.65 * saturate(-facing) + 0.5 * behind * behind * behind);
+}
+"
+
+/// What `LEAF` reads: the picture and its sampler.
+pub fn leaf_slots() -> Vec<nullblood.gfx.Slot> {
+    let pixel = nullblood.gfx.STAGE_FRAGMENT
+    [nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.sampler(1, pixel, "filtering")]
+}
+
+/// Makes the picture and gives the binds of `leaf_slots`. Call it one time in `View.open`.
+pub fn leaf_binds(mut gpu: nullblood.gfx.Gpu) -> Vec<nullblood.gfx.Bind> {
+    let view = paint_leaves(mut gpu)
+    let sampler = gpu.sampler(nullblood.gfx.SamplerDesc { label: "leaves", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+    [nullblood.gfx.Bind.view(0, view), nullblood.gfx.Bind.sampler(1, sampler)]
+}
+
+/// Makes the picture of the leaves: a layer for each kind. Red: light and veins. Green: a number for each leaf. Alpha: 0.5 is the
+/// edge of a leaf, and it goes slowly to 0 and 1, so that a smaller level has the same shape.
+priv fn paint_leaves(mut gpu: nullblood.gfx.Gpu) -> nullblood.gfx.TextureView {
+    let (side, layers): (u32, u32) = (256, 5)
+    let levels = nullblood.gfx.mip_count(side, side) - 2
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "leaves", size: nullblood.gfx.Extent { width: side, height: side, depth_or_array_layers: layers }, format: "rgba8unorm", mip_level_count: levels
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_TARGET
+    })
+    let module = gpu.shader("leaves", LEAF_CODE.clone())
+    let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "leaves", layout: gpu.pipeline_layout([]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
+    })
+    let mips = nullblood.gfx.Mips.open(mut gpu, "rgba8unorm")
+    for layer in 0..layers {
+        let to = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d", mip_level_count: .Some(1), base_array_layer: layer, array_layer_count: .Some(1) })
+        gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "leaves", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }))
+        gpu.use_render(pipeline)
+        gpu.draw(3, 1, 0, layer)
+        gpu.end()
+        mips.fill(mut gpu, texture, levels, layer)
+    }
+    gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" })
+}
+
+/// `leaf`: the distance to the edge of a leaf from `a` in the direction `d`, above 0 in it. Its half width is `wide` at `most` of its length.
+/// Each kind is a list of leaves around a twig: a rosette, round leaves, needles, and long leaves on a strand.
+const LEAF_CODE: str = r"
+struct Varying { @builtin(position) clip: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) kind: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) kind: u32) -> Varying {
+    let uv = vec2f(f32((i << 1) & 2), f32(i & 2));
+    return Varying(vec4f(uv * 2 - 1, 0, 1), uv * 2 - 1, kind);
+}
+fn hash(n: f32) -> f32 { return fract(sin(n * 91.345 + 4.17) * 47453.5453); }
+struct Leaf { a: vec2f, d: vec2f, long: f32, wide: f32, most: f32 }
+/// The five points of a maple leaf from its middle: the angle and the length.
+const POINTS = array<vec2f, 5>(vec2f(0, 1), vec2f(0.85, 0.88), vec2f(-0.85, 0.88), vec2f(1.85, 0.56), vec2f(-1.85, 0.56));
+const COUNT = array<i32, 5>(28, 40, 84, 30, 28);
+fn leaf_of(kind: u32, i: i32) -> Leaf {
+    let k = f32(i);
+    let r1 = hash(k + f32(kind) * 50); let r2 = hash(k + 200 + f32(kind) * 50); let r3 = hash(k + 400);
+    let n = f32(COUNT[kind]);
+    let turn = k * 2.4 + r1 * 0.8;
+    let out = vec2f(cos(turn), sin(turn));
+    let e = turn + (r2 - 0.5) * 1.8;
+    let d = vec2f(cos(e), sin(e));
+    // The last leaves are in the middle and lie on the others.
+    if (kind == 0) { return Leaf(out * 0.66 * sqrt(1 - k / n), d, 0.27 + 0.08 * r3, 0.085, 0.8); }
+    if (kind == 1) { return Leaf(out * 0.8 * sqrt(1 - k / n) - d * 0.1, d, 0.19 + 0.04 * r3, 0.072, 1.1); }
+    if (kind == 4) { return Leaf(out * 0.76 * sqrt(1 - k / n), d, 0.2 + 0.06 * r3, 0.07, 0.8); }
+    if (kind == 2) {
+        // The twig goes from left to right, and the needles look ahead.
+        let at = -0.97 + 1.75 * k / n;
+        let s = select(-1.0, 1.0, (i & 1) == 0);
+        let a = s * (0.95 + 0.5 * (r1 - 0.5)) * (1 - 0.35 * k / n);
+        // No needle goes out of the card, so the end of a twig is a point.
+        let long = min((0.95 - 0.45 * abs(at + 0.3)) * (0.65 + 0.45 * r2), (0.98 - at) / max(cos(a), 0.2));
+        return Leaf(vec2f(at, 0), vec2f(cos(a), sin(a)), long, 0.03, 0.6);
+    }
+    // The strand goes along X. V has the short side of the card, so a leaf looks wide here.
+    let at = -0.97 + 1.75 * k / n;
+    let s = select(-1.0, 1.0, (i & 1) == 0);
+    let a = s * (0.95 + 0.5 * (r1 - 0.5));
+    return Leaf(vec2f(at, s * 0.03), vec2f(cos(a) * 0.32, sin(a)), 0.62 + 0.2 * r2, 0.045, 0.75);
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    var out = vec3f(0.5, 0.5, 0);
+    var best = -1.0;
+    let count = COUNT[v.kind];
+    for (var i = 0; i < count; i++) {
+        var l = leaf_of(v.kind, i);
+        let q = v.p - l.a;
+        if (v.kind == 4) {
+            // The point that is nearest in angle.
+            let turn = atan2(dot(q, vec2f(-l.d.y, l.d.x)), dot(q, l.d));
+            var near = 9.0;
+            var point = vec2f(0);
+            for (var j = 0; j < 5; j++) { if (abs(turn - POINTS[j].x) < near) { near = abs(turn - POINTS[j].x); point = POINTS[j]; } }
+            l.d = mat2x2f(cos(point.x), sin(point.x), -sin(point.x), cos(point.x)) * l.d;
+            l.long *= point.y;
+        }
+        let t = dot(q, l.d) / l.long / dot(l.d, l.d);
+        let y = dot(q, vec2f(-l.d.y, l.d.x));
+        if (t < -0.05 || t > 1.05) { continue; }
+        var wide = l.wide * sin(PI * pow(saturate(t), l.most));
+        if (v.kind == 4) { wide = l.wide * min(1.25 - t, 1.0) * smoothstep(1.02, 0.6, t) * (1 + 0.12 * sin(t * 26)); }
+        let inside = min((wide - abs(y)) * 14, 1.0);
+        if (inside > best || inside > 0) {
+            if (inside > -0.3) {
+                let vein = smoothstep(0.012, 0.03, abs(y)) * 0.18;
+                let rib = 0.09 * sin((t * 9 - abs(y) * 26) * 3.0);
+                out = vec3f(0.3 + 0.24 * t + vein + rib * f32(v.kind == 0) + 0.14 * hash(f32(i) + 9) + 0.22 * f32(i) / f32(count), hash(f32(i) + 77), 0);
+            }
+            best = max(best * f32(inside <= 0), inside);
+        }
+    }
+    if (v.kind == 2) { best = max(best, select(-1.0, min((0.018 - abs(v.p.y)) * 14, 1.0), v.p.x < 0.8)); }
+    return vec4f(out, saturate(0.5 + 0.5 * best));
+}
+const PI = 3.14159265;
+"

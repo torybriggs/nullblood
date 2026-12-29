@@ -1,0 +1,345 @@
+/// Hearts, shades, sparks and words over the gold. All motion here is a picture only.
+namespace myriad
+
+const MARBLE: u32 = 0xc9c4d6
+const GOLD: u32 = 0xffc24a
+const PALE: u32 = 0xfff1c2
+const EMBER: u32 = 0xe2503a
+
+/// A splinter of a shade or a spark of gold.
+@derive(Copy)
+struct Bit { x: f32, y: f32, vx: f32, vy: f32, turn: f32, spin: f32, size: f32, age: f32, life: f32, ember: bool }
+
+@derive(Copy)
+struct Wave { at: Spot, reach: f32, age: f32, life: f32, ember: bool }
+
+struct Effects {
+    time: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    facts: nullblood.feel.Reader = nullblood.feel.Reader {}
+    shake: nullblood.feel.Shake = nullblood.feel.Shake {}
+    bits: Vec<Bit>
+    waves: Vec<Wave>
+    /// The count on the screen runs after the real one.
+    count: nullblood.feel.RollUp = nullblood.feel.RollUp {}
+    /// Seconds since the last hurt or loss, for a flash.
+    pain: f32 = 9.0
+    /// Seconds of this frame.
+    step: f32 = 0.0
+    age: f32 = 0.0
+    /// The way from the camera of the rules to the one on the screen. It goes to 0 after the title.
+    lean: Spot = Spot { x: 0.0, y: 0.0 }
+    seen: Spot = START
+    titled: bool = false
+    awake: bool = false
+    /// Seconds of the way from the titan in the night to the gold in its chest.
+    dive: f32 = 0.0
+    /// Seconds of a call in which no heart drinks. Then a guide shows the way.
+    lost: f32 = 0.0
+    /// The card at the end of the run.
+    card: Option<nullblood.r2d.Result> = .None
+}
+
+/// Ticks from the last heart to the card. The titan has the screen alone before it.
+const CARD_AT: f32 = 400.0
+
+priv fn card(w: World) -> nullblood.r2d.Result {
+    let medal: nullblood.r2d.Medal = if w.time < 40 * 60 && w.swarm.alive > 28000 { .Gold } else if w.time < 60 * 60 { .Silver } else { .Bronze }
+    nullblood.r2d.Result {
+        name: "THE TITAN WAKES", medal, value: nullblood.r2d.seconds(w.time), best: nullblood.r2d.seconds(w.best), record: w.record
+        note: "${nullblood.r2d.points(w.swarm.alive.to_u32())} DROPS"
+    }
+}
+
+fn Effects.new() -> Effects { Effects { bits: Vec.with_capacity<Bit>(256), waves: Vec.with_capacity<Wave>(16) } }
+
+fn Effects.step(mut f: Effects, w: World, alpha: f32) {
+    let dt = f.time.advance(w.clock.fx.seconds(alpha))
+    f.age += dt
+    f.step = dt
+    f.pain += dt
+    while w.events.next(mut f.facts) is .Some(e) {
+        let r = nullblood.feel.Rand.at(w.seed, e.tick, e.index.to_u32())
+        match e.what {
+            .HeartStarted { heart: _, x, y } => {
+                f.shake.add(0.45)
+                f.ring(Spot { x, y }, 130.0, 0.6, false)
+                f.ring(Spot { x, y }, 80.0, 0.9, false)
+                f.spray(mut r, x, y, 36, 150.0, false)
+            }
+            .ShadeBurst { x, y, last: _ } => {
+                f.shake.add(0.35)
+                f.ring(Spot { x, y }, 70.0, 0.4, true)
+                f.spray(mut r, x, y, 26, 170.0, true)
+            }
+            .ShadeHurt { x, y } => {
+                f.shake.add(0.08)
+                f.spray(mut r, x, y, 5, 110.0, true)
+            }
+            .ShadeAte { x: _, y: _ } => f.pain = 0.0
+            .Lost => {
+                f.shake.add(0.6)
+                f.pain = 0.0
+            }
+            .Called => f.ring(w.call.at, 16.0, 0.3, false)
+            .Returned => f.ring(w.focus, 60.0, 0.5, false)
+            .Won => {
+                f.shake.add(0.3)
+                f.card = .Some(card(w))
+            }
+        }
+    }
+    // A touch makes the dive fast, because the gold answers at once.
+    f.dive = if w.phase == .Won { 0.0 } else { f.dive + dt * (if w.phase == .Wait { 1.0 } else { 6.0 }) }
+    let drinks = false
+    for h in w.hearts { if !h.lit && h.charge > 0 { drinks = true } }
+    f.lost = if drinks || w.phase != .Play { 0.0 } else if w.call.on { f.lost + dt } else { f.lost }
+    let eyes = eyes_open(w) > 0.0
+    if eyes && !f.awake { f.shake.add(0.5) }
+    f.awake = eyes
+    f.shake.step(dt)
+    f.count.step(w.swarm.alive.to_i64(), dt)
+    let keep = (1.0 - 2.4 * dt)
+    for b in mut f.bits {
+        b.age += dt
+        b.x += b.vx * dt
+        b.y += b.vy * dt
+        b.vx *= keep
+        b.vy *= keep
+        b.turn += b.spin * dt
+    }
+    f.bits.retain { b => b.age < b.life }
+    for v in mut f.waves { v.age += dt }
+    f.waves.retain { v => v.age < v.life }
+}
+
+/// 1 while the screen shows the whole titan, 0 in play.
+fn Effects.away(f: Effects, w: World) -> f32 {
+    if w.phase == .Won { return smooth((w.since.to_f32() - 24.0) / 190.0) }
+    1.0 - smooth((f.dive - 1.1) / 1.7)
+}
+
+/// 0 to 1 with a soft start and end.
+priv fn smooth(x: f32) -> f32 {
+    let t = std.f32.clamp(x, 0.0, 1.0)
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+fn Effects.lean_to(mut f: Effects, w: World, width: f32, height: f32) {
+    let waits = w.phase == .Wait
+    if waits {
+        let to = title_view(width, height)
+        f.lean = Spot { x: to.x - w.cam.x, y: to.y - w.cam.y }
+    } else if f.titled { f.lean = Spot { x: f.seen.x - w.cam.x, y: f.seen.y - w.cam.y } }
+    else {
+        let k = std.f32.exp(-4.0 * f.step)
+        f.lean = Spot { x: f.lean.x * k, y: f.lean.y * k }
+    }
+    f.titled = waits
+    f.seen = Spot { x: w.cam.x + f.lean.x, y: w.cam.y + f.lean.y }
+}
+
+priv fn Effects.ring(mut f: Effects, at: Spot, reach: f32, life: f32, ember: bool) {
+    if f.waves.len() < 16 { f.waves.push(Wave { at, reach, age: 0.0, life, ember }) }
+}
+
+priv fn Effects.spray(mut f: Effects, mut r: nullblood.feel.Rand, x: f32, y: f32, count: u32, speed: f32, ember: bool) {
+    for _ in 0..count {
+        if f.bits.len() == 256 { return }
+        let (s, c) = r.range(0.0, std.f32.TAU).sin_cos()
+        let v = speed * r.range(0.35, 1.0)
+        f.bits.push(Bit {
+            x: x + c * 6.0, y: y + s * 6.0, vx: c * v, vy: s * v, turn: r.range(0.0, 6.0), spin: r.range(-9.0, 9.0)
+            size: r.range(1.6, 4.4), age: 0.0, life: r.range(0.35, 0.9), ember
+        })
+    }
+}
+
+priv fn hex(rgb: u32) -> nullblood.r2d.Color { nullblood.r2d.Color.hex(rgb) }
+
+/// Shapes in the world. `play` is 1 in play and goes to 0 when the camera pulls back.
+fn Effects.world(f: Effects, mut c: nullblood.r2d.Canvas, w: World, play: f32) {
+    let gold = hex(GOLD)
+    for i in 0..5 {
+        let h = w.hearts[i]
+        if h.lit { live_heart(mut c, h, beat_of(w.pulse(i.to_u32())), play) } else { cold_heart(mut c, h, w.need(), f.age, play) }
+    }
+    f.guide(mut c, w, play)
+    for s in w.shades { if s.life > 0 && play > 0.02 { shade(mut c, s, f.age, play) } }
+    for v in f.waves {
+        let t = v.age / v.life
+        let out = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+        let light = (1.0 - t) * (1.0 - t)
+        let color = (if v.ember { hex(EMBER) } else { hex(PALE) }).times(1.6 * light)
+        c.ring(v.at.x, v.at.y, v.reach * out, 0.6 + v.reach * 0.06 * (1.0 - t), nullblood.r2d.Style { fill: color.alpha(light), edge: color, glow: 6.0, glow_power: 0.8, blend: .Add })
+    }
+    for b in f.bits {
+        let left = 1.0 - b.age / b.life
+        // Only danger has sharp shapes. A spark of gold is a round drop with a tail.
+        if b.ember {
+            let color = hex(EMBER).times(1.5)
+            c.ngon(b.x, b.y, b.size * left, 3, nullblood.r2d.Style { fill: color, edge: color, glow: 3.0, glow_power: 0.5, turn: b.turn })
+        } else {
+            let color = gold.times(1.2 + left)
+            c.line(b.x, b.y, b.x - b.vx * 0.05, b.y - b.vy * 0.05, b.size * left * 0.5, nullblood.r2d.Style { fill: color, edge: color, glow: 3.0, glow_power: 0.5 })
+        }
+    }
+    if w.call.on && play > 0.5 {
+        let beat = 0.5 + 0.5 * (f.age * 7.0).sin()
+        let look = nullblood.r2d.Style { fill: hex(PALE).alpha(0.75), edge: gold, glow: 4.0, glow_power: 0.5 }
+        c.ring(w.call.at.x, w.call.at.y, 5.0 + 1.2 * beat, 0.7, look)
+        c.circle(w.call.at.x, w.call.at.y, 1.1, look)
+    }
+}
+
+/// A cold heart is a marble ring. The gold inside fills an arc, and the time runs in a second one.
+priv fn cold_heart(mut c: nullblood.r2d.Canvas, h: Heart, need: u64, age: f32, play: f32) {
+    let marble = hex(MARBLE)
+    let (x, y) = (h.at.x, h.at.y)
+    let fill = if h.charge > 0 { 1.0 } else { std.f32.min(h.inside.to_f32() / need.to_f32(), 1.0) }
+    let breath = 0.5 + 0.5 * (age * 1.6).sin()
+    let r = HEART_RADIUS + 1.5
+    // Dead flesh: a dark red-brown disc with a slow, weak breath.
+    let flesh = hex(0x4a1c14)
+    c.circle(x, y, HEART_RADIUS, nullblood.r2d.Style { fill: flesh.alpha((0.42 + 0.2 * breath) * play * (1.0 - fill)), to: flesh.times(0.3).alpha(0.1 * play), gradient: .Radial, edge: flesh })
+    c.ring(x, y, r, 1.6, nullblood.r2d.Style { fill: marble.alpha((0.34 + 0.2 * breath) * play), edge: marble, glow: 9.0, glow_power: 0.14 * play })
+    for k in 0..12 {
+        let a = k.to_f32() * std.f32.TAU / 12.0
+        let (s, co) = a.sin_cos()
+        c.line(x + co * (r + 2.5), y + s * (r + 2.5), x + co * (r + 5.0), y + s * (r + 5.0), 0.8, nullblood.r2d.Style.of(marble.alpha(0.35 * play)))
+    }
+    if fill > 0.01 {
+        let full = fill >= 1.0
+        let color = if full { hex(PALE).times(1.8) } else { hex(GOLD).times(1.1) }
+        let top = std.f32.HALF_PI
+        c.arc(x, y, r + 0.8, 2.8, top - std.f32.TAU * std.f32.min(fill, 0.9999), top, nullblood.r2d.Style { fill: color.alpha(play), edge: color, glow: 6.0, glow_power: 0.5 * play })
+    }
+    if h.charge > 0 {
+        let t = h.charge.to_f32() / HEART_TIME.to_f32()
+        let look = hex(PALE).times(0.7 + t)
+        c.ring(x, y, HEART_RADIUS * (1.0 - t) + 3.0, 1.0 + 2.0 * t, nullblood.r2d.Style { fill: look.alpha((0.25 + 0.6 * t) * play), edge: look, glow: 6.0, glow_power: t * play })
+    }
+}
+
+/// A heart that beats: two pushes and a rest.
+fn beat_of(t: f32) -> f32 {
+    let a = std.f32.max(1.0 - (t - 0.08).abs() * 9.0, 0.0)
+    let b = std.f32.max(1.0 - (t - 0.30).abs() * 7.0, 0.0)
+    a + 0.6 * b
+}
+
+priv fn live_heart(mut c: nullblood.r2d.Canvas, h: Heart, b: f32, show: f32) {
+    if show < 0.02 { return }
+    let gold = hex(GOLD).times(1.0 + 0.8 * b)
+    c.ring(h.at.x, h.at.y, HEART_RADIUS + 2.0 + b * 2.5, 2.2, nullblood.r2d.Style { fill: gold.alpha(show), edge: gold, glow: 12.0, glow_power: (0.35 + 0.4 * b) * show })
+    c.ring(h.at.x, h.at.y, HEART_RADIUS - 4.0 + b * 3.0, 0.7, nullblood.r2d.Style { fill: gold.alpha(0.6 * show), edge: gold })
+}
+
+/// The only sharp shape in the world: a dark star with an ember edge.
+priv fn shade(mut c: nullblood.r2d.Canvas, s: Shade, age: f32, play: f32) {
+    let r = s.radius()
+    let hurt = std.f32.max(1.0 - s.calm.to_f32() / 10.0, 0.0)
+    let fed = std.f32.max(1.0 - s.fed.to_f32() / 12.0, 0.0)
+    let edge = hex(EMBER).mix(hex(PALE), hurt * 0.8).times(1.2 + hurt * 1.6)
+    let twitch = (age * 23.0).sin() * hurt * 0.25
+    let size = r * (1.12 + 0.10 * fed * (age * 30.0).sin()) * play
+    let look = nullblood.r2d.Style { fill: hex(0x16060a).alpha(0.96 * play), edge, outline: 0.9, glow: 9.0, glow_power: (0.35 + 0.5 * hurt) * play, turn: age * 0.9 + twitch }
+    c.star(s.at.x, s.at.y, size * 1.18, 7, 0.52, look)
+    c.star(s.at.x, s.at.y, size * 0.66, 7, 0.46, nullblood.r2d.Style { fill: hex(0x3a0c10), edge: edge.times(0.8), outline: 0.5, turn: -age * 1.6 + twitch })
+    c.ngon(s.at.x, s.at.y, size * 0.20, 3, nullblood.r2d.Style { fill: edge, edge, glow: 5.0, glow_power: 0.7, turn: age * 2.4 })
+}
+
+const MENU: nullblood.ui.Look = nullblood.ui.Look { paper: nullblood.r2d.Color.hex(0x07050a), weight: 0.08, track: 0.12, size: 0.84, caps: true }
+
+fn how() -> nullblood.ui.Help {
+    nullblood.ui.Help {
+        goal: "Call the gold to the five empty hearts. Each heart needs more of it."
+        touch: "Hold: the gold comes to your finger.\nKeep it away from the red shades: they eat it."
+        keys: "Hold the mouse button: the gold comes to it.\nOr W A S D or the arrows. R: start again.\nKeep it away from the red shades: they eat it."
+    }
+}
+
+/// Words, the count and the way to the next heart.
+fn Effects.hud(f: Effects, mut c: nullblood.r2d.Canvas, w: World) {
+    c.hud()
+    let (width, height) = c.hud_size()
+    // The button of the pause is at the left of the count.
+    let (top, right, bottom, left) = (c.safe[0], c.safe[1], c.safe[2], c.safe[3] + nullblood.ui.CORNER - 14.0)
+    let k = std.f32.clamp((width * height).sqrt() / 900.0, 0.62, 1.25)
+    let marble = nullblood.r2d.Style.of(hex(MARBLE))
+    let mid = width * 0.5
+    let edge = 18.0 * k + 6.0
+    let small = nullblood.r2d.SMALL_TEXT * c.unit()
+    match w.phase {
+        .Wait => {
+            let show = std.f32.smoothstep(0.35, 1.1, f.age)
+            c.wordmark("MYRIAD", show)
+            c.hint("HOLD TO CALL THE GOLD", f.age, show)
+        }
+        .Won => if f.card is .Some(card) { c.result(card, (w.since.to_f32() - CARD_AT) * nullblood.DT) }
+        _ => {
+            // The dive ends first.
+            if f.away(w) > 0.02 { return }
+            let y = top + edge + 24.0 * k
+            // A dark band keeps the count clear over bright gold.
+            let dark = nullblood.r2d.Color.hex(0x050408)
+            c.rect(mid, y * 0.95, width, y * 1.9, nullblood.r2d.Style { fill: dark.alpha(0.78), to: dark.alpha(0.0), gradient: .Vertical })
+            let need = w.need().to_i64()
+            let low = w.swarm.alive.to_i64() < need + need / 3
+            let hot = std.f32.max(1.0 - f.pain * 4.0, 0.0)
+            let color = if low { hex(EMBER) } else { hex(GOLD).mix(hex(EMBER), hot) }
+            let wide = c.number(f.count.value(), left + edge, y, nullblood.r2d.Type { size: 40.0 * k, weight: 0.08, look: nullblood.r2d.Style.of(color) })
+            let _ = c.text("GOLD", left + edge + wide + 6.0 * k, y, nullblood.r2d.Type { size: small, weight: 0.09, track: 0.14, look: marble })
+            // The bar: how much gold there is, and the mark that the next heart needs.
+            let (bar, full) = (150.0 * k, MOTES.to_f32())
+            let by = y + 13.0 * k
+            c.round_rect(left + edge + bar * 0.5, by, bar, 4.0 * k, 2.0 * k, nullblood.r2d.Style.of(hex(MARBLE).alpha(0.22)))
+            let part = std.f32.max(bar * f.count.value().to_f32() / full, 4.0 * k)
+            c.round_rect(left + edge + part * 0.5, by, part, 4.0 * k, 2.0 * k, nullblood.r2d.Style.of(color))
+            c.rect(left + edge + bar * need.to_f32() / full, by, 2.0, 12.0 * k, marble)
+            let pip = std.f32.max(6.5 * k, 5.5)
+            for i in 0..5 {
+                let x = width - right - edge - (4.0 - i.to_f32()) * pip * 3.2
+                let lit = i < w.lit()
+                if lit {
+                    c.circle(x, y - 12.0 * k, pip, nullblood.r2d.Style { fill: hex(GOLD), edge: hex(GOLD), glow: 8.0 * k, glow_power: 0.4 })
+                } else { c.ring(x, y - 12.0 * k, pip * 0.85, 1.5 * k, nullblood.r2d.Style.of(hex(MARBLE).alpha(0.75))) }
+            }
+            f.pointer(mut c, w, width, height, k)
+            if w.phase == .Play && w.lit() < 2 { c.hint("FILL THE EMPTY RINGS WITH GOLD", f.age, 1.0) }
+            if w.phase == .Dark {
+                let _ = c.text("TOO FEW", mid, height * 0.5, nullblood.r2d.Type { size: 44.0 * k, weight: 0.07, track: 0.2, align: .Center, look: nullblood.r2d.Style.of(hex(EMBER)) })
+            }
+        }
+    }
+}
+
+/// Three arrows run from the gold to the nearest cold heart when a call leads nowhere.
+priv fn Effects.guide(f: Effects, mut c: nullblood.r2d.Canvas, w: World, play: f32) {
+    let urge = std.f32.smoothstep(2.2, 3.2, f.lost) * play
+    if urge <= 0.0 { return }
+    let to = w.next_heart()
+    let (dx, dy) = (to.x - w.focus.x, to.y - w.focus.y)
+    let l = std.f32.max((dx * dx + dy * dy).sqrt(), 1.0)
+    for i in 0..3 {
+        let run = (f.age * 1.1 + i.to_f32() / 3.0).fract()
+        let at = 20.0 + 46.0 * run
+        let show = urge * std.f32.min(run * 5.0, (1.0 - run) * 3.0).clamp(0.0, 1.0)
+        let look = nullblood.r2d.Style { fill: hex(PALE).times(1.3).alpha(show), edge: hex(GOLD), glow: 7.0, glow_power: 0.7 * show, turn: std.f32.atan2(dy, dx) - std.f32.HALF_PI }
+        c.ngon(w.focus.x + dx / l * at, w.focus.y + dy / l * at, 6.5, 3, look)
+    }
+}
+
+/// A small mark at the edge of the screen: the nearest cold heart is that way.
+priv fn Effects.pointer(f: Effects, mut c: nullblood.r2d.Canvas, w: World, width: f32, height: f32, k: f32) {
+    let to = w.next_heart()
+    let s = w.camera().scale(width, height)
+    let (dx, dy) = ((to.x - w.cam.x) * s, (w.cam.y - to.y) * s)
+    let (hx, hy) = (width * 0.5 - 30.0 * k, height * 0.5 - 30.0 * k)
+    let over = std.f32.max(dx.abs() / hx, dy.abs() / hy)
+    if over < 0.9 { return }
+    let (x, y) = (width * 0.5 + dx / over, std.f32.max(height * 0.5 + dy / over, c.safe[0] + 76.0 * k))
+    let a = std.f32.min((over - 0.9) * 6.0, 1.0)
+    let beat = 0.5 + 0.5 * (f.age * 5.0).sin()
+    let size = std.f32.max(15.0 * k, 12.0) * (0.92 + 0.16 * beat)
+    c.ngon(x, y, size, 3, nullblood.r2d.Style { fill: hex(GOLD).alpha(a), edge: hex(GOLD), glow: 14.0 * k, glow_power: (0.2 + 0.4 * beat) * a, turn: std.f32.atan2(dx, -dy) })
+}

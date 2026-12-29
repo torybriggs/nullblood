@@ -1,0 +1,341 @@
+/// The cut below the road: earth, rock, ice or a house. It has no material. The look paints its light, so it costs
+/// less than a lit surface and it is never a flat dark area. UV x is meters below the edge.
+/// `in.data`: chapter, stuff, height of a floor. Each chapter has its own `cut_face`.
+namespace afterglow.land
+
+/// One look for each chapter, in the order of `number`.
+fn cut_looks(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> [nullblood.r3d.Look; 4] {
+    let look: fn(mut nullblood.r3d.Scene, mut nullblood.gfx.Gpu, str) -> nullblood.r3d.Look = { mut s, mut gpu, face =>
+        s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${ROOM_WGSL}${painted(CUT_WGSL)}${painted(face)}")
+    }
+    [look(mut s, mut gpu, SOIL_WGSL), look(mut s, mut gpu, ROCK_WGSL), look(mut s, mut gpu, HOUSE_WGSL), look(mut s, mut gpu, ICE_WGSL)]
+}
+
+/// Safari is slow with a large struct in many functions. So this text has `t.name` as a direct read of the palette rows.
+/// The order is that of `set_theme`.
+fn painted(code: str) -> str {
+    let out: str = code.clone()
+    let rows = [("top", "stars"), ("mid", "clouds"), ("low", "aurora"), ("sun", "moon"), ("fog", "sun_x"), ("ground", "sun_y"), ("crest", "edge"), ("lamp", "rain"), ("accent", "snow"), ("mist", "haze"), ("fill", "spare")]
+    // `sun_x` goes before `sun`.
+    for i in 0..rows.len() { out = out.replace("t.${rows[i].1}", "frame.params[${THEME_AT + i}].w") }
+    for i in 0..rows.len() { out = out.replace("t.${rows[i].0}", "frame.params[${THEME_AT + i}].xyz") }
+    out
+}
+
+/// A window of a house, or the mouth of a mine: a box with real depth behind the wall.
+const ROOM_WGSL: str = r"
+/// `at`: place in the opening. `size`: width, height and depth of the room. xyz: the place that the eye sees, w: which wall.
+fn cut_box(at: vec3f, size: vec3f, dir: vec3f) -> vec4f {
+  let far = select(vec3f(0), size, dir > vec3f(0));
+  let hit = (far - at) / select(dir, vec3f(1e-4), abs(dir) < vec3f(1e-4));
+  let d = min(hit.x, min(hit.y, hit.z));
+  return vec4f(at + dir * d, select(select(0.0, 1.0, d == hit.y), 2.0, d == hit.z));
+}
+"
+
+const CUT_WGSL: str = r"
+struct Cut { color: vec3f, bump: f32, glow: vec3f }
+
+/// The side of a deck: plates with rivets, or boards.
+fn cut_deck(face: vec2f, depth: f32, wood: bool) -> Cut {
+  let n = soft_fbm(face * vec2f(1.3, 1.3) + 90.0, 4);
+  if (wood) {
+    let c = mix(t.ground * 1.5, vec3f(0.36, 0.2, 0.11), 0.6) * (0.7 + 0.6 * soft_fbm(vec2f(face.x * 1.4 + 90.0, depth * 14.0), 4));
+    // The ends of the planks, with a nail in each.
+    let f = fract(face.x / 0.42);
+    let nail = smoothstep(0.03, 0.018, length(vec2f((f - 0.5) * 0.42, depth - 0.1)));
+    let gap = smoothstep(0.0, 0.08, min(f, 1.0 - f));
+    return Cut(c * mix(1.0, mix(0.3, 1.0, gap) * (0.8 + 0.5 * hash21(vec2f(floor(face.x / 0.42), 1.0))), step(depth, 0.2)) * mix(0.6, 1.0, smoothstep(0.0, 0.03, abs(depth - 0.2))) + t.crest * nail * 0.35, n * 0.02, vec3f(0));
+  }
+  let q = vec2f(face.x / 2.4, depth / 1.1);
+  let f = fract(q);
+  let id = floor(q);
+  let seam = min(min(f.x, 1.0 - f.x) * 2.4, min(f.y, 1.0 - f.y) * 1.1);
+  let rivet = smoothstep(0.045, 0.03, length(vec2f(fract(face.x / 0.3) * 0.3 - 0.15, min(f.y, 1.0 - f.y) * 1.1 - 0.1)));
+  let rust = smoothstep(0.52, 0.78, n + 0.15 * hash21(id));
+  var c = t.ground * (1.0 + 0.4 * hash21(id)) * (0.85 + 0.3 * n);
+  c = mix(c, vec3f(0.2, 0.1, 0.05), rust * 0.5) * mix(0.35, 1.0, smoothstep(0.0, 0.035, seam)) + t.crest * rivet * 0.16;
+  let hazard = step(0.5, fract((face.x + depth) * 1.4)) * smoothstep(0.26, 0.22, depth) * smoothstep(0.66, 0.5, n);
+  c = mix(c, vec3f(0.45, 0.27, 0.05), hazard * 0.6);
+  return Cut(c, smoothstep(0.0, 0.05, seam) * 0.02 + rivet * 0.02, vec3f(0));
+}
+
+fn glow(in: SurfaceIn) -> vec4f {
+  let kind = i32(in.data.y);
+  let wp = in.world;
+  let depth = in.uv.x;
+  // The walls at the ends look along the road: their pattern goes over the depth.
+  let end = abs(in.normal.x) > 0.75;
+  let face = vec2f(select(wp.x, wp.z + wp.x, end), wp.y - in.data.z);
+  let time = frame.time.x;
+  let lit = relit(wp.xz);
+  let roof = t.rain > 0.5;
+  var k: Cut;
+  if (kind >= 3 && !(roof && depth > 0.72)) { k = cut_deck(face, depth, kind == 4); }
+  else if (frame.params[3].x > 0.0 && !roof) {
+    // The quick picture: a few bands of color.
+    k = Cut(mix(t.ground, t.crest, 0.12) * (0.55 + 0.9 * soft_fbm(face * vec2f(0.5, 1.3) + 90.0, 4)), 0.0, vec3f(0));
+  }
+  else { k = cut_face(face, depth, lit, in.view, end, time); }
+  var c = k.color;
+  var bump = k.bump;
+  // The dead cable of the grid lies in the ground. It wakes with the wave. A house has it in its roof slab.
+  let away = depth - select(1.35, 0.45, roof) - (soft_noise(vec2f(wp.x * 0.22 + 80.0, 2.0)) - 0.5) * select(0.9, 0.1, roof);
+  let cable = smoothstep(0.042, 0.022, abs(away));
+  c = mix(c, t.ground * 0.3, smoothstep(0.12, 0.05, abs(away)) * 0.8);
+  bump += sqrt(max(1.0 - away * away / 0.0036, 0.0)) * 0.05;
+
+  // The relief, from the height at the next pixels.
+  let across = cross(in.world_dy, in.normal);
+  let along = cross(in.normal, in.world_dx);
+  let area = dot(in.world_dx, across);
+  var slope = sign(area) * (dpdx(bump) * across + dpdy(bump) * along);
+  slope *= min(1.0, abs(area) / max(length(slope), 1e-9)) * smoothstep(60.0, 20.0, in.distance);
+  let normal = normalize(in.normal * abs(area) - slope + in.normal * 1e-9);
+  let grade = saturate(dot(normal, vec3f(-0.523, 0.628, 0.576)));
+  // Light of the sky from above and the left, and a warm light that comes over the edge.
+  var light = t.fill * (0.16 + 0.95 * grade * grade) + mix(t.sun, t.low, 0.5) * (0.1 + 0.5 * grade) * exp(-depth * 1.1);
+  light *= mix(1.0, 0.68, smoothstep(0.5, 7.0, depth));
+  light += t.lamp * lit * (0.2 + 0.75 * grade) * exp(-depth * 0.36) * select(1.0, 0.6, t.snow > 0.5);
+  c *= light * select(1.0, 0.6, end);
+  c += k.glow;
+  let pulse = pow(0.5 + 0.5 * sin(wp.x * 0.55 - time * 3.2), 12.0);
+  c += t.lamp * lit * (cable * (0.35 + 2.6 * pulse) + exp(-abs(away) * 2.4) * (0.05 + 0.16 * pulse) * (0.2 + 3.0 * k.color));
+  c += t.lamp * relight_front(wp.xz) * 0.1 * (k.color + 0.08);
+  // The edge that the player reads: a bright worn rim. Nothing below is brighter.
+  let rim = smoothstep(0.13, 0.02, depth);
+  c = mix(c, t.crest * 0.75, rim * 0.62) + t.crest * rim * mix(0.12, 0.2, lit);
+  let line = max(0.07, in.distance * 0.0028);
+  c += t.crest * t.edge * smoothstep(line, line * 0.4, depth);
+  // The mist takes all that is deep.
+  let low = frame.params[2].z;
+  if (wp.y - low < 12.0) {
+    c = mix(c, t.mist, smoothstep(9.0, 0.5, wp.y - low + (soft_fbm(vec2f(wp.x * 0.09 + time * 0.05 + 40.0, wp.y * 0.16 - time * 0.02 + 40.0), 4) - 0.45) * 5.0));
+  }
+  return vec4f(c, 1.0);
+}
+"
+
+const SOIL_WGSL: str = r"
+/// Dusk: soil with roots, then layers like cut paper, with stones in them.
+fn cut_face(face: vec2f, depth: f32, lit: f32, view: vec3f, end: bool, time: f32) -> Cut {
+  let n = soft_fbm(face * vec2f(0.32, 0.5) + 90.0, 4);
+  let fine = soft_fbm(face * vec2f(2.4, 4.6) + 60.0, 4);
+  // Each layer has its own thickness and its own color.
+  let wave = depth + (n - 0.47) * 2.1 + (soft_noise(vec2f(face.x * 0.11 + 70.0, 3.0)) - 0.5) * 1.6;
+  let band = wave * 1.15 + 0.32 * sin(wave * 2.3 + 1.0) + 60.0;
+  let f = fract(band);
+  let k = hash21(vec2f(floor(band), 3.0));
+  let k2 = hash21(vec2f(floor(band), 9.0));
+  let warm = mix(t.crest * vec3f(0.62, 0.42, 0.40), t.ground * vec3f(1.7, 1.15, 1.55), smoothstep(0.2, 4.5, depth));
+  var c = warm * mix(vec3f(0.62, 0.66, 0.95), vec3f(1.3, 1.02, 0.86), k) * (0.68 + 0.5 * k2) * (0.7 + 0.62 * fine);
+  c *= mix(0.55, 1.0, smoothstep(0.0, 0.16, f));
+  c *= 1.0 + 0.55 * smoothstep(0.86, 0.97, f);
+  var bump = smoothstep(0.0, 0.14, f) * 0.06 + fine * 0.09;
+  // Deep down some layers are pale sand.
+  let deep = smoothstep(2.2, 3.6, depth);
+  c = mix(c, mix(t.crest, t.low, 0.35) * (0.5 + 0.5 * fine), deep * step(0.62, k2) * smoothstep(0.05, 0.3, f) * 0.5);
+  // The dark soil at the top, with a torn lower edge.
+  let soil = smoothstep(0.12, 0.0, depth - 0.42 - (fine - 0.45) * 0.5 - (n - 0.47) * 0.5);
+  c = mix(c, t.ground * vec3f(0.75, 0.55, 0.62) * (0.6 + 0.8 * fine), soil);
+  // Stones: small ones in lines, large ones deep.
+  for (var i = 0; i < 2; i++) {
+    let size = 1.9 - 1.1 * f32(i);
+    let sq = (face * vec2f(1.0, 1.35) + vec2f(0.0, n * 1.2) + 40.0 * f32(i + 1)) * size;
+    let id = floor(sq);
+    let r = hash21(id);
+    if (r < 0.7) { continue; }
+    let q = (fract(sq) - 0.5 - (vec2f(hash21(id + 2.0), hash21(id + 5.0)) - 0.5) * 0.4) * vec2f(1.0, 1.25);
+    let ball = length(q) / (0.13 + 0.5 * (r - 0.7)) + (fine - 0.45) * 0.5;
+    let stone = smoothstep(1.0, 0.9, ball) * smoothstep(0.4, 0.8, depth);
+    c = mix(c * mix(1.0, 0.55, smoothstep(1.35, 1.0, ball) * smoothstep(0.4, 0.8, depth)), mix(warm, t.fill * 0.42, 0.5) * (0.75 + 1.6 * (r - 0.7)), stone);
+    bump = mix(bump, sqrt(max(1.0 - ball * ball, 0.0)) * 0.24 / size + fine * 0.03, stone);
+  }
+  // Roots hang from the grass.
+  if (depth < 1.7) {
+    for (var i = 0; i < 2; i++) {
+      let gap = 0.62 + 0.5 * f32(i);
+      let id = floor(face.x / gap);
+      let r = hash21(vec2f(id, 21.0 + f32(i)));
+      let long = 0.35 + 1.3 * r * r;
+      let x = (fract(face.x / gap) - 0.5) * gap + (soft_noise(vec2f(id * 7.3, depth * 2.6 + r * 40.0)) - 0.5) * 0.5;
+      let w = 0.028 * (1.0 - depth / long);
+      let root = smoothstep(w + 0.012, w - 0.004, abs(x)) * step(depth, long);
+      c = mix(c, t.crest * vec3f(0.95, 0.72, 0.62), root * 0.75);
+      bump += root * 0.03;
+    }
+  }
+  return Cut(c, bump, vec3f(0));
+}
+"
+
+const ROCK_WGSL: str = r"
+/// Quarry: benches with drill marks, and veins of copper between them.
+fn cut_face(face: vec2f, depth: f32, lit: f32, view: vec3f, end: bool, time: f32) -> Cut {
+  let n = soft_fbm(face * vec2f(0.4, 0.6) + 90.0, 4);
+  let fine = soft_fbm(face * vec2f(2.2, 2.8) + 70.0, 4);
+  // The beds are level in the world: men cut them.
+  let tall = 1.7;
+  let y = face.y / tall + (n - 0.47) * 0.16 + 60.0;
+  let row = floor(y);
+  let f = fract(y);
+  let k = hash21(vec2f(row, 5.0));
+  let slab = face.x * (0.3 + 0.16 * k) + k * 9.0 + (n - 0.47) * 0.7 + f * (k - 0.5) * 0.3;
+  let block = hash21(vec2f(floor(slab), row));
+  let g = fract(slab);
+  let crack = min(min(g, 1.0 - g) * 2.6, min(f, 1.0 - f) * tall) + (fine - 0.45) * 0.09;
+  var c = mix(t.ground, t.crest, 0.12 + 0.2 * block) * (0.55 + 0.5 * k) * (0.55 + 0.95 * fine);
+  c *= mix(0.22, 1.0, smoothstep(0.0, 0.07, crack));
+  // A ledge at the top of each bed takes the light of the moon.
+  c += t.crest * 0.34 * smoothstep(0.86, 0.97, f + (fine - 0.45) * 0.12) * smoothstep(0.02, 0.06, crack);
+  var bump = smoothstep(0.0, 0.14, crack) * 0.14 + block * 0.12 + fine * 0.13;
+  // Half of a drill hole, one after the other, in some of the blocks.
+  if (block > 0.45) {
+    let hole = fract(face.x / 0.36) - 0.5;
+    let mark = smoothstep(0.24, 0.16, abs(hole)) * smoothstep(0.12, 0.2, f) * smoothstep(0.92, 0.86, f + 0.3 * fine - 0.1);
+    c *= 1.0 + mark * (hole * 3.4 - 0.18);
+  }
+  // Copper in the rock. It catches the moon first, and later the lamps.
+  let vein = abs(soft_fbm(face * vec2f(0.32, 0.55) + vec2f(n * 1.4, 12.0), 4) - 0.44) + (fine - 0.45) * 0.03;
+  let rich = smoothstep(0.42, 0.6, soft_fbm(face * 0.23 + 7.0, 4)) * smoothstep(0.5, 1.0, depth);
+  let ore = smoothstep(0.013, 0.004, vein) * rich;
+  c = mix(c * mix(1.0, 0.6, smoothstep(0.04, 0.012, vein) * rich), vec3f(0.42, 0.17, 0.07) * (0.6 + fine), ore);
+  bump += ore * 0.05;
+  let flash = pow(saturate(soft_noise(face * 7.0 + view.xy * 9.0) * 1.35 - 0.2), 6.0);
+  let glow = vec3f(1.0, 0.42, 0.14) * ore * (0.05 + flash * (0.5 + 1.6 * lit) + 0.3 * lit);
+  return Cut(c, bump, glow);
+}
+"
+
+const ICE_WGSL: str = r"
+/// Summit: snow, blue ice that you can look into, and rock below.
+fn cut_face(face: vec2f, depth: f32, lit: f32, view: vec3f, end: bool, time: f32) -> Cut {
+  let n = soft_fbm(face * vec2f(0.3, 0.42) + 90.0, 4);
+  let fine = soft_fbm(face * vec2f(2.0, 2.6) + 70.0, 4);
+  // Two sheets in the ice, one behind the other: they move against each other when the eye moves.
+  let into = view.xy / max(view.z, 0.3);
+  let a = face - into * 0.7;
+  let b = face - into * 2.2;
+  let one = abs(soft_fbm(a * vec2f(0.5, 0.34) + 30.0, 4) - 0.45);
+  let two = soft_fbm(b * vec2f(0.24, 0.3) + 11.0, 4);
+  let blue = mix(vec3f(0.12, 0.3, 0.56), vec3f(0.03, 0.06, 0.2), smoothstep(0.5, 4.2, depth + (n - 0.47) * 1.5));
+  var c = blue * (0.45 + 1.15 * two);
+  c += vec3f(0.3, 0.55, 0.68) * smoothstep(0.035, 0.0, one) * 0.5;
+  // Bubbles that froze.
+  let bq = a * 3.4;
+  let br = hash21(floor(bq) + 7.0);
+  c += vec3f(0.35, 0.6, 0.7) * step(0.86, br) * smoothstep(0.09, 0.05, abs(length(fract(bq) - 0.5) - 0.06 - (br - 0.86) * 1.2)) * 0.35;
+  var bump = fine * 0.05;
+  // The light goes on inside: warm from the lamps, and green from the sky.
+  var glow = blue * (0.08 + 0.75 * two * two) * mix(t.accent * vec3f(0.8, 0.8, 1.2), t.lamp * vec3f(1.3, 1.0, 0.9), lit * 0.7) * (0.55 + 0.75 * lit) * exp(-depth * 0.4);
+  // Rock with snow on each step.
+  let line = 3.0 + (n - 0.47) * 3.4;
+  let rock = smoothstep(-0.05, 0.05, depth - line + (fine - 0.45) * 0.6);
+  let q = vec2f(face.x * 0.34 + face.y * 0.22, face.y * 0.55 - face.x * 0.08) + (n - 0.47) * 0.9 + 50.0;
+  let id = hash21(floor(q));
+  let e = fract(q);
+  let stone = mix(t.ground * 0.75, t.mist * 1.3, 0.35) * (0.5 + 0.75 * id) * (0.6 + 0.7 * fine) * mix(0.45, 1.0, smoothstep(0.0, 0.09, min(min(e.x, 1.0 - e.x), min(e.y, 1.0 - e.y))));
+  c = mix(c, mix(stone, vec3f(0.36, 0.42, 0.62), smoothstep(0.8, 0.92, e.y + (fine - 0.45) * 0.3)), rock);
+  bump = mix(bump, id * 0.2 + fine * 0.14, rock);
+  glow *= 1.0 - rock;
+  // Icicles below the snow. Each one is a thin lens.
+  let edge = 0.42 + (n - 0.47) * 0.9 + 0.1 * sin(face.x * 2.1);
+  if (depth < 2.2) {
+    let cell = face.x / 0.21;
+    let r = hash21(vec2f(floor(cell), 31.0));
+    let long = 0.12 + 0.95 * r * r * r;
+    let down = (depth - edge) / long;
+    let x = (fract(cell) - 0.5) / max(0.44 * (1.0 - down), 0.001);
+    let ice = step(abs(x), 1.0) * step(-0.3, down) * step(down, 1.0);
+    let lens = 0.35 + 0.65 * smoothstep(0.35, 0.75, x) + 0.5 * smoothstep(0.35, 0.0, abs(x + 0.35));
+    c = mix(c, vec3f(0.36, 0.58, 0.74) * lens, ice * 0.85);
+    glow += mix(vec3f(0.08, 0.2, 0.26), t.lamp * 0.7, lit) * ice * lens * (0.25 + 0.75 * down) * 0.6;
+  }
+  let snow = smoothstep(0.03, -0.03, depth - edge);
+  c = mix(c, mix(vec3f(0.3, 0.36, 0.6), vec3f(0.62, 0.66, 0.82), smoothstep(edge, 0.0, depth)) * (0.86 + 0.25 * fine), snow);
+  bump = mix(bump, sqrt(saturate(1.0 - depth / max(edge, 0.05))) * -0.1 + fine * 0.04, snow);
+  glow *= 1.0 - snow;
+  return Cut(c, bump, glow);
+}
+"
+
+const HOUSE_WGSL: str = r"
+/// City: the wall of a house. Floors of 2.9 m and bays of 2.5 m. The first floor is directly below the roof.
+fn cut_face(face: vec2f, depth: f32, lit: f32, view: vec3f, end: bool, time: f32) -> Cut {
+  let n = soft_fbm(face * 0.7 + 90.0, 4);
+  let top = face.y + depth;
+  let slope = clamp(dpdx(top) / select(1e-4, dpdx(face.x), abs(dpdx(face.x)) > 1e-4), -1.5, 1.5);
+  let cell = vec2f(floor(face.x / 2.5), floor(face.y / 2.9));
+  let bay = fract(face.x / 2.5) * 2.5;
+  let q = vec2f(bay - 0.55, fract(face.y / 2.9) * 2.9 - 0.75);
+  let w = vec2f(1.4, 1.55);
+  let seed = hash21(cell + select(100.0, 300.0, end));
+  let kind = hash21(cell + 40.0);
+  let streak = soft_noise(vec2f(face.x * 3.0 + 90.0, face.y * 0.35 + 70.0));
+  let course = vec2f(face.x / 0.46 + 0.5 * step(0.5, fract(face.y / 0.36)), face.y / 0.18);
+  let brick = fract(course);
+  let tone = hash21(floor(course) + 60.0);
+  // Old red brick, with plaster that is left in some places.
+  let plaster = smoothstep(0.5, 0.56, n + 0.06 * (tone - 0.5));
+  let joint = max(step(brick.x, 0.07), step(brick.y, 0.14));
+  let clay = mix(vec3f(0.42, 0.17, 0.16), t.crest * 0.7, 0.22) * (0.6 + 0.75 * tone) * mix(1.0, 0.42, joint);
+  var c = mix(clay, mix(t.ground, t.crest, 0.25) * 1.7, plaster) * (0.72 + 0.5 * n + 0.5 * (streak - 0.5));
+  var bump = 0.0;
+  // A ledge at each floor, and the dark line of its shadow.
+  let ledge = q.y + 0.75;
+  c *= 1.0 + 1.1 * smoothstep(0.17, 0.14, ledge) - 0.45 * smoothstep(2.62, 2.9, ledge);
+  // The street is far below, and its light comes up the wall.
+  var glow = c * mix(t.low, t.lamp, 0.55 * lit) * (0.35 + 0.65 * smoothstep(0.8, 8.0, depth)) * 1.3;
+  // A pipe for the rain at some of the bays, with a clamp at each floor. Water runs down beside it.
+  if (hash21(vec2f(cell.x, 77.0)) > 0.55) {
+    let x = (bay - 0.2) / 0.09;
+    let pipe = smoothstep(1.1, 0.95, abs(x));
+    c = mix(c * (1.0 - 0.45 * smoothstep(2.6, 1.0, abs(x - 0.6))), t.ground * (0.7 + 1.5 * smoothstep(0.9, 0.2, abs(x + 0.35))) * mix(1.0, 1.6, step(abs(ledge - 1.3), 0.07)), pipe);
+  }
+  let run = soft_noise(vec2f(face.x * 5.0 + 20.0, 4.0));
+  let water = smoothstep(0.66, 0.76, run) * (0.4 + 0.6 * soft_noise(vec2f(face.x * 9.0, face.y * 1.6 + time * 7.0)));
+  glow += t.low * water * 0.16 * exp(-max(depth - 0.4, 0.0) * 0.12);
+  let out = max(max(-q.x, q.x - w.x), max(-q.y, q.y - w.y));
+  // A window needs the full wall below the roof, also when the roof has a slope.
+  if (min(top - slope * q.x, top + slope * (w.x - q.x)) - face.y + q.y - w.y > 0.75) {
+    c *= mix(0.45, 1.0, smoothstep(0.0, 0.14, out));
+    c = mix(c, t.crest * 0.3, step(out, 0.17) * step(0.0, out) * step(q.y, 0.0));
+    if (out < 0.0) {
+      let v = -view;
+      let dir = select(vec3f(v.x, v.y, -v.z), vec3f(v.z, v.y, abs(v.x)), end);
+      let hue = select(mix(t.lamp, vec3f(1.0, 0.6, 0.22), 0.6) * 1.5, select(vec3f(0.35, 0.85, 0.8), t.accent * vec3f(1.0, 0.8, 1.0), kind > 0.93), kind > 0.8);
+      // Few people have light before the wave: a candle. Then room after room goes on.
+      let on = max(0.6 * step(0.78, seed), step(0.3, seed) * smoothstep(seed * 0.8, seed * 0.8 + 0.12, lit) * (1.25 + 0.6 * kind));
+      let bars = smoothstep(0.02, 0.035, min(abs(q.x - 0.7), abs(q.y - 1.05))) * smoothstep(0.0, -0.04, out);
+      // The glass has the sky in it.
+      let sky = mix(t.mid, t.low, saturate(q.y / w.y + 0.25 * sin(face.x * 1.7 + view.x * 5.0))) * (0.2 + 0.24 * kind);
+      var room = sky * smoothstep(0.42, 0.5, fract(q.x * 0.4 + q.y * 0.3 + seed + view.x)) + sky * 0.5;
+      if (on > 0.0) {
+        let size = vec3f(w.x + 1.0, 2.7, 2.6);
+        let hit = cut_box(vec3f(q.x + 0.5, q.y + 0.7, 0.0), size, dir);
+        var wall = vec3f(0.62);
+        if (hit.w > 1.5) {
+          let r = hash21(vec2f(seed * 91.0, 3.0));
+          let box = abs(vec2f(hit.x - size.x * (0.3 + 0.4 * r), hit.y - 1.2)) - select(vec2f(0.4, 0.3), vec2f(0.4, 1.1), r > 0.6);
+          wall = mix(vec3f(0.3), wall, smoothstep(0.0, 0.03, max(box.x, box.y)));
+        } else if (hit.w > 0.5) { wall = select(vec3f(0.9), vec3f(0.32), dir.y < 0.0); }
+        let g = hit.xyz - vec3f(size.x * 0.5, 2.3, size.z * 0.5);
+        wall *= 1.1 / (0.7 + dot(g, g));
+        // A person at some windows, and a curtain at others.
+        let who = hash21(vec2f(seed * 53.0, 7.0));
+        if (who > 0.74) {
+          let b = vec2f(q.x + 0.5, q.y + 0.7) + dir.xy * (0.7 / max(dir.z, 0.05)) - vec2f(size.x * (0.25 + 1.6 * (who - 0.74)) + 0.05 * sin(time * 0.6 + who * 90.0), 0.0);
+          wall *= smoothstep(-0.02, 0.02, min(length(b - vec2f(0.0, 1.62)) - 0.13, max(abs(b.x) - 0.24 + 0.05 * b.y, b.y - 1.42)));
+        } else if (who < 0.3) { wall = mix(wall, vec3f(0.5) * (0.7 + 0.3 * sin(q.x * 40.0)), step(0.36 + who, abs(q.x - 0.7))); }
+        room = room * 0.3 + wall * hue * (1.0 + 0.9 * kind) * on;
+      }
+      c = mix(c * 0.5, vec3f(0), bars);
+      glow = mix(glow, room, bars);
+    } else {
+      // The light of a window falls on the wall around it.
+      glow += c * t.lamp * step(0.3, seed) * step(kind, 0.8) * lit * exp(-out * 3.4) * 1.3;
+    }
+  }
+  return Cut(c, bump, glow);
+}
+"

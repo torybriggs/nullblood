@@ -1,0 +1,257 @@
+/// A veiled figure in marble, 2 m tall, from a distance function. The feet are at y = 0 and the face looks to +Z.
+/// The shapes are hard parts below, cloth that falls from them by gravity, and folds in the cloth.
+namespace labhall
+
+/// The middle of the face. The mesh has the most detail there.
+pub const FACE: math.Vec3 = math.Vec3 { x: -0.020, y: 1.790, z: 0.115 }
+
+/// `cells` is the number of grid cells along the height.
+pub fn statue(cells: u32) -> nullblood.r3d.Shape { statue_net(cells).shape() }
+
+pub fn statue_net(cells: u32) -> nullblood.model.Net {
+    let step = 2.0 / std.num.max(cells, 24).to_f32()
+    // Four cells of air on each side. The lens makes the head larger in the grid.
+    let low = math.Vec3.new(-0.62, 0.0, -0.50).sub(math.Vec3.splat(step * 4.3))
+    let high = math.Vec3.new(0.62, 2.28, 0.62).add(math.Vec3.splat(step * 4.3))
+    let size = high.sub(low).scale(0.25 / step)
+    let g = nullblood.model.Grid {
+        low, step, blocks: [size.x.ceil().to_u32(), size.y.ceil().to_u32(), size.z.ceil().to_u32()]
+        focus: FACE, near: 0.25, lens: 0.8
+    }
+    nullblood.model.carve(g) { p, cell => figure(p, cell) }
+}
+
+// Distance functions. All lengths are in meters.
+
+/// The smaller of two distances, with a round joint of width `k`.
+@inline
+priv fn join(a: f32, b: f32, k: f32) -> f32 {
+    let h = std.f32.max(k - (a - b).abs(), 0.0)
+    std.f32.min(a, b) - h * h * 0.25 / k
+}
+
+/// The larger of two distances, with a round edge.
+@inline
+priv fn cut(a: f32, b: f32, k: f32) -> f32 { 0.0 - join(0.0 - a, 0.0 - b, k) }
+
+@inline
+priv fn egg(x: f32, y: f32, z: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let (a, b, c) = (x / rx, y / ry, z / rz)
+    let far = (a * a + b * b + c * c).sqrt()
+    let (d, e, f) = (a / rx, b / ry, c / rz)
+    far * (far - 1.0) / std.f32.max((d * d + e * e + f * f).sqrt(), 0.0001)
+}
+
+@inline
+priv fn ball(x: f32, y: f32, z: f32, r: f32) -> f32 { (x * x + y * y + z * z).sqrt() - r }
+
+/// A capsule from `a` to `b`.
+@inline
+priv fn limb(x: f32, y: f32, z: f32, a: math.Vec3, b: math.Vec3, r: f32) -> f32 {
+    let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z)
+    let t = std.f32.clamp(((x - a.x) * dx + (y - a.y) * dy + (z - a.z) * dz) / (dx * dx + dy * dy + dz * dz), 0.0, 1.0)
+    ball(x - a.x - dx * t, y - a.y - dy * t, z - a.z - dz * t, r)
+}
+
+/// Cloth that lies on a bar from `a` to `b` and falls straight down from it.
+@inline
+priv fn fall(x: f32, y: f32, z: f32, a: math.Vec3, b: math.Vec3, r: f32) -> f32 {
+    let (dx, dz) = (b.x - a.x, b.z - a.z)
+    let t = std.f32.clamp(((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz), 0.0, 1.0)
+    ball(x - a.x - dx * t, std.f32.max(y - a.y - (b.y - a.y) * t, 0.0), z - a.z - dz * t, r)
+}
+
+@overflow(wrap)
+@inline
+priv fn grain(x: u32, y: u32, z: u32) -> f32 {
+    let h = (x * 0x8da6_b343) ^ (y * 0xd816_3841) ^ (z * 0xcb1a_b31f)
+    let m = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    ((m ^ (m >> 13)) & 0xffff).to_f32() / 65535.0
+}
+
+/// Smooth noise from 0 to 1.
+@overflow(wrap)
+priv fn noise(x: f32, y: f32, z: f32) -> f32 {
+    let (fx, fy, fz) = (x.floor(), y.floor(), z.floor())
+    let (u, v, w) = (x - fx, y - fy, z - fz)
+    let (i, j, k) = (fx.to_i32().to_u32(), fy.to_i32().to_u32(), fz.to_i32().to_u32())
+    let (a, b, c) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v), w * w * (3.0 - 2.0 * w))
+    let p = std.f32.lerp(std.f32.lerp(grain(i, j, k), grain(i + 1, j, k), a), std.f32.lerp(grain(i, j + 1, k), grain(i + 1, j + 1, k), a), b)
+    let q = std.f32.lerp(std.f32.lerp(grain(i, j, k + 1), grain(i + 1, j, k + 1), a), std.f32.lerp(grain(i, j + 1, k + 1), grain(i + 1, j + 1, k + 1), a), b)
+    std.f32.lerp(p, q, c)
+}
+
+/// Heavy cloth: round tubes with narrow valleys between them. 0 is a valley, 1 is the top of a tube.
+@inline
+priv fn tubes(n: f32) -> f32 {
+    let t = (n - 0.5) * 3.8
+    let s = std.f32.min((t * t + 0.04).sqrt(), 1.0)
+    s * (2.0 - s)
+}
+
+/// Thin cloth: narrow ridges with flat cloth between them.
+@inline
+priv fn ridges(n: f32) -> f32 {
+    let t = std.f32.max(1.0 - (n - 0.5) * (n - 0.5) * 30.0, 0.0)
+    t * t
+}
+
+/// How much of a ridge with this width the grid can show.
+@inline
+priv fn seen(width: f32, cell: f32) -> f32 { std.f32.clamp(width / cell * 0.8 - 1.0, 0.0, 1.0) }
+
+const NECK: math.Vec3 = math.Vec3 { x: 0.0, y: 1.665, z: -0.005 }
+/// The head bows and turns a little.
+const BOW_SIN: f32 = 0.2079
+const BOW_COS: f32 = 0.9781
+const TILT_SIN: f32 = 0.0698
+const TILT_COS: f32 = 0.9976
+
+/// The head below the veil. The origin is between the eyes, in the middle of the skull.
+priv fn head(x: f32, y: f32, z: f32) -> f32 {
+    let s = x.abs()
+    let skull = egg(x, y - 0.022, z + 0.012, 0.077, 0.100, 0.098)
+    let jaw = egg(x, y + 0.045, z - 0.020, 0.055, 0.082, 0.064)
+    let d = join(skull, jaw, 0.030)
+    d = join(d, ball(s - 0.037, y + 0.028, z - 0.050, 0.025), 0.026)
+    d = join(d, egg(s - 0.022, y - 0.022, z - 0.075, 0.026, 0.008, 0.011), 0.020)
+    // The sockets and the closed eyes.
+    d = cut(d, 0.0 - egg(s - 0.030, y + 0.004, z - 0.097, 0.018, 0.012, 0.014), 0.016)
+    d = join(d, egg(s - 0.030, y + 0.005, z - 0.0675, 0.0165, 0.0120, 0.0150), 0.006)
+    // The nose, with its bridge, tip and wings.
+    let nose = limb(x, y, z, math.Vec3.new(0.0, 0.014, 0.080), math.Vec3.new(0.0, -0.036, 0.104), 0.0075)
+    nose = join(nose, ball(x, y + 0.038, z - 0.104, 0.0095), 0.008)
+    nose = join(nose, egg(s - 0.0115, y + 0.041, z - 0.093, 0.0072, 0.0075, 0.0105), 0.006)
+    d = join(d, nose, 0.012)
+    // The mouth and the chin.
+    d = join(d, egg(x, y + 0.070, z - 0.064, 0.032, 0.030, 0.024), 0.016)
+    let upper = egg(s - 0.006, y + 0.0665 + s * 0.10, z - 0.0835 + s * 0.22, 0.0175, 0.0062, 0.0105)
+    let lower = egg(x, y + 0.0785 - s * 0.10, z - 0.0815 + s * 0.22, 0.0185, 0.0078, 0.0110)
+    d = join(d, join(upper, lower, 0.0022), 0.005)
+    // A line where the lids meet.
+    let (a, b) = ((s - 0.030) / 0.017, (y + 0.0125 - (s - 0.030) * (s - 0.030) * 12.0) / 0.0030)
+    if z > 0.03 { d += 0.0011 * std.f32.max(1.0 - a * a, 0.0) * std.f32.max(1.0 - b * b, 0.0) }
+    join(d, egg(x, y + 0.108, z - 0.062, 0.021, 0.016, 0.018), 0.018)
+}
+
+const SHOULDER: math.Vec3 = math.Vec3 { x: 0.170, y: 1.500, z: -0.015 }
+const ELBOW: math.Vec3 = math.Vec3 { x: 0.232, y: 1.165, z: 0.020 }
+const WRIST: math.Vec3 = math.Vec3 { x: 0.040, y: 1.225, z: 0.185 }
+
+/// The body in its cloth, without folds. Gives the long veil and the robe below it.
+priv fn cloth(x: f32, y: f32, z: f32) -> (f32, f32) {
+    let s = x.abs()
+    let robe: f32 = 1.0
+    if y < 1.2 {
+        // The robe gets wide at the floor. One knee pushes it, and the cloth falls from the knee.
+        let low = std.f32.max(1.1 - y, 0.0)
+        let foot = std.f32.max(0.16 - y, 0.0)
+        let (rx, rz) = (0.165 + low * 0.062 + foot * foot * 2.6, 0.130 + low * 0.075 + foot * foot * 2.6)
+        let round = ((x / rx) * (x / rx) + (z / rz) * (z / rz)).sqrt()
+        robe = (round - 1.0) * std.f32.min(rx, rz)
+        let knee = fall(x, y, z, math.Vec3.new(-0.075, 0.86, 0.040), math.Vec3.new(-0.095, 0.60, 0.120), 0.080)
+        robe = join(robe, knee, 0.06)
+        robe = std.f32.max(robe, y - 1.15)
+    }
+    let veil: f32 = 1.0
+    if y > 0.55 {
+        let shoulders = limb(s, y, z, math.Vec3.new(0.0, 1.555, -0.020), SHOULDER, 0.060)
+        // From the head the veil falls to the shoulders like a tent, and it covers the neck.
+        let down = std.f32.clamp(1.80 - y, 0.0, 0.36)
+        let (hx, hz) = (0.094 + down * 0.05 + down * down * 0.90, 0.084 + down * down * 0.42)
+        let tent = (((x / hx) * (x / hx) + ((z + 0.016) / hz) * ((z + 0.016) / hz)).sqrt() - 1.0) * hz
+        veil = join(shoulders, cut(tent, y - 1.80, 0.03), 0.07)
+        veil = join(veil, egg(x, y - 1.36, z, 0.165, 0.22, 0.118), 0.05)
+        veil = join(veil, ball(s - 0.068, y - 1.375, z - 0.075, 0.062), 0.05)
+        veil = join(veil, limb(s, y, z, SHOULDER, ELBOW, 0.056), 0.05)
+        veil = join(veil, fall(s, y, z, ELBOW, WRIST, 0.046), 0.05)
+        // The back of the veil falls from the shoulders.
+        veil = join(veil, fall(s, y, z, math.Vec3.new(0.0, 1.46, -0.065), math.Vec3.new(0.17, 1.44, -0.045), 0.062), 0.06)
+    }
+    (veil, robe)
+}
+
+/// The hands lie on each other below the cloth.
+priv fn hands(x: f32, y: f32, z: f32) -> f32 {
+    let d = join(egg(x - 0.030, y - 1.243, z - 0.212, 0.048, 0.034, 0.026), egg(x + 0.035, y - 1.222, z - 0.200, 0.050, 0.034, 0.026), 0.01)
+    for i in 0..4 {
+        let k = i.to_f32()
+        let a = math.Vec3.new(0.004, 1.268 - k * 0.0185, 0.236 - k * 0.001)
+        let b = math.Vec3.new(-0.066 + (k - 1.4).abs() * 0.006, 1.262 - k * 0.0195, 0.219)
+        d = join(d, limb(x, y, z, a, b, 0.0088), 0.005)
+    }
+    d
+}
+
+/// The distance to the statue.
+pub fn figure(p: math.Vec3, cell: f32) -> f32 {
+    let x = p.x - 0.020 * (p.y * 2.9 - 0.4).sin()
+    let (y, z) = (p.y, p.z)
+    let (veil, robe) = cloth(x, y, z)
+    let round = (x * x + z * z + 0.0016).sqrt()
+    // The direction around the body: folds spread from the neck and from the waist.
+    let (u, w) = (x / round, z / round)
+    let front = std.f32.smoothstep(-0.3, 0.8, w)
+
+    let skin = std.f32.min(veil, robe)
+    // The folds move the surface by less than 3 cm. Farther away only the side of the surface is important.
+    if skin.abs() < 0.03 + cell * 2.0 {
+        let low = std.f32.smoothstep(1.62, 0.75, y)
+        // Long folds, and small ones on them. A slow turn keeps them from being straight lines.
+        let bend = y * 0.55
+        let long = noise(u * 4.2 + bend * 0.7, y * 0.9 + 7.0, w * 4.2 - bend)
+        let small = noise(u * 7.5 - bend, y * 1.7 + 31.0, w * 7.5 + bend)
+        let thin = seen(round * 0.06, cell)
+        if veil < 0.08 + cell * 2.0 {
+            let deep = std.f32.lerp(0.006, 0.021, low)
+            let calm = 1.0 - 0.75 * std.f32.smoothstep(0.13, 0.05, ball(x, (y - 1.245) * 1.2, z - 0.22, 0.0))
+            // Below the chin the cloth hangs in curves from shoulder to shoulder, and not in long folds.
+            let chest = std.f32.smoothstep(1.27, 1.36, y) * std.f32.smoothstep(1.67, 1.60, y) * std.f32.smoothstep(0.19, 0.09, x.abs()) * std.f32.smoothstep(0.1, 0.6, w)
+            let plain = 1.0 - 0.8 * chest
+            if chest > 0.0 {
+                let curve = y - (x * x + 0.0016).sqrt() * 0.75
+                veil -= chest * 0.015 * (tubes(noise(x * 3.0 + 3.0, curve * 17.0, 9.5)) - 0.35)
+            }
+            veil -= (deep * tubes(long) + std.f32.lerp(0.0035, 0.0055, low) * ridges(small) * thin) * calm * plain - deep * 0.6
+        }
+        if robe < 0.08 + cell * 2.0 {
+            let pleat = noise(u * 5.0 + 40.0 + bend * 0.3, y * 0.7, w * 5.0)
+            let deep = std.f32.lerp(0.027, 0.015, std.f32.smoothstep(0.0, 1.0, y))
+            robe -= deep * tubes(pleat) + 0.004 * ridges(small) * thin - deep * 0.6
+        }
+        // The hem of the veil: higher at the front, with a wave from the folds.
+        veil = cut(veil, 0.70 + 0.14 * front - 0.05 * tubes(long) - y, 0.012)
+    }
+    let near = ball(x, y - 1.245, z - 0.215, 0.0)
+    if near < 0.16 { veil = join(veil, hands(x, y, z) - 0.003, 0.014) }
+    let d = join(veil, robe, 0.010)
+
+    let far = ball(x, y - 1.80, z - 0.01, 0.17)
+    if far > 0.10 { return cut(std.f32.min(d, far), 0.0 - y, 0.006) }
+    // Into the space of the head.
+    let (hx, hy, hz) = (x - NECK.x, y - NECK.y, z - NECK.z)
+    let (tx, ty) = (hx * TILT_COS + hy * TILT_SIN, hy * TILT_COS - hx * TILT_SIN)
+    let (fy, fz) = (ty * BOW_COS + hz * BOW_SIN - 0.155, hz * BOW_COS - ty * BOW_SIN - 0.012)
+    let hair = egg(tx, fy - 0.024, fz + 0.034, 0.093, 0.106, 0.098)
+    let bun = ball(tx, fy - 0.020, fz + 0.120, 0.050)
+    let top = join(join(head(tx, fy, fz), hair, 0.018), bun, 0.05)
+    // A cord holds the veil on the head. Below it the cloth falls in folds beside the face, and it is thin and
+    // almost flat on the face. The folds spread from the crown, as the folds of the body do.
+    let bare = std.f32.smoothstep(0.045, 0.085, ball(tx, (fy + 0.030) * 0.55, fz - 0.095, 0.0))
+    let level = fy - 0.056 - fz * 0.16
+    let loose = std.f32.smoothstep(0.0, -0.075, level)
+    let ring = (tx * tx + fz * fz + 0.0012).sqrt()
+    let (hu, hw) = (tx / ring, fz / ring)
+    let drift = fy * 2.2
+    let broad = noise(hu * 3.0 + drift + 11.0, fy * 3.0, hw * 3.0 + 5.0)
+    let fine = noise(hu * 7.0 + drift * 1.6, fy * 6.0 + 4.0, hw * 7.0)
+    top -= 0.0030 + bare * loose * (0.0125 * tubes(broad) - 0.003) + ridges(fine) * seen(ring * 0.06, cell) * std.f32.lerp(0.0009, 0.0024, bare)
+    let (ex, ez) = (tx / 0.0945, (fz + 0.022) / 0.1035)
+    let across = ((ex * ex + ez * ez).sqrt() - 1.0) * 0.098
+    let cord = (across * across + level * level).sqrt() - 0.0062 - 0.0011 * (hu * 34.0 + hw * 21.0 + level * 260.0).sin()
+    top = join(top, cord, 0.004)
+    // The threads of the cloth, where the cells are small enough.
+    let thread = seen(0.0024, cell)
+    if thread > 0.0 { top -= 0.00024 * thread * (tx * 1250.0 + fy * 260.0).sin() * (fy * 1250.0 - tx * 260.0).sin() }
+    join(d, top, 0.035)
+}

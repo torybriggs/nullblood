@@ -1,0 +1,105 @@
+namespace nullblood.phys
+
+// Clip the two support features in the contact plane. A box face and a
+// second quadrilateral can make at most eight vertices.
+priv struct Face {
+    v: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    count: u64 = 0
+}
+
+priv fn support(h: Hull, offset: math.Vec3, n: math.Vec3, height: f32) -> Face {
+    let f = Face {}
+    let (_,top) = project(h,n)
+    for i in 0..h.count {
+        if h.v[i].dot(n)+h.radius >= top-0.001 {
+            let p = h.v[i].add(offset)
+            f.v[f.count] = p.add(n.scale(height-p.dot(n)))
+            f.count += 1
+        }
+    }
+    if f.count > 4 { f.count = 4 }
+    if f.count == 4 {
+        // Box bits enumerate the two edges first. Put the diagonal third.
+        let tmp = f.v[3]
+        f.v[3] = f.v[2]
+        f.v[2] = tmp
+    }
+    f
+}
+
+priv fn append_point(mut face: Face, p: math.Vec3) {
+    if face.count > 0 && face.v[face.count-1].distance_sq(p) < 1.0e-12 { return }
+    if face.count < 8 {
+        face.v[face.count] = p
+        face.count += 1
+    }
+}
+
+priv fn clip_edge(mut face: Face, start: math.Vec3, inward: math.Vec3) {
+    if face.count == 0 { return }
+    let result = Face {}
+    let prev = face.v[face.count-1]
+    let dp = prev.sub(start).dot(inward)
+    for i in 0..face.count {
+        let p = face.v[i]
+        let d = p.sub(start).dot(inward)
+        if (dp < 0.0) != (d < 0.0) {
+            append_point(mut result,prev.add(p.sub(prev).scale(dp/(dp-d))))
+        }
+        if d >= 0.0 { append_point(mut result,p) }
+        prev = p
+        dp = d
+    }
+    if result.count > 1 && result.v[0].distance_sq(result.v[result.count-1]) < 1.0e-12 {
+        result.count -= 1
+    }
+    face = move result
+}
+
+priv fn clipped(mut subject: Face, boundary: Face, n: math.Vec3) -> Patch {
+    let fallback = subject.v[0]
+    let centre = math.Vec3.ZERO
+    for i in 0..boundary.count { centre = centre.add(boundary.v[i]) }
+    centre = centre.scale(1.0/boundary.count.to_f32())
+    for i in 0..boundary.count {
+        let start = boundary.v[i]
+        let e = boundary.v[(i+1)%boundary.count].sub(start)
+        let inward = n.cross(e)
+        if centre.sub(start).dot(inward) < 0.0 { inward = inward.neg() }
+        clip_edge(mut subject,start,inward)
+    }
+    let result = Patch {}
+    if subject.count == 0 {
+        result.points[0] = fallback
+        return result
+    }
+    result.count = std.num.min(subject.count,4)
+    for i in 0..result.count {
+        result.points[i] = subject.v[i*subject.count/result.count]
+    }
+    // Solve opposite corners together.
+    if result.count == 4 {
+        let x = result.points[1]
+        result.points[1] = result.points[2]
+        result.points[2] = x
+    }
+    result
+}
+
+priv fn patch3(a: Hull, b: Hull, d: math.Vec3, n: math.Vec3) -> Patch {
+    let (_,ah) = project(a,n)
+    let (bl,_) = project(b,n)
+    let height = (ah+bl+d.dot(n))*0.5
+    let left = support(a,math.Vec3.ZERO,n,height)
+    let right = support(b,d,n.neg(),-height)
+    let patch = Patch {}
+    if left.count == 1 { patch.points[0] = left.v[0] }
+    else if right.count == 1 { patch.points[0] = right.v[0] }
+    else if left.count >= 3 { return clipped(mut right,left,n) }
+    else if right.count >= 3 { return clipped(mut left,right,n) }
+    else {
+        let cp = math.closest_seg_seg(left.v[0],left.v[1],right.v[0],right.v[1])
+        patch.points[0] = cp.point_a.add(cp.point_b).scale(0.5)
+    }
+    patch
+}

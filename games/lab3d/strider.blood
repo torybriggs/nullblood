@@ -1,0 +1,248 @@
+/// A tall pack animal that walks around the machine. It has one skin and 16 bones. Each foot stays at one
+/// place on the floor until it lifts, and the knees follow from the hips and the feet.
+namespace lab3d
+
+/// The path is a circle. A step covers `STRIDE` meters of it.
+const PATH: f32 = 6.95
+const SPEED: f32 = 0.74
+const STRIDE: f32 = 1.75
+/// The part of a step in which a foot is on the floor.
+const STAND: f32 = 0.66
+const START: f32 = -0.42
+
+const HIP: f32 = 2.42
+const KNEE: f32 = 1.24
+const ANKLE: f32 = 0.17
+/// Bones: body, neck, head, tail, and then upper leg, lower leg and foot for each leg.
+const LEG: u32 = 4
+/// Hips of the legs: left front, right front, left back, right back.
+const HIPS: [math.Vec2; 4] = [math.Vec2 { x: 0.34, y: 0.78 }, math.Vec2 { x: -0.34, y: 0.78 }, math.Vec2 { x: 0.34, y: -0.80 }, math.Vec2 { x: -0.34, y: -0.80 }]
+/// When each leg lifts, as a part of a step: a walk moves the back leg and then the front leg of one side.
+const PHASE: [f32; 4] = [0.25, 0.75, 0.0, 0.5]
+const NECK: math.Vec3 = math.Vec3 { x: 0.0, y: 2.98, z: 1.02 }
+const HEAD: math.Vec3 = math.Vec3 { x: 0.0, y: 4.16, z: 1.72 }
+const TAIL: math.Vec3 = math.Vec3 { x: 0.0, y: 3.02, z: -1.16 }
+
+pub struct Strider {
+    hide: nullblood.r3d.Mesh
+    body: nullblood.r3d.Group
+    /// The cloth and the bags do not bend, so they are usual meshes.
+    gear: Vec<nullblood.r3d.Group> = []
+    skin: nullblood.r3d.MaterialId
+    cloth: nullblood.r3d.MaterialId
+    leather: nullblood.r3d.MaterialId
+    canvas: nullblood.r3d.MaterialId
+}
+
+pub fn Strider.open(mut s: nullblood.r3d.Scene) -> Strider {
+    let skin = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x7A5F47), second: nullblood.r3d.rgb(0x33251D), mottle: 0.75, rough: 0.72, finish: .Stone, size: 0.55, relief: 0.35, grain: 0.7
+    })
+    let cloth = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x9C2416), second: nullblood.r3d.rgb(0x480F0A), mottle: 0.4, rough: 0.82, finish: .Brushed, size: 0.7, relief: 0.4
+        wear: 0.3, worn: nullblood.r3d.rgb(0xD9A441), worn_metal: 0.0
+    })
+    let leather = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x4A2A18), second: nullblood.r3d.rgb(0x24140C), mottle: 0.5, rough: 0.48, size: 0.4, relief: 0.6, wear: 0.4, worn: nullblood.r3d.rgb(0x9A6A3C), worn_metal: 0.0
+    })
+    let canvas = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0xB59A70), second: nullblood.r3d.rgb(0x6B5234), mottle: 0.6, rough: 0.88, finish: .Brushed, size: 0.5, relief: 0.5, wear: 0.25, worn: nullblood.r3d.rgb(0x6B4A2C), worn_metal: 0.0
+    })
+    let hide = s.skin(hide_shape()) { p => hold_of(p) }
+    let body = s.place(hide, nullblood.r3d.Instance { material: skin })
+    let t = Strider { hide, body, skin, cloth, leather, canvas }
+    let blanket = nullblood.r3d.Shape.new()
+    blanket.add(nullblood.r3d.tube(1.25, 24, 48) { a, y =>
+        let hem = 0.025 + 0.02 * (a * 11.0).sin() + 0.03 * std.f32.smoothstep(0.12, 0.0, std.f32.min(y, 1.25 - y))
+        trunk(a, y + 0.62) + hem
+    }, math.Vec3.new(0.0, TRUNK_Y, -0.63), math.Quat.from_rotation_x(TAU * 0.25))
+    t.gear.push(s.place(s.mesh(blanket), nullblood.r3d.Instance { material: cloth }))
+    let bags = nullblood.r3d.Shape.new()
+    let straps = nullblood.r3d.Shape.new()
+    for side in [-1.0f32, 1.0] {
+        let lean = math.Quat.from_rotation_z(side * 0.10)
+        for (z, height, depth) in [(0.27f32, 0.62f32, 0.52f32), (-0.30, 0.50, 0.44)] {
+            let at = math.Vec3.new(side * 0.60, 2.88, z)
+            bags.add(nullblood.r3d.box(0.28, height, depth, 0.12, 5), at, lean)
+            // A flap closes each bag, and two belts hold it.
+            straps.add(nullblood.r3d.box(0.31, height * 0.34, depth + 0.03, 0.10, 5), at.add(lean.mul_vec3(math.Vec3.new(0.0, height * 0.36, 0.0))), lean)
+            for k in [-0.25f32, 0.25] {
+                straps.add(nullblood.r3d.box(0.305, height + 0.03, 0.045, 0.012), at.add(math.Vec3.new(0.0, 0.0, k * depth)), lean)
+            }
+        }
+    }
+    // Two rolled mats on the back hold the bags.
+    for (radius, length, y, z) in [(0.17f32, 1.15f32, 3.53f32, 0.02f32), (0.13, 0.95, 3.50, -0.32)] {
+        let turn = math.Quat.from_rotation_z(TAU * 0.25)
+        bags.add(nullblood.r3d.cylinder(radius, length, -1.0, 0.05, 24), math.Vec3.new(0.0, y, z), turn)
+        for x in [-0.32f32, 0.32] { straps.add(nullblood.r3d.cylinder(radius + 0.012, 0.06, -1.0, 0.008, 24), math.Vec3.new(x * length, y, z), turn) }
+    }
+    t.gear.push(s.place(s.mesh(bags), nullblood.r3d.Instance { material: canvas }))
+    t.gear.push(s.place(s.mesh(straps), nullblood.r3d.Instance { material: leather }))
+    t
+}
+
+/// The place on the path after `s` meters, and the direction of the walk.
+priv fn path(s: f32) -> (math.Vec3, math.Quat) {
+    let a = START + s / PATH
+    (math.Vec3.new(a.sin() * PATH, 0.0, a.cos() * PATH), math.Quat.from_rotation_y(a + TAU * 0.25))
+}
+
+/// The place of step `count` of a leg: below the hip in the middle of its time on the floor.
+priv fn footprint(leg: u64, count: f32) -> math.Vec3 {
+    let (at, turn) = path((count + PHASE[leg] + STAND * 0.5) * STRIDE)
+    at.add(turn.mul_vec3(math.Vec3.new(HIPS[leg].x, 0.0, HIPS[leg].y)))
+}
+
+/// Where a foot is after `s` meters, and how far it is off the floor. It is constant while the foot stands.
+priv fn step(leg: u64, s: f32) -> (math.Vec3, f32) {
+    let k = s / STRIDE - PHASE[leg]
+    let count = k.floor()
+    let part = k - count
+    if part < STAND { return (footprint(leg, count), 0.0) }
+    let k = (part - STAND) / (1.0 - STAND)
+    let ease = k * k * (3.0 - 2.0 * k)
+    (footprint(leg, count).lerp(footprint(leg, count + 1.0), ease), (k * PI).sin() * 0.30 * (1.2 - 0.4 * k))
+}
+
+/// Moves the animal to time `t`.
+pub fn Strider.pose(a: Strider, mut s: nullblood.r3d.Scene, t: f32) {
+    let far = t * SPEED
+    let beat = far / STRIDE * TAU
+    let (at, turn) = path(far)
+    // The body sinks a little each time a leg takes the weight, and it leans to the leg that stands.
+    let lean = turn.mul(math.Quat.from_rotation_z((beat + 0.8).sin() * 0.022)).mul(math.Quat.from_rotation_x((beat * 2.0).sin() * 0.012))
+    let root = at.add(math.Vec3.Y.scale(-0.10 + 0.022 * (beat * 2.0 + 0.6).cos()))
+    let back = lean.conjugate()
+    let bones: Vec<nullblood.r3d.Bone> = [nullblood.r3d.Bone {}]
+    // The neck pumps with the front legs. The head stays level and looks around slowly.
+    let nod = 0.045 * (beat * 2.0 + 1.9).sin()
+    let look = 0.30 * (t * 0.31).sin() + 0.12 * (t * 0.83).sin()
+    let neck = nullblood.r3d.Bone.new(NECK, NECK, math.Quat.from_rotation_y(look * 0.45).mul(math.Quat.from_rotation_x(nod)))
+    let top = neck.turn.mul_vec3(HEAD).add(neck.shift)
+    bones.push(neck)
+    bones.push(nullblood.r3d.Bone.new(HEAD, top, math.Quat.from_rotation_y(look).mul(math.Quat.from_rotation_x(0.0 - nod * 0.6))))
+    bones.push(nullblood.r3d.Bone.new(TAIL, TAIL, math.Quat.from_rotation_z(0.16 * (beat + 0.5).sin()).mul(math.Quat.from_rotation_x(0.10 + 0.05 * (beat * 2.0).sin()))))
+    for i in 0..4 {
+        let (foot, lift) = step(i, far)
+        let hip = math.Vec3.new(HIPS[i].x, HIP, HIPS[i].y)
+        let ankle = back.mul_vec3(foot.add(math.Vec3.Y.scale(ANKLE + lift)).sub(root))
+        // The knee of a front leg points ahead, and the joint of a back leg points back.
+        let side = math.Vec3.new(0.0, 0.0, if i < 2 { 1.0 } else { -1.0 })
+        let knee = nullblood.r3d.knee(hip, ankle, HIP - KNEE, KNEE - ANKLE, side)
+        bones.push(limb(hip, hip, knee))
+        bones.push(limb(math.Vec3.new(hip.x, KNEE, hip.z), knee, ankle))
+        // A foot in the air points down.
+        bones.push(nullblood.r3d.Bone.new(math.Vec3.new(hip.x, ANKLE, hip.z), ankle, back.mul(turn).mul(math.Quat.from_rotation_x(lift * 2.2))))
+    }
+    s.pose(a.hide, bones)
+    s.set(a.body, [nullblood.r3d.Instance { at: root, turn: lean, material: a.skin }])
+    s.set(a.gear[0], [nullblood.r3d.Instance { at: root, turn: lean, material: a.cloth }])
+    s.set(a.gear[1], [nullblood.r3d.Instance { at: root, turn: lean, material: a.canvas }])
+    s.set(a.gear[2], [nullblood.r3d.Instance { at: root, turn: lean, material: a.leather }])
+}
+
+/// A part of a leg that hangs down from `rest` and now goes from `from` to `to`.
+priv fn limb(rest: math.Vec3, from: math.Vec3, to: math.Vec3) -> nullblood.r3d.Bone {
+    nullblood.r3d.Bone.new(rest, from, math.Quat.from_rotation_arc(math.Vec3.NEG_Y, to.sub(from).normalize_or_zero()))
+}
+
+/// The bones of a vertex of the rest shape.
+priv fn hold_of(p: math.Vec3) -> nullblood.r3d.Hold {
+    if p.z > 1.0 && p.y > 2.7 {
+        let up = p.sub(NECK).dot(HEAD.sub(NECK)) / HEAD.sub(NECK).length_sq()
+        if up > 0.6 { return nullblood.r3d.hold(1, 2, std.f32.smoothstep(0.86, 1.04, up)) }
+        return nullblood.r3d.hold(0, 1, std.f32.smoothstep(-0.12, 0.30, up))
+    }
+    if p.z < TAIL.z + 0.06 && p.x.abs() < 0.12 { return nullblood.r3d.hold(0, 3, std.f32.smoothstep(TAIL.z + 0.04, TAIL.z - 0.10, p.z)) }
+    let leg: u32 = (if p.x > 0.0 { 0 } else { 1 }) + (if p.z > 0.0 { 0 } else { 2 })
+    let first = LEG + leg * 3
+    if p.y > KNEE + 0.3 {
+        let hip = HIPS[leg.to_u64()]
+        let near = std.f32.smoothstep(0.42, 0.24, math.Vec2.new(p.x - hip.x, (p.z - hip.y) * 0.8).length())
+        return nullblood.r3d.hold(0, first, near * std.f32.smoothstep(HIP + 0.24, HIP - 0.24, p.y))
+    }
+    if p.y > ANKLE + 0.3 { return nullblood.r3d.hold(first + 1, first, std.f32.smoothstep(KNEE - 0.13, KNEE + 0.13, p.y)) }
+    nullblood.r3d.hold(first + 2, first + 1, std.f32.smoothstep(ANKLE - 0.05, ANKLE + 0.09, p.y))
+}
+
+const TRUNK_Y: f32 = 2.93
+
+/// The radius of the trunk, `y` meters from its back end. It is deep at the chest and thin at the hips.
+priv fn trunk(a: f32, y: f32) -> f32 {
+    let t = std.f32.clamp(y / 2.5, 0.0, 1.0)
+    let end = std.f32.max(1.0 - (2.0 * t - 1.0) * (2.0 * t - 1.0), 0.0).pow(0.42)
+    let (sin, cos) = a.sin_cos()
+    let wide = 0.36 + 0.05 * (t * 9.0 + 0.4).cos()
+    let deep = if sin > 0.0 { 0.44 + 0.07 * (0.0 - (t - 0.72) * (t - 0.72) * 30.0).exp() } else { 0.36 + 0.17 * std.f32.smoothstep(0.25, 0.75, t) }
+    let spine = 0.035 * std.f32.max(sin, 0.0).pow(14.0)
+    let ribs = 0.007 * (y * 34.0).sin() * std.f32.smoothstep(0.35, 0.5, t) * std.f32.smoothstep(0.85, 0.7, t) * cos.abs()
+    end * (1.0 / ((cos / wide) * (cos / wide) + (sin / deep) * (sin / deep)).sqrt() + spine + ribs) + 0.002
+}
+
+/// The animal at rest: straight legs, and it looks to +Z.
+priv fn hide_shape() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    s.add(nullblood.r3d.tube(2.5, 64, 40) { a, y => trunk(a, y) }, math.Vec3.new(0.0, TRUNK_Y, -1.25), math.Quat.from_rotation_x(TAU * 0.25))
+    for i in 0..4 {
+        let front = i < 2
+        let leg = nullblood.r3d.tube(2.86, 80, 22) { a, y =>
+            // Along z the thigh is wide and the bone below the knee is thin.
+            let long = a.sin() * a.sin()
+            let hoof = 0.055 * std.f32.smoothstep(0.15, 0.02, y) + 0.012 * std.f32.smoothstep(0.03, 0.0, y) * -1.0
+            let shin = 0.062 + 0.030 * bump(y, 0.17, 0.10) + 0.022 * bump(y, 0.80, 0.30)
+            let joint = 0.050 * bump(y, KNEE, 0.13)
+            let thigh = std.f32.smoothstep(KNEE - 0.1, HIP - 0.1, y) * (0.10 + (if front { 0.10 } else { 0.19 }) * long)
+            let cap = std.f32.max(1.0 - std.f32.max((y - 2.5) / 0.36, 0.0).pow(2.0), 0.0).sqrt()
+            (hoof + shin + joint + thigh) * cap + 0.002
+        }
+        s.add(leg, math.Vec3.new(HIPS[i].x, 0.0, HIPS[i].y))
+    }
+    // The neck leaves the chest and gets thin below the head.
+    let line = HEAD.sub(NECK)
+    let up = math.Quat.from_rotation_arc(math.Vec3.Y, line.normalize_or_zero())
+    let long = line.length() + 0.62
+    s.add(nullblood.r3d.tube(long, 48, 28) { a, y =>
+        let t = y / long
+        let mane = 0.045 * std.f32.max(a.sin(), 0.0).pow(6.0) * std.f32.smoothstep(0.1, 0.4, t)
+        let cap = std.f32.max(1.0 - std.f32.max((t - 0.94) / 0.06, 0.0).pow(2.0), 0.0).sqrt()
+        (std.f32.lerp(0.36, 0.115, std.f32.smoothstep(0.0, 0.62, t)) + mane) * cap + 0.002
+    }, NECK.sub(line.normalize_or_zero().scale(0.50)), up)
+    // The head: a long wedge that points down a little, a brow, and two horns that lie back.
+    let nose = math.Quat.from_rotation_x(TAU * 0.25 + 0.42)
+    s.add(nullblood.r3d.tube(0.86, 40, 28) { a, y =>
+        let t = y / 0.86
+        let (sin, cos) = a.sin_cos()
+        let end = std.f32.max(1.0 - (2.0 * t - 1.0).abs().pow(3.5), 0.0).sqrt()
+        let wide = std.f32.lerp(0.165, 0.085, std.f32.smoothstep(0.25, 0.8, t)) + 0.02 * bump(t, 0.93, 0.08)
+        let deep = std.f32.lerp(0.19, 0.095, std.f32.smoothstep(0.2, 0.85, t))
+        end / ((cos / wide) * (cos / wide) + (sin / deep) * (sin / deep)).sqrt() + 0.03 * bump(t, 0.36, 0.07) * std.f32.max(sin, 0.0) + 0.002
+    }, HEAD.add(math.Vec3.new(0.0, 0.10, -0.14)), nose)
+    for side in [-1.0f32, 1.0] {
+        for i in 0..44 {
+            let t = i.to_f32() / 43.0
+            let at = math.Vec3.new(side * (0.09 + 0.24 * t), 0.20 + 0.30 * (t * 2.6).sin() * 0.9, 0.02 - 0.62 * t)
+            s.add(nullblood.r3d.sphere(0.052 * (1.0 - t * 0.80) * (1.0 + 0.10 * (t * 90.0).sin()), 8), HEAD.add(at))
+        }
+        s.add(nullblood.r3d.sphere(0.030, 12), HEAD.add(math.Vec3.new(side * 0.145, 0.045, 0.17)))
+    }
+    // The tail hangs down and ends in a tuft.
+    s.add(nullblood.r3d.tube(1.25, 30, 12) { _, y => 0.022 + 0.020 * y + 0.055 * bump(y, 0.22, 0.13) }, TAIL.add(math.Vec3.new(0.0, -1.18, -0.16)), math.Quat.from_rotation_x(0.10))
+    s
+}
+
+/// 1 at `middle` and 0 far from it.
+priv fn bump(x: f32, middle: f32, wide: f32) -> f32 { (0.0 - (x - middle) * (x - middle) / (wide * wide)).exp() }
+
+test "a foot does not move while it stands" {
+    for leg in 0..4 {
+        for i in 0u32..200 {
+            let s = i.to_f32() * 0.05
+            let (a, lift) = step(leg, s)
+            let (b, next) = step(leg, s + 0.01)
+            if lift == 0.0 && next == 0.0 { assert a.sub(b).length() < 0.0001 }
+            // A step is short enough for the leg, and the foot does not jump.
+            assert a.sub(b).length() < 0.08
+        }
+    }
+}

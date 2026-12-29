@@ -1,0 +1,171 @@
+/// Use one world per dimension. Units are metres, seconds, kilograms and radians.
+/// The 2D plane is XY. Positive rotation is about +Z. IDs are indices and stay valid.
+namespace nullblood.phys
+
+pub fn xy(x: f32, y: f32) -> math.Vec3 { math.Vec3 { x, y } }
+
+pub struct Body {
+    pub position: math.Vec3
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Quat = math.Quat.IDENTITY
+    pub angular_velocity: math.Vec3 = math.Vec3.ZERO
+    pub angular_damping: f32 = 0.08
+    pub lock_rotation: bool = false
+    pub inv_mass: f32
+    pub inv_inertia: math.Vec3
+    pub bounce: f32 = 0.0
+    pub friction: f32 = 0.5
+    pub sensor: bool = false
+    /// A trunk or a pole: the camera looks past it (`Boom`). It hides the hero for a moment only.
+    pub thin: bool = false
+    pub enabled: bool = true
+}
+
+pub fn Body.angle(b: Body) -> f32 { 2.0 * std.f32.atan2(b.rotation.z, b.rotation.w) }
+
+priv fn inertia(b: Body, t: math.Vec3) -> math.Vec3 {
+    if b.lock_rotation { return math.Vec3.ZERO }
+    if b.inv_inertia.x == 0.0 { return math.Vec3 { z: t.z*b.inv_inertia.z } }
+    if b.inv_inertia.x == b.inv_inertia.y && b.inv_inertia.x == b.inv_inertia.z {
+        return t.scale(b.inv_inertia.x)
+    }
+    b.rotation.mul_vec3(b.rotation.conjugate().mul_vec3(t).mul(b.inv_inertia))
+}
+
+/// Apply an impulse at a world point. The lever arm gives angular momentum.
+pub fn impulse_at(mut b: Body, impulse: math.Vec3, point: math.Vec3) {
+    if b.inv_mass == 0.0 { return }
+    b.velocity = b.velocity.add(impulse.scale(b.inv_mass))
+    b.angular_velocity = b.angular_velocity.add(inertia(b, point.sub(b.position).cross(impulse)))
+}
+
+/// Convex core plus a round margin. Points are local to the centre of mass.
+pub struct Shape {
+    points: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    count: u64 = 1
+    radius: f32 = 0.0
+    spatial: bool = false
+    fixed: bool = false
+    rotation: math.Quat = math.Quat.IDENTITY
+    moment: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn circle(radius: f32) -> Shape {
+    assert radius > 0.0
+    Shape { radius, moment: math.Vec3 { z: 0.5*radius*radius } }
+}
+
+pub fn box2(hx: f32, hy: f32, radians: f32) -> Shape {
+    assert hx > 0.0 && hy > 0.0
+    let s = Shape { count: 4, rotation: math.Quat.from_rotation_z(radians),
+                    moment: math.Vec3 { z: (hx*hx+hy*hy)/3.0 } }
+    s.points[0] = xy(-hx,-hy)
+    s.points[1] = xy(hx,-hy)
+    s.points[2] = xy(hx,hy)
+    s.points[3] = xy(-hx,hy)
+    s
+}
+
+pub fn capsule2(a: math.Vec3, b: math.Vec3, radius: f32) -> Shape {
+    assert radius >= 0.0 && a.z == 0.0 && b.z == 0.0
+    let size = a.distance_sq(b)
+    assert size > 0.0
+    let s = Shape { count: 2, radius, fixed: radius == 0.0,
+                    moment: math.Vec3 { z: size/12.0 + radius*radius*0.5 + a.add(b).length_sq()*0.25 } }
+    s.points[0] = a
+    s.points[1] = b
+    s
+}
+
+pub fn segment(a: math.Vec3, b: math.Vec3) -> Shape { capsule2(a,b,0.0) }
+
+/// Supply 3 to 8 vertices in perimeter order around the centre of mass.
+pub fn polygon(points: [math.Vec3]) -> Shape {
+    let n = points.len()
+    assert n >= 3 && n <= 8
+    let s = Shape { count: n }
+    let area: f32 = 0.0
+    let weight: f32 = 0.0
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i+1)%n]
+        assert a.z == 0.0 && a.distance_sq(b) > 0.0
+        s.points[i] = a
+        let k = a.cross(b).z
+        area += k
+        weight += k*(a.length_sq()+a.dot(b)+b.length_sq())
+    }
+    assert area != 0.0
+    for i in 0..n {
+        let edge = points[(i+1)%n].sub(points[i])
+        for p in points { assert edge.cross(p.sub(points[i])).z * area >= 0.0 }
+    }
+    s.moment.z = weight/(6.0*area)
+    s
+}
+
+@derive(Copy)
+pub struct Event {
+    pub a: u64
+    pub b: u64
+    pub normal: math.Vec3
+    pub point: math.Vec3
+    pub impulse: f32 = 0.0
+    pub fraction: f32 = 0.0
+    pub sensor: bool = false
+    pub points: u32 = 0
+}
+
+priv struct Posed { ready: bool = false, position: math.Vec3 = math.Vec3.ZERO, rotation: math.Quat = math.Quat.IDENTITY }
+
+pub struct World {
+    pub gravity: math.Vec3
+    pub bodies: Vec<Body>
+    pub events: Vec<Event>
+    pub joints: Vec<Joint>
+    pub iterations: u32 = 10
+    shapes: Vec<Shape>
+    hulls: Vec<Hull>
+    /// How far a shape goes from the position of its body, at each rotation.
+    reach: Vec<f32>
+    /// The place of a hull that is ready, for a body that does not move.
+    posed: Vec<Posed>
+    order: Vec<u64>
+    /// The places in `order` of the bodies that can touch a fixed one.
+    loose: Vec<u64>
+    contacts: Vec<Contact>
+    cache: Vec<Warm>
+    /// The bodies near the walker that moves now.
+    near: Vec<u64>
+    tick: u64 = 1
+}
+
+pub fn World.new(gravity: math.Vec3, capacity: u64) -> World {
+    World { gravity, joints: Vec.new(), bodies: Vec.with_capacity<Body>(capacity),
+            hulls: Vec.with_capacity<Hull>(capacity), order: Vec.with_capacity<u64>(capacity),
+            reach: Vec.with_capacity<f32>(capacity), posed: Vec.with_capacity<Posed>(capacity), loose: Vec.with_capacity<u64>(capacity),
+            contacts: Vec.with_capacity<Contact>(capacity*8),
+            cache: Vec.filled<Warm>(capacity*16+1, Warm {}),
+            near: Vec.with_capacity<u64>(capacity),
+            shapes: Vec.with_capacity<Shape>(capacity), events: Vec.with_capacity<Event>(capacity*6) }
+}
+
+priv fn reciprocal(value: f32) -> f32 { if value > 0.0 { 1.0/value } else { 0.0 } }
+
+/// Zero mass means static. Set enabled to false to remove a body from the solver.
+pub fn World.add(mut w: World, move shape: Shape, position: math.Vec3, mass: f32) -> u64 {
+    assert mass >= 0.0 && (!shape.fixed || mass == 0.0)
+    let id = w.bodies.len()
+    assert id == 0 || shape.spatial == w.shapes[0].spatial
+    let m = shape.moment.scale(mass)
+    w.bodies.push(Body { position, rotation: shape.rotation, inv_mass: reciprocal(mass),
+        inv_inertia: math.Vec3.new(reciprocal(m.x), reciprocal(m.y), reciprocal(m.z)) })
+    w.order.push(id)
+    w.hulls.push(Hull {})
+    w.posed.push(Posed {})
+    let reach: f32 = 0.0
+    for k in 0..shape.count { reach = std.f32.max(reach, shape.points[k].length()) }
+    w.reach.push((reach + shape.radius) * 1.0001 + SKIN * 2.0)
+    w.shapes.push(move shape)
+    id
+}

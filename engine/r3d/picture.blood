@@ -1,0 +1,232 @@
+/// Pictures from files on surfaces: color, relief and gloss.
+///
+///     let walls = nullblood.r3d.Pictures.open(mut gpu, mut s)                                   // In `View.open`.
+///     let brick = walls.add(mut gpu, mut s, nullblood.r3d.Photo { color: "brick.webp", normal: "brick-normal.webp", size: 2.0 })
+///     let _ = s.place(mesh, nullblood.r3d.Instance { material: brick }, walls.look)
+///
+/// All pictures are layers of one array and all these materials share one look. So a group can mix them, and a
+/// material more is not a draw more. The page waits for the files, and so does a capture.
+namespace nullblood.r3d
+
+/// A material from pictures in `games/<name>/assets/`: PNG, JPEG or WebP, with any size. The pictures should repeat with no seam.
+pub struct Photo {
+    pub color: str
+    /// The relief. Green is up, as in glTF.
+    pub normal: str = ""
+    /// Roughness in green. A gray picture is correct.
+    pub rough: str = ""
+    /// Red of `rough` is the light that gets into the cracks (occlusion), as in "ARM" and "ORM" files.
+    pub shade: bool = false
+    /// Meters for one repeat. The picture comes from three sides, so a mesh needs no UV. With `wrap` it uses the UV
+    /// of the mesh, and this is the UV for one repeat.
+    pub size: f32 = 1.0
+    pub wrap: bool = false
+    /// Multiplies the color.
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// Multiplies `rough`, or is the roughness if there is no picture.
+    pub dull: f32 = 1.0
+    pub metal: f32 = 0.0
+    /// Strength of the relief: 1 is the picture.
+    pub relief: f32 = 1.0
+    /// Large dark stains (0 to 1), which hide the repeats of a large area. They cost more time for each pixel.
+    pub stain: f32 = 0.0
+    pub coat: f32 = 0.0
+}
+
+pub struct Pictures {
+    /// The look for each group with these materials.
+    pub look: Look
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    colors: nullblood.gfx.Texture
+    data: nullblood.gfx.Texture
+    side: u32
+    room: u32
+    used: u32 = 0
+    color_mips: nullblood.gfx.Mips
+    data_mips: nullblood.gfx.Mips
+    pack_layout: nullblood.gfx.BindLayout
+    pack: nullblood.gfx.RenderPipeline
+}
+
+/// `room` is the most photos. Each one gets the size `side`; 0 selects `Graphics.photo_size`.
+/// A photo of 1024 needs 11 MB of GPU memory, and one of 512 needs 3 MB.
+pub fn Pictures.open(mut gpu: nullblood.gfx.Gpu, mut s: Scene, room: u32 = 4, side: u32 = 0) -> Pictures {
+    assert room > 0 && room < WRAP
+    let size = if side > 0 { side } else { gpu.graphics.photo_size }
+    if size == gpu.graphics.photo_size { gpu.lens.uses |= nullblood.debug.DETAIL }
+    let colors = shelf(mut gpu, "rgba8unorm-srgb", size, room)
+    let data = shelf(mut gpu, "rgba8unorm", size, room)
+    let pixel = nullblood.gfx.STAGE_FRAGMENT
+    let layout = gpu.bind_layout("pictures", [
+        nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.texture(1, pixel, "float", "2d-array")
+        nullblood.gfx.Slot.sampler(2, pixel, "filtering")
+    ])
+    let group = gpu.bind_group("pictures", layout, [
+        nullblood.gfx.Bind.view(0, gpu.view(nullblood.gfx.ViewDesc { texture: colors, dimension: "2d-array" }))
+        nullblood.gfx.Bind.view(1, gpu.view(nullblood.gfx.ViewDesc { texture: data, dimension: "2d-array" }))
+        nullblood.gfx.Bind.sampler(2, gpu.sampler(nullblood.gfx.SamplerDesc { label: "pictures", max_anisotropy: 4 }))
+    ])
+    let pack_layout = gpu.bind_layout("pack pictures", [nullblood.gfx.Slot.texture(0, pixel, "float"), nullblood.gfx.Slot.texture(1, pixel, "float")])
+    let module = gpu.shader("pack pictures", PACK_CODE.clone())
+    let pack = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "pack pictures", layout: gpu.pipeline_layout([pack_layout]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
+    })
+    let look = s.look(mut gpu, "$WGSL_BUMP$PHOTO_CODE$PHOTO_LOOK", false, .Some(layout), .Some(group))
+    Pictures {
+        look, layout, group, colors, data, side: size, room, pack_layout, pack
+        color_mips: nullblood.gfx.Mips.open(mut gpu, "rgba8unorm-srgb"), data_mips: nullblood.gfx.Mips.open(mut gpu, "rgba8unorm")
+    }
+}
+
+/// A look of your own that reads these pictures, for a sail or a flag: `code` calls `photo_surface(in, s)` in its `surface`, and can have
+/// a `bend` (`Scene.leaf_look`). `photo_surface` is in `PHOTO_CODE`.
+pub fn Pictures.look_with(p: Pictures, mut gpu: nullblood.gfx.Gpu, mut s: Scene, code: str, reach: f32 = 0.0, two_sided: bool = true) -> Look {
+    s.leaf_look(mut gpu, "$WGSL_BUMP$PHOTO_CODE$code", reach, two_sided, false, .Some(p.layout), .Some(p.group))
+}
+
+/// Makes a material from pictures. Call it in `View.open`: the game stands still until a later file is there.
+pub fn Pictures.add(mut p: Pictures, mut gpu: nullblood.gfx.Gpu, mut s: Scene, photo: Photo) -> MaterialId {
+    assert p.used < p.room      // `Pictures.open` sets the number.
+    let layer = p.used
+    p.used += 1
+    gpu.load_image(p.colors, photo.color, layer)
+    p.color_mips.fill(mut gpu, p.colors, nullblood.gfx.mip_count(p.side, p.side), layer)
+    let bumpy = !photo.normal.is_empty() || !photo.rough.is_empty()
+    if bumpy { p.pack(mut gpu, photo, layer) }
+    s.material(Material {
+        color: photo.tint, second: photo.tint.scale(0.45), mottle: photo.stain, metal: photo.metal, rough: photo.dull, relief: 0.0, grain: 0.0
+        coat: photo.coat, size: photo.size, photo: layer + 1 + if photo.wrap { WRAP } else { 0 }, bump: if bumpy { photo.relief } else { -1.0 }
+    })
+}
+
+/// Joins the relief and the roughness in one layer: a surface then reads two pictures, not three.
+priv fn Pictures.pack(mut p: Pictures, mut gpu: nullblood.gfx.Gpu, photo: Photo, layer: u32) {
+    let normal = one_picture(mut gpu, photo.normal, p.side, 0xffff_8080)
+    let rough = one_picture(mut gpu, photo.rough, p.side, 0xffff_ffff)
+    let group = gpu.bind_group("pack pictures", p.pack_layout, [
+        nullblood.gfx.Bind.view(0, gpu.view(nullblood.gfx.ViewDesc { texture: normal })), nullblood.gfx.Bind.view(1, gpu.view(nullblood.gfx.ViewDesc { texture: rough }))
+    ])
+    let to = gpu.view(nullblood.gfx.ViewDesc {
+        texture: p.data, format: "rgba8unorm", dimension: "2d", mip_level_count: .Some(1), base_array_layer: layer, array_layer_count: .Some(1)
+    })
+    gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "pack pictures", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }))
+    gpu.use_render(p.pack)
+    gpu.bind(0, group)
+    gpu.draw(3, 1, if photo.shade { 3 } else { 0 })
+    gpu.end()
+    gpu.destroy_texture(normal)
+    gpu.destroy_texture(rough)
+    p.data_mips.fill(mut gpu, p.data, nullblood.gfx.mip_count(p.side, p.side), layer)
+}
+
+/// A texture with one picture, or with one texel of `color` if there is no file.
+priv fn one_picture(mut gpu: nullblood.gfx.Gpu, file: str, side: u32, color: u32) -> nullblood.gfx.Texture {
+    let size = if file.is_empty() { 1 } else { side }
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "picture", size: nullblood.gfx.Extent { width: size, height: size }, format: "rgba8unorm"
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | nullblood.gfx.TEXTURE_TARGET
+    })
+    if file.is_empty() { gpu.write_texture(texture, 0, 0, nullblood.gfx.Extent { width: 1, height: 1 }, 4, [color]) } else { gpu.load_image(texture, file) }
+    texture
+}
+
+/// An array of square pictures with all their smaller levels.
+pub fn shelf(mut gpu: nullblood.gfx.Gpu, format: str, side: u32, layers: u32) -> nullblood.gfx.Texture {
+    gpu.texture(nullblood.gfx.TextureDesc {
+        label: "pictures $format", size: nullblood.gfx.Extent { width: side, height: side, depth_or_array_layers: layers }, format: format.clone()
+        mip_level_count: nullblood.gfx.mip_count(side, side)
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | nullblood.gfx.TEXTURE_TARGET
+    })
+}
+
+/// In `Material.photo`: the picture uses the UV of the mesh. Below it: the layer + 1.
+const WRAP: u32 = 256
+
+const PHOTO_LOOK: str = "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { photo_surface(in, s); }"
+
+const PACK_CODE: str = r"
+@group(0) @binding(0) var normal: texture_2d<f32>;
+@group(0) @binding(1) var rough: texture_2d<f32>;
+struct Varying { @builtin(position) clip: vec4f, @location(0) @interpolate(flat) shade: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Varying {
+    let k = i % 3;
+    return Varying(vec4f(f32((k << 1) & 2) * 2 - 1, f32(k & 2) * 2 - 1, 0, 1), i / 3);
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let p = vec2u(v.clip.xy);
+    let n = textureLoad(normal, min(p, textureDimensions(normal) - 1), 0);
+    let r = textureLoad(rough, min(p, textureDimensions(rough) - 1), 0);
+    return vec4f(n.xy, r.g, select(1.0, r.r, v.shade > 0));
+}
+"
+
+/// `bump_of`: turns the world normal `n` by the texel `t` of a normal map, from -1 to 1. `dx` and `dy` are the change of the UV to
+/// the next pixel, and they give the directions of U and V on the surface. Green goes up in the picture, and V goes down.
+pub const WGSL_BUMP: str = r"
+fn bump_of(in: SurfaceIn, n: vec3f, dx: vec2f, dy: vec2f, t: vec3f) -> vec3f {
+    let a = cross(in.world_dy, n);
+    let b = cross(n, in.world_dx);
+    let side = sign(dot(in.world_dx, a));
+    let u = (a * dx.x + b * dy.x) * side;
+    let v = (a * dx.y + b * dy.y) * side;
+    let size = max(dot(u, u), dot(v, v));
+    if (size <= 0) { return n; }
+    return normalize((u * t.x - v * t.y) * inverseSqrt(size) + n * t.z);
+}
+"
+
+/// `photo_uv`: the picture from side `k` of the object (x, y, z), upright and not mirrored.
+const PHOTO_CODE: str = r"
+@group(2) @binding(0) var photo_colors: texture_2d_array<f32>;
+@group(2) @binding(1) var photo_data: texture_2d_array<f32>;
+@group(2) @binding(2) var photo_sampler: sampler;
+fn photo_uv(p: vec3f, k: i32, way: vec3f) -> vec2f {
+    if (k == 0) { return vec2f(-p.z * way.x, -p.y); }
+    if (k == 1) { return vec2f(p.x, p.z * way.y); }
+    return vec2f(p.x * way.z, -p.y);
+}
+fn photo_surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let m = materials[in.material];
+    let photo = u32(m.photo);
+    if (photo == 0) { return; }
+    let layer = (photo & 255) - 1;
+    let wrap = photo > 255;
+    let way = select(vec3f(-1), vec3f(1), in.object_normal >= vec3f(0));
+    var part = pow(abs(in.object_normal), vec3f(6));
+    if (wrap) { part = vec3f(1, 0, 0); }
+    part /= part.x + part.y + part.z;
+    var color = vec3f(0);
+    var data = vec2f(0);
+    var normal = vec3f(0);
+    var sum = 0.0;
+    for (var k = 0; k < 3; k++) {
+        let w = part[k];
+        if (w < 0.03) { continue; }
+        var p = in.uv * vec2f(1, -1);
+        var dx = in.uv_dx * vec2f(1, -1);
+        var dy = in.uv_dy * vec2f(1, -1);
+        if (!wrap) {
+            p = photo_uv(in.object, k, way);
+            dx = photo_uv(in.object_dx, k, way);
+            dy = photo_uv(in.object_dy, k, way);
+        }
+        p = p * m.scale + select(0.5, 0.0, wrap); dx *= m.scale; dy *= m.scale;
+        sum += w;
+        color += w * textureSampleGrad(photo_colors, photo_sampler, p, layer, dx, dy).rgb;
+        if (m.bump >= 0) {
+            let t = textureSampleGrad(photo_data, photo_sampler, p, layer, dx, dy);
+            let tilt = (t.xy * 2 - 1) * m.bump;
+            data += w * t.zw;
+            normal += w * bump_of(in, in.normal, dx, dy, vec3f(tilt, sqrt(max(1 - dot(tilt, tilt), 0.05))));
+        }
+    }
+    (*s).color *= color / sum;
+    if (m.bump >= 0) {
+        (*s).normal = normalize(normal);
+        (*s).rough *= data.x / sum;
+        (*s).occlusion *= data.y / sum;
+    }
+}
+"

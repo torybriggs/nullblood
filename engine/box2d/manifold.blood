@@ -1,0 +1,73 @@
+namespace nullblood.box2d
+
+@derive(Copy, Eq)
+enum ManifoldKind { Unset, Circles, FaceA, FaceB }
+
+/// `id` names the two features that touch, so that a point keeps its impulse from step to step.
+@derive(Copy)
+struct ManifoldPoint { local: V2 = V2 {}, normal_impulse: f64 = 0.0, tangent_impulse: f64 = 0.0, id: u32 = 0 }
+
+@derive(Copy)
+struct Manifold {
+    kind: ManifoldKind = .Unset
+    normal: V2 = V2 {}
+    point: V2 = V2 {}
+    points: [ManifoldPoint; 2] = [ManifoldPoint {}; 2]
+    count: u64 = 0
+}
+
+const VERTEX: u32 = 0
+const FACE: u32 = 1
+fn feature(index_a: u32, kind_a: u32, index_b: u32, kind_b: u32) -> u32 {
+    index_a | (index_b << 8) | (kind_a << 16) | (kind_b << 24)
+}
+fn feature_b(id: u32) -> u32 { (id >> 8) & 255 }
+fn swap_feature(id: u32) -> u32 { feature((id >> 8) & 255, id >> 24, id & 255, (id >> 16) & 255) }
+
+@derive(Copy)
+struct Clip { v: V2 = V2 {}, id: u32 = 0 }
+/// Cuts a segment at a line. Nothing comes back when less than 2 points stay.
+fn clip(s: [Clip; 2], normal: V2, offset: f64, vertex: u32) -> Option<[Clip; 2]> {
+    let d0 = normal.dot(s[0].v) - offset
+    let d1 = normal.dot(s[1].v) - offset
+    if d0 <= 0.0 && d1 <= 0.0 { return .Some(s) }
+    if !(d0 * d1 < 0.0) { return .None }
+    let k = d0 / (d0 - d1)
+    let cut = Clip { v: mix(1.0 - k, s[0].v, k, s[1].v), id: feature(vertex, VERTEX, feature_b(s[0].id), FACE) }
+    .Some([if d0 <= 0.0 { s[0] } else { s[1] }, cut])
+}
+
+fn Manifold.world(m: Manifold, xa: Xf, ra: f64, xb: Xf, rb: f64) -> WorldManifold {
+    let w = WorldManifold { count: m.count }
+    if m.count == 0 { return w }
+    match m.kind {
+        .Circles => {
+            w.normal = v2(1.0, 0.0)
+            let pa = xa.out(m.point)
+            let pb = xb.out(m.points[0].local)
+            let d = pb.sub(pa)
+            if d.len2() > EPSILON * EPSILON { w.normal = d.scale(1.0 / d.len2().sqrt()) }
+            w.points[0] = mix(0.5, pa.add(w.normal.scale(ra)), 0.5, pb.add(w.normal.scale(-rb)))
+        }
+        .FaceA => {
+            w.normal = xa.q.turn(m.normal)
+            face_points(mut w, m, xa.out(m.point), xb, ra, rb)
+        }
+        .FaceB => {
+            w.normal = xb.q.turn(m.normal)
+            face_points(mut w, m, xb.out(m.point), xa, rb, ra)
+            w.normal = w.normal.neg()
+        }
+        .Unset => {}
+    }
+    w
+}
+/// The middle between the two skins. `other` is the frame of the body that has the points.
+fn face_points(mut w: WorldManifold, m: Manifold, plane: V2, other: Xf, face_radius: f64, point_radius: f64) {
+    for i in 0..m.count {
+        let p = other.out(m.points[i].local)
+        let on_face = p.add(w.normal.scale(face_radius - p.sub(plane).dot(w.normal)))
+        let on_point = p.add(w.normal.scale(-point_radius))
+        w.points[i] = mix(0.5, on_face, 0.5, on_point)
+    }
+}

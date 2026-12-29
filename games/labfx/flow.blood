@@ -1,0 +1,160 @@
+namespace labfx
+
+pub struct World {
+    pub tick: u32 = 0
+    pub x: f32 = 0.5
+    pub y: f32 = 0.5
+    pub pull: bool = false
+    pub pulse: f32 = 0.0
+    pub seed: u32
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World { seed } }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        let held = input.held(.Space)
+        if input.pointers.len() > 0 {
+            let p = input.pointers[0]
+            w.x = p.at.x
+            w.y = p.at.y
+            held = held || p.held
+            if p.pressed && !p.held { w.pull = true }
+        }
+        w.pulse *= 0.86
+        if w.pull && !held { w.pulse = 1.0 }
+        if held { w.pulse = 0.0 }
+        w.pull = held
+    }
+
+    fn state(w: World) -> str {
+        "{\"tick\":${w.tick},\"x\":${w.x},\"y\":${w.y},\"pull\":${w.pull},\"pulse\":${w.pulse},\"seed\":${w.seed}}"
+    }
+}
+
+@derive(Copy)
+struct Screen { hdr: nullblood.gfx.Texture, view: nullblood.gfx.TextureView, pass: nullblood.gfx.Pass }
+
+fn Screen.open(mut g: nullblood.gfx.Gpu) -> Screen {
+    let hdr = g.texture(nullblood.gfx.TextureDesc {
+        label: "Aurum", size: nullblood.gfx.Extent { width: g.width, height: g.height }
+        format: "rgba16float", usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+    let view = g.view(nullblood.gfx.ViewDesc { texture: hdr })
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "Gold",
+        color_attachments: [nullblood.gfx.ColorAttachment { view, clear_value: [0.004,0.003,0.009,1.0] }] })
+    Screen { hdr, view, pass }
+}
+
+pub struct Picture {
+    count: u32
+    params: nullblood.gfx.Buffer
+    instances: nullblood.gfx.Buffer
+    group: nullblood.gfx.BindGroup
+    pass: nullblood.gfx.ComputePass
+    pipeline: nullblood.gfx.ComputePipeline
+    layer: nullblood.fx.Layer
+    screen: Screen
+    post: nullblood.post.Post
+    canvas: nullblood.r2d.Canvas
+    last: f32 = -1.0
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let count: u32 = if g.graphics.level < 2 { 100000 } else { 1000000 }
+        let n = count.to_u64()
+        let params = g.buffer(nullblood.gfx.BufferDesc { label: "Flow controls", size: 48,
+            usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+        let offset = g.buffer(nullblood.gfx.BufferDesc { label: "Flow momentum", size: n*16, usage: nullblood.gfx.BUFFER_STORAGE })
+        let instances = g.buffer(nullblood.gfx.BufferDesc { label: "Gold drops", size: n*32,
+            usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_VERTEX })
+        let layout = g.bind_layout("Flow",[
+            nullblood.gfx.Slot.buffer(0,nullblood.gfx.STAGE_COMPUTE,"uniform"),
+            nullblood.gfx.Slot.buffer(1,nullblood.gfx.STAGE_COMPUTE,"storage"),
+            nullblood.gfx.Slot.buffer(2,nullblood.gfx.STAGE_COMPUTE,"storage")
+        ])
+        let group = g.bind_group("Flow",layout,[
+            nullblood.gfx.Bind.buffer(0,params,0,48),
+            nullblood.gfx.Bind.buffer(1,offset,0,n*16),
+            nullblood.gfx.Bind.buffer(2,instances,0,n*32)
+        ])
+        let module = g.shader("Currents",FLOW.clone())
+        let pl = g.pipeline_layout([layout])
+        let pipeline = g.compute_pipeline("Currents",pl,module,"flow")
+        let screen = Screen.open(mut g)
+        Picture { count, params, instances, group, pipeline, screen,
+            pass: g.compute_pass("Advection"), layer: nullblood.fx.Layer.new(mut g,.Additive,false),
+            post: nullblood.post.Post.create(mut g,screen.view),
+            canvas: nullblood.r2d.Canvas.open(mut g,nullblood.r2d.Atlas.new(64)) }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        g.destroy_texture(p.screen.hdr)
+        p.screen = Screen.open(mut g)
+        p.post.resize(mut g,p.screen.view)
+        p.canvas.resize(mut g)
+        p.last = -1.0
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let width = g.width.to_f32()
+        let height = g.height.to_f32()
+        let unit = std.num.min(width,height)*0.5
+        let hx = width/(2.0*unit)
+        let hy = height/(2.0*unit)
+        let now = w.tick.to_f32()+alpha
+        let dt = std.num.clamp(now-p.last,0.0,4.0)*nullblood.DT
+        let touch: f32 = if w.pull { 1.0 } else { 0.0 }
+        let density: f32 = if p.count == 100000 { 10.0 } else { 1.0 }
+        let radius = std.f32.max(1.15/unit,0.00416*density.sqrt())
+        let energy = 0.0000145*density/(radius*radius)
+        g.write_f32(p.params,0,[
+            hx,hy,now*nullblood.DT,dt,
+            (w.x*2.0-1.0)*hx,(1.0-w.y*2.0)*hy,touch,w.pulse,
+            radius,energy,std.f32.from_bits(w.seed),0.0
+        ])
+        p.layer.flat(mut g,0.0,0.0,hx,hy)
+        hud(mut p.canvas,g,w,p.count)
+        p.canvas.upload(mut g)
+        if now != p.last {
+            p.last = now
+            g.begin_compute(p.pass)
+            g.use_compute(p.pipeline)
+            g.bind(0,p.group)
+            g.dispatch((p.count+127)/128)
+            g.end()
+        }
+        g.begin(p.screen.pass)
+        p.layer.draw(mut g,p.instances,p.count)
+        g.end()
+        p.post.run(mut g,nullblood.post.Settings { agx: false, bloom: 0.34, threshold: 0.7,
+            vignette: 0.35, grain: 0.014, frame: w.tick })
+        p.canvas.draw_hud(mut g)
+    }
+}
+
+priv fn hud(mut c: nullblood.r2d.Canvas, g: nullblood.gfx.Gpu, w: World, count: u32) {
+    c.begin(g,nullblood.r2d.Camera {})
+    c.hud()
+    let (width,height) = c.hud_size()
+    let k = std.num.clamp(std.num.min(width,height)/650.0,0.86,1.4)
+    let left = 34.0*k+c.safe[3]
+    let right = width-34.0*k-c.safe[1]
+    let y = 54.0*k+c.safe[0]
+    let gold = nullblood.r2d.Color.hex(0xffc24a)
+    let pale = nullblood.r2d.Style.of(nullblood.r2d.Color.hex(0xffefd0))
+    let label = nullblood.r2d.Type { size: 14.0*k, weight: 0.08, track: 0.18, look: nullblood.r2d.Style.of(gold) }
+    let _ = c.text("AURUM",left,y,nullblood.r2d.Type { size: 29.0*k, weight: 0.058, track: 0.21, look: pale })
+    let value = if count == 100000 { "100,000" } else { "1,000,000" }
+    let _ = c.text(value,right,y,nullblood.r2d.Type { size: 24.0*k, align: .Right, weight: 0.074, track: 0.06, look: pale })
+    let _ = c.text("PARTICLES",right,y+23.0*k,nullblood.r2d.Type { align: .Right, ..label })
+    let hint = if w.pull { "RELEASE TO PUSH" } else { "HOLD TO PULL   /   RELEASE TO PUSH" }
+    let _ = c.text(hint,width*0.5,height-c.safe[2]-32.0*k,nullblood.r2d.Type { align: .Center, size: 14.0*k, track: 0.13, weight: 0.08, look: pale })
+    if w.pull || w.pulse > 0.03 {
+        let size = if w.pull { 22.0*k } else { (22.0+74.0*(1.0-w.pulse))*k }
+        let a: f32 = if w.pull { 0.8 } else { w.pulse }
+        c.ring(w.x*width,w.y*height,size,1.2*k,nullblood.r2d.Style.neon(gold.alpha(a),4.0*k))
+    }
+}

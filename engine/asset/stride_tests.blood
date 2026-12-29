@@ -1,0 +1,61 @@
+namespace nullblood.asset
+
+/// A figure with two legs that swing against each other. The run has a wider swing, another length, and it starts at another part of its round.
+priv fn walker() -> Glb {
+    let swing: fn(u32, f32, f32, f32) -> Track = { node, wide, seconds, ahead =>
+        let (times, values): (Vec<f32>, Vec<f32>) = ([], [])
+        for i in 0u32..25 {
+            let t = i.to_f32() / 24.0
+            let q = math.Quat.from_rotation_x(wide * ((t - ahead) * std.f32.TAU).sin())
+            times.push(t * seconds)
+            for x in [q.x, q.y, q.z, q.w] { values.push(x) }
+        }
+        Track { node, path: .Turn, blend: .Linear, times: move times, values: move values }
+    }
+    let leg = Node { mesh: .None, skin: .None, rest: Pose {}, fixed: .None, shown: true }
+    let foot: fn(u32) -> Node = { up => Node { mesh: .None, skin: .None, parent: .Some(up), rest: Pose { at: math.Vec3.NEG_Y }, fixed: .None, shown: true } }
+    let clips: Vec<Clip> = [
+        Clip { name: "Walk", seconds: 1.0, tracks: [swing(0, 0.4, 1.0, 0.0), swing(1, -0.4, 1.0, 0.0)] }
+        Clip { name: "Run", seconds: 0.7, tracks: [swing(0, 0.9, 0.7, 0.375), swing(1, -0.9, 0.7, 0.375)] }
+    ]
+    Glb { meshes: [], materials: [], nodes: [leg, leg, foot(0), foot(1)], skins: [], clips: move clips, images: [], notes: [] }
+}
+/// The angle of a leg.
+priv fn leg_of(m: math.Mat4) -> f32 { m.y_axis.z.atan2(m.y_axis.y) }
+
+test "two clips find the shift that brings their legs together" { let g = walker(); assert (g.shift_of(0, 1) - 0.375).abs() < 0.001 }
+
+test "from a walk to a run and back no leg stops, jumps or loses the other one" {
+    let (g, s) = (walker(), Stride.new("Walk", 1.4, "Run", 4.0))
+    let old: f32 = 0.0
+    let (wide, since): (f32, u32) = (0.0, 0)
+    for t in 0u32..600 {
+        let speed = std.f32.lerp(1.4, 4.0, std.f32.smoothstep(100.0, 160.0, t.to_f32()) - std.f32.smoothstep(350.0, 410.0, t.to_f32()))
+        let legs = g.stride(mut s, speed, 1.0 / 60.0)
+        let (a, b) = (leg_of(legs[0]), leg_of(legs[1]))
+        assert (a + b).abs() < 0.01
+        // The fastest leg of the run: 0.9 * TAU / 0.7 s.
+        assert t == 0 || (a - old).abs() < 0.9 * std.f32.TAU / 0.7 / 60.0 * 1.15
+        // Each swing goes as far as in the walk, or farther.
+        if a * old < 0.0 { assert since == 0 || wide > 0.38; wide = 0.0; since += 1 }
+        wide = std.f32.max(wide, a.abs())
+        if t == 99 || t == 599 { assert s.share == 0.0 }
+        if t == 300 { assert s.share == 1.0 }
+        old = a
+    }
+    assert since > 10
+}
+
+test "the round goes with the way of the body" {
+    let (g, s) = (walker(), Stride.new("Walk", 1.4, "Run", 4.0))
+    // Half the speed of the walk: half a round in one second. No speed: the figure stands.
+    for _ in 0u32..60 { let _ = g.stride(mut s, 0.7, 1.0 / 60.0) }
+    assert (s.round - 0.5).abs() < 0.001
+    for _ in 0u32..60 { let _ = g.stride(mut s, 0.0, 1.0 / 60.0) }
+    assert (s.round - 0.5).abs() < 0.001
+}
+
+test "a clip that is not in the file leaves the figure at rest" {
+    let (g, s) = (walker(), Stride.new("Walk", 1.4, "Fly", 4.0))
+    assert leg_of(g.stride(mut s, 2.0, 0.5)[0]) == 0.0
+}

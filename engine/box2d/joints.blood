@@ -1,0 +1,96 @@
+namespace nullblood.box2d
+
+/// A joint has two links in `World.joint_links`: `2 * joint` in the list of A, and `2 * joint + 1` in the list of B.
+fn World.add_joint(mut w: World, kind: JointKind, slot: u64, a: BodyId, b: BodyId, collide: bool) -> JointId {
+    let id = w.joints.len().to_u32()
+    w.joints.push(Joint { kind, slot: slot.to_u32(), a: a.index, b: b.index, collide })
+    w.joint_links.push(Link {})
+    w.joint_links.push(Link {})
+    attach(mut w.joint_links, mut w.bodies[a.index].joints, 2 * id, b.index)
+    attach(mut w.joint_links, mut w.bodies[b.index].joints, 2 * id + 1, a.index)
+    if !collide { w.filter_between(a.index, b.index) }
+    JointId { index: id }
+}
+fn World.destroy_joint(mut w: World, i: u32) {
+    let j = w.joints[i]
+    w.joints[i].dead = true
+    w.bodies[j.a].wake()
+    w.bodies[j.b].wake()
+    detach(mut w.joint_links, mut w.bodies[j.a].joints, 2 * i)
+    detach(mut w.joint_links, mut w.bodies[j.b].joints, 2 * i + 1)
+    if !j.collide { w.filter_between(j.a, j.b) }
+}
+/// The next step asks again if the contacts of these bodies can stay.
+fn World.filter_between(mut w: World, a: u32, b: u32) {
+    let e = w.bodies[b].contacts
+    while e != NONE {
+        if w.contact_links[e].other == a { w.contacts[e >> 1].filter = true }
+        e = w.contact_links[e].next
+    }
+}
+
+pub fn World.create_revolute(mut w: World, def: RevoluteDef) -> JointId {
+    w.revolutes.push(Revolute.of(def))
+    w.add_joint(.Revolute, w.revolutes.len() - 1, def.a, def.b, def.collide_connected)
+}
+/// `new RevoluteJoint(def, a, b, point)`: the anchors come from a world point, and the reference angle from the bodies now.
+pub fn World.create_revolute_at(mut w: World, def: RevoluteDef, point: V2) -> JointId {
+    let d = def
+    d.anchor_a = w.local_point(def.a, point)
+    d.anchor_b = w.local_point(def.b, point)
+    d.reference_angle = w.angle(def.b) - w.angle(def.a)
+    w.create_revolute(d)
+}
+pub fn World.create_wheel(mut w: World, def: WheelDef) -> JointId {
+    w.wheels.push(Wheel.of(def))
+    w.add_joint(.Wheel, w.wheels.len() - 1, def.a, def.b, def.collide_connected)
+}
+
+/// The way of the wheel along its axis.
+pub fn World.joint_translation(w: World, j: JointId) -> f64 {
+    let o = w.joints[j.index]
+    assert o.kind == .Wheel
+    let wheel = w.wheels[o.slot]
+    let a = w.bodies[o.a].xf
+    w.bodies[o.b].xf.out(wheel.pair.anchor_b).sub(a.out(wheel.pair.anchor_a)).dot(a.q.turn(wheel.local_x))
+}
+/// The angle of a hinge from its reference angle.
+pub fn World.joint_angle(w: World, j: JointId) -> f64 {
+    let o = w.joints[j.index]
+    assert o.kind == .Revolute
+    w.bodies[o.b].sweep.a - w.bodies[o.a].sweep.a - w.revolutes[o.slot].reference
+}
+pub fn World.joint_speed(w: World, j: JointId) -> f64 {
+    let o = w.joints[j.index]
+    w.bodies[o.b].w - w.bodies[o.a].w
+}
+pub fn World.set_spring_frequency_hz(mut w: World, j: JointId, hz: f64) {
+    assert w.joints[j.index].kind == .Wheel
+    w.wheels[w.joints[j.index].slot].hz = hz
+}
+pub fn World.set_spring_damping_ratio(mut w: World, j: JointId, ratio: f64) {
+    assert w.joints[j.index].kind == .Wheel
+    w.wheels[w.joints[j.index].slot].damping = ratio
+}
+fn World.motor(w: World, j: JointId) -> Motor {
+    let o = w.joints[j.index]
+    if o.kind == .Wheel { w.wheels[o.slot].motor } else { w.revolutes[o.slot].motor }
+}
+fn World.set_motor(mut w: World, j: JointId, m: Motor) {
+    let o = w.joints[j.index]
+    if o.kind == .Wheel { w.wheels[o.slot].motor = m } else { w.revolutes[o.slot].motor = m }
+    w.bodies[o.a].wake()
+    w.bodies[o.b].wake()
+}
+pub fn World.set_motor_speed(mut w: World, j: JointId, speed: f64) {
+    let m = w.motor(j)
+    if m.speed == speed { return }
+    m.speed = speed
+    w.set_motor(j, m)
+}
+pub fn World.set_max_motor_torque(mut w: World, j: JointId, torque: f64) {
+    let m = w.motor(j)
+    if m.max_torque == torque { return }
+    m.max_torque = torque
+    w.set_motor(j, m)
+}

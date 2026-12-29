@@ -1,0 +1,139 @@
+namespace slumberfell
+
+/// The hero of the take `flow` alone on a flat floor, one tick for each call.
+priv struct Flow { room: nullblood.phys.World, hero: Hero, gait: Gait, tick: u32 = 0 }
+priv fn Flow.open() -> Flow {
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 4)
+    let hero = Hero { walk: nullblood.phys.Walker.open(mut room, Feel {}.walk, math.Vec3.ZERO) }
+    Flow { room, hero, gait: Gait.new() }
+}
+priv fn Flow.go(mut f: Flow, w: Wish) {
+    let deed = f.hero.tick(mut f.room, Feel {}, w, nullblood.phys.Aim.new(0.0), .None) { _, _ => nullblood.land.Spot { y: 0.0, gx: 0.0, gz: 0.0 } }
+    if deed.step.landed > 1.5 { f.gait.land(deed.step.landed) }
+    f.tick += 1
+    f.gait.step(f.hero, .None, .None, 1.0, nullblood.DT, f.tick.to_f32() * nullblood.DT) { _, _ => 0.0 }
+}
+
+/// How much the speed of a point changes in one tick.
+priv fn jump(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 { a.add(c).sub(b.scale(2.0)).length() }
+
+test "between two motions no hand and no foot jumps" {
+    let f = Flow.open()
+    let (old, older) = ([math.Vec3.ZERO; 4], [math.Vec3.ZERO; 4])
+    let most: f32 = 0.0
+    for t in 0u32..590 {
+        let was = f.gait.doing
+        f.go(flow_wish(t))
+        let p = f.gait.pose
+        // The hands in the space of the chest, and the feet in the world.
+        let now = [p.hands[0], p.hands[1], p.feet[0], p.feet[1]]
+        if t > 2 && f.gait.doing != was { for i in 0u64..4 { most = std.f32.max(most, jump(older[i], old[i], now[i])) } }
+        older = old
+        old = now
+    }
+    assert most > 0.0 && most < 0.26
+}
+
+test "the picture shows a button in three ticks" {
+    for run in [30u32, 37, 44] {
+        for button in 0u32..3 {
+            let (a, b) = (Flow.open(), Flow.open())
+            let ahead = Wish { stick: math.Vec2.new(0.0, -1.0) }
+            for _ in 0..run { a.go(ahead); b.go(ahead) }
+            for t in 0u32..3 {
+                a.go(ahead)
+                b.go(Wish { stick: ahead.stick, strike: button == 0 && t == 0, step: button == 1 && t == 0, jump: button == 2 && t == 0, jump_held: button == 2 })
+            }
+            let most: f32 = 0.0
+            let other = b.gait.pose.outline()
+            let one = a.gait.pose.outline()
+            for i in 0u64..10 { most = std.f32.max(most, math.Vec3.new(one[i].x, one[i].y, one[i].z).distance(math.Vec3.new(other[i].x, other[i].y, other[i].z))) }
+            assert most > 0.08
+        }
+    }
+}
+
+test "the same strike again in the tick in which it ends has no jump of a hand" {
+    let f = Flow.open()
+    let all = SWINGS[0].all()
+    let (old, older) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    for t in 0u32..60 {
+        let was = f.hero.since
+        f.go(Wish { strike: t == 4 || t == 4 + all })
+        let now = f.gait.pose.hands[1]
+        if t > 6 && f.hero.act == .Strike && f.hero.since < was { assert jump(older, old, now) < 0.15 && t == 4 + all }
+        older = old
+        old = now
+    }
+    assert f.hero.act == .Strike
+}
+
+test "a foot that swings from strike one into strike two does not touch the ground" {
+    let f = Flow.open()
+    let seen = 0u32
+    for t in 0u32..590 {
+        let was = f.gait.doing
+        f.go(flow_wish(t))
+        if f.gait.doing == (.Strike { n: 1 }) {
+            seen = if was == f.gait.doing { seen + 1 } else { 1 }
+            let (lead, _) = strike_step(1)
+            if seen < 5 { assert f.gait.pose.feet[lead].y > ANKLE + 0.02 }
+        }
+    }
+    assert seen > 0
+}
+
+test "the number of the steps only grows, and it is whole when a foot lands" {
+    let f = Flow.open()
+    let landed: u32 = 0
+    for t in 0u32..240 {
+        let (was, down) = (f.gait.pose.steps, [f.gait.feet[0].down, f.gait.feet[1].down])
+        f.go(Wish { stick: math.Vec2.new(0.0, if t < 180 { -1.0 } else { 0.0 }) })
+        let now = f.gait.pose.steps
+        assert now >= was && now - was < 0.16
+        // After the start, when the speed is steady.
+        if t > 90 && t < 180 { for i in 0u64..2 { if f.gait.feet[i].down && !down[i] { landed += 1; assert (now - now.round()).abs() < 0.12 } } }
+        if t > 220 { assert now == was && f.gait.pose.walks < 0.1 }
+    }
+    assert landed >= 3
+}
+
+/// The button pressed at tick `at` of a roll out of a run. Gives the tick in which the roll ends, and the largest change of speed of a hand or a foot then.
+priv fn out_of_roll(at: u32, held: bool, press: (Wish) -> Wish) -> (u32, f32) {
+    let f = Flow.open()
+    let ahead = Wish { stick: math.Vec2.new(0.0, -1.0) }
+    for _ in 0u32..40 { f.go(ahead) }
+    f.go(Wish { stick: ahead.stick, step: true })
+    let (old, older) = ([math.Vec3.ZERO; 4], [math.Vec3.ZERO; 4])
+    let (end, most) = (0u32, 0.0f32)
+    for t in 1u32..60 {
+        assert end > 0 || f.hero.safe(Feel {}) == (f.hero.since < Feel {}.roll.safe)
+        let since = f.hero.since
+        let w = if held { ahead } else { Wish {} }
+        f.go(if t == at { press(w) } else { w })
+        if end == 0 && (f.hero.act != .Step || f.hero.since < since) { end = t }
+        let p = f.gait.pose
+        let now = [p.hands[0], p.hands[1], p.feet[0], p.feet[1]]
+        if end > 0 && t < end + 3 { for i in 0u64..4 { most = std.f32.max(most, jump(older[i], old[i], now[i])) } }
+        older = old
+        old = now
+    }
+    (end, most)
+}
+
+test "each act can end a roll when the feet carry, and no hand and no foot jumps" {
+    let d = Feel {}.roll
+    let ways = [
+        // A press for a strike waits from the seat on. The other ones wait as always.
+        (d.carries, out_of_roll(d.carries - 8, true) { w => Wish { strike: true, ..w } })
+        (d.carries, out_of_roll(d.carries - 20, true) { w => Wish { strike: true, ..w } })
+        (d.carries, out_of_roll(d.carries - 5, true) { w => Wish { jump: true, jump_held: true, ..w } })
+        (d.carries, out_of_roll(d.carries - 5, true) { w => Wish { step: true, ..w } })
+        (d.runs, out_of_roll(1, true) { w => w })
+        (d.ticks, out_of_roll(1, false) { w => w })
+    ]
+    for (tick, (end, most)) in ways {
+        assert end == tick
+        assert most < 0.26
+    }
+}

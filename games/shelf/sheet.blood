@@ -1,0 +1,156 @@
+/// The labels of all games in one texture, the two signs in another, and rectangles that show them.
+namespace shelf
+
+const FORMAT: str = "rgba8unorm-srgb"
+const QUAD: u64 = 20
+const MOST: u64 = 40
+
+struct Sheet {
+    quads: nullblood.gfx.Buffer
+    group: nullblood.gfx.BindGroup
+    pipe: nullblood.gfx.RenderPipeline
+    pass: nullblood.gfx.Pass
+    words: Vec<f32>
+}
+
+@derive(Copy)
+enum Paint { Ground, Shadow, Sign, Label }
+
+@derive(Copy)
+struct Show {
+    paint: Paint
+    /// In pixels.
+    box: Box
+    /// `Sign`: the part of the picture. `Label`: the field PLAY. `Ground`: the middle of the light, and its radius in x and y.
+    part: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    n: u32 = 0
+    /// In pixels: the round corner, and how soft the border is.
+    radius: f32 = 0.0
+    soft: f32 = 1.0
+    light: f32 = 1.0
+    alpha: f32 = 1.0
+    /// How far the gold field PLAY is on the label, 0 to 1. The bars of the code give it the space.
+    play: f32 = 0.0
+}
+
+fn texture(mut g: nullblood.gfx.Gpu, label: str, width: u32, height: u32, layers: u32) -> nullblood.gfx.Texture {
+    g.texture(nullblood.gfx.TextureDesc {
+        label: "$label", size: nullblood.gfx.Extent { width, height, depth_or_array_layers: layers }, format: FORMAT.clone()
+        mip_level_count: nullblood.gfx.mip_count(width, height)
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | nullblood.gfx.TEXTURE_TARGET
+    })
+}
+
+fn Sheet.open(mut g: nullblood.gfx.Gpu) -> Sheet {
+    let mips = nullblood.gfx.Mips.open(mut g, FORMAT)
+    let labels = texture(mut g, "labels", LABEL, LABEL, COUNT)
+    for n in 0u32..COUNT {
+        g.load_image(labels, "${game(n)}.webp", n)
+        mips.fill(mut g, labels, nullblood.gfx.mip_count(LABEL, LABEL), n)
+    }
+    let signs = texture(mut g, "signs", SIGNS[0], SIGNS[1], 1)
+    g.load_image(signs, "signs.webp", 0)
+    mips.fill(mut g, signs, nullblood.gfx.mip_count(SIGNS[0], SIGNS[1]), 0)
+
+    let both = nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT
+    let layout = g.bind_layout("shelf", [
+        nullblood.gfx.Slot.buffer(0, both, "read-only-storage"), nullblood.gfx.Slot.texture(1, nullblood.gfx.STAGE_FRAGMENT, "float", "2d-array")
+        nullblood.gfx.Slot.texture(2, nullblood.gfx.STAGE_FRAGMENT, "float", "2d"), nullblood.gfx.Slot.sampler(3, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+    ])
+    let size = MOST * QUAD * 4
+    let quads = g.buffer(nullblood.gfx.BufferDesc { label: "shelf", size, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+    let sampler = g.sampler(nullblood.gfx.SamplerDesc { label: "shelf", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+    let label_view = g.view(nullblood.gfx.ViewDesc { texture: labels, dimension: "2d-array" })
+    let sign_view = g.view(nullblood.gfx.ViewDesc { texture: signs, dimension: "2d" })
+    let group = g.bind_group("shelf", layout, [
+        nullblood.gfx.Bind.buffer(0, quads, 0, size), nullblood.gfx.Bind.view(1, label_view), nullblood.gfx.Bind.view(2, sign_view), nullblood.gfx.Bind.sampler(3, sampler)
+    ])
+    let module = g.shader("shelf", WGSL.clone())
+    let pipe = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "shelf", layout: g.pipeline_layout([layout]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT.clone(), blend: .Some(nullblood.gfx.Blend.over()) }] })
+    })
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "shelf", color_attachments: [nullblood.gfx.ColorAttachment { view: nullblood.gfx.CANVAS, clear_value: [0.0, 0.0, 0.0, 1.0] }] })
+    Sheet { quads, group, pipe, pass, words: Vec.with_capacity<f32>(MOST * QUAD) }
+}
+
+fn Sheet.show(mut p: Sheet, g: nullblood.gfx.Gpu, s: Show) {
+    if p.words.len() == MOST * QUAD || s.alpha <= 0.0 { return }
+    let paint = match s.paint { .Ground => 0.0, .Shadow => 1.0, .Sign => 2.0, .Label => 3.0 }
+    let all: [f32; 20] = [
+        s.box.x, s.box.y, s.box.w, s.box.h, s.part[0], s.part[1], s.part[2], s.part[3], g.width.to_f32(), g.height.to_f32(), s.radius, s.soft
+        paint, s.n.to_f32(), s.light, s.alpha, s.play, 0.0, 0.0, 0.0
+    ]
+    for v in all { p.words.push(v) }
+}
+
+fn Sheet.draw(mut p: Sheet, mut g: nullblood.gfx.Gpu) {
+    g.write_f32(p.quads, 0, p.words)
+    g.begin(p.pass)
+    g.use_render(p.pipe)
+    g.bind(0, p.group)
+    g.draw(6, (p.words.len() / QUAD).to_u32())
+    g.end()
+    p.words.clear()
+}
+
+const WGSL: str = r"
+struct Quad { box: vec4f, part: vec4f, screen: vec2f, radius: f32, soft: f32, paint: f32, layer: f32, light: f32, alpha: f32, play: f32 }
+@group(0) @binding(0) var<storage, read> quads: array<Quad>;
+@group(0) @binding(1) var labels: texture_2d_array<f32>;
+@group(0) @binding(2) var signs: texture_2d<f32>;
+@group(0) @binding(3) var smooth_: sampler;
+struct Out { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) n: u32 }
+
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) n: u32) -> Out {
+    let q = quads[n];
+    let corner = vec2f(f32(v == 1u || v == 2u || v == 4u), f32(v == 2u || v == 4u || v == 5u));
+    // A little larger than the box, for the soft border.
+    let off = (corner - 0.5) * (q.box.zw + select(0.0, q.soft * 2.0, q.paint == 1.0 || q.paint == 3.0));
+    let p = q.box.xy + q.box.zw * 0.5 + off;
+    return Out(vec4f(p.x / q.screen.x * 2.0 - 1.0, 1.0 - p.y / q.screen.y * 2.0, 0.0, 1.0), off / q.box.zw + 0.5, n);
+}
+
+/// The free space beside the bars, a part of the label.
+const SIDE: f32 = 0.04;
+
+/// The colors of the design are sRGB numbers, and the canvas takes light.
+fn light_of(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+fn hex(c: u32) -> vec3f { return vec3f(f32(c >> 16u), f32((c >> 8u) & 255u), f32(c & 255u)) / 255.0; }
+
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+    let q = quads[in.n];
+    // A little sharper than the filter wants.
+    let dx = dpdx(in.uv) * 0.7;
+    let dy = dpdy(in.uv) * 0.7;
+    let sign = textureSample(signs, smooth_, q.part.xy + in.uv * q.part.zw);
+    if q.paint == 0.0 {
+        let far = length((in.uv - q.part.xy) / q.part.zw);
+        let color = mix(mix(hex(0x7A0F1Eu), hex(0x430A13u), min(far / 0.46, 1.0)), hex(0x1E0509u), clamp((far - 0.46) / 0.54, 0.0, 1.0));
+        // One step of noise, so that a dark gradient has no bands.
+        let noise = fract(52.9829189 * fract(dot(in.at.xy, vec2f(0.06711056, 0.00583715)))) - 0.5;
+        return vec4f(light_of(color + noise / 255.0) * q.light, 1.0);
+    }
+    if q.paint == 2.0 { return vec4f(sign.rgb * q.light * sign.a, sign.a) * q.alpha; }
+    let d = abs((in.uv - 0.5) * q.box.zw) - q.box.zw * 0.5 + q.radius;
+    let edge = length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0) - q.radius;
+    if q.paint == 1.0 {
+        let near = 1.0 - smoothstep(-q.soft, q.soft, edge);
+        return vec4f(0.0, 0.0, 0.0, near * near * q.alpha);
+    }
+    var at = in.uv;
+    var wide = 1.0;
+    var ink = vec3f(1.0);
+    if at.y > q.part.y {
+        let field = mix(1.0, q.part.x, q.play);
+        if q.play > 0.0 && at.x >= field { at.x += q.part.x - field; ink = light_of(hex(0xFFC24Au)); } else {
+            // The bars get wider together, so the code stays correct. The free space at both ends stays the same.
+            wide = (q.part.x - 2.0 * SIDE) / (field - 2.0 * SIDE);
+            at.x = SIDE + (at.x - SIDE) * wide;
+            if at.x < 0.0 || at.x > q.part.x - SIDE * 0.5 { at.x = SIDE * 0.5; }
+        }
+    }
+    let color = textureSampleGrad(labels, smooth_, at, u32(q.layer), dx * vec2f(wide, 1.0), dy).rgb * ink;
+    let cover = clamp(0.5 - edge, 0.0, 1.0) * q.alpha;
+    return vec4f(color * q.light * cover, cover);
+}"

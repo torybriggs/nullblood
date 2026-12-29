@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// Make a folder and a zip that any static web server can give to visitors: tools/pack [--url https://name.example/path/] [--online]
+// Result: .build/pack/nullblood/ and .build/pack/nullblood.zip. It uses the builds in dist/, so run tools/publish first.
+// It has the gallery, the games that the gallery lists, and the page about the engine: no benchmark page, no scores, no session reports, no report button, no live page.
+// A game that opens with `?edit` has the level editor, which keeps the levels in the browser. The other games have no editor.
+// `--url` is the address of the gallery page, also in a folder of another site. It gives the preview picture, the canonical addresses and `404.html`: they need a full address.
+// The copy also works without a network after the first visit: tools/lib/offline.js. `--online` takes that away again.
+// The games share one copy of the host and of the synth, so a second game loads only its own code.
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { gzipSync } from 'node:zlib'
+import { args } from './lib/args.mjs'
+import { gamesOf, root } from './lib/files.mjs'
+import { ofLLVM } from './lib/os.mjs'
+
+const { values: { url, online } } = args(import.meta.url, { options: { url: { type: 'string' }, online: { type: 'boolean' } } })
+if (url && !/^https:\/\/.*\/$/.test(url)) { console.error('pack: --url must start with https:// and end with /'); process.exit(2) }
+
+const dist = join(root, 'dist'), top = join(root, '.build/pack'), out = join(top, 'nullblood')
+const strip = ofLLVM('llvm-strip')
+/** Changes a text and stops if there is nothing to change. */
+const change = (text, from, to) => {
+  if (!text.match(from)) throw Error(`pack: the page has no ${from}`)
+  return text.replace(from, to)
+}
+
+/** Names the one correct address of a page, because a host can give the same page at more than one. */
+const canonical = (page, path) => url ? change(page, '<title>', () => `<link rel="canonical" href="${url}${path}">\n<title>`) : page
+
+if (!existsSync(join(dist, 'index.html'))) { console.error('pack: run tools/publish first'); process.exit(2) }
+rmSync(top, { recursive: true, force: true })
+mkdirSync(join(out, 'host'), { recursive: true })
+
+let gallery = change(readFileSync(join(dist, 'index.html'), 'utf8'), /<a href="(score|bench)\/">.*?<\/a>/g, '')
+if (url) {
+  gallery = change(gallery, /content="site\/preview\.png"/g, () => `content="${url}site/preview.png"`)
+  gallery = change(gallery, '<meta property="og:type"', () => `<meta property="og:url" content="${url}">\n<meta property="og:type"`)
+}
+gallery = canonical(gallery, '')
+if (!online) gallery += `<script>addEventListener('load', () => navigator.serviceWorker?.register('sw.js').catch(() => {}))</script>\n`
+const list = gamesOf(gallery), games = list.map(({ id }) => id)
+writeFileSync(join(out, 'index.html'), gallery)
+// The pictures and clips of a game that the gallery does not list stay at home. Their names start with the name of the game.
+const away = new Set(readdirSync(join(root, 'games')).filter((id) => !games.includes(id)))
+const listed = (file) => !(basename(dirname(file)) === 'media' && away.has(basename(file).split(/[-.]/)[0]))
+cpSync(join(dist, 'site'), join(out, 'site'), { recursive: true, filter: listed })
+// The licenses ask that each copy has their text.
+for (const file of ['LICENSE', 'THIRD-PARTY-NOTICES.md', 'engine/post/LICENSE-Apache-2.0.txt']) cpSync(join(root, file), join(out, basename(file)))
+
+// The page about the engine comes too, without its links to the scores and the phone test.
+if (existsSync(join(dist, 'engine'))) {
+  cpSync(join(dist, 'engine'), join(out, 'engine'), { recursive: true })
+  const about = join(out, 'engine/index.html')
+  writeFileSync(about, canonical(change(readFileSync(about, 'utf8'), /<a href="\.\.\/(score|bench)\/">.*?<\/a>/g, ''), 'engine/'))
+}
+
+/** The function names are only for a trap report. Without them the file is 6% smaller. */
+const program = (game) => execFileSync(strip, ['--strip-all', join(dist, game, 'game.wasm'), '-o', join(out, game, 'game.wasm')])
+const assets = (game) => { const from = join(dist, game, 'assets'); if (existsSync(from)) cpSync(from, join(out, game, 'assets'), { recursive: true }) }
+
+for (const game of games) {
+  const edits = list.some(({ id, open }) => id === game && open === '?edit')
+  const from = join(dist, game), to = join(out, game)
+  mkdirSync(to)
+  let page = readFileSync(join(from, 'index.html'), 'utf8')
+  page = change(page, /<meta name="telemetry".*\n/, edits ? '<meta name="editor" content="local">\n' : '')
+  page = change(page, 'src="main.js"', 'src="../host/main.js"')
+  writeFileSync(join(to, 'index.html'), canonical(page, `${game}/`))
+  program(game)
+  for (const still of readdirSync(from).filter((f) => f.startsWith('still-'))) cpSync(join(from, still), join(to, still))
+  if (edits) cpSync(join(from, 'editor'), join(out, 'host/editor'), { recursive: true })
+  assets(game)
+  for (const file of readdirSync(from).filter((f) => (f.endsWith('.js') && !['report.js', 'live.js', 'visit.js'].includes(f)) || f === 'synth.wasm')) {
+    const shared = join(out, 'host', file), bytes = readFileSync(join(from, file))
+    if (!existsSync(shared)) writeFileSync(shared, bytes)
+    else if (!readFileSync(shared).equals(bytes)) throw Error(`pack: ${game} has a different ${file}. Run tools/publish for all games.`)
+  }
+}
+
+// The live pieces of the gallery page. One program has all of them, and each piece has its still pictures.
+mkdirSync(join(out, 'live'))
+program('live')
+for (const piece of ['drop', 'head', 'leap']) assets(piece)
+const mount = join(out, 'drop/assets/mount.js')
+writeFileSync(mount, change(readFileSync(mount, 'utf8'), /from '\.\.\/(gpu|wasm)\.js'/g, "from '../../host/$1.js'"))
+
+// A host gives this page for each wrong address, at any depth. So its link is a full address.
+if (url) writeFileSync(join(out, '404.html'), `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nullblood: page not found</title>
+<link rel="icon" href="data:,">
+<style>body { margin: 20vh 24px; background: #1E0509; color: #E5C9BF; font: 18px/1.5 system-ui } a { color: inherit }</style>
+<h1>There’s nothing at this address.</h1>
+<p><a href="${url}">See the games</a></p>
+`)
+
+const files = readdirSync(out, { recursive: true }).map((f) => join(out, f)).filter((f) => statSync(f).isFile())
+// Each local link must have its file, and no file may name this computer.
+for (const file of files.filter((f) => /\.(html|css|js|json)$/.test(f))) {
+  const text = readFileSync(file, 'utf8')
+  if (/\/Users\/|\.ts\.net|localhost|127\.0\.0\.1/.test(text)) throw Error(`pack: ${relative(out, file)} names this computer`)
+  for (const [, path] of text.matchAll(/from '(\.[^']+)'/g)) if (!existsSync(resolve(dirname(file), path))) throw Error(`pack: ${relative(out, file)} imports ${path}, which is not there`)
+  if (!file.endsWith('.html')) continue
+  for (const [, link] of text.matchAll(/(?:href|src)="([^"]+)"/g)) {
+    if (/^(https?|data):/.test(link)) continue
+    if (link.startsWith('/')) throw Error(`pack: ${relative(out, file)} has the absolute path ${link}`)
+    const [path, id] = link.split('#'), target = resolve(dirname(file), path)
+    if (!path) { if (!text.includes(`id="${id}"`)) throw Error(`pack: ${relative(out, file)} has no part ${link}`); continue }
+    if (!existsSync(path.endsWith('/') ? join(target, 'index.html') : target)) throw Error(`pack: ${relative(out, file)} links to ${link}, which is not there`)
+  }
+}
+
+// The gallery clips and the page about the engine stay out: they are a large part of the copy, and no game needs them.
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const hashes = Object.fromEntries(files.filter((f) => !f.endsWith('.mp4') && f !== join(out, '404.html') && !f.startsWith(join(out, 'engine'))).sort()
+  .map((f) => [relative(out, f).replace(/(^|\/)index\.html$/, '$1'), sha(readFileSync(f))]))
+let worker = readFileSync(join(root, `tools/lib/${online ? 'online' : 'offline'}.js`), 'utf8')
+if (!online) {
+  worker = change(worker, 'const FILES = {}', `const FILES = ${JSON.stringify(hashes)}`)
+  worker = change(worker, "const VERSION = ''", `const VERSION = '${sha(worker).slice(0, 12)}'`)
+}
+writeFileSync(join(out, 'sw.js'), worker)
+
+execFileSync('zip', ['-qr9X', 'nullblood.zip', 'nullblood'], { cwd: top })
+
+const sum = (list, size) => list.reduce((n, f) => n + size(f), 0)
+const raw = (f) => statSync(f).size
+const small = (f) => /\.(webp|mp4|png|jpg)$/.test(f) ? raw(f) : gzipSync(readFileSync(f), { level: 9 }).length
+const kb = (list) => `${Math.round(sum(list, raw) / 1000)} kB, ${Math.round(sum(list, small) / 1000)} kB with gzip`
+const inside = (dir) => files.filter((f) => f.startsWith(join(out, dir) + '/'))
+console.log(`${relative(root, out)}/: ${games.length} games, ${files.length} files, ${kb(files)}`)
+console.log(`nullblood.zip: ${Math.round(raw(join(top, 'nullblood.zip')) / 1000)} kB`)
+console.log(`first game (${games[0]} and the host): ${kb([...inside('host'), ...inside(games[0])])}`)

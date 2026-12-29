@@ -1,0 +1,178 @@
+/// Things that the needle can wake: gold in the wall, the knots, the shrines, the levers and the weak walls.
+namespace heartstitch
+
+@derive(Copy, Eq)
+enum PropKind { Knot, Nugget, Dash, Climb, Seed, Weak, Scar, Lever, Gate, Heart, Lily }
+
+@derive(Copy)
+struct Prop {
+    kind: PropKind
+    room: u32
+    /// The middle.
+    x: f32
+    y: f32
+    half_w: f32
+    half_h: f32
+    hits: u32 = 0
+    struck: u32 = 0
+    /// For a lever: the number of its gate.
+    opens: u32 = NONE
+    /// Ticks since the last hit, for the picture.
+    ring: nullblood.feel.Timer = nullblood.feel.Timer {}
+    gone: bool = false
+}
+
+const NONE: u32 = 65535
+
+/// The gold of the last fall. It waits one time.
+@derive(Copy)
+struct Heap { gold: u32 = 0, x: f32 = 0.0, y: f32 = 0.0 }
+
+@derive(Copy)
+struct Lamp { x: f32, y: f32, reach: f32, tone: u32 }
+
+/// The first stroke opens it.
+const NUGGET_GOLD: u32 = 12
+const WEAK_HITS: u32 = 3
+
+/// Gold in the giant gives the hero back: a bead, a strong needle, a bead.
+const SEAM_BEAD: u32 = 40
+const SEAM_NEEDLE: u32 = 100
+const SEAM_LAST: u32 = 180
+/// The sums of gold that give a new bead.
+const SEAM_GIFTS: [u32; 2] = [SEAM_BEAD, SEAM_LAST]
+
+fn Prop.box(p: Prop) -> nullblood.feel.Box2 { nullblood.feel.Box2 { x0: p.x - p.half_w, y0: p.y - p.half_h, x1: p.x + p.half_w, y1: p.y + p.half_h } }
+
+/// Can the needle hit it?
+fn Prop.rings(p: Prop) -> bool { !p.gone && p.kind != .Gate && p.kind != .Seed && !(p.kind == .Lever && p.hits > 0) }
+
+/// Weak walls, gates and scars stand in the way. A dash goes through a scar.
+fn World.solid(w: World, p: nullblood.feel.Probe) -> bool {
+    if w.giant.solid(p) { return true }
+    for t in w.props {
+        if t.gone || t.kind != .Weak && t.kind != .Scar && t.kind != .Gate { continue }
+        let b = t.box()
+        if !b.touches(p.to) || b.touches(p.from) { continue }
+        if t.kind == .Scar && w.hero.rips.live() { continue }
+        return true
+    }
+    false
+}
+
+fn World.strike_prop(mut w: World, i: u64, dx: f32, dy: f32) {
+    let p = w.props[i]
+    p.ring.start(30)
+    p.hits += 1
+    let last = false
+    match p.kind {
+        .Nugget => {
+            last = true
+            p.gone = true
+            w.hero.gold += NUGGET_GOLD
+            w.emit(.Gold { x: p.x, y: p.y, n: NUGGET_GOLD })
+        }
+        .Weak => {
+            last = p.hits >= WEAK_HITS
+            p.gone = last
+            if last { w.emit(.Crashed { x: p.x, y: p.y }) }
+        }
+        .Knot => if w.hero.run.grounded { w.rest(p.x, p.y - p.half_h) }
+        .Dash | .Climb => {
+            last = true
+            p.gone = true
+            if p.kind == .Dash { w.hero.can_dash = true } else { w.hero.can_climb = true }
+            w.hero.rest.start(LEARN)
+            w.hero.beads = w.full()
+            w.emit(.Learned { x: p.x, y: p.y, dash: p.kind == .Dash })
+            w.shade_starts(p)
+        }
+        .Lever => {
+            last = true
+            if p.opens != NONE {
+                w.props[p.opens].gone = true
+                w.emit(.Opened { x: w.props[p.opens].x, y: w.props[p.opens].y })
+            }
+        }
+        .Heart => {
+            last = true
+            p.gone = true
+            w.won = 1
+            if w.best == 0 || w.spent < w.best { w.best = w.spent }
+            w.woke = true
+            w.hero.beads = w.full()
+            w.emit(.Woke { x: p.x, y: p.y })
+        }
+        .Lily => {
+            // It gives under a strike from above and throws the hero up. Each one before a landing is a note higher.
+            if w.hero.way == .Down { w.hero.sprung += 1; w.lilies += 1 }
+            w.emit(.Sprung { x: p.x, y: p.y, n: std.num.max(w.hero.sprung, 1) })
+            w.props[i] = p
+            return
+        }
+        .Scar => {
+            // The needle cannot cut it. The mark of its shrine gets bright.
+            w.props[i] = p
+            w.emit(.Shut { x: p.x, y: p.y })
+            w.emit(.Clinked { x: p.x, y: w.hero.run.y + 0.7, dx, dy })
+            return
+        }
+        .Seed | .Gate => {}
+    }
+    w.emit(.Struck { x: p.x, y: p.y, dx, dy, last })
+    w.props[i] = p
+}
+
+/// A bead that the hero touches, and the loose gold of the last fall.
+fn World.collect(mut w: World) {
+    if w.hero.dead > 0 { return }
+    let box = w.hero.box()
+    for i in 0..w.props.len() {
+        let p = w.props[i]
+        if p.kind != .Seed || p.gone || !p.box().touches(box) { continue }
+        w.props[i].gone = true
+        w.bead(p.x, p.y)
+    }
+    let h = w.heap
+    if h.gold == 0 || (h.x - w.hero.run.x).abs() > 1.0 || (h.y - w.hero.run.y).abs() > 1.6 { return }
+    w.hero.gold += h.gold
+    w.emit(.Gold { x: h.x, y: h.y + 0.6, n: h.gold })
+    w.heap = Heap {}
+}
+
+/// One more bead, and all of them are full.
+priv fn World.bead(mut w: World, x: f32, y: f32) {
+    w.hero.most += 1
+    w.hero.beads = w.full()
+    w.emit(.Grown { x, y })
+}
+
+/// A rest at a knot: full life, the loose gold goes into the giant, and the foes stand up again.
+priv fn World.rest(mut w: World, x: f32, y: f32) {
+    let before = w.hero.sewn
+    w.hero.sewn += w.hero.gold
+    w.hero.gold = 0
+    for mark in SEAM_GIFTS { if before < mark && w.hero.sewn >= mark { w.bead(x, y + 1.0) } }
+    if before < SEAM_NEEDLE && w.hero.sewn >= SEAM_NEEDLE { w.emit(.Sharper { x, y }) }
+    w.hero.beads = w.full()
+    w.hero.rest.start(REST)
+    w.knot = w.number_of(x)
+    w.rest_x = x
+    w.rest_y = y
+    w.wake()
+    w.emit(.Rested { x, y })
+}
+
+/// The number of the knot at this place, from 1.
+priv fn World.number_of(w: World, x: f32) -> u32 {
+    let n: u32 = 0
+    for p in w.props { if p.kind == .Knot { n += 1; if p.x == x { return n } } }
+    0
+}
+
+/// All foes stand at their places again.
+fn World.wake(mut w: World) {
+    for f in mut w.foes { f.wake() }
+    w.shards.clear()
+    w.calm_cairn()
+}

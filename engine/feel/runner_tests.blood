@@ -1,0 +1,272 @@
+namespace nullblood.feel
+
+/// The floor is y = 0 up to x = 10. A step of 0.25 starts at x = -6. A low roof is at x > 4.
+priv fn level(p: Probe) -> bool {
+    p.to.touches(Box2 { x0: -20.0, y0: -5.0, x1: 10.0, y1: 0.0 })
+        || p.to.touches(Box2 { x0: -20.0, y0: 0.0, x1: -6.0, y1: 0.25 })
+        || p.to.touches(Box2 { x0: 4.0, y0: 2.0, x1: 6.0, y1: 3.0 })
+        || p.to.touches(Box2 { x0: -9.0, y0: 0.25, x1: -8.0, y1: 6.0 })
+        || (p.from.y0 >= 1.5 && p.to.touches(Box2 { x0: 0.0, y0: 1.4, x1: 2.0, y1: 1.5 }))
+}
+
+priv fn standing(x: f32) -> Runner { Runner { x, y: 0.0, grounded: true } }
+
+/// The highest point of a jump that holds for `hold` ticks, and the ticks up and down.
+priv fn jump(c: RunnerConfig, hold: u32) -> (f32, u32, u32) {
+    let r = standing(-3.0)
+    let top: f32 = 0.0
+    let up: u32 = 0
+    for i in 0..200 {
+        let out = r.tick(c, RunnerInput { jump_pressed: i == 0, jump_held: i.to_u32() < hold }) { p => level(p) }
+        if r.y > top {
+            top = r.y
+            up = i.to_u32() + 1
+        }
+        if out.landed > 0.0 { return (top, up, i.to_u32() + 1 - up) }
+    }
+    (top, up, 0)
+}
+
+test "a full jump has the height and the time of the config" {
+    for height in [1.8f32, 3.2, 4.5] {
+        let c = RunnerConfig { jump_height: height }
+        let (top, up, down) = jump(c, 100)
+        assert (top - height).abs() < height * 0.04
+        // The top is between two ticks, so the fall time counts from the time in the config.
+        assert up + 1 >= c.rise_ticks && up <= c.rise_ticks + 1
+        assert (up + down - c.rise_ticks).to_f32() <= c.rise_ticks.to_f32() * 0.9
+    }
+}
+
+test "a tap gives a small hop, and a longer hold gives a higher jump" {
+    let c = RunnerConfig {}
+    let last: f32 = 0.0
+    for hold in [1u32, 5, 9, 13] {
+        let (top, _, _) = jump(c, hold)
+        assert top > last
+        last = top
+    }
+    let (tap, _, _) = jump(c, 1)
+    assert tap < 3.2 * 0.5 && tap > 0.4
+}
+
+test "a jump works in the coyote ticks after a ledge and not later" {
+    let c = RunnerConfig {}
+    for late in 0..10 {
+        let r = standing(9.5)
+        let air: u32 = 0
+        let jumped = false
+        for _ in 0..60 {
+            let press = !r.grounded && air == late.to_u32() + 1
+            let out = r.tick(c, RunnerInput { move_x: 1.0, jump_pressed: press, jump_held: true }) { p => level(p) }
+            if out.jumped { jumped = true }
+            if !r.grounded { air += 1 }
+        }
+        assert jumped == (late.to_u32() < c.coyote_ticks)
+    }
+}
+
+test "an early press jumps at the landing, and a very early press does not" {
+    let c = RunnerConfig {}
+    let r = standing(-3.0)
+    let air: u32 = 0
+    for i in 0..200 {
+        let out = r.tick(c, RunnerInput { jump_pressed: i == 0, jump_held: true }) { p => level(p) }
+        air += 1
+        if out.landed > 0.0 { break }
+    }
+    for early in 1..12 {
+        r = standing(-3.0)
+        let jumps: u32 = 0
+        for n in 0..air + 20 {
+            let press = n == 0 || n == air - early.to_u32()
+            let out = r.tick(c, RunnerInput { jump_pressed: press, jump_held: true }) { p => level(p) }
+            if out.jumped { jumps += 1 }
+        }
+        assert jumps == if early.to_u32() <= c.buffer_ticks { 2 } else { 1 }
+    }
+}
+
+test "run speed comes in 7 ticks and a stop in 5" {
+    let c = RunnerConfig {}
+    let r = standing(-3.0)
+    for _ in 0..7 { let _ = r.tick(c, RunnerInput { move_x: 1.0 }) { p => level(p) } }
+    assert r.vx == c.run_speed && r.grounded
+    for _ in 0..5 { let _ = r.tick(c, RunnerInput {}) { p => level(p) } }
+    assert r.vx == 0.0
+}
+
+test "a head at a corner slides around it, and a head in the middle does not" {
+    let c = RunnerConfig {}
+    let edge = standing(3.85)
+    let middle = standing(5.0)
+    let bumps: u32 = 0
+    for i in 0..22 {
+        let input = RunnerInput { jump_pressed: i == 0, jump_held: true }
+        if edge.tick(c, input, { p => level(p) }).bumped { bumps += 10 }
+        if middle.tick(c, input, { p => level(p) }).bumped { bumps += 1 }
+    }
+    assert bumps == 1 && edge.y > 3.0
+}
+
+test "small steps do not stop a run, and a wall does" {
+    let c = RunnerConfig {}
+    let r = standing(-4.0)
+    let walls: u32 = 0
+    for _ in 0..120 {
+        let out = r.tick(c, RunnerInput { move_x: -1.0 }) { p => level(p) }
+        if out.walled > 1.0 { walls += 1 }
+        assert r.grounded
+    }
+    assert walls == 1 && (r.x - (-8.0 + 0.35)).abs() < 0.01 && (r.y - 0.25).abs() < 0.01
+    // Down the same step, the feet stay on the ground.
+    for _ in 0..60 {
+        let _ = r.tick(c, RunnerInput { move_x: 1.0 }) { p => level(p) }
+        assert r.grounded
+    }
+    assert r.y.abs() < 0.01
+}
+
+test "a jump goes up through a thin platform and lands on it" {
+    let r = standing(1.0)
+    for i in 0..100 {
+        let _ = r.tick(RunnerConfig {}, RunnerInput { jump_pressed: i == 0, jump_held: true }) { p => level(p) }
+    }
+    assert r.grounded && (r.y - 1.5).abs() < 0.01
+}
+
+test "random play never goes into the level" (seed: u64) {
+    let rand = Rand.stream(seed.to_u32(), 0)
+    let r = standing(0.0)
+    let i = RunnerInput {}
+    for _ in 0..3000 {
+        if rand.chance(0.05) { i.move_x = rand.range(-1.0, 1.0).round() }
+        i.jump_pressed = rand.chance(0.05)
+        i.jump_held = if i.jump_pressed { true } else { i.jump_held && rand.chance(0.9) }
+        let _ = r.tick(RunnerConfig {}, i) { p => level(p) }
+        let body = Box2.at(r.x, r.y, 0.0, 0.0, 0.7, 0.95)
+        assert !level(Probe { to: body, from: Box2 { y0: -100.0, ..body } })
+        if r.y < -4.0 { r = standing(0.0) }
+    }
+}
+
+test "a craft reaches its goal direction and its top speed" {
+    let c = ThrusterConfig { max_speed: 9.0 }
+    let t = Thruster { x: 0.0, y: 0.0 }
+    for _ in 0..180 { t.steer(c, 0.0, 1.0) }
+    assert (t.angle - std.f32.HALF_PI).abs() < 0.01
+    assert (t.vy - 9.0).abs() < 0.01 && t.vx.abs() < 0.1
+    for _ in 0..60 { t.tick(c, 1.0, 0.0) }
+    assert t.vy < 9.0 && t.spin == c.turn_speed
+}
+
+/// Two walls with 3 units between them, over the floor of `level`.
+priv fn shaft(p: Probe) -> bool {
+    level(p) || p.to.touches(Box2 { x0: -4.0, y0: 1.0, x1: -3.0, y1: 40.0 }) || p.to.touches(Box2 { x0: 0.0, y0: 1.0, x1: 1.0, y1: 40.0 })
+}
+const DASHER: RunnerConfig = RunnerConfig { dash_speed: 19.0, glide_ticks: 24 }
+const CLIMBER: RunnerConfig = RunnerConfig { wall_slide: 3.0 }
+
+test "a dash is level, has its length and comes back on the ground only" {
+    let c = DASHER
+    let r = Runner { x: -5.0, y: 8.0 }
+    let dashes: u32 = 0
+    for i in 0..60 {
+        let out = r.tick(c, RunnerInput { move_x: 1.0, dash_pressed: i % 4 == 0 && i < 20 }) { p => level(p) }
+        if out.dashed { dashes += 1 }
+        if i.to_u32() < c.dash_ticks { assert r.y == 8.0 }
+        if i.to_u32() == c.dash_ticks - 1 { assert (r.x + 5.0 - c.dash_speed * c.dash_ticks.to_f32() * nullblood.DT).abs() < 0.01 }
+        if r.grounded { break }
+    }
+    assert dashes == 1 && r.dash_ready == false
+    for i in 0..40 { if r.tick(c, RunnerInput { dash_pressed: i == 20 }, { p => level(p) }).dashed { dashes += 1 } }
+    assert dashes == 2
+}
+
+test "a jump out of a dash goes farther than a jump out of a run" {
+    let far: [f32; 2] = [0.0; 2]
+    for way in 0..2 {
+        let r = Runner { x: -18.0, y: 0.25, grounded: true }
+        for i in 0..90 {
+            let input = RunnerInput { move_x: 1.0, dash_pressed: way == 1 && i == 10, jump_pressed: i == 14, jump_held: true }
+            if r.tick(DASHER, input, { p => p.to.y0 < 0.25 }).landed > 0.0 { break }
+        }
+        far[way] = r.x
+    }
+    assert far[1] > far[0] + 1.0
+}
+
+test "without the abilities the character has no dash and no wall" {
+    let r = Runner { x: -2.65, y: 30.0 }
+    for i in 0..30 {
+        let out = r.tick(RunnerConfig {}, RunnerInput { move_x: -1.0, dash_pressed: true, jump_pressed: i % 2 == 0, jump_held: true }) { p => shaft(p) }
+        assert !out.dashed && !out.jumped && !r.sliding
+    }
+}
+
+test "a wall slows the fall, and jumps from one wall climb it" {
+    let r = Runner { x: -2.6, y: 6.0 }
+    for _ in 0..40 { let _ = r.tick(CLIMBER, RunnerInput { move_x: -1.0 }) { p => shaft(p) } }
+    assert r.sliding && r.vy == -CLIMBER.wall_slide
+    let from = r.y
+    let kicks: u32 = 0
+    for i in 0..240 {
+        // Jump, and steer back to the same wall.
+        let press = i % 40 == 0
+        if r.tick(CLIMBER, RunnerInput { move_x: -1.0, jump_pressed: press, jump_held: true }, { p => shaft(p) }).kicked { kicks += 1 }
+    }
+    assert kicks == 6 && r.y > from + 6.0
+}
+
+test "a wall jump works some ticks after the wall and not later" {
+    for late in 1..12 {
+        let r = Runner { x: -2.6, y: 20.0 }
+        for _ in 0..20 { let _ = r.tick(CLIMBER, RunnerInput { move_x: -1.0 }) { p => shaft(p) } }
+        // Away from the wall. After some ticks it is out of reach, and then the grace starts.
+        let away: u32 = 0
+        let kicked = false
+        for _ in 0..40 {
+            let near = r.x - 0.35 - CLIMBER.wall_reach < -3.0
+            if !near { away += 1 }
+            let out = r.tick(CLIMBER, RunnerInput { move_x: 1.0, jump_pressed: away == late.to_u32(), jump_held: true }) { p => shaft(p) }
+            if out.kicked { kicked = true }
+            if r.x > -1.0 { break }
+        }
+        assert kicked == (late.to_u32() <= CLIMBER.coyote_ticks)
+    }
+}
+
+test "a push takes the control, and a bounce gives its height and the dash" {
+    let r = standing(-3.0)
+    r.push(-6.0, 5.0, 10)
+    for i in 0..9 {
+        let _ = r.tick(DASHER, RunnerInput { move_x: 1.0, dash_pressed: i == 0 }) { p => p.to.y0 < 0.0 }
+        assert r.vx == -6.0
+    }
+    r.dash_ready = false
+    r.vy = -9.0
+    let from = r.y
+    r.bounce(DASHER, 2.4)
+    let top = from
+    for _ in 0..60 {
+        let _ = r.tick(DASHER, RunnerInput {}) { p => p.to.y0 < 0.0 }
+        top = std.f32.max(top, r.y)
+    }
+    assert (top - from - 2.4).abs() < 0.2 && r.dash_ready
+}
+
+/// A floor at 0. A slope goes up to the right from x = 0: `rise` for each unit.
+priv fn ramp(p: Probe, rise: f32) -> bool { p.to.y0 < std.f32.max((p.to.x1) * rise, 0.0) }
+
+test "a steep slope does not hold the feet, and a gentle one does" {
+    for (rise, holds) in [(0.8f32, true), (1.5, true), (4.0, false), (6.0, false)] {
+        let r = Runner { x: 1.0, y: 1.4 * rise + 1.0 }
+        let jumps = 0u32
+        for _ in 0..240 {
+            let _ = r.tick(RunnerConfig { steep: 2.4 }, RunnerInput { jump_pressed: false }) { p => ramp(p, rise) }
+            if r.grounded && r.y > 0.1 { jumps += 1 }
+        }
+        assert (jumps > 0) == holds
+        assert (r.y > 0.5) == holds
+    }
+}

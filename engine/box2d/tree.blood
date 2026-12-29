@@ -1,0 +1,167 @@
+namespace nullblood.box2d
+
+// The broad phase: a balanced tree of fat boxes, and the list of the proxies that moved.
+// A leaf is a proxy. Planck gives a rising number to each leaf and each branch, and the numbers of two proxies decide which
+// fixture is A. Here `order` has that number, because the places in `nodes` are used again.
+
+@derive(Copy)
+struct Node {
+    box: Aabb = Aabb {}
+    parent: u32 = NONE
+    left: u32 = NONE
+    right: u32 = NONE
+    height: i32 = 0
+    order: u32 = 0
+    fixture: u32 = NONE
+    child: u32 = 0
+}
+fn Node.is_leaf(n: Node) -> bool { n.left == NONE }
+
+struct Tree {
+    nodes: Vec<Node> = []
+    free: Vec<u32> = []
+    moved: Vec<u32> = []
+    root: u32 = NONE
+    last_order: u32 = 0
+}
+
+/// The depth of a stack for a walk: the tree is balanced, so its height stays far below this.
+const WALK: u64 = 64
+
+fn Tree.add_node(mut t: Tree) -> u32 {
+    t.last_order += 1
+    let n = Node { order: t.last_order }
+    let free = t.free.pop() ?? NONE
+    if free != NONE {
+        t.nodes[free] = n
+        return free
+    }
+    t.nodes.push(n)
+    (t.nodes.len() - 1).to_u32()
+}
+
+fn Tree.add_proxy(mut t: Tree, box: Aabb, fixture: u32, child: u32) -> u32 {
+    let i = t.add_node()
+    t.nodes[i].box = box.grow(0.1)
+    t.nodes[i].fixture = fixture
+    t.nodes[i].child = child
+    t.insert(i)
+    t.moved.push(i)
+    i
+}
+fn Tree.remove_proxy(mut t: Tree, i: u32) {
+    for m in mut t.moved { if m == i { m = NONE } }
+    t.remove(i)
+    t.free.push(i)
+}
+fn Tree.move_proxy(mut t: Tree, i: u32, box: Aabb, by: V2) {
+    if t.nodes[i].box.contains(box) { return }
+    t.remove(i)
+    let fat = box.grow(0.1)
+    if by.x < 0.0 { fat.lo.x += by.x * 2.0 } else { fat.hi.x += by.x * 2.0 }
+    if by.y < 0.0 { fat.lo.y += by.y * 2.0 } else { fat.hi.y += by.y * 2.0 }
+    t.nodes[i].box = fat
+    t.insert(i)
+    t.moved.push(i)
+}
+
+fn Tree.replace_child(mut t: Tree, parent: u32, old: u32, new: u32) {
+    if parent == NONE {
+        t.root = new
+    } else if t.nodes[parent].left == old {
+        t.nodes[parent].left = new
+    } else {
+        t.nodes[parent].right = new
+    }
+}
+/// Box and height of a branch from its children.
+fn Tree.fit(mut t: Tree, i: u32) {
+    let a = t.nodes[t.nodes[i].left]
+    let b = t.nodes[t.nodes[i].right]
+    t.nodes[i].box = a.box.join(b.box)
+    t.nodes[i].height = 1 + (if a.height > b.height { a.height } else { b.height })
+}
+fn Tree.repair_up(mut t: Tree, from: u32) {
+    let i = from
+    while i != NONE {
+        i = t.balance(i)
+        t.fit(i)
+        i = t.nodes[i].parent
+    }
+}
+
+fn Tree.descend_cost(t: Tree, child: u32, box: Aabb, base: f64) -> f64 {
+    let c = t.nodes[child]
+    let cost = box.join(c.box).perimeter() + base
+    if c.is_leaf() { cost } else { cost - c.box.perimeter() }
+}
+fn Tree.insert(mut t: Tree, leaf: u32) {
+    if t.root == NONE {
+        t.root = leaf
+        t.nodes[leaf].parent = NONE
+        return
+    }
+    let box = t.nodes[leaf].box
+    let i = t.root
+    while !t.nodes[i].is_leaf() {
+        let n = t.nodes[i]
+        let joined = n.box.join(box).perimeter()
+        let here = 2.0 * joined
+        let base = 2.0 * (joined - n.box.perimeter())
+        let left = t.descend_cost(n.left, box, base)
+        let right = t.descend_cost(n.right, box, base)
+        if here < left && here < right { break }
+        i = if left < right { n.left } else { n.right }
+    }
+    let old = t.nodes[i].parent
+    let branch = t.add_node()
+    t.nodes[branch].parent = old
+    t.nodes[branch].left = i
+    t.nodes[branch].right = leaf
+    t.replace_child(old, i, branch)
+    t.nodes[i].parent = branch
+    t.nodes[leaf].parent = branch
+    t.fit(branch)
+    t.repair_up(branch)
+}
+fn Tree.remove(mut t: Tree, leaf: u32) {
+    if leaf == t.root {
+        t.root = NONE
+        return
+    }
+    let parent = t.nodes[leaf].parent
+    let p = t.nodes[parent]
+    let sibling = if p.left == leaf { p.right } else { p.left }
+    t.replace_child(p.parent, parent, sibling)
+    t.nodes[sibling].parent = p.parent
+    t.free.push(parent)
+    t.repair_up(p.parent)
+}
+
+/// One turn when the children of `a` differ by more than 1 in height. Returns the new top.
+fn Tree.balance(mut t: Tree, a: u32) -> u32 {
+    let n = t.nodes[a]
+    if n.is_leaf() || n.height < 2 { return a }
+    let lean = t.nodes[n.right].height - t.nodes[n.left].height
+    if lean > 1 { return t.lift(a, n.right, true) }
+    if lean < -1 { return t.lift(a, n.left, false) }
+    a
+}
+/// `up` goes above its parent `a`. Its higher child stays with it, and its other child goes to `a`.
+fn Tree.lift(mut t: Tree, a: u32, up: u32, right: bool) -> u32 {
+    let u = t.nodes[up]
+    let above = t.nodes[a].parent
+    t.nodes[up].left = a
+    t.nodes[up].parent = above
+    t.nodes[a].parent = up
+    t.replace_child(above, a, up)
+    let first = t.nodes[u.left].height > t.nodes[u.right].height
+    let stay = if first { u.left } else { u.right }
+    let go = if first { u.right } else { u.left }
+    t.nodes[up].right = stay
+    if right { t.nodes[a].right = go } else { t.nodes[a].left = go }
+    t.nodes[go].parent = a
+    t.fit(a)
+    t.fit(up)
+    up
+}

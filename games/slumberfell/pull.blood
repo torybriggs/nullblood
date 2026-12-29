@@ -1,0 +1,551 @@
+/// The valley shows the way without a word. A light goes from the lamp along the way to the next dry well, gold stands over that well,
+/// and a thing that the hero can use answers when they come near. The longer nothing new happens, the stronger it gets.
+/// Each sign has light and a sound, and with less motion the light stands in place of a flight.
+namespace slumberfell
+
+@derive(Copy)
+pub struct Pull {
+    /// The next goal, and a place on the way to it. `.None`: the hero is there, or a fight goes on.
+    pub goal: Option<math.Vec3> = .None
+    pub ahead: math.Vec3 = math.Vec3.ZERO
+    /// The height of the ground where the light left the lamp, and the direction that the player looked in then.
+    from: f32 = 0.0
+    front: math.Vec3 = math.Vec3.ZERO
+    /// The least meters of the way that were left, the ticks since then, and the falls since then.
+    best: f32 = FAR_AWAY
+    lost: u32 = 0
+    falls: u32 = 0
+    stage: u32 = 0
+    /// A find beside the way: one light goes there, and then the lights show the way again.
+    find: Option<math.Vec3> = .None
+    /// The bend of the flight to the find.
+    by: math.Vec3 = math.Vec3.ZERO
+    /// The goal is the stand of the lamp.
+    lamp: bool = false
+    /// Ticks in the air. After a long flight the light comes at once: this place is new.
+    air: u32 = 0
+    /// Ticks since the last light left the lamp.
+    pub since: u32 = LIGHT_GONE
+    /// The goal is outside of the picture: -1 is left and 1 is right. `turned` goes to 1 then, and back to 0 when the player sees the goal.
+    pub side: f32 = 0.0
+    pub turned: f32 = 0.0
+    out: bool = false
+    /// The goal is at the side of the player or behind them: this light flies past the hero and out of the picture, and it does not wait.
+    pub past: bool = false
+    /// The side of that flight. It stays until the light is away.
+    lean: f32 = 0.0
+    /// The pillar stands between the hero and the warm wind: the light goes to the side of the picture, past the stone.
+    hidden: bool = false
+    /// Ticks that this light waits at the edge.
+    held: u32 = 0
+    /// 1: nobody fights the hero. A fight puts the light out at once, and it can come again a second after the fight.
+    pub peace: f32 = 1.0
+    /// Ticks that the hero is near a thing without its use.
+    pub near: u32 = 0
+    /// Ticks that the hero is near the bell that nobody struck.
+    pub bell: u32 = 0
+}
+
+/// The numbers of the help. They are knobs.
+@derive(Copy)
+pub struct PullFeel {
+    /// Seconds between two lights: at first, and for a person who is lost.
+    pub rest: f32 = 5.0
+    pub rest_lost: f32 = 2.6
+    /// Seconds with no progress until the help starts to grow and until it is full.
+    pub lost_from: f32 = 12.0
+    pub lost_full: f32 = 35.0
+    /// Meters that a light flies.
+    pub flies: f32 = 13.0
+    /// Seconds near a thing until the picture of the button comes.
+    pub button: f32 = 2.5
+}
+
+const FAR_AWAY: f32 = 100000.0
+/// Seconds of a flight of the light.
+const FLIGHT: f32 = 2.4
+/// A light is away after so many ticks, so a new goal starts with none in the air.
+const LIGHT_GONE: u32 = 200
+/// Ticks of a long flight, and a time that is longer than each wait.
+const LONG_FLIGHT: u32 = 90
+const LONG_AGO: u32 = 10000
+/// The light waits at the edge of the picture at this tick of its flight, and for so many ticks at most.
+const HOLD_AT: u32 = 100
+const WAITS: u32 = 240
+/// Before a find it waits for one second.
+const SHOWS: u32 = 60
+/// Radians from the middle of the view: from here the goal is at the side or behind, and a light that waits ahead would send the player the wrong way.
+const ASIDE: f32 = 1.05
+/// The flight past the hero: seconds, seconds until the next one, and meters.
+const PAST: f32 = 3.6
+const PAST_REST: f32 = 4.8
+const PAST_FAR: f32 = 8.0
+/// Radians from the middle of the view: the goal goes out of the picture of a phone, and it is in it again.
+const OUT_AT: f32 = 0.33
+const IN_AT: f32 = 0.22
+/// Meters nearer to the goal that count as progress.
+const NEARER: f32 = 6.0
+/// This near, the thing itself shows what to do.
+const THERE: f32 = 9.0
+/// Meters from the first well: the light goes to the warm wind.
+const WARM_NEAR: f32 = 60.0
+/// Meters that the goal is over the head of the hero.
+const UNDER: f32 = 6.0
+
+pub fn PullFeel.knobs(mut f: PullFeel, mut k: nullblood.feel.Knobs) {
+    k.number("pull_rest", mut f.rest, 1.0, 30.0)
+    k.number("pull_rest_lost", mut f.rest_lost, 1.0, 30.0)
+    k.number("pull_lost_from", mut f.lost_from, 0.0, 300.0)
+    k.number("pull_lost_full", mut f.lost_full, 1.0, 600.0)
+    k.number("pull_flies", mut f.flies, 0.0, 40.0)
+    k.number("pull_button", mut f.button, 0.0, 60.0)
+}
+
+/// The next light goes to this place at once, on a way that bends to `by`, and only that one.
+fn Pull.once(mut p: Pull, find: math.Vec3, by: math.Vec3) { p.find = .Some(find); p.by = by; p.since = LONG_AGO }
+
+/// Ticks from one light to the next.
+fn Pull.wait(p: Pull, f: PullFeel) -> f32 {
+    (if p.past && p.out { PAST_REST } else { std.f32.lerp(f.rest, f.rest_lost, std.f32.max(p.need(f), p.turned)) }) / nullblood.DT
+}
+
+/// 0 to 1: how much help this person needs now.
+pub fn Pull.need(p: Pull, f: PullFeel) -> f32 {
+    if p.falls >= 3 { return 1.0 }
+    std.f32.smoothstep(f.lost_from, std.f32.max(f.lost_full, f.lost_from + 0.1), p.lost.to_f32() * nullblood.DT)
+}
+
+/// The next goal: the well that the way of the stag goes to, or else the nearest dry one. With three wells it is the eye.
+fn goal_of(w: World) -> (math.Vec3, math.Vec3, f32) {
+    let at = w.hero.at()
+    if w.lamp_wanted() { let s = lamp_stand(stand_near(at)); return (s, s, s.distance(at)) }
+    // The lamp stands in the shrine: the well is in the picture.
+    if !w.wells[1] && !w.hero.lamp.held && std.f32.hypot(at.x - SHRINE.x, at.z - SHRINE.z) < HALL { let s = w.wild.wells[1]; return (s, s, s.distance(at)) }
+    if w.guided() is .Some(line) {
+        // On the lake road the split bell comes first, until it rang. It is between the hero and the shrine, so no light goes straight over the lake.
+        let goal = if line == 3 { EYE.at() } else if line == TO_SHRINE && !w.heard && at.x < BELL.x { BELL.at() } else { w.wild.wells[line] }
+        // Nothing stands between the first cliff and the first well. So the light shows the thing that the player sees, and no way around.
+        if line == 0 { return if w.below_first() { w.way_up() } else { (goal, goal, goal.distance(at)) } }
+        let (s, off, long) = along_guide(line, at)
+        let (p, _) = guide(line, std.f32.min(s + 24.0, long))
+        return (goal, if long - s < 24.0 && off < 24.0 { goal } else { p }, long - s + off)
+    }
+    let (goal, far) = (EYE.at(), FAR_AWAY)
+    for i in 0u64..3 {
+        let d = w.wild.wells[i].distance(at)
+        if !w.wells[i] && d < far { goal = w.wild.wells[i]; far = d }
+    }
+    if goal == w.wild.wells[0] && w.below_first() { return w.way_up() }
+    (goal, goal, far)
+}
+/// The hero is at the foot of the first well.
+priv fn World.below_first(w: World) -> bool {
+    let (at, goal) = (w.hero.at(), w.wild.wells[0])
+    goal.y - at.y > UNDER && std.f32.hypot(goal.x - at.x, goal.z - at.z) < WARM_NEAR
+}
+/// From there the way up is the warm wind.
+priv fn World.way_up(w: World) -> (math.Vec3, math.Vec3, f32) {
+    let (at, goal) = (w.hero.at(), w.wild.wells[0])
+    (goal, WARM.at(), std.f32.hypot(WARM.x - at.x, WARM.z - at.z) + goal.y - at.y)
+}
+
+/// One tick. It gives true when a light leaves the lamp.
+fn World.pulls(mut w: World) {
+    let p = w.pull
+    let at = w.hero.at()
+    let (goal, ahead, left) = goal_of(w)
+    if p.stage != w.stage() { p = Pull { stage: w.stage(), lamp: w.lamp_wanted() } }
+    // The lamp goes on its stand, or back to the hand: the goal is a new one, and a light goes to it at once.
+    if p.lamp != w.lamp_wanted() { p.lamp = !p.lamp; p.best = left; p.lost = 0; p.since = LONG_AGO }
+    if left < p.best - NEARER { p.best = left; p.lost = 0; p.falls = 0 } else { p.lost += 1 }
+    let busy = w.phase != .Play || w.target is .Some(_) || w.warden.awake() || w.hero.act != .Free || w.camp || w.tale.talk is .Some(_)
+    let level = std.f32.hypot(goal.x - at.x, goal.z - at.z)
+    // Under the well the hero is not there: the way up starts at another place.
+    let under = level < THERE * 2.0 && goal.y - at.y > UNDER
+    // In the warm wind the leaves show the way.
+    let there = level < THERE && !under || std.f32.hypot(WARM.x - at.x, WARM.z - at.z) < WARM_WIDE && under
+    // The light to a find flies one time. For a person who is lost the next one starts before `LIGHT_GONE`, in this tick, and that one shows the way.
+    if p.since == LIGHT_GONE || p.since < LONG_AGO && (p.since + 1).to_f32() > p.wait(w.ways_of) { p.find = .None }
+    // The bell does not say that it can ring. One light goes to its bronze, and the button of the staff shows.
+    let bronze: Option<math.Vec3> = if w.heard { .None } else { bronze_near(at, nullblood.phys.way_of(w.aim.yaw)) }
+    if bronze is .Some(place) {
+        if !busy { if p.bell == 0 { p.once(place, at.lerp(place, 0.5)) }; p.bell += 1 }
+    } else if w.heard || std.f32.hypot(at.x - BELL.x, at.z - BELL.z) > BRONZE_OUT * 2.0 { p.bell = 0 }
+    p.goal = if busy || there { .None } else { .Some(goal) }
+    let (sin, cos) = w.aim.yaw.sin_cos()
+    let front = math.Vec3.new(sin, 0.0, cos)
+    // The way can go round, far to the side of the goal. A player who sees one of the two is right. Between them the light goes to the way.
+    let to_goal = nullblood.feel.wrap_angle(std.f32.atan2(goal.x - at.x, goal.z - at.z) - w.aim.yaw)
+    let to_way = nullblood.feel.wrap_angle(std.f32.atan2(ahead.x - at.x, ahead.z - at.z) - w.aim.yaw)
+    let between = to_goal * to_way < 0.0 && to_goal.abs() + to_way.abs() < std.f32.PI
+    let by_goal = !under && !between && to_goal.abs() < to_way.abs()
+    let off = if by_goal { to_goal.abs() } else { to_way.abs() }
+    // The straight way from the lake road goes through deep water, so there the light always shows the road.
+    let (turn, target) = if by_goal && w.guided() != .Some(TO_SHRINE) { (to_goal, goal) } else { (to_way, ahead) }
+    let was = p.out
+    p.hidden = !there && ahead == WARM.at() && w.room.block(nullblood.phys.sphere(0.2), at.add(math.Vec3.Y.scale(1.2)), ahead.add(math.Vec3.Y.scale(1.2)), w.hero.walk.body, false) is .Some(_)
+    p.out = !there && p.find is .None && !w.camp && w.tale.talk is .None && (p.hidden || off > if p.out { IN_AT } else { OUT_AT })
+    if p.out {
+        // Near the middle of the back, and behind the pillar, the side does not change with each small turn.
+        if p.turned == 0.0 || turn.abs() < 2.6 && !(p.hidden && turn.abs() < OUT_AT) { p.side = if turn > 0.0 { -1.0 } else { 1.0 } }
+        p.front = front
+        p.ahead = target
+        // The player just lost the goal, or turned away while the light waited: a light comes at once, if none is in the air.
+        if !was && p.since > LIGHT_GONE - 20 || !p.past && !p.hidden && turn.abs() > ASIDE + 0.15 && p.since >= HOLD_AT { p.since = LONG_AGO }
+    }
+    p.turned = std.f32.clamp(p.turned + if p.out { 0.08 } else { -0.05 }, 0.0, 1.0)
+    if p.since == HOLD_AT && p.held < (if p.find is .Some(_) { SHOWS } else if p.out && !p.past { WAITS } else { 0 }) { p.held += 1 } else { p.since += 1 }
+    if w.hero.walk.grounded { if p.air > LONG_FLIGHT { p.since = LONG_AGO; if at.z < CLIFF_FOOT { w.tale.flown = true } }; p.air = 0 } else { p.air += 1 }
+    p.peace = if w.in_danger() { std.f32.max(p.peace - 0.1, 0.0) } else { std.f32.min(p.peace + nullblood.DT, 1.0) }
+    if p.peace == 0.0 { p.since = std.num.max(p.since, LIGHT_GONE) }
+    if (p.goal is .Some(_) || p.find is .Some(_) && !busy) && p.since.to_f32() > p.wait(w.ways_of) && p.peace == 1.0 && w.hero.walk.grounded {
+        p.since = 0
+        p.held = 0
+        p.ahead = if p.find is .Some(find) { find } else if p.out { target } else { ahead }
+        p.from = at.y
+        p.front = front
+        p.past = p.out && !p.hidden && turn.abs() > ASIDE
+        p.lean = p.side
+        w.emit(.Beckoned { at, goal })
+    }
+    let use = w.chance != .Lamp && w.chance != .None && w.hero.act == .Free && !w.camp && w.tale.talk is .None
+    p.near = if use { p.near + 1 } else { 0 }
+    if p.near == 1 { w.emit(.Answered { at: w.thing() }) }
+    w.pull = p
+}
+
+/// The hero is near the bell that nobody struck, and the staff has a use. The light goes first.
+fn World.may_ring(w: World) -> bool { w.pull.bell > 24 && bronze_near(w.hero.at(), math.Vec3.Z) is .Some(_) && w.hero.act == .Free }
+
+/// An enemy is awake near the hero.
+priv fn World.in_danger(w: World) -> bool {
+    let at = w.hero.at()
+    w.target is .Some(_) || w.warden.awake() || w.shards.any({ s => s.awake() && s.at.distance(at) < DANGER }) || w.wicks.any({ s => s.awake() && s.at.distance(at) < DANGER })
+}
+/// Meters.
+const DANGER: f32 = 16.0
+
+/// The place of the thing that the act button uses now.
+fn World.thing(w: World) -> math.Vec3 {
+    match w.chance {
+        .Rest { knot } => w.wild.knots[knot.to_u64()].add(math.Vec3.Y.scale(0.7))
+        .Wake { well } => w.wild.wells[well.to_u64()].add(math.Vec3.Y.scale(0.6))
+        .Talk { who } => w.wild.people[who.to_u64()].at.add(math.Vec3.Y.scale(1.2))
+        .Stand => lamp_stand(stand_near(w.hero.at())).add(math.Vec3.Y.scale(0.9))
+        .Enter => EYE.at().add(math.Vec3.Y)
+        _ => w.hero.at()
+    }
+}
+
+/// A place on the flight of the light, `part` 0 to 1 of `long` meters. The light always starts into the picture: if the goal is at the side
+/// or behind the player, it flies past the hero on that side and out of the picture, so a person who follows it goes the true way.
+fn World.on_way(w: World, from: math.Vec3, part: f32, long: f32) -> math.Vec3 {
+    let to = w.pull.ahead.sub(from)
+    to.y = 0.0
+    let way = to.normalize_or_zero()
+    let front = w.pull.front
+    let p = if w.pull.past { past_hero(from, way, front, w.pull.lean, part) } else {
+        let end = from.add(way.scale(std.f32.min(long, to.length())))
+        let bend = if w.pull.find is .Some(_) { w.pull.by } else { from.lerp(end, 0.5) }
+        from.lerp(bend, part).lerp(bend.lerp(end, part), part)
+    }
+    // Past the hero it is low, so it leaves the picture at the bottom and not at a side.
+    let up = std.f32.max(w.valley.height(p.x, p.z), 0.0) + if w.pull.past { 0.5 } else if w.pull.find is .Some(_) { FIND_UP } else { 1.3 }
+    if w.pull.past { p.y = std.f32.lerp(w.pull.from + 1.0, up, std.f32.smoothstep(0.1, 0.5, part)); return p }
+    // It leaves the lamp and goes up to its height in the first meters. Over a gap it does not go down.
+    let (start, far) = (w.pull.from + 1.0, part * long)
+    p.y = std.f32.lerp(start, std.f32.max(up, start - 0.25 * far + 0.6), std.f32.smoothstep(0.0, std.f32.min(3.0, long), far))
+    p
+}
+/// Meters. A light at a find is higher than the head, so a hero who stands before it does not hide it.
+const FIND_UP: f32 = 2.6
+/// The form of a turn arrow: a little ahead, around, and past the hero on the side `lean` the true way. It never goes through the hero.
+priv fn past_hero(from: math.Vec3, way: math.Vec3, front: math.Vec3, lean: f32, part: f32) -> math.Vec3 {
+    let side = math.Vec3.new(-front.z, 0.0, front.x).scale(lean)
+    let (a, b, c) = (from.add(front.scale(3.5)), from.add(front.scale(2.0)).add(side.scale(1.7)), from.add(way.scale(PAST_FAR)))
+    let (p, q, r) = (from.lerp(a, part), a.lerp(b, part), b.lerp(c, part))
+    p.lerp(q, part).lerp(q.lerp(r, part), part)
+}
+
+/// The light on its flight. `t`: 0 to 1, and then it stands at the end.
+priv fn World.light_at(w: World, see: Lens, flame: math.Vec3, t: f32, long: f32) -> math.Vec3 {
+    let slow = 1.0 - std.f32.clamp(t, 0.0, 1.0)
+    // Past the hero it has an even speed, so it is long in the picture.
+    let p = w.way_at(see, flame, if w.pull.past { 1.0 - slow } else { 1.0 - slow * slow }, long)
+    p.y += 0.35 * (t * 9.0).sin() * t * (1.0 - w.pull.turned)
+    p
+}
+
+/// The thin line behind the light. It starts past the hero, so they stand in front of it, and it stops before it comes near the eye.
+priv fn World.show_trail(w: World, mut fx: nullblood.fx.Effects, flame: math.Vec3, see: Lens, t: f32, long: f32, show: f32) {
+    let (eye, strong) = (see.eye, std.f32.max(w.pull.turned, w.pull.need(w.ways_of)))
+    let points: [math.Vec3; 17] = [math.Vec3.ZERO; 17]
+    let (from, count) = (std.f32.max(t - TRAIL_LONG, 0.0), 0u64)
+    for i in 0u32..17 {
+        let p = w.light_at(see, flame, std.f32.lerp(from, t, i.to_f32() / 16.0), long)
+        if p.distance(flame) < std.f32.lerp(TRAIL_FROM, 0.8, w.pull.turned) { continue }
+        if p.distance(eye) < TRAIL_EYE { break }
+        points[count] = p
+        count += 1
+    }
+    if count < 2 { return }
+    // The ground has corners, and the line has none.
+    for _ in 0u32..6 { for i in 1..count - 1 { points[i] = points[i].lerp(points[i - 1].lerp(points[i + 1], 0.5), 0.5) } }
+    let light = show * std.f32.smoothstep(TRAIL_EYE, TRAIL_EYE * 2.0, points[count - 1].distance(eye))
+    let wide = std.f32.lerp(TRAIL_WIDE, TRAIL_WIDE_LOST, strong)
+    // A soft end at the lamp, and then a line that gets brighter to the light. For a person who does not see the goal it is bright early.
+    let soft = std.num.max(count / 4, 1)
+    let middle = std.f32.lerp(0.22, 0.6, strong)
+    for (a, b, from, to) in [(0u64, soft, 0.0f32, middle), (soft, count - 1, middle, 0.9)] {
+        if b <= a { continue }
+        let (tail, head) = (points[a].distance(eye), points[b].distance(eye))
+        fx.ribbon(points[a..b + 1], nullblood.fx.Ribbon { wide: wide * tail, thin: 1.0 - head / tail, color: rgba(GILT, 2.5 + 2.5 * from, from * light), end: rgba(GILT, 2.5 + 2.5 * to, to * light), shine: 1.0 })
+    }
+}
+/// The part of a flight that the line stays, the meters from the lamp to its start, and the least meters to the eye.
+const TRAIL_LONG: f32 = 0.54
+const TRAIL_FROM: f32 = 2.5
+const TRAIL_EYE: f32 = 3.0
+/// Meters wide for each meter from the eye: three points on a phone.
+const TRAIL_WIDE: f32 = 0.0045
+/// Five points, for a person who does not see the goal or makes no progress.
+const TRAIL_WIDE_LOST: f32 = 0.0075
+
+/// The camera for the light: its place, its directions and half of the width of the picture one meter away.
+/// `reach`: the light comes nearer, at the same place in the picture, if a wall stands in front of it.
+@derive(Copy)
+pub struct Lens { eye: math.Vec3, right: math.Vec3, ahead: math.Vec3, half: f32, reach: f32 = 1.0 }
+fn Lens.of(c: nullblood.r3d.Camera, wide: f32) -> Lens {
+    let (right, _, ahead) = c.axes()
+    Lens { eye: c.eye, right: math.Vec3.new(right.x, 0.0, right.z).normalize_or_zero(), ahead: math.Vec3.new(ahead.x, 0.0, ahead.z).normalize_or_zero(), half: std.f32.tan(c.fov * 0.5) * wide }
+}
+
+/// A place on the way of the light. If the goal is outside of the picture, the light goes to the edge of that side and stays in the picture.
+fn World.way_at(w: World, see: Lens, flame: math.Vec3, part: f32, long: f32) -> math.Vec3 {
+    let p = w.pull
+    if p.turned == 0.0 || p.past { return w.on_way(flame, part, long) }
+    let (bend, end) = w.at_edge(see)
+    let (bend, end) = (see.eye.lerp(bend, see.reach), see.eye.lerp(end, see.reach))
+    let q = flame.lerp(bend, part).lerp(bend.lerp(end, part), part)
+    if p.turned == 1.0 { q } else { w.on_way(flame, part, long).lerp(q, std.f32.smoothstep(0.0, 1.0, p.turned)) }
+}
+/// The turn of the light in the picture, and its place at the edge.
+priv fn World.at_edge(w: World, see: Lens) -> (math.Vec3, math.Vec3) {
+    let p = w.pull
+    // On a wide screen the goal can be in the picture already.
+    let to = p.ahead.sub(see.eye)
+    let deep = to.dot(see.ahead)
+    let edge = std.f32.min(BRINK * see.half, if deep > 0.1 && !p.hidden { std.f32.max(p.side * to.dot(see.right) / deep, 0.0) } else { 1000.0 })
+    (w.in_view(see, 9.0, -0.3 * see.half * p.side, 3.2), w.in_view(see, 7.5, edge * p.side, 1.9))
+}
+/// The part of the way from the eye to the light with no wall in it.
+fn World.reach(w: World, see: Lens) -> f32 {
+    let (bend, end) = w.at_edge(see)
+    let free: f32 = 1.0
+    for to in [bend, end] {
+        if w.room.block(nullblood.phys.sphere(0.12), see.eye, to, w.hero.walk.body, false) is .Some(h) { free = std.f32.min(free, 0.95 * h.fraction) }
+    }
+    std.f32.max(free, 0.15)
+}
+/// `deep` meters ahead of the camera, `side` meters to the right for each of them, and `up` from the feet of the hero.
+priv fn World.in_view(w: World, see: Lens, deep: f32, side: f32, up: f32) -> math.Vec3 {
+    let q = see.eye.add(see.ahead.scale(deep)).add(see.right.scale(side * deep))
+    math.Vec3.new(q.x, std.f32.max(w.hero.at().y + up, w.valley.height(q.x, q.z) + 1.0), q.z)
+}
+/// The part of the way from the middle of the picture to its edge.
+const BRINK: f32 = 0.74
+
+/// A light between the camera and the hero covers the hero, so near the camera it is 0.
+priv fn clear_of_eye(at: math.Vec3, eye: math.Vec3) -> f32 { std.f32.smoothstep(2.6, 4.6, at.distance(eye)) }
+
+/// `calm`: the player wants less motion, so the lights stand.
+fn World.show_way(w: World, mut fx: nullblood.fx.Effects, flame: math.Vec3, see: Lens, now: f32, calm: bool) {
+    let eye = see.eye
+    let p = w.pull
+    let see = if p.turned > 0.0 && !p.past { Lens { reach: w.reach(see), ..see } } else { see }
+    let need = p.need(w.ways_of)
+    let t = p.since.to_f32() * nullblood.DT / if p.past { PAST } else { FLIGHT }
+    if t < 1.3 && w.phase == .Play && w.film is .None {
+        // To a find it flies all the way.
+        let long = if p.find is .Some(find) { find.distance(flame) } else { w.ways_of.flies * (1.0 + 0.8 * need) }
+        if calm {
+            // A row of lights that comes and goes.
+            for i in 0u32..5 {
+                let at = w.way_at(see, flame, if p.past { 0.12 + 0.09 * i.to_f32() } else { 0.4 + 0.15 * i.to_f32() }, long)
+                spark(mut fx, at, std.f32.lerp(0.5, 0.2 + 0.06 * i.to_f32(), p.turned), std.f32.smoothstep(0.0, 0.2, t) * (1.0 - std.f32.smoothstep(0.9, 1.3, t)) * p.peace * clear_of_eye(at, eye))
+            }
+        } else {
+            let head = w.light_at(see, flame, t, long)
+            // Near the lamp it is only a trail: a glow there stands behind the head of the hero and looks like a halo.
+            let show = clear_of_eye(head, eye) * std.f32.smoothstep(0.0, 0.06, t) * (1.0 - std.f32.smoothstep(0.75, 1.3, t)) * p.peace
+            let away = if p.past || p.find is .Some(_) { std.f32.smoothstep(0.4, 1.4, head.distance(flame)) } else { std.f32.max(std.f32.smoothstep(3.0, 7.0, head.distance(flame)), p.turned * std.f32.smoothstep(0.3, 0.6, t)) }
+            spark(mut fx, head, std.f32.lerp(0.62 + 0.25 * need, 0.42 + 0.05 * (now * 5.0).sin(), p.turned) * away * see.reach, show * away)
+            w.show_trail(mut fx, flame, see, t, long, show)
+        }
+    }
+    if p.goal is .Some(goal) && w.film is .None { w.show_thread(mut fx, goal, eye, now, need, calm) }
+    if w.film is .None { w.answer(mut fx, eye, now, calm) }
+    w.show_seed(mut fx, calm)
+    w.show_gold(mut fx, eye)
+    // Thin: a person sees the stag in it, and not a ball. It is above the ground, which would cut it with a hard edge. Near the stag there is none.
+    if w.stag.here {
+        let at = w.stag.body.at.add(math.Vec3.Y.scale(2.7))
+        fx.sprite(nullblood.fx.Sprite { at, size: 6.0, color: rgba(PALE_LIGHT, 1.1, 0.15 * std.f32.smoothstep(7.0, 26.0, at.distance(eye))), shine: 1.0 })
+    }
+    w.show_moths(mut fx, flame, now, calm)
+}
+
+/// A thread of gold hangs over the goal, so that it shows from the far side of the valley. At the eye it goes up to the lid.
+priv fn World.show_thread(w: World, mut fx: nullblood.fx.Effects, goal: math.Vec3, eye: math.Vec3, now: f32, need: f32, calm: bool) {
+    let far = goal.distance(eye)
+    let last = w.stage() == 3
+    let show = (if last { 1.0 } else { std.f32.smoothstep(10.0, 40.0, far) }) * (0.7 + 0.3 * need)
+    if show < 0.01 { return }
+    // Over the bell it starts at the crown, so it shows over the hill between the first well and the bell.
+    let foot = if goal == BELL.at() { goal.add(math.Vec3.Y.scale(24.0)) } else { goal }
+    let top = if last { LID } else { foot.add(math.Vec3.Y.scale(34.0)) }
+    let points: [math.Vec3; 17] = [math.Vec3.ZERO; 17]
+    let time = if calm { 0.0 } else { now }
+    for i in 0u64..17 {
+        let k = i.to_f32() / 16.0
+        let p = foot.add(math.Vec3.Y.scale(0.5)).lerp(top, k)
+        let sway = (0.4 + 1.6 * k) * (k * std.f32.PI).sin()
+        points[16 - i] = p.add(math.Vec3.new((time * 0.7 + k * 5.0).sin() * sway, 0.0, (time * 0.53 + k * 4.0).cos() * sway))
+    }
+    let wide = 0.10 + far * 0.0035
+    fx.ribbon(points, nullblood.fx.Ribbon { wide: wide * 5.0, color: rgba(GILT, 1.5, 0.0), end: rgba(GILT, 1.5, 0.34 * show), shine: 0.8 })
+    fx.ribbon(points, nullblood.fx.Ribbon { wide, color: rgba(GILT, 2.6, 0.12 * show), end: rgba(GILT, 4.0, 0.95 * show), shine: 0.25 })
+    if last {
+        // The eye is open: warm light comes out of the ground.
+        let at = goal.add(math.Vec3.Y)
+        for (size, power) in [(9.0f32, 0.5f32), (3.2, 1.0)] { fx.sprite(nullblood.fx.Sprite { at, size: size + far * 0.03, color: rgba(GILT, 2.6, 0.7 * power), shine: 1.0, floor: goal.y }) }
+    }
+    // Beads of light go up on it. Where the sparks of a well that sleeps show (`Weather.glow`), they do that.
+    let beads = show * if last { 1.0 } else { std.f32.smoothstep(SIGN_FAR - 40.0, SIGN_FAR, far) }
+    if beads < 0.01 { return }
+    for i in 0u32..4 {
+        let k = ((i.to_f32() + if calm { 0.5 } else { now * 0.35 }) / 4.0).fract()
+        let at = points[(16.0 - k * 16.0).to_u64()]
+        fx.sprite(nullblood.fx.Sprite { at, size: 0.7 + far * 0.018, color: rgba(math.Vec3.new(1.0, 0.86, 0.55), 3.0, beads * (k * std.f32.PI).sin()), shine: 0.7 })
+    }
+}
+
+/// Gold that lies in the valley has a soft light around it, so it is a thing to take and not a hole in the picture.
+priv fn World.show_gold(w: World, mut fx: nullblood.fx.Effects, eye: math.Vec3) {
+    for i in 0..w.wild.finds.len() { if !w.found[i] && w.wild.finds[i].at.distance(eye) < GOLD_SEEN { fx.sprite(gold_light(w.wild.finds[i].at)) } }
+    if w.loss.gold > 0 { fx.sprite(gold_light(w.loss.at)) }
+}
+fn gold_light(at: math.Vec3) -> nullblood.fx.Sprite { nullblood.fx.Sprite { at: at.add(math.Vec3.Y.scale(0.7)), size: 1.5, color: rgba(GILT, 1.5, 0.45), shine: 1.0, floor: at.y } }
+/// Meters.
+const GOLD_SEEN: f32 = 90.0
+
+/// A circle of gold light on the ground.
+priv fn ring(mut fx: nullblood.fx.Effects, at: math.Vec3, wide: f32, show: f32) {
+    let points: [math.Vec3; 25] = [math.Vec3.ZERO; 25]
+    for i in 0u64..25 { let (sin, cos) = (i.to_f32() * std.f32.TAU / 24.0).sin_cos(); points[i] = at.add(math.Vec3.new(sin * wide, 0.0, cos * wide)) }
+    let line = rgba(GILT, 4.0, 0.9 * show)
+    fx.ribbon(points, nullblood.fx.Ribbon { wide: 0.09, color: line, end: line, shine: 1.0, face: math.Vec3.Y })
+}
+
+const SEED_TRAIL: u32 = 901
+/// The light of the stag, of a seed and of a moth. Gold is only for what the Sleeper has.
+const PALE_LIGHT: math.Vec3 = math.Vec3 { x: 0.80, y: 0.90, z: 1.0 }
+
+priv fn spark(mut fx: nullblood.fx.Effects, at: math.Vec3, size: f32, show: f32) {
+    if show <= 0.0 { return }
+    fx.sprite(nullblood.fx.Sprite { at, size: size * 3.4, color: rgba(GILT, 1.5, 0.4 * show), shine: 1.0 })
+    fx.sprite(nullblood.fx.Sprite { at, size: size * 0.7, color: rgba(math.Vec3.new(1.0, 0.86, 0.55), 6.0, show), shine: 1.0 })
+}
+
+/// The thing itself says that it has a use: a ring of light on the ground and gold that goes up.
+priv fn World.answer(w: World, mut fx: nullblood.fx.Effects, eye: math.Vec3, now: f32, calm: bool) {
+    if w.pull.near == 0 { return }
+    let t = w.pull.near.to_f32() * nullblood.DT
+    let at = w.thing()
+    let floor = std.f32.max(w.hero.at().y, w.valley.height(at.x, at.z)) + 0.06
+    let grow = std.f32.smoothstep(0.0, 0.4, t)
+    let wide = (if w.chance is .Enter { 3.0f32 } else { 1.25 }) * (0.6 + 0.4 * grow) * if calm { 1.0 } else { 1.0 + 0.06 * (now * 3.0).sin() }
+    ring(mut fx, math.Vec3.new(at.x, floor, at.z), wide, grow)
+    // The lamp comes first: while it is not on its stand, and while the row opens, the well does not show its own wish.
+    if w.chance is .Wake { well } && !(well == 1 && (w.lamp_wanted() || w.row_shows > 0)) { w.show_wish(mut fx, well.to_u64(), eye, t, calm) }
+    // A hero who stands behind the thing stays clear.
+    let front = std.f32.smoothstep(-0.2, 0.6, at.distance(eye) - w.hero.at().distance(eye))
+    if front > 0.0 { fx.sprite(nullblood.fx.Sprite { at: behind(at, eye), size: 2.4, color: rgba(GILT, 1.4, 0.34 * grow * front), shine: 1.0, floor: at.y - 0.6 }) }
+    fx.flow(gold(), nullblood.fx.Source { at, reach: math.Vec3.new(0.5, 0.2, 0.5), size: 0.9 }, 16.0)
+}
+
+/// A dry well shows what it wants: a thin line of gold starts in it, runs a short way down to the Sleeper, and dries up.
+priv fn World.show_wish(w: World, mut fx: nullblood.fx.Effects, well: u64, eye: math.Vec3, t: f32, calm: bool) {
+    let from = w.wild.wells[well]
+    let ahead = on_vein(well, 0.25)
+    let long = 4.0 * std.f32.hypot(ahead.x - from.x, ahead.y - from.z)
+    let beat = (t / 2.6).fract()
+    let far = WISH * if calm { 1.0 } else { std.f32.smoothstep(0.0, 0.6, beat) }
+    let show = if calm { 0.8 } else { 1.0 - std.f32.smoothstep(0.65, 1.0, beat) }
+    let points: [math.Vec3; 17] = [math.Vec3.ZERO; 17]
+    let near: f32 = FAR_AWAY
+    for i in 0u64..17 {
+        let m = far * i.to_f32() / 16.0
+        let p = on_vein(well, m / long)
+        let ground = std.f32.max(w.valley.height(p.x, p.y), 0.0) + 0.5
+        // It springs out of the basin over the head of the hero, and comes down to the ground.
+        let at = math.Vec3.new(p.x, std.f32.lerp(from.y + 0.75, ground, std.f32.smoothstep(2.5, 18.0, m)) + 2.6 * (std.f32.min(m / 14.0, 1.0) * std.f32.PI).sin(), p.y)
+        points[i] = at
+        if i > 1 { near = std.f32.min(near, at.distance(eye)) }
+    }
+    // A line that comes to the camera would fill the picture.
+    show *= std.f32.smoothstep(0.7, 1.0, near / std.f32.max(from.distance(eye), 0.1))
+    fx.ribbon(points, nullblood.fx.Ribbon { wide: 0.55, color: rgba(GILT, 2.0, 0.35 * show), end: rgba(GILT, 2.0, 0.35 * show), shine: 0.8 })
+    fx.ribbon(points, nullblood.fx.Ribbon { wide: 0.14, color: rgba(GILT, 4.5, show), end: rgba(GILT, 4.5, show), shine: 0.6 })
+    spark(mut fx, points[16], 0.8, show)
+}
+/// Meters.
+const WISH: f32 = 30.0
+
+/// The first gap: from the end of the bridge to the lonely pier. The rules give the time, so the sound comes with the seed.
+const SEED_FROM: math.Vec3 = math.Vec3 { x: -269.0, y: 33.2, z: 55.0 }
+const SEED_TO: math.Vec3 = math.Vec3 { x: -243.5, y: 24.2, z: 55.0 }
+pub const SEED_TICKS: u32 = 210
+
+/// The part of the flight of the seed, 0 to 1. `.None`: nobody needs it.
+fn World.seed_flies(w: World) -> Option<f32> {
+    if w.tale.glided || w.wells[0] || w.film is .Some(_) || w.hero.at().distance(SEED_FROM) > 55.0 { return .None }
+    .Some((w.tick % SEED_TICKS).to_f32() / (SEED_TICKS - 40).to_f32())
+}
+
+/// A jump, and then a long way that sinks only a little: the way that the cloak goes.
+fn seed_at(part: f32) -> math.Vec3 {
+    let t = std.f32.clamp(part, 0.0, 1.0)
+    let p = SEED_FROM.lerp(SEED_TO, t)
+    p.y = SEED_FROM.y + 5.2 * t - 14.2 * t * t
+    p
+}
+
+priv fn World.show_seed(w: World, mut fx: nullblood.fx.Effects, calm: bool) {
+    let .Some(part) = w.seed_flies() else { return }
+    let light = rgba(math.Vec3.new(1.0, 0.93, 0.78), 3.0, 0.9)
+    if calm {
+        for i in 0u32..12 { fx.sprite(nullblood.fx.Sprite { at: seed_at(i.to_f32() / 11.0), size: 0.4, color: light, shine: 1.0 }) }
+        return
+    }
+    if part > 1.0 { return }
+    let at = seed_at(part)
+    fx.trail(SEED_TRAIL, at, nullblood.fx.Ribbon { wide: 0.12, color: rgba(PALE_LIGHT, 1.6, 0.7), end: rgba(PALE_LIGHT, 0.6, 0.0), life: 1.6, shine: 0.7 })
+    fx.sprite(nullblood.fx.Sprite { at, size: 1.6, color: rgba(PALE_LIGHT, 1.2, 0.35), shine: 1.0 })
+    // Two wings and a head: a small cloak.
+    for side in [-1.0f32, 1.0] { fx.sprite(nullblood.fx.Sprite { cell: nullblood.fx.LONG_LEAF, at: at.add(math.Vec3.new(0.0, 0.1, 0.34 * side)), size: 0.75, turn: side * (1.15 + 0.12 * (part * 40.0).sin()), color: math.Vec4.new(1.0, 0.95, 0.84, 1.0) }) }
+    fx.sprite(nullblood.fx.Sprite { at, size: 0.26, color: light, shine: 1.0 })
+}
+
+/// Moths stay with the lamp in the shrine, so a person sees where its light is.
+priv fn World.show_moths(w: World, mut fx: nullblood.fx.Effects, flame: math.Vec3, now: f32, calm: bool) {
+    if w.wells[1] || std.f32.hypot(flame.x - SHRINE.x, flame.z - SHRINE.z) > 44.0 { return }
+    for i in 0u32..5 {
+        let k = i.to_f32()
+        let turn = k * 1.26 + if calm { 0.0 } else { now * (1.3 + 0.35 * k) }
+        let at = flame.add(math.Vec3.new(turn.sin() * (0.5 + 0.12 * k), 0.25 + 0.3 * (turn * 1.7 + k).sin(), turn.cos() * (0.5 + 0.1 * k)))
+        // The lamp of a hero who swims is below the water. The moths are not: the surface would cut them in half.
+        at.y = std.f32.max(at.y, 0.5 + 0.2 * (turn * 1.7 + k).sin())
+        fx.sprite(nullblood.fx.Sprite { at, size: 0.07, color: rgba(math.Vec3.new(1.0, 0.8, 0.5), 1.5, 0.8), shine: 0.6 })
+    }
+}

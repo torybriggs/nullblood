@@ -1,0 +1,336 @@
+/// The game: screens, the clock of the ride, and the hands of the player.
+namespace afterglow
+
+@derive(Copy, Eq)
+pub enum Screen { Title, Levels, Ride, Pause, Result }
+
+/// States that stay for the picture: it draws between two of them.
+const KEPT: u32 = 4
+/// Ticks after the finish until the result comes.
+const LAST_ROLL: u32 = 80
+/// The world waits after this many steps on the start line. It keeps ghosts short.
+const MAX_WAIT: u32 = 2400
+/// Seconds after a crash until the bike is back.
+const AUTO_RESPAWN: f64 = 1.7
+/// So long after a crash a push of the gas goes back to the relay. The rider first sees what was wrong.
+const PUSH_RESPAWN: f64 = 0.35
+
+/// The end of a ride.
+@derive(Copy, Default)
+pub struct Outcome {
+    pub time: f64 = 0.0
+    pub best: f64 = 0.0
+    pub is_best: bool = false
+    /// The paint that this ride opened. 0: none.
+    pub paint: u32 = 0
+}
+
+pub struct World {
+    pub tick: u32 = 0
+    pub screen: Screen = .Title
+    pub index: u32 = 0
+    pub level: afterglow.ride.Level
+    /// Counts the loads, so that the picture knows when the level is new.
+    pub loads: u32 = 0
+    pub run: afterglow.ride.Run
+    /// Time of the picture in steps of the ride, now and one tick ago. The ride is always a little ahead of it.
+    pub clock: f64 = 0.0
+    pub clock_before: f64 = 0.0
+    pub steps: u32 = 0
+    kept: Vec<afterglow.ride.State>
+    pub facts: nullblood.feel.Events<afterglow.ride.Fact>
+    /// Facts of this tick.
+    pub fresh: Vec<afterglow.ride.Fact> = []
+    /// Speed of the game time. 1 is real time.
+    pub pace: f64 = 1.0
+    pub grip: Grip = Grip {}
+    /// The next step goes back to the last relay.
+    respawn: bool = false
+    /// The gas was up in the last tick. A new push after a crash is the wish to go on.
+    gas_up: bool = false
+    slow: afterglow.fx.Pace = afterglow.fx.Pace {}
+    pub menu: Menu = Menu {}
+    /// The player selected the way back to the gallery.
+    leaves: bool = false
+    /// The tick when this screen came.
+    pub since: u32 = 0
+    /// What the menus tell about the levels, in their order.
+    pub cards: Vec<Card>
+    pub save: Save
+    /// Counts the starts, so that the picture forgets the ride before.
+    pub rides: u32 = 0
+    tape: Tape = Tape {}
+    ghost: Ghost = Ghost {}
+    ghost_kept: Vec<afterglow.ride.State>
+    /// The time of the player at each relay, and at the last one: seconds before the ghost, and its tick.
+    splits: Vec<f64> = []
+    pub split: Option<f64> = .None
+    pub split_at: u32 = 0
+    pub outcome: Outcome = Outcome {}
+    finished_at: u32 = 0
+    /// 1 to 12: start this level at once, for tests (`--tune level=4`).
+    jump: u32 = 0
+    /// For tests: 1 is full throttle with no hands, 2 is the surge too.
+    auto: u32 = 0
+    /// For tests: show the pads with no finger.
+    pub thumbs: u32 = 0
+    /// For pictures: 1 title, 2 map, 3 pause, 4 result, 5 settings, with a save that has some records.
+    look: u32 = 0
+    /// For tests: shows one kind of fact again and again (`fx/demo.blood`).
+    fact: u32 = 0
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World {
+        let level = afterglow.levels.level(0)
+        let run = afterglow.ride.Run.open(level)
+        let kept: Vec<afterglow.ride.State> = []
+        let ghost_kept: Vec<afterglow.ride.State> = []
+        for _ in 0..KEPT {
+            kept.push(afterglow.ride.State {})
+            ghost_kept.push(afterglow.ride.State {})
+        }
+        let cards: Vec<Card> = []
+        for i in 0..afterglow.levels.COUNT { cards.push(Card.of(afterglow.levels.level(i))) }
+        let save = Save.new(cards)
+        let w = World { level: move level, run: move run, kept: move kept, ghost_kept: move ghost_kept, cards: move cards, save: move save, facts: nullblood.feel.Events.new<afterglow.ride.Fact>() }
+        w.settle()
+        w
+    }
+
+    /// After a save with a finished level, the last level with an open way comes on the title.
+    fn saves(mut w: World, mut s: nullblood.Save) {
+        let before = w.save.lit()
+        w.save.visit(mut s)
+        if w.save.lit() == before { return }
+        let last: u32 = 0
+        for i in 0..afterglow.levels.COUNT { if w.save.is_open(i.to_u64()) { last = i } }
+        w.start(last)
+    }
+
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { leave: w.leaves } }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.fresh.clear()
+        if test_level(input) is .Some(index) { w.play(index, input) }
+        w.clock_before = w.clock
+        w.grip.watch(input)
+        match w.screen {
+            .Ride => w.ride(input)
+            .Title => {
+                w.run_for(afterglow.ride.Hands {})
+                w.menu_tick(input)
+            }
+            .Result => {
+                w.run_for(afterglow.ride.Hands {})
+                w.menu_tick(input)
+            }
+            .Pause | .Levels => w.menu_tick(input)
+        }
+    }
+
+    fn state(w: World) -> str {
+        let s = w.run.state
+        "{\"tick\":${w.tick},\"screen\":\"${w.screen_name()}\",\"level\":${w.index},\"steps\":${w.steps},\"time\":${s.time},\"x\":${s.chassis.x},\"y\":${s.chassis.y},\"a\":${s.chassis.a},\"speed\":${s.speed},\"charge\":${s.charge},\"relay\":${s.relay},\"crashes\":${s.crashes},\"finished\":${s.phase == .Finished}}"
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        let was = w.jump
+        k.count("level", mut w.jump, 0, 12)
+        k.count("auto", mut w.auto, 0, 2)
+        k.count("thumbs", mut w.thumbs, 0, 1)
+        let before = w.look
+        k.count("look", mut w.look, 0, 5)
+        if w.look != before { w.show_look() }
+        k.count("fact", mut w.fact, 0, afterglow.fx.DEMOS)
+        if w.jump != was && w.jump > 0 {
+            w.start(w.jump - 1)
+            w.show_screen(.Ride)
+        }
+    }
+}
+
+/// For the files in `plays`: L with 1 to 9 and 0 starts the levels 1 to 10, and L, M with 1 and 2 the levels 11 and 12.
+priv fn test_level(input: nullblood.Input) -> Option<u32> {
+    if !input.held(.KeyL) { return .None }
+    let keys: [nullblood.Key; 10] = [.Digit1, .Digit2, .Digit3, .Digit4, .Digit5, .Digit6, .Digit7, .Digit8, .Digit9, .Digit0]
+    for i in 0u32..10 {
+        if input.pressed(keys[i.to_u64()]) { return .Some(if input.held(.KeyM) && i < 2 { i + 10 } else { i }) }
+    }
+    .None
+}
+
+priv fn World.screen_name(w: World) -> str {
+    match w.screen { .Title => "title", .Levels => "levels", .Ride => "ride", .Pause => "pause", .Result => "result" }
+}
+
+fn World.show_screen(mut w: World, to: Screen) {
+    w.screen = to
+    w.since = w.tick
+    w.menu.row = 0
+    w.menu.settings = false
+}
+
+fn World.resume(mut w: World, input: nullblood.Input) {
+    w.grip.hold(input)
+    w.show_screen(.Ride)
+}
+
+/// A level from its start line, for the player.
+fn World.play(mut w: World, index: u32, input: nullblood.Input) {
+    w.start(index)
+    w.resume(input)
+}
+
+priv fn World.ride(mut w: World, input: nullblood.Input) {
+    let (hands, wish) = w.grip.read(input)
+    if wish.pause || input.away() {
+        w.show_screen(.Pause)
+        return
+    }
+    let s = w.run.state
+    let done = s.phase == .Finished
+    if wish.restart || (done && wish.respawn) {
+        w.play(w.index, input)
+        return
+    }
+    let push = hands.throttle > 0.5 && w.gas_up
+    w.gas_up = hands.throttle <= 0.5
+    if wish.respawn || (s.phase == .Crashed && s.phase_time > (if push { PUSH_RESPAWN } else { AUTO_RESPAWN })) { w.respawn = true }
+    if w.auto > 0 { hands.throttle = 1.0 }
+    if w.auto == 2 { hands.surge = true }
+    // The ride gets what the tape can keep, so the ghost rides the same.
+    hands = decode(code(hands))
+    if w.steps >= MAX_WAIT && s.time == 0.0 && !w.respawn && code(hands) & (ONE - 1 - ONCE) == 0 { return }
+    w.run_for(hands)
+    if done && w.tick > w.finished_at + LAST_ROLL { w.show_screen(.Result) }
+}
+
+/// Moves the clock by one tick, and takes the steps that are due.
+priv fn World.run_for(mut w: World, hands: afterglow.ride.Hands) {
+    w.clock += 2.0 * w.pace
+    let drop = hands.drop
+    while w.steps.to_f64() < w.clock {
+        w.advance(afterglow.ride.Hands { respawn: w.respawn, drop: drop && w.run.state.crouch > 0.0, ..hands })
+        // These are for one step.
+        w.respawn = false
+        drop = false
+    }
+    if w.fact > 0 && w.tick % 90 == 0 {
+        let f = afterglow.fx.demo(w.fact, w.run.state)
+        w.fresh.push(f)
+        w.facts.emit(w.tick.to_u64(), f)
+    }
+    for f in w.fresh { w.slow.on(f) }
+    w.pace = w.slow.step(w.run.state, 1.0 / 60.0)
+}
+
+/// One step of the ride.
+priv fn World.advance(mut w: World, hands: afterglow.ride.Hands) {
+    let live = w.screen == .Ride && w.run.state.phase != .Finished
+    if live { w.tape.add(hands) }
+    w.run.step(w.level, hands)
+    w.steps += 1
+    let at = (w.steps % KEPT).to_u64()
+    afterglow.ride.blend(w.run.state, w.run.state, 1.0, mut w.kept[at])
+    if live {
+        if w.ghost.on { w.ghost.follow(w.level, w.run.state.time) }
+    }
+    if w.ghost.on { afterglow.ride.blend(w.ghost.run.state, w.ghost.run.state, 1.0, mut w.ghost_kept[at]) }
+    for i in 0..w.run.facts.len() { w.happen(w.run.facts[i]) }
+}
+
+/// What a fact of the ride means for the game.
+fn World.happen(mut w: World, f: afterglow.ride.Fact) {
+    w.fresh.push(f)
+    w.facts.emit(w.tick.to_u64(), f)
+    if w.screen != .Ride { return }
+    match f {
+        .Relay { index, .. } => {
+            let (i, time) = (index.to_u64(), w.run.state.time)
+            while w.splits.len() <= i { w.splits.push(0.0) }
+            w.splits[i] = time
+            let old = w.save.records[w.index.to_u64()].splits
+            if w.ghost.on && i < old.len() && old[i] > 0.0 {
+                w.split = .Some(old[i] - time)
+                w.split_at = w.tick
+            }
+        }
+        .Finish { time, .. } => {
+            let i = w.index.to_u64()
+            let before = afterglow.art.open_paints(w.save.found())
+            let is_best = w.save.finish(i, time, w.run.state.cells, w.tape, w.splits)
+            let now = afterglow.art.open_paints(w.save.found())
+            w.outcome = Outcome { time, best: w.save.records[i].time, is_best, paint: if now > before { now - 1 } else { 0 } }
+            w.finished_at = w.tick
+        }
+        _ => {}
+    }
+}
+
+/// Puts the bike on the start line of a level. A new level also needs a new picture.
+pub fn World.start(mut w: World, index: u32) {
+    if index != w.index {
+        w.index = index
+        w.level = afterglow.levels.level(index)
+        w.loads += 1
+    }
+    w.run = afterglow.ride.Run.open(w.level)
+    w.rides += 1
+    w.tape.rows.clear()
+    w.splits.clear()
+    w.split = .None
+    w.slow = afterglow.fx.Pace {}
+    w.pace = 1.0
+    let r = w.save.records[index.to_u64()]
+    w.ghost = if w.save.ghost && r.rows.len() > 0 { Ghost.open(w.level, r.rows) } else { Ghost {} }
+    w.settle()
+}
+
+priv fn World.settle(mut w: World) {
+    w.steps = 0
+    w.respawn = false
+    w.clock = 0.0
+    w.clock_before = 0.0
+    for i in 0..KEPT.to_u64() {
+        afterglow.ride.blend(w.run.state, w.run.state, 1.0, mut w.kept[i])
+        if w.ghost.on { afterglow.ride.blend(w.ghost.run.state, w.ghost.run.state, 1.0, mut w.ghost_kept[i]) }
+    }
+}
+
+/// A screen for a picture, with a save that has some records.
+priv fn World.show_look(mut w: World) {
+    let i: u64 = 0
+    for r in mut w.save.records {
+        let c = w.cards[i]
+        i += 1
+        if i > 5 { break }
+        r.done = true
+        r.time = if i == 3 { c.bronze - 1.0 } else if i == 2 { c.silver - 0.4 } else { c.gold - 0.6 }
+        r.cells = if i == 1 { 7 } else { i.to_u32() }
+    }
+    w.outcome = Outcome { time: w.cards[w.index.to_u64()].gold + 1.32, best: w.cards[w.index.to_u64()].gold + 1.32, is_best: true, paint: 1 }
+    w.menu.level = 5
+    w.show_screen(match w.look { 2 => .Levels, 3 => .Pause, 4 => .Result, _ => .Title })
+    w.menu.settings = w.look == 5
+}
+
+/// The state for the picture, `alpha` of a tick after the last one.
+pub fn World.show(w: World, alpha: f32, mut out: afterglow.ride.State) { w.between(w.kept, alpha, mut out) }
+
+/// The best ride at the same run time, for the picture. False: there is no ghost now.
+pub fn World.ghost_state(w: World, alpha: f32, mut out: afterglow.ride.State) -> bool {
+    if (w.screen != .Ride && w.screen != .Pause) || w.run.state.phase == .Finished { return false }
+    if !w.ghost.on { return false }
+    w.between(w.ghost_kept, alpha, mut out)
+    true
+}
+
+priv fn World.between(w: World, kept: Vec<afterglow.ride.State>, alpha: f32, mut out: afterglow.ride.State) {
+    let at = w.clock_before + (w.clock - w.clock_before) * alpha.to_f64()
+    let low = std.f64.floor(at)
+    let a = (low.to_u32() % KEPT).to_u64()
+    let b = (std.num.min(low.to_u32() + 1, w.steps) % KEPT).to_u64()
+    afterglow.ride.blend(kept[a], kept[b], at - low, mut out)
+}

@@ -1,0 +1,137 @@
+/// Many sprites at a low cost: 28 bytes for each one, written straight to the upload memory,
+/// and a short shader with no light, outline or glow. Use it for crowds, bullets and particles.
+namespace nullblood.r2d
+
+const QUAD_WORDS: u64 = 7
+
+/// A color for many sprites, from 0 to 4 in each channel. Make it one time for each color, not for each sprite.
+@derive(Copy, Eq)
+pub struct Ink { rgb: u32, a: f32 }
+
+pub fn Color.ink(c: Color) -> Ink { Ink { rgb: root(c.r) | (root(c.g) << 8) | (root(c.b) << 16), a: std.num.clamp(c.a, 0.0, 1.0) * 255.0 } }
+
+/// Eight bits with more steps for the dark values.
+priv fn root(x: f32) -> u32 { (std.num.clamp(x * 0.25, 0.0, 1.0).sqrt() * 255.0 + 0.5).to_u32() }
+
+/// What a sprite shows.
+@derive(Copy)
+pub struct Look { pub image: Sprite, pub ink: Ink }
+
+@derive(Copy)
+pub struct Quad {
+    pub look: Look
+    pub x: f32
+    pub y: f32
+    /// The width. The height keeps the shape of the image.
+    pub size: f32
+    pub turn: f32 = 0.0
+    /// Multiplies the alpha, from 0 to 1.
+    pub fade: f32 = 1.0
+}
+
+/// Data of a game that shows as many sprites. The compiler puts `quad` in the upload loop, so there is no call for each sprite.
+pub trait Crowd {
+    fn count(crowd: Self) -> u64
+    /// Sprite `i`. `looks` is the list that the caller of `crowd` gave.
+    fn quad(crowd: Self, looks: [Look], i: u64) -> Quad
+}
+
+/// The sprites of one `crowd` call. It has its own buffer, which grows to the largest frame.
+@derive(Copy)
+struct Batch {
+    buffer: nullblood.gfx.Buffer
+    room: u64
+    group: nullblood.gfx.BindGroup
+    count: u32
+    layer: u64
+}
+
+/// Draws a crowd on the current world layer, above the other shapes of that layer.
+/// It does not use `push`. It skips no sprite, so keep only what is near the view.
+pub fn Canvas.crowd<T: Crowd>(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, crowd: T, looks: [Look], blend: Blend = .Alpha) {
+    let count = crowd.count()
+    if count == 0 || c.base != 0 { return }
+    let at = c.batches
+    c.batches += 1
+    if at == c.gl.batches.len() { c.gl.batches.push(Batch { buffer: nullblood.gfx.Buffer { id: 0 }, room: 0, group: nullblood.gfx.BindGroup { id: 0 }, count: 0, layer: 0 }) }
+    let b = c.gl.batches[at]
+    if b.room < count {
+        if b.room > 0 { gpu.destroy_buffer(b.buffer) }
+        b.room = std.num.max(count, b.room * 2)
+        b.buffer = storage(mut gpu, "r2d quads", b.room * QUAD_WORDS)
+        b.group = c.gl.bind(mut gpu, b.buffer, b.room * QUAD_WORDS * 4)
+    }
+    b.count = count.to_u32()
+    b.layer = c.layer
+    c.gl.batches[at] = b
+    let add: u32 = if blend is .Add { 0x8000_0000 } else { 0 }
+    gpu.stage(b.buffer, 0, count * QUAD_WORDS) { mut out => fill_quads<T>(mut out, count, add, crowd, looks) }
+}
+
+priv fn fill_quads<T: Crowd>(mut out: [f32], count: u64, add: u32, crowd: T, looks: [Look]) {
+    for i in 0..count {
+        let q = crowd.quad(looks, i)
+        let alpha = (q.look.ink.a * q.fade).to_u32_sat()
+        let at = i * QUAD_WORDS
+        out[at] = q.x
+        out[at + 1] = q.y
+        out[at + 2] = q.size
+        out[at + 3] = q.turn
+        out[at + 4] = std.f32.from_bits(q.look.ink.rgb | (alpha << 24))
+        out[at + 5] = std.f32.from_bits(q.look.image.at)
+        out[at + 6] = std.f32.from_bits(q.look.image.size | add)
+    }
+}
+
+fn Canvas.draw_quads(c: Canvas, mut gpu: nullblood.gfx.Gpu, layer: u64) {
+    let any = false
+    for i in 0..c.batches {
+        let b = c.gl.batches[i]
+        if b.layer != layer { continue }
+        if !any { gpu.use_render(c.gl.quads) }
+        any = true
+        gpu.bind_at(0, b.group, layer.to_u32() * LAYER_BYTES)
+        gpu.draw(4, b.count)
+    }
+}
+
+/// The struct matches `fill_quads`. The bindings match the layout of the shapes.
+const QUADS_WGSL: str = r"
+struct Layer { m: vec4f, t: vec2f, px: f32, up: f32 }
+// Scalars only, so that the stride is 28 bytes.
+struct Quad { x: f32, y: f32, size: f32, turn: f32, ink: u32, at: u32, wh: u32 }
+@group(0) @binding(1) var<uniform> layer: Layer;
+@group(0) @binding(2) var<storage, read> quads: array<Quad>;
+@group(0) @binding(4) var smooth_sampler: sampler;
+@group(0) @binding(5) var atlas: texture_2d<f32>;
+
+struct Varying {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) ink: vec4f,
+    @location(2) @interpolate(flat) cover: f32,
+}
+
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Varying {
+    let q = quads[id];
+    let corner = vec2f(f32(v & 1), f32(v >> 1));
+    let at = vec2f(f32(q.at & 0xffff), f32(q.at >> 16));
+    let size = vec2f(f32(q.wh & 0xffff), f32((q.wh >> 16) & 0x7fff));
+    let p = (corner - 0.5) * q.size * vec2f(1, size.y / size.x);
+    let s = sin(q.turn);
+    let c = cos(q.turn);
+    let w = vec2f(q.x, q.y) + vec2f(p.x * c - p.y * s, p.x * s + p.y * c);
+    var o: Varying;
+    o.clip = vec4f(layer.m.xy * w.x + layer.m.zw * w.y + layer.t, 0, 1);
+    o.uv = (at + vec2f(corner.x, 1 - corner.y) * size) / vec2f(textureDimensions(atlas));
+    let ink = unpack4x8unorm(q.ink);
+    o.ink = vec4f(ink.rgb * ink.rgb * 4, ink.a);
+    o.cover = select(1.0, 0.0, q.wh >= 0x80000000u);
+    return o;
+}
+
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    let c = textureSample(atlas, smooth_sampler, v.uv) * v.ink;
+    return vec4f(c.rgb * c.a, c.a * v.cover);
+}
+"

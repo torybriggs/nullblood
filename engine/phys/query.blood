@@ -1,0 +1,115 @@
+namespace nullblood.phys
+
+@derive(Copy)
+pub struct Hit {
+    pub id: u64
+    pub fraction: f32
+    /// The center of the moved shape at the hit. For a ray that is the contact.
+    pub point: math.Vec3
+    pub normal: math.Vec3
+}
+
+/// First hit along a segment. Normal points out of the hit body.
+/// To exclude a body from the query, pass its ID to sweep.
+pub fn World.ray(w: World, from: math.Vec3, to: math.Vec3) -> Option<Hit> {
+    let spatial = w.shapes.len() > 0 && w.shapes[0].spatial
+    w.sweep(Shape { spatial }, from, to, std.u64.MAX)
+}
+
+/// Return the first overlapping body in ID order. Includes sensors.
+pub fn World.overlap(w: World, shape: Shape, position: math.Vec3) -> Option<Hit> {
+    w.sweep(shape, position, position, std.u64.MAX)
+}
+
+pub fn World.sweep(w: World, shape: Shape, from: math.Vec3, to: math.Vec3, skip: u64) -> Option<Hit> {
+    sweep_world(w,shape,shape.rotation,from,to,skip,false)
+}
+
+priv fn sweep_world(w: World, shape: Shape, rotation: math.Quat, from: math.Vec3, to: math.Vec3,
+                    skip: u64, blocking: bool) -> Option<Hit> {
+    let a = Hull {}
+    let b = Hull {}
+    let delta = to.sub(from)
+    pose(mut a,shape,from,rotation,delta)
+    let result: Option<Hit> = .None
+    for i in 0..w.bodies.len() {
+        if i != skip { cast_body(w,i,a,mut b,from,delta,blocking,mut result) }
+    }
+    result
+}
+
+/// Keeps the hit of body `i` if it is before `best`. `a` is the shape with its bounds for the full motion.
+/// `blocking` leaves out sensors and each body that the motion does not go into.
+priv fn cast_body(w: World, i: u64, a: Hull, mut b: Hull, from: math.Vec3, delta: math.Vec3, blocking: bool, mut best: Option<Hit>) {
+    if !w.within(i,a.low,a.high) { return }
+    let body = w.bodies[i]
+    if !body.enabled || (blocking && body.sensor) { return }
+    assert a.spatial == w.shapes[i].spatial
+    pose(mut b,w.shapes[i],body.position,body.rotation,math.Vec3.ZERO)
+    if !overlaps(a,b) { return }
+    let .Some(gap) = cast(a,b,body.position.sub(from),delta.neg(),0.00001) else { return }
+    if blocking && delta.dot(gap.normal) <= 0.000001 { return }
+    if best is .Some(old) && gap.fraction >= old.fraction { return }
+    best = .Some(Hit { id: i, fraction: gap.fraction, point: from.add(delta.scale(gap.fraction)), normal: gap.normal.neg() })
+}
+
+/// A quick test before `pose`: can body `i` touch this box at any rotation?
+@inline
+fn World.within(w: World, i: u64, low: math.Vec3, high: math.Vec3) -> bool {
+    let p = w.bodies[i].position
+    // Far from 0 a number has fewer digits.
+    let r = w.reach[i] + (p.x.abs() + p.y.abs() + p.z.abs()) * 0.000001
+    !(p.x+r < low.x || p.x-r > high.x || p.z+r < low.z || p.z-r > high.z || p.y+r < low.y || p.y-r > high.y)
+}
+
+@inline
+priv fn overlaps(a: Hull, b: Hull) -> bool {
+    !(a.high.x < b.low.x || b.high.x < a.low.x || a.high.y < b.low.y || b.high.y < a.low.y || a.high.z < b.low.z || b.high.z < a.low.z)
+}
+
+/// The first thing that stops this shape on its way. A sensor does not stop it, and also not a thing that it moves away from.
+/// `loose`: also a body with a mass and a thin one stop it. The camera does not want that.
+pub fn World.block(w: World, shape: Shape, from: math.Vec3, to: math.Vec3, skip: u64, loose: bool = true) -> Option<Hit> {
+    let a = Hull {}
+    let b = Hull {}
+    let delta = to.sub(from)
+    pose(mut a,shape,from,shape.rotation,delta)
+    let result: Option<Hit> = .None
+    for i in 0..w.bodies.len() {
+        if i != skip && (loose || w.bodies[i].inv_mass == 0.0 && !w.bodies[i].thin) { cast_body(w,i,a,mut b,from,delta,true,mut result) }
+    }
+    result
+}
+
+@derive(Copy)
+pub struct Slide {
+    pub position: math.Vec3
+    pub grounded: bool = false
+    pub ground_normal: math.Vec3 = math.Vec3.ZERO
+    pub hits: u32 = 0
+}
+
+/// Move a kinematic capsule and project remaining motion along each surface.
+/// Use mass zero and include a small downward motion for ground detection.
+/// Supply a unit up vector and the cosine of the maximum ground angle.
+pub fn World.slide(mut w: World, id: u64, delta: math.Vec3, up: math.Vec3, min_dot: f32) -> Slide {
+    let result = Slide { position: w.bodies[id].position }
+    let remaining = delta
+    for _ in 0..5 {
+        let to = result.position.add(remaining)
+        let .Some(hit) = sweep_world(w,w.shapes[id],w.bodies[id].rotation,result.position,to,id,true) else {
+            result.position = to
+            break
+        }
+        result.hits += 1
+        if hit.normal.dot(up) >= min_dot {
+            result.grounded = true
+            result.ground_normal = hit.normal
+        }
+        result.position = hit.point.add(hit.normal.scale(0.00002))
+        remaining = remaining.sub(hit.normal.scale(remaining.dot(hit.normal))).scale(1.0-hit.fraction)
+        if remaining.length_sq() < 1.0e-12 { break }
+    }
+    w.bodies[id].position = result.position
+    result
+}

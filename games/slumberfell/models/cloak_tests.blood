@@ -1,0 +1,105 @@
+/// How the cloak hangs. Only the picture uses it, so no play script can find a fault here.
+namespace slumberfell.models
+
+/// The way from each shoulder point of the cloak to its hem in each tick: one second of a run at 7 m/s, then a stop and nothing more.
+priv fn run_and_stop(wind: math.Vec3) -> Vec<math.Vec3> {
+    let c = Cloth.new()
+    let out: Vec<math.Vec3> = []
+    // The largest gust comes in the third second.
+    for tick in 0u32..210 {
+        let t = tick.to_f32() / 60.0
+        let run = std.f32.min(t, 1.0)
+        let s = stride(v(0.0, 0.0, run * 7.0), 0.0, run * 2.6, if t < 1.0 { 7.0 } else { 0.0 })
+        c.step(Frame.of(s), s, wind, t)
+        for i in 0..ACROSS { out.push(c.now[((DOWN - 1) * ACROSS + i).to_u64()].sub(c.now[i.to_u64()]).normalize_or_zero()) }
+    }
+    out
+}
+
+test "one second after a stop the cloak hangs, and no wind of the valley lifts its hem more than 15 degrees" {
+    let still = run_and_stop(math.Vec3.ZERO)
+    // One second after the stop.
+    let from = 120 * ACROSS.to_u64()
+    // A calm hour, the rain, and the rain in the storm.
+    for speed in [3.0f32, 7.7, 13.9] {
+        for turn in [2.0944f32] {
+            let blown = run_and_stop(math.Quat.from_rotation_y(turn).mul_vec3(v(speed, 0.0, 0.0)))
+            let most: f32 = 0.0
+            for i in from..still.len() { most = std.f32.max(most, std.f32.clamp(still[i].dot(blown[i]), -1.0, 1.0).acos() * 57.29578) }
+            let _ = dbg("wind $speed from $turn: the hem lifts $most degrees")
+            assert most <= 15.0
+        }
+    }
+}
+
+test "in a run the cloak streams behind the hero, but its weight keeps it lower than a flat board" {
+    for speed in [5.0f32, 8.5] {
+        let c = Cloth.new()
+        let (least, most, sum): (f32, f32, f32) = (180.0, 0.0, 0.0)
+        let far: f32 = 0.0
+        for tick in 0u32..120 {
+            let t = tick.to_f32() / 60.0
+            // The hero needs 9 ticks to come to full speed.
+            let now = speed * std.f32.min(tick.to_f32() / 9.0, 1.0)
+            far += now / 60.0
+            let s = stride(v(0.0, 0.0, far), 0.0, far * 0.37, now)
+            s.steps = far * 0.74
+            s.walks = 1.0
+            c.step(Frame.of(s), s, v(1.5, 0.0, -2.6), t)
+            let down = c.now[((DOWN - 1) * ACROSS + ACROSS / 2).to_u64()].sub(c.now[(ACROSS / 2).to_u64()]).normalize_or_zero()
+            let angle = (0.0 - down.z).atan2(0.0 - down.y) * 57.29578
+            if tick >= 40 { least = std.f32.min(least, angle); sum += angle / 80.0 }
+            most = std.f32.max(most, angle)
+        }
+        let _ = dbg("speed $speed: $least to $most degrees from vertical, mean $sum")
+        assert most <= 75.0
+        assert sum >= 30.0 && sum <= 58.0
+    }
+}
+
+test "each step sends one wave to the hem, and the hem is late in a turn" {
+    let c = Cloth.new()
+    let m = ACROSS / 2
+    let at = math.Vec3.ZERO
+    let hem: Vec<f32> = []
+    let (before, late): (f32, i32) = (0.0, -1)
+    // Three seconds of a run with four steps each second. Then the hero turns by 90 degrees in 12 ticks.
+    for tick in 0u32..220 {
+        let yaw = 1.5708 * std.f32.clamp((tick.to_f32() - 180.0) / 12.0, 0.0, 1.0)
+        at = at.add(v(yaw.sin(), 0.0, yaw.cos()).scale(5.6 / 60.0))
+        let s = stride(at, yaw, tick.to_f32() / 30.0, 5.6)
+        s.steps = tick.to_f32() / 15.0
+        s.walks = 1.0
+        c.step(Frame.of(s), s, math.Vec3.ZERO, tick.to_f32() / 60.0)
+        let back = c.now[((DOWN - 1) * ACROSS + m).to_u64()].sub(c.now[m.to_u64()])
+        if tick >= 118 && tick < 180 { hem.push(back.y) }
+        let turned = (0.0 - back.x).atan2(0.0 - back.z)
+        if tick == 179 { before = turned }
+        if late < 0 && tick >= 180 && turned - before >= 0.785 { late = tick.to_i32() - 186 }
+    }
+    let (low, high, tops): (f32, f32, u32) = (0.0, -2.0, 0)
+    for i in 1u64..61 {
+        low = std.f32.min(low, hem[i])
+        high = std.f32.max(high, hem[i])
+        if hem[i] > hem[i - 1] && hem[i] >= hem[i + 1] { tops += 1 }
+    }
+    let _ = dbg("$tops waves in one second, ${high - low} m high, and the hem is $late ticks late in a turn")
+    assert tops == 4
+    assert high - low >= 0.06
+    assert late >= 3
+}
+
+test "in a fall the wool stays below the bedroll" {
+    let c = Cloth.new()
+    for tick in 0u32..60 {
+        // A run at 6 m/s, then a fall.
+        let fall = std.f32.max(tick.to_f32() - 30.0, 0.0) / 60.0
+        let s = stride(v(0.0, -14.0 * fall * fall, tick.to_f32() * 0.1), 0.0, 0.5, 6.0)
+        let f = Frame.of(s)
+        c.step(f, s, math.Vec3.ZERO, tick.to_f32() / 60.0)
+        for n in ACROSS.to_u64()..(3 * ACROSS).to_u64() {
+            let q = f.turn(B_CHEST).conjugate().mul_vec3(c.now[n].sub(f.place(B_CHEST, v(0.0, ROLL_HIGH, ROLL_BACK))))
+            assert q.x.abs() > 0.2 || q.y.abs() > 0.066 || q.z > 0.066
+        }
+    }
+}

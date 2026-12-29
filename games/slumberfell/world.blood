@@ -1,0 +1,861 @@
+/// The rules. All that can change the next tick is here. Meters, 60 ticks a second.
+namespace slumberfell
+
+@derive(Copy, Eq)
+pub enum Phase { Title, Play, Fallen, Ended }
+
+@derive(Copy)
+pub enum Fact {
+    Began, Foot { ground: Ground, speed: f32 }, Jumped, Landed { speed: f32 }, Climbed, Opened, Stepped, Rolled { feet: bool }, Swung { swing: u32 }
+    /// The staff touches an enemy at `at` and goes on along `way`. `end`: it is the last blow.
+    Hit { at: math.Vec3, way: math.Vec3, heavy: bool, end: bool }
+    /// The staff meets a thing that does not move, or only the air over this ground.
+    Knocked { at: math.Vec3, way: math.Vec3, stuff: Stuff, heavy: bool }, Swept { at: math.Vec3, way: math.Vec3, ground: Ground, heavy: bool }
+    /// The staff rings the split bell. `first`: it was quiet before.
+    Rang { at: math.Vec3, way: math.Vec3, first: bool }
+    /// The bell sounds from far: the light of the first well came to it. `ear`: the place of the camera of the film.
+    Called { ear: math.Vec3 }
+    Broke { at: math.Vec3 }, Hurt { at: math.Vec3 }, Fell, Woke { at: math.Vec3 }, Lifted { at: math.Vec3 }, Slammed { at: math.Vec3 }, Aimed { at: math.Vec3 }, Threw { at: math.Vec3 }, Shattered { at: math.Vec3 }, Bolted { at: math.Vec3 }, Dodged { at: math.Vec3 }
+    Sipped, LampDown, LampUp, LampSent, Rested, Found { gold: u32 }, Read, Splash, Well { which: u32 }, Sunk, Spoke { who: u32 }, Grew, Refused, Charmed, Eye, Ended
+    /// A light goes from the lamp to the goal, and a thing says that the hero can use it.
+    Beckoned { at: math.Vec3, goal: math.Vec3 }, Answered { at: math.Vec3 }, Folded { at: math.Vec3 }, Unfolded { at: math.Vec3, place: u64 }
+    GreatWoke, GreatStep { at: math.Vec3 }, GreatLift { blow: u32 }, GreatBlow { blow: u32, at: math.Vec3 }, GreatKneel, GreatFell
+}
+
+/// What a thing is made of, for its sound and what flies from it.
+@derive(Copy, Eq)
+pub enum Stuff { Stone, Wood }
+
+/// What the act button does here.
+@derive(Copy, Eq)
+pub enum Chance { None, Lamp, Stand, Rest { knot: u32 }, Wake { well: u32 }, Talk { who: u32 }, Enter }
+
+/// An enemy that strikes turn to.
+@derive(Copy, Eq)
+pub enum Foe { Shard { i: u32 }, Wick { i: u32 }, Warden }
+
+/// Loose gold where the hero fell. It waits one time.
+@derive(Copy)
+pub struct Loss { pub gold: u32 = 0, pub at: math.Vec3 = math.Vec3.ZERO }
+
+pub struct World {
+    pub seed: u32
+    pub tick: u32 = 0
+    pub phase: Phase = .Title
+    /// Ticks in this phase.
+    pub since: u32 = 0
+    pub valley: Valley
+    /// The broken rock on the cliffs, for the solids and for the picture.
+    pub crags: Vec<Crag>
+    pub blocks: Vec<Block>
+    pub wild: Wild
+    pub room: nullblood.phys.World
+    /// Some bodies that are always the trees next to the hero.
+    pub woods: Woods
+    pub feel: Feel = Feel {}
+    /// How far from straight ahead a thumb or a pad can push, in radians, and the view stays. In a fight and in a glide the view turns as before.
+    pub calm: f32 = 0.61
+    pub look: nullblood.phys.AimConfig = nullblood.phys.AimConfig { low: -0.55, high: 1.15, follow: 1.15, rest: 0.2, wait_ticks: 110 }
+    pub aim: nullblood.phys.Aim
+    pub hero: Hero
+    pub clock: nullblood.feel.Clock = nullblood.feel.Clock {}
+    pub hour: f32 = DAWN
+    /// The camera move of a capture (`photo`). The rules do not use it.
+    pub photo: f32 = 0.0
+    /// The place and the turn of a camera at the height of a player, for a look at the detail: x, z, turn, pitch, and meters above that height (`standing`). All 0: it is off.
+    pub stand: [f32; 5] = [0.0; 5]
+    /// Ticks that the view turns to the open row of the shrine.
+    row_shows: u32 = 0
+    /// Ticks until the view at a knot stands to the next goal.
+    camp_looks: u32 = 0
+    /// A capture or a test puts the hero at this place in the next tick: x, y, z, turn. All 0: nothing waits.
+    pub go_to: [f32; 4] = [0.0; 4]
+    /// Parts of the land that a capture or a measurement leaves out (`Land.hide`).
+    pub hide: f32 = 0.0
+    /// The scale of the 3D picture for a capture or a measurement (`Scene.scale`). 0: as the quality gives it.
+    pub scale: f32 = 0.0
+    /// 0 leaves out all words of the picture: the glance test asks if the world shows enough.
+    pub words: f32 = 1.0
+    pub shards: Vec<Shard>
+    pub wicks: Vec<Wick>
+    pub shots: [Shot; 8] = [Shot {}; 8]
+    pub stag: Stag = Stag {}
+    /// Ticks of the hero on the ground in the warm wind.
+    warm: u32 = 0
+    pub herd: Herd = Herd {}
+    /// The enemy that strikes turn to.
+    pub target: Option<Foe> = .None
+    pub warden: Warden = Warden.new()
+    warden_body: u32
+    pub pool: Pool
+    pub tale: Tale = Tale {}
+    pub veins: [f32; 3] = [0.0; 3]
+    pub wells: [bool; 3] = [false; 3]
+    /// 0 to 1: the eye of the Sleeper opens when the three veins are full.
+    pub eye: f32 = 0.0
+    pub film: Option<Film> = .None
+    pub found: [bool; 32] = [false; 32]
+    pub knot: Option<u32> = .None
+    pub loss: Loss = Loss {}
+    /// The hero sits at a knot, and can grow there.
+    pub camp: bool = false
+    /// How often the hero came to another place at once: after a fall, and out of the black water. The picture starts again there.
+    pub moved: u32 = 0
+    /// How often the hero grew.
+    pub grown: [u32; 2] = [0; 2]
+    /// What the hero found at `WIND`, `FLASK` and `EMBER`.
+    pub gifts: [bool; 3] = [false; 3]
+    /// The row "Easier" of the menu: each hit takes half.
+    pub gentle: bool = false
+    /// The debug menu: nothing takes health.
+    pub whole: bool = false
+    /// The two ways on at the end, and the time that the page has to open the next game.
+    pub ways: nullblood.ui.List = nullblood.ui.List {}
+    gone: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// The place to practice (`yard.blood`).
+    pub yard: bool = false
+    /// The body of its post.
+    post: u32 = 0
+    sinking: u32 = 0
+    bell: BellBody = BellBody {}
+    /// Ticks after its great tone.
+    rung: u32 = RUNG
+    /// The film of the bell comes one time in a visit.
+    heard: bool = false
+    /// Ticks since the player turned the view.
+    still: u32 = 0
+    aside: Aside = Aside {}
+    pub chance: Chance = .Lamp
+    pub pull: Pull = Pull {}
+    pub ways_of: PullFeel = PullFeel {}
+    /// The player used the glass, so the picture shows the buttons.
+    pub glass: bool = false
+    /// The last press was on a gamepad.
+    pub pad: bool = false
+    /// The view and the strikes come from a mouse.
+    pub mouse: bool = false
+    tap: Tap = Tap {}
+    /// The speed of the view, a setting.
+    pub turn_speed: f32 = 1.0
+    pub events: nullblood.feel.Events<Fact>
+    held: Wish = Wish {}
+}
+
+const ROOM: u64 = 1400
+/// Ticks from the fall to the next morning at the knot.
+pub const FALL_TICKS: u32 = 90
+/// Ticks of the end before a press goes back to the valley.
+pub const END_TICKS: u32 = 240
+const WAYS_ON: [nullblood.ui.Row; 2] = [.Button; 2]
+fn ways_page(width: f32, height: f32) -> nullblood.ui.Page { nullblood.ui.Page.of(width, height, [0.0; 4], 2, 36.0) }
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { nullblood.level.Stage.enter<World>(seed, nullblood.level.load<World>(VALLEY)) }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.since += 1
+        if w.rung < RUNG && w.film is .None { w.rung += 1 }
+        if w.rung == STRUCK && !w.heard && w.phase == .Play && w.film is .None { w.heard = true; w.film = .Some(Film { scene: .Bell }) }
+        w.clock.tick()
+        let now = wish(input, w.turn_speed)
+        if w.tap.step(input) { now.step = true }
+        if input.pointers.any({ q => q.pressed }) && (w.phase != .Title || input.width < 1100.0) { w.glass = true } else if input.any_pressed() { w.glass = false }
+        w.pad = input.on_pad(w.pad)
+        w.mouse = input.on_mouse(w.mouse, [.KeyJ, .KeyK, .ArrowLeft, .ArrowRight])
+        // The view turns also in a hit stop. A press in it stays.
+        w.aim.turn(w.look, now.turn.x, now.turn.y)
+        w.held = w.held.or(now)
+        if !w.clock.world.steps { return }
+        let wish = w.held
+        w.held = Wish {}
+        match w.phase {
+            .Title => {
+                if input.any_pressed() || !input.pointers.is_empty() || wish.jump || wish.act || wish.strike || wish.stick.length() > 0.3 { w.enter(.Play); w.emit(.Began) }
+                w.live(Wish {})
+            }
+            .Play => {
+                w.hour = w.next_hour()
+                if w.film is .Some(f) { w.tale.tick(w.hero, w.wild.people, w.wild.threads, false, false); w.show(f, wish.jump || wish.act || wish.strike); return }
+                w.live(wish)
+                if w.hero.act == .Down { w.enter(.Fallen); w.emit(.Fell); w.pull.falls += 1; w.drop() }
+            }
+            .Fallen => {
+                w.live(Wish {})
+                if w.since >= FALL_TICKS { w.wake() }
+            }
+            .Ended => {
+                w.live(Wish {})
+                w.gone.tick()
+                if w.since == END_TICKS { w.ways.open(input, WAYS_ON) }
+                if w.since <= END_TICKS { return }
+                // The way goes on in the next game, and the valley stays open too.
+                match w.ways.tick(input, WAYS_ON, ways_page(input.width, input.height)) {
+                    .Press { row } => if row == 0 { w.gone.start(30) } else { w.enter(.Play) }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The page gives the mouse at the next click, so in play a contact is always a finger.
+    fn asks(w: World) -> nullblood.Asks {
+        let pause: nullblood.ui.Pause = if w.film is .Some(_) { .Never } else if w.phase == .Title { .Title } else { .Play }
+        nullblood.Asks { mouse: w.phase == .Play, pause, open: if w.gone.live() { "heartstitch" } else { "" }, easy: .Some(w.gentle), fresh: if w.phase == .Title && !w.begun() { .Never } else { .Walk } }
+    }
+
+    /// "Back to the last fire" is a way out of each trouble, and nothing is lost: the hero wakes at the last fire, or on the first cliff.
+    fn again(mut w: World) { w.wake() }
+    /// "New walk": the title and the first morning, as on a first visit. The count of the ticks and of the facts goes on, because the picture and the sound follow it.
+    fn fresh(mut w: World) {
+        let next = World.open(w.seed)
+        next.tick = w.tick
+        next.clock = w.clock.fresh()
+        next.moved = w.moved + 1
+        next.gentle = w.gentle
+        next.turn_speed = w.turn_speed
+        next.glass = w.glass
+        next.pad = w.pad
+        next.mouse = w.mouse
+        std.mem.swap(mut next.events, mut w.events)
+        w = move next
+    }
+    fn ease(mut w: World, on: bool) { w.gentle = on }
+
+    /// The things that stay. The cairns stand up again, as after a rest.
+    fn saves(mut w: World, mut s: nullblood.Save) {
+        let knot: u32 = if w.knot is .Some(k) { k + 1 } else { 0 }
+        let old = knot
+        s.count("knot", mut knot, 0, w.wild.knots.len().to_u32())
+        let (wells, found, most) = (bits(w.wells), bits(w.found), w.grown)
+        s.count("wells", mut wells, 0, 7)
+        s.count("found", mut found, 0, 4294967295)
+        s.count("gold", mut w.hero.gold, 0, 99999)
+        s.count("vigor", mut w.grown[0], 0, MOST_GROWN)
+        s.count("breath", mut w.grown[1], 0, MOST_GROWN)
+        s.switch("gentle", mut w.gentle)
+        s.switch("cloak", mut w.tale.glided)
+        s.switch("flown", mut w.tale.flown)
+        // A Warden that fell stays down, and the gold of a fall waits at its place.
+        let fell = w.warden.stand == .Broken
+        s.switch("fell", mut fell)
+        s.count("lost", mut w.loss.gold, 0, 99999)
+        let (x, y, z) = (w.loss.at.x.to_f64(), w.loss.at.y.to_f64(), w.loss.at.z.to_f64())
+        s.number("lost_x", mut x, -400.0, 400.0)
+        s.number("lost_y", mut y, -50.0, 400.0)
+        s.number("lost_z", mut z, -400.0, 400.0)
+        w.loss.at = math.Vec3.new(x.to_f32(), y.to_f32(), z.to_f32())
+        // A save in the film of the first well has the hour after it.
+        let now = (if w.hour_after() is .Some(after) { after } else { w.hour }).to_f64()
+        let hour = now
+        s.number("hour", mut hour, 0.0, 24.0)
+        if hour != now { w.hour = hour.to_f32() }
+        for i in 0u64..32 { w.found[i] = found >> i.to_u32() & 1 == 1 }
+        for i in 0..w.wild.finds.len() { if w.wild.finds[i].gift is .Some(gift) { w.gifts[gift] = w.found[i] } }
+        if w.grown != most { w.grow() }
+        if wells != bits(w.wells) {
+            for i in 0u64..3 { w.wells[i] = wells >> i.to_u32() & 1 == 1; if w.wells[i] { w.veins[i] = 1.0 } }
+            w.eye = if w.stage() == 3 { 1.0 } else { 0.0 }
+        }
+        if (fell || w.wells[2]) && w.warden.stand != .Broken { w.warden.stand = .Broken; w.warden.since = 1000 }
+        if knot != old && knot > 0 { w.knot = .Some(knot - 1); w.wake(); if !w.yard { w.enter(.Title) } }
+    }
+
+    fn state(w: World) -> str {
+        let h = w.hero
+        let phase = match w.phase { .Title => "title", .Play => "play", .Fallen => "fallen", .Ended => "ended" }
+        let act = match h.act { .Free => "free", .Strike => "strike", .Step => "step", .Hurt => "hurt", .Sip => "sip", .Down => "down" }
+        let awake: u32 = 0
+        let broken: u32 = 0
+        let sum: f32 = 0.0
+        for s in w.shards {
+            if s.awake() { awake += 1 }
+            if s.mood == .Fallen { broken += 1 }
+            sum += s.at.x + s.at.z + s.health + s.since.to_f32()
+        }
+        for k in w.wicks { if k.awake() { awake += 1 }; sum += k.at.x + k.at.z + k.health + k.since.to_f32() }
+        for s in w.shots { if s.live { sum += s.at.x + s.at.y } }
+        sum += w.stag.body.at.x + w.stag.body.at.z + w.stag.body.stride
+        for d in w.herd.does { sum += d.body.at.x + d.body.at.z }
+        let v = h.walk.velocity
+        "{\"phase\":\"$phase\",\"tick\":${w.tick},\"hour\":${w.hour},\"x\":${h.walk.at.x},\"y\":${h.walk.at.y},\"z\":${h.walk.at.z},\"vx\":${v.x},\"vy\":${v.y},\"vz\":${v.z},\"facing\":${h.walk.facing},\"yaw\":${w.aim.yaw},\"pitch\":${w.aim.pitch},\"grounded\":${h.walk.grounded},\"gliding\":${h.walk.gliding},\"act\":\"$act\",\"health\":${h.health},\"stamina\":${h.stamina},\"gold\":${h.gold},\"sips\":${h.sips},\"lamp\":${h.lamp.held},\"awake\":$awake,\"broken\":$broken,\"eye\":${w.eye},\"great\":${w.warden.health},\"great_at\":${w.warden.at.x + w.warden.at.z + w.warden.facing},\"level\":${w.grown[0] + w.grown[1]},\"rung\":${w.rung},\"herd\":$sum,\"stag\":[${w.stag.here},${w.stag.body.at.x},${w.stag.body.at.z}],\"meadow\":[${w.herd.here},${w.herd.meadow.x},${w.herd.meadow.z}],\"wells\":[${w.wells[0]},${w.wells[1]},${w.wells[2]}]}"
+    }
+
+    fn debug(mut w: World, mut p: nullblood.debug.Panel) { w.probe(mut p) }
+    fn spot(mut w: World, mut s: nullblood.Save) { w.stand_at(mut s) }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        w.feel.knobs(mut k)
+        k.number("hour", mut w.hour, 0.0, 24.0)
+        k.number("photo", mut w.photo, 0.0, 15.0)
+        k.switch("lamp_held", mut w.hero.lamp.held)
+        k.number("lamp_x", mut w.hero.lamp.at.x, -500.0, 500.0)
+        k.number("lamp_y", mut w.hero.lamp.at.y, -10.0, 200.0)
+        k.number("lamp_z", mut w.hero.lamp.at.z, -500.0, 500.0)
+        for i in 0u64..5 { k.number(["stand_x", "stand_z", "stand_turn", "stand_pitch", "stand_up"][i], mut w.stand[i], -500.0, 500.0) }
+        for i in 0u64..4 { k.number(["hero_x", "hero_y", "hero_z", "hero_turn"][i], mut w.go_to[i], -500.0, 500.0) }
+        for i in 0u64..3 { k.number(["vein_1", "vein_2", "vein_3"][i], mut w.veins[i], 0.0, 1.0) }
+        k.number("eye", mut w.eye, 0.0, 1.0)
+        k.number("hide", mut w.hide, 0.0, 255.0)
+        k.number("scale", mut w.scale, 0.0, 1.0)
+        w.ways_of.knobs(mut k)
+        k.number("words", mut w.words, 0.0, 1.0)
+        k.number("turn_speed", mut w.turn_speed, 0.2, 3.0)
+        k.number("follow", mut w.look.follow, 0.0, 5.0)
+        k.number("calm", mut w.calm, 0.0, 1.4)
+    }
+}
+
+/// The first view: to the north-north-east. A turn of 0 looks along +z, the south.
+const VIEW: f32 = 2.757
+
+fn Wish.or(a: Wish, b: Wish) -> Wish {
+    Wish {
+        stick: b.stick, turn: b.turn, sprint: b.sprint, jump_held: b.jump_held
+        jump: a.jump || b.jump, strike: a.strike || b.strike, step: a.step || b.step, act: a.act || b.act, sip: a.sip || b.sip
+    }
+}
+
+/// The person walked before, so there is a save to lose. The hour goes on in each tick of a walk.
+priv fn World.begun(w: World) -> bool { w.hour != DAWN || w.knot is .Some(_) }
+
+fn World.emit(mut w: World, fact: Fact) { w.events.emit(w.tick.to_u64(), fact) }
+fn World.enter(mut w: World, phase: Phase) {
+    w.phase = phase
+    w.since = 0
+}
+
+/// The floor for the walker: the land, and a person in deep water goes on with the head above it.
+const CHEST: f32 = -1.12
+fn Valley.floor(v: Valley, x: f32, z: f32) -> nullblood.land.Spot {
+    let s = v.at(x, z)
+    if s.y < CHEST { nullblood.land.Spot { y: CHEST, gx: 0.0, gz: 0.0 } } else { s }
+}
+
+/// One tick of all that lives.
+priv fn World.live(mut w: World, input: Wish) {
+    if w.go_to != [0.0; 4] {
+        let turn = w.go_to[3]
+        w.hero.walk.place(mut w.room, w.feel.walk, math.Vec3.new(w.go_to[0], w.go_to[1], w.go_to[2]), turn)
+        w.aim = nullblood.phys.Aim.new(turn, 0.1)
+        w.go_to = [0.0; 4]
+        w.moved += 1
+    }
+    let wish = w.lifts(w.first_flight(w.sit(input)))
+    let loose = (w.glass || w.pad) && !w.hero.walk.gliding && w.target is .None
+    let was = w.aim.yaw
+    w.aim.follow(nullblood.phys.AimConfig { calm: if loose { w.calm } else { 0.0 }, ..w.look }, w.hero.walk)
+    w.face_foe(wish)
+    w.look_at_row(wish)
+    w.look_aside(was)
+    w.target = w.nearest(wish)
+    let target = w.mark()
+    let at = w.hero.at()
+    w.woods.follow(mut w.room, at)
+    w.lilies()
+    let body = w.warden_body.to_u64()
+    w.room.bodies[body].position = w.warden.at
+    let feel = w.feel
+    if w.gifts[WIND] { feel.glide_cost *= 0.5 }
+    w.first_wings(mut feel)
+    w.rides_up(mut feel, wish.stick)
+    w.hero.green = !w.tale.glided
+    let deed = go(mut w.hero, mut w.room, w.valley, feel, wish, w.aim, target)
+    w.tell(deed)
+    if w.hero.act == .Step { w.go_round() }
+    w.keep_inside()
+    if deed.step.landed > w.feel.hard_fall && !w.hero.wet {
+        let hard = (deed.step.landed - w.feel.hard_fall) / (w.feel.deadly - w.feel.hard_fall)
+        let at = w.hero.at()
+        let _ = w.harm(at, 25.0 + 75.0 * hard)
+    }
+    w.fight()
+    w.wicks_fight()
+    w.lead()
+    w.herd()
+    w.great()
+    w.meet()
+    w.find()
+    w.sink()
+    w.tale.tick(w.hero, w.wild.people, w.wild.threads, w.phase == .Play && !w.yard, w.target is .Some(_) || w.warden.awake())
+    if w.tale.age == 0 && w.tale.note is .Thread { .. } { w.emit(.Read) }
+    w.chance = w.offer()
+    w.pulls()
+    if w.hero.act == .Free && w.hero.walk.grounded && w.hero.uses.take() { w.do_act() }
+}
+
+/// The closure of the floor holds the valley only, not the world.
+priv fn go(mut h: Hero, mut room: nullblood.phys.World, v: Valley, f: Feel, wish: Wish, aim: nullblood.phys.Aim, target: Option<math.Vec3>) -> Deed {
+    h.tick(mut room, f, wish, aim, target) { x, z => v.floor(x, z) }
+}
+
+priv fn World.tell(mut w: World, d: Deed) {
+    let at = w.hero.at()
+    if d.step.jumped { w.emit(.Jumped) }
+    if d.step.landed > 1.5 { w.emit(if w.hero.wet { .Splash } else { .Landed { speed: d.step.landed } }) }
+    if d.step.caught { w.emit(.Climbed) }
+    if d.opened { w.emit(.Opened) }
+    if d.stepped { w.emit(.Stepped) }
+    let dodge = w.hero.dodge_of(w.feel)
+    if w.hero.act == .Step && w.hero.walk.grounded && (w.hero.since == dodge.feet || w.hero.since == dodge.touch && !w.hero.hops) { w.emit(.Rolled { feet: w.hero.since == dodge.feet }) }
+    if d.swung { w.emit(.Swung { swing: w.hero.swing }) }
+    if d.sipped { w.emit(.Sipped) }
+    if d.foot {
+        let ground: Ground = if w.hero.walk.floor is .Some(_) { .Stone } else { w.valley.kind(at.x, at.z) }
+        w.emit(.Foot { ground, speed: w.hero.speed() })
+    }
+}
+
+/// A new run on this land.
+fn World.make(seed: u32, move valley: Valley, level: nullblood.level.Level) -> World {
+    let wild = Wild.read(valley, level)
+    let list = blocks(valley)
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), ROOM)
+    stand(mut room, list)
+    tents(mut room, wild.tents)
+    let pool = Pool.open(mut room)
+    let warden_body = room.bodies.len().to_u32()
+    let _ = room.add(nullblood.phys.capsule3(math.Vec3.new(0.0, 0.6, 0.0), math.Vec3.new(0.0, 4.0, 0.0), GIRTH), HAND.at(), 0.0)
+    let woods = Woods.plant(mut room, trees(valley))
+    for r in rocks(valley) { if r.size > SOLID_ROCK { let _ = room.add(nullblood.phys.sphere(r.size * 0.95), r.at, 0.0) } }
+    let broken = crags(valley)
+    solid_crags(mut room, broken)
+    solid_maple(mut room, valley)
+    solid_ledge(mut room, valley)
+    solid_ring(mut room, valley)
+    solid_tower(mut room, valley)
+    solid_needle(mut room, valley)
+    solid_root(mut room)
+    let bell = solid_bell(mut room, valley)
+    solid_bay(mut room, valley)
+    let feel = Feel {}
+    let at = wild.start
+    let walk = nullblood.phys.Walker.open(mut room, feel.walk, at, wild.facing)
+    let herd = shards(wild.nests)
+    let fires = wicks(wild.wicks)
+    let w = World { seed, valley: move valley, crags: move broken, blocks: move list, wild: move wild, room: move room, woods: move woods, pool: move pool, warden_body, bell, feel, aim: nullblood.phys.Aim.new(wild.facing, 0.17), hero: Hero { walk, good: at }, shards: move herd, wicks: move fires, events: nullblood.feel.Events.new<Fact>() }
+    if seed == YARD || seed == FIGHT { w.open_yard(seed == YARD) }
+    if seed == WARDEN_SEED { w.open_gate() }
+    if seed == BELL_SEED { w.open_bell() }
+    w
+}
+
+/// A dodge goes through a blow, and not through a body: the way turns round a small enemy, to the nearer side and at the same speed.
+/// The Warden is solid in the room, so a dodge stops there.
+priv fn World.go_round(mut w: World) {
+    let at = w.hero.at()
+    for s in w.shards { if s.mood != .Fallen && (s.at.y - at.y).abs() < 1.5 { w.hero.way = round(w.hero.way, s.at.sub(at)) } }
+    for k in w.wicks { if k.glow != .Out && (k.at.y - at.y).abs() < 1.5 { w.hero.way = round(w.hero.way, k.at.sub(at)) } }
+}
+
+/// Meters from the middle of a well to a hero who stands at its bowl.
+const BOWL: f32 = 1.12
+/// The edge of the land, the water, and the last good place.
+priv fn World.keep_inside(mut w: World) {
+    let at = w.hero.walk.at
+    let x = std.f32.clamp(at.x, -EDGE, EDGE)
+    let z = std.f32.clamp(at.z, -EDGE, EDGE)
+    if x != at.x || z != at.z { w.hero.walk.at = math.Vec3.new(x, std.f32.max(at.y, w.valley.floor(x, z).y), z) }
+    // The Sleeper is solid. Its stone takes the speed that goes into it.
+    let out = out_of_giant(w.valley, w.hero.walk.at.add(math.Vec3.Y.scale(0.9)), 0.4)
+    if out != math.Vec3.ZERO {
+        let n = out.normalize_or_zero()
+        w.hero.walk.at = w.hero.walk.at.add(out)
+        let into = std.f32.min(w.hero.walk.velocity.dot(n), 0.0)
+        w.hero.walk.velocity = w.hero.walk.velocity.sub(n.scale(into))
+    }
+    // The bowl of a well and the stands of the lamp are solid. A hero who comes down into them slides out to the side.
+    let wells = w.wild.wells
+    for (well, wide) in [(wells[0], BOWL), (wells[1], BOWL), (wells[2], BOWL), (lamp_stand(stand_near(w.hero.walk.at)), STAND_WIDE)] {
+        let from = math.Vec3.new(w.hero.walk.at.x - well.x, 0.0, w.hero.walk.at.z - well.z)
+        let (high, in) = (w.hero.walk.at.y - well.y, wide - from.length())
+        if in <= 0.0 || high < -0.5 || high > 0.8 { continue }
+        let n = if from.length() > 0.01 { from.normalize_or_zero() } else { math.Vec3.X }
+        w.hero.walk.at = w.hero.walk.at.add(n.scale(std.f32.min(in, 0.1)))
+        w.hero.walk.velocity = w.hero.walk.velocity.sub(n.scale(std.f32.min(w.hero.walk.velocity.dot(n), 0.0)))
+    }
+    w.hero.wet = w.hero.walk.at.y < -0.55 && w.hero.walk.floor is .None
+    if w.hero.walk.grounded && !w.hero.wet && w.tick % 20 == 0 && (w.wells[1] || !past_ring(w.hero.walk.at)) { w.hero.good = w.hero.walk.at }
+}
+
+/// The nearest enemy in front of the hero or of the stick.
+priv fn World.nearest(w: World, wish: Wish) -> Option<Foe> {
+    let way = w.aim.way(wish.stick)
+    let ahead = if way.length_sq() > 0.05 { way.normalize_or_zero() } else { nullblood.phys.way_of(w.hero.walk.facing) }
+    let at = w.hero.at()
+    let best: Option<Foe> = .None
+    let least: f32 = 5.6
+    for i in 0..w.shards.len() {
+        if !w.shards[i].awake() { continue }
+        let to = w.shards[i].at.sub(at)
+        let far = to.length()
+        if far > 5.6 || to.y.abs() > 2.5 { continue }
+        let score = far + 2.4 * (1.0 - to.dot(ahead) / std.f32.max(far, 0.01))
+        if score < least + 1.6 && score < 6.4 { if best is .None || score < least { least = score; best = .Some(.Shard { i: i.to_u32() }) } }
+    }
+    for i in 0..w.wicks.len() {
+        let to = w.wicks[i].at.sub(at)
+        let far = to.length()
+        if !w.wicks[i].awake() || far > 5.6 || to.y.abs() > 2.5 { continue }
+        let score = far + 2.4 * (1.0 - to.dot(ahead) / std.f32.max(far, 0.01))
+        if score < 6.4 && (best is .None || score < least) { least = score; best = .Some(.Wick { i: i.to_u32() }) }
+    }
+    if best is .None && w.warden.awake() && w.warden.at.distance(at) < 11.0 { best = .Some(.Warden) }
+    best
+}
+
+priv fn World.fight(mut w: World) {
+    let at = w.hero.at()
+    let seen = w.phase == .Play && w.hero.act != .Down
+    // One of a group wakes the others.
+    let woke: u32 = 0
+    for i in 0..w.shards.len() {
+        if w.shards[i].mood == .Rise && w.shards[i].since == 1 { woke = woke | (1u32 << w.shards[i].group) }
+    }
+    for i in 0..w.shards.len() {
+        let s = w.shards[i]
+        // The picture of the fall needs the time.
+        if s.mood == .Fallen && !s.again { w.shards[i].since += 1; continue }
+        // A cairn that sleeps far away costs nothing.
+        if s.mood == .Heap && (s.at.x - at.x).abs() + (s.at.z - at.z).abs() > 60.0 { continue }
+        if s.mood == .Heap && s.wait == 0 && woke >> s.group & 1 == 1 { s.mood = .Rise; s.since = 0 }
+        let busy = w.shards.any({ o => o.group == s.group && (o.mood == .Lift || o.mood == .Slam) })
+        let deed = s.tick(w.valley, at, seen, busy)
+        // They do not stand in each other or in the hero.
+        for k in 0..w.shards.len() {
+            if k == i || !w.shards[k].awake() { continue }
+            let (dx, dz) = (s.at.x - w.shards[k].at.x, s.at.z - w.shards[k].at.z)
+            let d = std.f32.hypot(dx, dz)
+            if d < 1.5 && d > 0.001 { s.at.x += dx / d * (1.5 - d) * 0.2; s.at.z += dz / d * (1.5 - d) * 0.2 }
+        }
+        if s.awake() {
+            let (dx, dz) = (s.at.x - at.x, s.at.z - at.z)
+            let d = std.f32.hypot(dx, dz)
+            if d < 0.95 && d > 0.001 && (s.at.y - at.y).abs() < 1.5 { s.at.x += dx / d * (0.95 - d); s.at.z += dz / d * (0.95 - d) }
+        }
+        match deed {
+            .Woke => w.emit(.Woke { at: s.at })
+            .Lifted => w.emit(.Lifted { at: s.at })
+            .Slammed => {
+                w.emit(.Slammed { at: s.at.add(nullblood.phys.way_of(s.facing).scale(1.5)) })
+                if s.hits(at) { let _ = w.harm(s.at, 24.0) } else if s.at.distance(at) < 5.0 { w.dodge() }
+            }
+            .None => {}
+        }
+        w.shards[i] = s
+    }
+    if !w.hero.striking() { return }
+    let swing = SWINGS[w.hero.swing]
+    let force = w.force(swing.damage)
+    let ahead = nullblood.phys.way_of(w.hero.walk.facing)
+    for i in 0..w.shards.len() {
+        let bit = 1u64 << i
+        if w.shards[i].mood == .Fallen || w.hero.struck & bit != 0 { continue }
+        let to = w.shards[i].at.sub(at)
+        let far = std.f32.hypot(to.x, to.z)
+        if far > 2.5 || to.y.abs() > 1.6 || (far > 0.7 && (to.x * ahead.x + to.z * ahead.z) / far < 0.25) { continue }
+        w.hero.lands(bit)
+        // The side of the stone that the staff comes from.
+        let way = w.hero.blow()
+        let point = w.shards[i].at.sub(way.scale(0.42)).add(math.Vec3.Y.scale(0.95))
+        let end = w.shards[i].hit(way, force, swing.throw)
+        w.emit(.Hit { at: point, way, heavy: w.hero.swing == 2, end })
+        w.clock.world.stop(if end { swing.stop + 3 } else { swing.stop })
+        if end {
+            w.emit(.Broke { at: point })
+            if !w.yard { w.hero.gold += 14 }
+        }
+    }
+}
+
+/// Loose gold on the ground.
+priv fn World.find(mut w: World) {
+    let at = w.hero.at()
+    for i in 0..w.wild.finds.len() {
+        if w.found[i] { continue }
+        let f = w.wild.finds[i]
+        if std.f32.hypot(at.x - f.at.x, at.z - f.at.z) < 1.7 {
+            w.found[i] = true
+            w.hero.gold += f.worth
+            w.emit(.Found { gold: f.worth })
+            if f.gift is .Some(gift) { w.gifts[gift] = true; w.hero.sips = w.most_sips(); w.tale.say(.Gift { gift }); w.emit(.Charmed) }
+        }
+    }
+    if w.loss.gold > 0 && at.distance(w.loss.at) < 1.9 && w.phase == .Play {
+        w.hero.gold += w.loss.gold
+        w.emit(.Found { gold: w.loss.gold })
+        w.loss.gold = 0
+    }
+}
+
+priv fn near(at: math.Vec3, p: math.Vec3, far: f32) -> bool { std.f32.hypot(at.x - p.x, at.z - p.z) < far && (at.y - p.y).abs() < 2.2 }
+
+/// What the act button does at this place.
+fn World.offer(w: World) -> Chance {
+    let at = w.hero.at()
+    if w.phase != .Play { return .None }
+    for i in 0u32..3 { if !w.wells[i.to_u64()] && near(at, w.wild.wells[i.to_u64()], 2.6) && (i != 2 || w.warden.stand == .Broken) { return .Wake { well: i } } }
+    for i in 0u32..2 { if near(at, w.wild.people[i.to_u64()].at, 2.7) { return .Talk { who: i } } }
+    for i in 0u32..w.wild.knots.len().to_u32() { if near(at, w.wild.knots[i.to_u64()], 2.4) { return .Rest { knot: i } } }
+    if w.eye == 1.0 && near(at, EYE.at(), 8.0) { return .Enter }
+    if w.lamp_wanted() && near(at, lamp_stand(stand_near(at)), STAND_NEAR) { return .Stand }
+    // On a lily and on the isle the lamp stays in the hand. A lamp on the isle folds each way back to it.
+    if past_ring(at) && !w.wells[1] { .None } else { .Lamp }
+}
+
+/// The wells that are awake.
+pub fn World.stage(w: World) -> u32 { bits(w.wells).popcount() }
+pub fn World.first_dry(w: World) -> u32 {
+    for i in 0u32..3 { if !w.wells[i.to_u64()] { return i } }
+    3
+}
+priv fn bits(list: [bool]) -> u32 {
+    let sum: u32 = 0
+    for i in 0..list.len() { if list[i] { sum = sum | (1u32 << i.to_u32()) } }
+    sum
+}
+
+priv fn World.do_act(mut w: World) {
+    match w.chance {
+        .None => {}
+        .Rest(knot) => {
+            w.knot = .Some(knot)
+            w.rest()
+            w.camp = true
+            w.camp_looks = CAMP_LOOKS
+            w.emit(.Rested)
+        }
+        .Wake(well) => {
+            let lamp = w.hero.lamp
+            // Without the lamp in the shrine it sleeps: it sends the lamp to a stand, and the row opens to the isle.
+            if well == 1 && (lamp.held || lamp.left > 0 || std.f32.hypot(lamp.at.x - SHRINE.x, lamp.at.z - SHRINE.z) > HALL) {
+                if lamp.left == 0 { w.send_lamp(if lamp.held { w.hero.at().add(math.Vec3.Y) } else { w.wild.wells[1].add(math.Vec3.Y) }) }
+                return
+            }
+            // The well sends the lamp back to the hand.
+            if well == 1 { w.takes_lamp() }
+            w.wells[well.to_u64()] = true
+            w.film = .Some(Film { scene: .Vein { well } })
+            w.emit(.Well { which: well })
+        }
+        .Talk(who) => { let _ = w.tale.speak(who, w.stage(), w.first_dry()); w.emit(.Spoke { who }) }
+        .Enter => { w.enter(.Ended); w.emit(.Ended) }
+        .Stand => w.send_lamp(w.hero.at().add(math.Vec3.Y))
+        .Lamp => {
+            if w.hero.lamp.held {
+                let side = nullblood.phys.way_of(w.hero.walk.facing + 0.9)
+                w.hero.lamp = Lamp { held: false, at: w.on_stone(behind_column(w.hero.at().add(side.scale(0.55)))) }
+                w.emit(.LampDown)
+            } else {
+                w.takes_lamp()
+                w.emit(.LampUp)
+            }
+        }
+    }
+}
+
+/// The same place on the solid that is there: beside a hero on the stairs, the next step is higher or lower.
+priv fn World.on_stone(w: World, at: math.Vec3) -> math.Vec3 {
+    let (top, low) = (at.add(math.Vec3.Y.scale(0.9)), at.sub(math.Vec3.Y.scale(0.9)))
+    if w.room.ray(top, low) is .Some(hit) && hit.fraction > 0.0 { top.lerp(low, hit.fraction) } else { at }
+}
+
+/// While the hero sits down, the view turns softly to the next goal. A player who turns the view ends it.
+priv fn World.looks_from_camp(mut w: World, wish: Wish) {
+    if w.camp_looks == 0 { return }
+    let part = std.f32.smoothstep(0.0, 1.0, 1.0 - w.camp_looks.to_f32() / CAMP_LOOKS.to_f32())
+    w.camp_looks -= 1
+    let next = std.f32.smoothstep(0.0, 1.0, 1.0 - w.camp_looks.to_f32() / CAMP_LOOKS.to_f32())
+    if wish.turn.length() > 0.0005 { w.camp_looks = 0; return }
+    let to = goal_of(w).1.sub(w.hero.at())
+    w.aim.yaw = nullblood.feel.wrap_angle(w.aim.yaw + nullblood.feel.wrap_angle(std.f32.atan2(to.x, to.z) - w.aim.yaw) * (next - part) / (1.0 - part))
+}
+const CAMP_LOOKS: u32 = 60
+
+/// At a knot, strike and step buy strength, and a move stands up. With nothing to buy, they stand up too.
+priv fn World.sit(mut w: World, wish: Wish) -> Wish {
+    if !w.camp { return wish }
+    w.looks_from_camp(wish)
+    // The hero turns to the knot.
+    if w.hearth() is .Some(to) && w.hero.act == .Free && w.hero.walk.grounded {
+        let way = to.sub(w.hero.at())
+        w.hero.walk.facing = nullblood.feel.wrap_angle(w.hero.walk.facing + nullblood.feel.wrap_angle(std.f32.atan2(way.x, way.z) - w.hero.walk.facing) * 0.10)
+    }
+    if wish.stick.length() > 0.4 || wish.jump || w.hero.act != .Free || (wish.strike || wish.step) && !w.sells() { w.camp = false; return Wish { stick: wish.stick, turn: wish.turn } }
+    if wish.strike || wish.step {
+        let (price, which) = (w.price(), if wish.strike { 0u64 } else { 1 })
+        if w.hero.gold >= price && w.grown[which] < MOST_GROWN {
+            w.hero.gold -= price
+            w.grown[which] += 1
+            w.grow()
+            w.emit(.Grew)
+        } else { w.emit(.Refused) }
+    }
+    Wish { turn: wish.turn }
+}
+
+/// The knot at which the hero rests now.
+fn World.hearth(w: World) -> Option<math.Vec3> { if w.camp && w.knot is .Some(k) { .Some(w.wild.knots[k.to_u64()]) } else { .None } }
+
+/// The save keeps this many steps of health and of breath.
+const MOST_GROWN: u32 = 20
+/// The gold for the next growth.
+pub fn World.price(w: World) -> u32 { 60 + 40 * (w.grown[0] + w.grown[1]) }
+/// A knot shows its two prices to a person who can pay one, or who paid before. For all others it is a place to rest.
+fn World.sells(w: World) -> bool { w.hero.gold >= w.price() || w.grown != [0; 2] }
+priv fn World.grow(mut w: World) {
+    w.hero.most_health = 100.0 + 20.0 * w.grown[0].to_f32()
+    w.hero.most_stamina = 100.0 + 20.0 * w.grown[1].to_f32()
+    w.hero.health = w.hero.most_health
+    w.hero.stamina = w.hero.most_stamina
+}
+
+/// In a fight the view turns to the enemy, if the player does not turn it. Then the camera is never behind the Warden.
+fn World.target_at(w: World) -> Option<math.Vec3> {
+    match w.target {
+        .Some(.Shard { i }) => .Some(w.shards[i.to_u64()].at)
+        .Some(.Wick { i }) => .Some(w.wicks[i.to_u64()].at)
+        .Some(.Warden) => .Some(w.warden.at)
+        .None => .None
+    }
+}
+/// The point that a strike goes to: for the Warden it is the near side of the stone.
+fn World.mark(w: World) -> Option<math.Vec3> {
+    if !(w.target is .Some(.Warden)) { return w.target_at() }
+    let to = w.warden.at.sub(w.hero.at())
+    .Some(w.hero.at().add(to.scale(std.f32.max(1.0 - GIRTH / std.f32.max(std.f32.hypot(to.x, to.z), 0.1), 0.05))))
+}
+priv fn World.face_foe(mut w: World, wish: Wish) {
+    w.still = if wish.turn.length() > 0.0005 { 0 } else { w.still + 1 }
+    if w.still < 24 { return }
+    let .Some(at) = w.target_at() else { return }
+    let soft: f32 = if w.target is .Some(.Warden) { 0.045 } else { 0.018 }
+    let to = at.sub(w.hero.at())
+    if std.f32.hypot(to.x, to.z) < 1.0 { return }
+    w.aim.yaw = nullblood.feel.wrap_angle(w.aim.yaw + nullblood.feel.wrap_angle(std.f32.atan2(to.x, to.z) - w.aim.yaw) * soft)
+    if w.target is .Some(.Warden) { w.aim.pitch += (-0.02 - w.aim.pitch) * 0.03 }
+}
+
+/// A step is at the last moment if it started not more than these ticks before the blow. Then the staff hits harder for `KEEN` ticks.
+const LAST_MOMENT: u32 = 14
+const KEEN: u32 = 80
+
+fn World.most_sips(w: World) -> u32 { if w.gifts[FLASK] { 4 } else { 3 } }
+/// The damage of a blow with the staff.
+fn World.force(w: World, damage: f32) -> f32 { damage * (if w.gifts[EMBER] { 1.3 } else { 1.0 }) * (if w.hero.keen.live() { 1.6 } else { 1.0 }) }
+
+/// All that takes health comes here. False if the hero is safe. The easier setting: each hit takes half.
+fn World.harm(mut w: World, from: math.Vec3, damage: f32) -> bool {
+    if w.whole { return false }
+    if !w.hero.hurt(w.feel, from, if w.gentle { damage * 0.5 } else { damage }) { w.dodge(); return false }
+    let at = w.hero.at()
+    w.emit(.Hurt { at })
+    w.clock.world.stop(6)
+    w.camp = false
+    true
+}
+
+/// A step at the last moment, when a blow comes down near the hero: the valley goes slow, the breath comes back, and the staff is keen.
+priv fn World.dodge(mut w: World) {
+    if w.hero.act != .Step || w.hero.since > LAST_MOMENT || w.hero.keen.live() { return }
+    w.hero.keen.start(KEEN)
+    w.hero.stamina = std.f32.min(w.hero.stamina + w.feel.step_cost, w.hero.most_stamina)
+    w.clock.world.slow_motion(80, 24, 16)
+    let at = w.hero.at()
+    w.emit(.Dodged { at })
+}
+
+/// While the well of the shrine sleeps, its black water gives the hero back to the ring, near the place where they came from. It costs no health:
+/// the puzzle has no other price than the way. When the well is awake, the puzzle is over: the hero wades, and climbs out at the wall or at a leaf.
+priv fn World.sink(mut w: World) {
+    if w.wells[1] || !(in_pool(w.hero.at()) && w.hero.wet) { w.sinking = 0; return }
+    w.sinking += 1
+    if w.sinking < 34 { return }
+    w.sinking = 0
+    let (c, back, facing) = (w.feel.walk, on_ring(w.hero.good), w.hero.walk.facing)
+    w.hero.walk.place(mut w.room, c, back, facing)
+    w.moved += 1
+    w.pull.falls += 1
+    w.emit(.Sunk)
+}
+
+/// The Warden and the hero.
+priv fn World.great(mut w: World) {
+    let at = w.hero.at()
+    if w.warden.stand == .Broken { w.warden.since += 1; return }
+    let was = w.warden.stand
+    match w.warden.tick(at, w.phase == .Play && w.hero.act != .Down) {
+        .Woke => w.emit(.GreatWoke)
+        .Stepped => w.emit(.GreatStep { at: w.warden.at })
+        .Lifted => w.emit(.GreatLift { blow: w.warden.blow })
+        .Struck => {
+            let blow = w.warden.blow
+            let far: f32 = if blow == 1 { 6.5 } else if blow == 0 { 3.0 } else { 0.0 }
+            w.emit(.GreatBlow { blow, at: w.warden.at.add(nullblood.phys.way_of(w.warden.facing).scale(far)) })
+            if w.warden.hits(at) { let _ = w.harm(w.warden.at, BLOWS[blow].damage) } else if w.warden.at.distance(at) < 10.0 { w.dodge() }
+        }
+        .None => {}
+    }
+    if !w.hero.striking() || w.hero.struck & GREAT_ONE != 0 || was == .Sit { return }
+    let to = w.warden.at.sub(at)
+    let far = std.f32.hypot(to.x, to.z)
+    let ahead = nullblood.phys.way_of(w.hero.walk.facing)
+    if far > 2.2 + GIRTH || (to.x * ahead.x + to.z * ahead.z) / std.f32.max(far, 0.1) < 0.25 { return }
+    w.hero.lands(GREAT_ONE)
+    let swing = SWINGS[w.hero.swing]
+    let point = w.warden.at.sub(to.scale((GIRTH - 0.35) / std.f32.max(far, 0.1))).add(math.Vec3.Y.scale(1.35))
+    let end = w.warden.hit(w.force(swing.damage))
+    w.emit(.Hit { at: point, way: w.hero.blow(), heavy: w.hero.swing == 2, end })
+    w.clock.world.stop(if end { 18 } else { swing.stop })
+    if w.warden.stand == .Kneel && was != .Kneel { w.emit(.GreatKneel) }
+    if end { w.hero.gold += 100; w.emit(.GreatFell) }
+}
+
+/// Heals the hero, and the cairns stand up again.
+priv fn World.rest(mut w: World) {
+    w.hero.forget()
+    w.hero.health = w.hero.most_health
+    w.hero.stamina = w.hero.most_stamina
+    w.hero.sips = w.most_sips()
+    if w.warden.stand != .Broken { w.warden = Warden.new() }
+    for s in mut w.shards {
+        s = Shard { at: s.home, home: s.home, group: s.group, facing: s.facing, side: s.side, tame: s.tame, again: s.again }
+    }
+    for k in mut w.wicks { k = Wick { at: k.home, home: k.home, side: k.side, tame: k.tame, again: k.again } }
+    for s in mut w.shots { s = Shot {} }
+}
+
+/// The gold stays where the hero fell. An older loss is gone.
+priv fn World.drop(mut w: World) {
+    if w.hero.gold > 0 { w.loss = Loss { gold: w.hero.gold, at: w.hero.good } }
+    w.hero.gold = 0
+}
+
+/// The turn of a hero who wakes at a knot: the view goes to the Sleeper.
+priv fn World.toward_sleeper(w: World, knot: u32) -> f32 {
+    let to = LID.sub(w.wild.knots[knot.to_u64()])
+    std.f32.atan2(to.x, to.z)
+}
+/// The hero wakes at the last knot, or at the start.
+fn World.wake(mut w: World) {
+    let (at, facing) = if w.yard { (YARD_AT, YARD_VIEW) } else if w.knot is .Some(k) { (w.wild.knots[k.to_u64()].add(math.Vec3.new(-0.9, 0.0, 1.6)), w.toward_sleeper(k)) } else { (w.wild.start, w.wild.facing) }
+    let floor = math.Vec3.new(at.x, w.valley.height(at.x, at.z), at.z)
+    w.hero.walk.place(mut w.room, w.feel.walk, floor, facing)
+    w.moved += 1
+    // The last fire gives the hero back.
+    if w.knot is .Some(_) { w.emit(.Rested) }
+    w.aim = nullblood.phys.Aim.new(facing, 0.2)
+    w.hero.act = .Free
+    w.hero.since = 0
+    // A press from before does nothing after it.
+    w.hero.strikes.clear()
+    w.hero.steps.clear()
+    w.held = Wish {}
+    w.camp = false
+    // The film of the bell needs a hero at the bell. The next strike is the first one again.
+    if !w.heard { w.rung = RUNG }
+    w.takes_lamp()
+    w.hero.good = floor
+    w.rest()
+    w.enter(.Play)
+}

@@ -1,0 +1,82 @@
+namespace labfx
+
+const FLOW: str = """
+struct Frame {
+    halfSize: vec2f, time: f32, dt: f32,
+    touch: vec2f, pull: f32, pulse: f32,
+    radius: f32, energy: f32, seed: u32, pad: f32,
+}
+struct Drop { position: vec4f, color: vec4f }
+@group(0) @binding(0) var<uniform> f: Frame;
+@group(0) @binding(1) var<storage,read_write> motion: array<vec4f>;
+@group(0) @binding(2) var<storage,read_write> drops: array<Drop>;
+
+fn rand(k: u32) -> f32 {
+    var u = k * 747796405u + 2891336453u;
+    u = ((u >> ((u >> 28u)+4u)) ^ u) * 277803737u;
+    return f32((u >> 22u)^u) * 2.32830643654e-10;
+}
+fn vortex(p: vec2f, origin: vec2f, amount: f32, size: f32) -> vec2f {
+    let d = p-origin;
+    let a = amount * exp(-dot(d,d)*size);
+    return origin + d*cos(a) + vec2f(-d.y,d.x)*sin(a);
+}
+
+// The two derivatives of a travelling stream function, with the second negated.
+fn curl(p: vec2f, t: f32) -> vec2f {
+    let a = p*vec2f(5.2,7.5) + vec2f(t,-0.61*t);
+    let b = p*vec2f(11.7,13.8) + vec2f(-1.3*t,0.9*t);
+    return vec2f(7.5*sin(a.x)*cos(a.y),-5.2*cos(a.x)*sin(a.y)) * 0.075
+         + vec2f(13.8*cos(b.x)*cos(b.y),11.7*sin(b.x)*sin(b.y)) * 0.014;
+}
+
+@compute @workgroup_size(128)
+fn flow(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= arrayLength(&drops)) { return; }
+    let t = f.time;
+    let id = i*9u+f.seed;
+    let row = i%768u;
+    let band = rand(row+4112u)*2.0-1.0;
+    let w = rand(id+1u);
+    let scatter = (rand(id+2u)-rand(id+3u))*mix(0.002,0.067,w*w*w);
+    let longSide = max(f.halfSize.x,f.halfSize.y);
+    let s = fract(rand(id)+t*(0.043+0.016*band));
+    let x = (s*2.0-1.0)*(longSide+0.6);
+    let q = 2.6*x - 0.65*t + 1.8*band;
+    let y = 0.22*sin(q) + 0.14*sin(x*4.1+band*2.1+0.31*t)
+          + band*(0.29+0.10*cos(x*3.2+t*0.4)) + scatter;
+    var p = vec2f(x,y);
+    p = vortex(p,vec2f(0.45,0.06),3.7+0.64*sin(0.74*t),3.3);
+    p = vortex(p,vec2f(-0.68,-0.08),-3.15+0.5*cos(t*0.52),5.1);
+    let field = curl(p,t*0.65);
+    p += field*(0.063+0.003*w);
+    p = vortex(p,vec2f(0.03,-0.26),1.8*sin(0.55*t+0.5),10.0);
+    if (f.halfSize.y > f.halfSize.x) { p = vec2f(-p.y,p.x); }
+
+    let state = motion[i];
+    var off = state.xy;
+    var v = state.zw;
+    let delta = f.touch-(p+off);
+    let dist = dot(delta,delta);
+    let tangent = vec2f(-delta.y,delta.x);
+    let force = (delta*24.0+tangent*11.0)*f.pull/(0.35+dist) - delta*230.0*f.pulse*exp(-dist*3.0);
+    v = (v+(force-off*12.0)*f.dt)/(1.0+f.dt*4.3);
+    off += v*f.dt;
+    motion[i] = vec4f(off,v);
+    // A strand wraps off screen. Keep its old momentum out of the new end.
+    p += off*(1.0-smoothstep(longSide-0.28,longSide+0.52,abs(x)));
+
+    var speed = length(v)+length(field)*0.7+0.2*abs(sin(q));
+    if (f.dt > 0.0 && drops[i].position.w > 0.0) {
+        speed = distance(p,drops[i].position.xy)/f.dt;
+    }
+    let hot = smoothstep(0.45,2.3,speed);
+    let gold = mix(vec3f(1.0,0.41,0.036),vec3f(1.0,0.85,0.57),hot);
+    let fleck = step(0.9982,rand(id+4u));
+    let strength = (0.013+0.40*pow(rand(row+177u),7.0))*(0.48+w) + fleck*1.25;
+    let radius = f.radius*(0.72+0.42*w+fleck*0.24);
+    let margin = 1.0-smoothstep(0.56,0.93,abs(p.y)/f.halfSize.y);
+    drops[i] = Drop(vec4f(p,0.0,radius),vec4f(gold*strength*f.energy*margin,1.0));
+}
+"""

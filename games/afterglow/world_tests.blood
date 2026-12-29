@@ -1,0 +1,340 @@
+namespace afterglow
+
+/// Presses a key for one tick.
+priv fn tap(mut w: World, key: nullblood.Key) {
+    let i = nullblood.Input.new()
+    i.width = 1280.0
+    i.height = 720.0
+    i.key(key, true)
+    w.tick(i)
+    i.end_tick()
+    i.key(key, false)
+    w.tick(i)
+}
+
+/// A finger that taps the middle of a place.
+priv fn touch(mut w: World, at: afterglow.ui.Spot) {
+    let i = nullblood.Input.new()
+    i.width = 1280.0
+    i.height = 720.0
+    i.pointer(1, at.x / 1280.0, at.y / 720.0, 1280.0, 720.0, true)
+    w.tick(i)
+    i.end_tick()
+    i.pointer(1, at.x / 1280.0, at.y / 720.0, 1280.0, 720.0, false)
+    w.tick(i)
+}
+
+priv fn wait(mut w: World, ticks: u32) { for _ in 0..ticks { w.tick(nullblood.Input.new()) } }
+
+/// The bike is at the last relay: this test is about the game, not about the ride.
+priv fn finish(mut w: World, time: f64) {
+    w.run.state.time = time
+    w.run.state.phase = .Finished
+    w.run.state.phase_time = 0.0
+    w.happen(.Finish { at: afterglow.ride.Vec2 {}, time })
+}
+
+test "from the title to a ride, a pause, a finish, the result and the next level" {
+    let w = World.open(1)
+    assert w.screen == .Title
+    wait(mut w, 5)
+    tap(mut w, .Enter)
+    assert w.screen == .Ride && w.index == 0
+    wait(mut w, 30)
+    tap(mut w, .Escape)
+    assert w.screen == .Pause
+    let steps = w.steps
+    wait(mut w, 30)
+    assert w.steps == steps
+    tap(mut w, .Escape)
+    assert w.screen == .Ride
+    wait(mut w, 10)
+    assert w.steps > steps
+
+    finish(mut w, 31.5)
+    wait(mut w, 10)
+    assert w.screen == .Ride
+    wait(mut w, 240)
+    assert w.screen == .Result
+    assert w.outcome.is_best && w.outcome.time == 31.5
+    assert w.save.records[0].done && w.save.is_open(1) && !w.save.is_open(2)
+
+    // A late surge does not skip the result.
+    tap(mut w, .Space)
+    assert w.screen == .Result
+    tap(mut w, .Enter)
+    assert w.screen == .Ride && w.index == 1
+    assert w.run.state.time == 0.0 && w.run.state.phase != .Finished
+}
+
+test "a finger rides from the title and pauses" {
+    let w = World.open(1)
+    wait(mut w, 5)
+    touch(mut w, w.sheet(1280.0, 720.0).row(0))
+    assert w.screen == .Ride
+    touch(mut w, afterglow.ui.Pads.of(1280.0, 720.0).pause)
+    assert w.screen == .Pause
+}
+
+/// One tick with the gas down or up.
+priv fn gas(mut w: World, on: bool) {
+    let i = nullblood.Input.new()
+    if on { i.key(.ArrowUp, true) }
+    w.tick(i)
+}
+
+test "after a crash a new push of the gas goes back at once, and a gas that stays down does not" {
+    let w = World.open(1)
+    w.play(0, nullblood.Input.new())
+    for _ in 0..40 { gas(mut w, true) }
+    w.run.state.phase = .Crashed
+    w.run.state.phase_time = 0.0
+    for _ in 0..40 { gas(mut w, true) }
+    assert w.run.state.phase == .Crashed
+    gas(mut w, false)
+    gas(mut w, true)
+    gas(mut w, true)
+    assert w.run.state.phase != .Crashed
+}
+
+test "a slower ride does not take the best time" {
+    let w = World.open(1)
+    w.play(0, nullblood.Input.new())
+    finish(mut w, 30.0)
+    w.play(0, nullblood.Input.new())
+    finish(mut w, 33.0)
+    assert !w.outcome.is_best && w.outcome.best == 30.0
+    assert w.save.records[0].time == 30.0
+}
+
+test "a closed level does not start from the map" {
+    let w = World.open(1)
+    tap(mut w, .ArrowDown)
+    tap(mut w, .Enter)
+    assert w.screen == .Levels
+    tap(mut w, .ArrowRight)
+    assert w.menu.level == 1
+    tap(mut w, .Enter)
+    assert w.screen == .Levels
+    tap(mut w, .Escape)
+    assert w.screen == .Title
+}
+
+/// A new visit with this text.
+priv fn visit(text: str) -> World {
+    let w = World.open(1)
+    nullblood.restore(mut w, text)
+    move w
+}
+
+test "the save comes back in the next visit" {
+    let a = World.open(1)
+    a.play(0, nullblood.Input.new())
+    wait(mut a, 60)
+    finish(mut a, 28.25)
+    a.save.settings.music = 3
+    a.save.settings.calm = true
+    a.save.ghost = false
+    let text = nullblood.saved(mut a)
+    let b = visit(text)
+    assert b.save.records[0].time == 28.25 && b.save.records[0].done
+    assert b.save.settings.music == 3 && b.save.settings.calm && !b.save.ghost
+    // The way to level 2 is open, so the title offers it.
+    assert b.index == 1
+    assert nullblood.saved(mut b) == text
+    b.save.ghost = true
+    b.play(0, nullblood.Input.new())
+    assert b.ghost.on && b.save.records[0].rows == a.save.records[0].rows
+}
+
+test "a damaged save never stops the game" {
+    let id = World.open(1).cards[0].id
+    for text in ["", "{", "no.done=1\n", "settings.music=99\npaint=77\n", "$id.done=\n$id.time=-3\n$id.cells=900\n$id.rows=1,2\n$id.splits=x\n"] {
+        let w = visit(text)
+        assert w.save.records.len() == w.cards.len() && w.save.settings.music <= 10 && w.save.paint == 0
+        assert w.save.records[0].time == 0.0 && w.save.records[0].rows.is_empty()
+        w.play(0, nullblood.Input.new())
+        wait(mut w, 3)
+    }
+}
+
+test "a new road takes the time and leaves the way open, and new rules take the ghost only" {
+    let c = World.open(1).cards[0]
+    let rows = "${c.id}.rows=$ONE,$ONE\n${c.id}.splits=4.5\n"
+    let road = visit("${c.id}.done=1\n${c.id}.cells=5\n${c.id}.edition=${c.edition + 1}\n${c.id}.time=9\n${c.id}.rules=$RULES\n$rows")
+    assert road.save.records[0].done && road.save.records[0].cells == 5 && road.save.records[0].time == 0.0 && road.save.records[0].rows.is_empty()
+    let lost = visit("${c.id}.done=1\n${c.id}.time=9\n${c.id}.rules=$RULES\n$rows")
+    assert lost.save.records[0].done && lost.save.records[0].time == 0.0 && lost.save.records[0].rows.is_empty()
+    let ride = visit("${c.id}.done=1\n${c.id}.edition=${c.edition}\n${c.id}.time=9\n${c.id}.rules=${RULES - 1}\n$rows")
+    assert ride.save.records[0].time == 9.0 && ride.save.records[0].rows.is_empty() && ride.save.records[0].splits.is_empty()
+}
+
+test "the ghost follows the same hands to the same place" {
+    let level = afterglow.levels.level(0)
+    let run = afterglow.ride.Run.open(level)
+    let tape = Tape {}
+    for i in 0u32..900 {
+        let h = afterglow.ride.Hands { throttle: if i > 100 && i % 200 < 150 { 1.0 } else { 0.0 }, lean: if i % 300 > 250 { -1.0 } else { 0.0 } }
+        tape.add(h)
+        run.step(level, h)
+    }
+    let ghost = Ghost.open(level, tape.rows)
+    for _ in 0..900 { ghost.follow(level, run.state.time) }
+    assert (ghost.run.state.time - run.state.time).abs() < 0.01
+    assert (ghost.run.state.chassis.x - run.state.chassis.x).abs() < 0.3
+}
+
+test "a title, a menu and a ride allocate nothing in their ticks" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    i.width = 1280.0
+    i.height = 720.0
+    wait(mut w, 30)
+    let before = std.perf.heap_allocs()
+    for _ in 0..120 { w.tick(i) }
+    let title = std.perf.heap_allocs() - before
+    w.show_screen(.Levels)
+    before = std.perf.heap_allocs()
+    for _ in 0..120 { w.tick(i) }
+    let map = std.perf.heap_allocs() - before
+    w.play(0, i)
+    i.key(.ArrowUp, true)
+    for _ in 0..200 { w.tick(i) }
+    before = std.perf.heap_allocs()
+    for _ in 0..120 { w.tick(i) }
+    let ride = std.perf.heap_allocs() - before
+    assert title == 0
+    assert map == 0
+    assert ride == 0
+}
+
+test "any key and a finger on the picture ride from the title, but not from the settings" {
+    let w = World.open(1)
+    tap(mut w, .KeyG)
+    assert w.screen == .Ride
+    w.show_screen(.Title)
+    touch(mut w, afterglow.ui.Spot { x: 1000.0, y: 300.0 })
+    assert w.screen == .Ride
+    w.show_screen(.Title)
+    w.menu.settings = true
+    tap(mut w, .KeyG)
+    touch(mut w, afterglow.ui.Spot { x: 1000.0, y: 300.0 })
+    assert w.screen == .Title
+}
+
+test "after the last level the game tells what stays to do" {
+    let w = World.open(1)
+    w.play(afterglow.levels.COUNT - 1, nullblood.Input.new())
+    finish(mut w, 50.0)
+    w.show_screen(.Result)
+    assert w.goal() is .Some(g) && g.aim == .Lamp && g.level == 0
+    tap(mut w, .Enter)
+    assert w.screen == .Ride && w.index == 0
+    for r in mut w.save.records { r.done = true; r.time = 1.0; r.cells = 7 }
+    w.save.records[3].cells = 5
+    assert w.goal() is .Some(g) && g.aim == .Cells && g.level == 3
+    w.save.records[3].cells = 7
+    assert w.goal() is .None
+}
+
+test "a hidden page pauses the ride, and a page that loses the focus makes no hop" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    for lost in [false, true] {
+        w.play(0, i)
+        wait(mut w, 5)
+        i.key(.KeyX, true)
+        for _ in 0..40 {
+            w.tick(i)
+            i.end_tick()
+        }
+        assert w.run.state.crouch > 0.0
+        // As the page sends it.
+        if lost {
+            i.set(":lost", true)
+            i.set(":lost", false)
+        }
+        i.key(.KeyX, false)
+        let hops: u32 = 0
+        for _ in 0..12 {
+            w.tick(i)
+            for f in w.fresh { if f is .Hop { .. } { hops += 1 } }
+            i.end_tick()
+        }
+        assert hops == (if lost { 0 } else { 1 })
+        assert w.screen == .Ride
+    }
+    i.set(":away", true)
+    i.set(":away", false)
+    w.tick(i)
+    i.end_tick()
+    assert w.screen == .Pause
+    for _ in 0..5 { w.tick(i) }
+    assert w.screen == .Pause
+}
+
+test "a gamepad has a range, and the tape keeps it" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.play(0, i)
+    i.set(":padRT=0.5", true)
+    i.set(":padX=-0.4", true)
+    let (h, _) = w.grip.read(i)
+    assert (h.throttle - 0.5).abs() < 0.001 && (h.lean + 0.4).abs() < 0.001 && h.brake == 0.0
+    let kept = decode(code(h))
+    assert (kept.throttle - 0.5).abs() < 0.034 && (kept.lean + 0.4).abs() < 0.034
+    assert code(decode(code(h))) == code(h)
+    // A script presses only the keys: full range, bit for bit.
+    let k = nullblood.Input.new()
+    k.key(.PadRT, true)
+    k.key(.PadLeft, true)
+    let (full, _) = w.grip.read(k)
+    assert full.throttle == 1.0 && full.lean == -1.0
+    assert decode(code(full)).throttle == 1.0 && decode(code(full)).lean == -1.0
+    let all = afterglow.ride.Hands { throttle: 1.0, brake: 1.0, lean: 1.0, surge: true, hop: true, drop: true, respawn: true }
+    assert decode(code(all)) == all && code(all) < ONE
+    // Half a trigger is slower than a full one.
+    for _ in 0..120 { w.tick(i) }
+    let half = w.run.state.chassis.x
+    i.set(":padX=0", true)
+    i.set(":padRT=1", true)
+    w.play(0, i)
+    for _ in 0..120 { w.tick(i) }
+    assert w.run.state.chassis.x > half
+}
+
+test "a closed paint does not come back" {
+    let c = World.open(1).cards
+    let some = "${c[0].id}.cells=7\n"
+    assert visit("paint=1\n$some").save.paint == 0
+    assert visit("paint=1\n$some${c[1].id}.cells=3\n").save.paint == 1
+}
+
+test "the title changes the paint among the open ones" {
+    let w = World.open(1)
+    tap(mut w, .ArrowDown)
+    tap(mut w, .ArrowDown)
+    tap(mut w, .ArrowRight)
+    assert w.save.paint == 0
+    w.save.records[0].cells = 7
+    w.save.records[1].cells = 7
+    w.save.records[2].cells = 7
+    w.save.records[3].cells = 1
+    tap(mut w, .ArrowLeft)
+    assert w.save.paint == 2
+    tap(mut w, .Enter)
+    assert w.save.paint == 0 && w.screen == .Title
+    tap(mut w, .ArrowRight)
+    assert w.save.paint == 1
+    // The settings come back to their own row.
+    tap(mut w, .ArrowDown)
+    tap(mut w, .Enter)
+    assert w.menu.settings
+    tap(mut w, .Escape)
+    assert !w.menu.settings && w.menu.row == 3
+    // The last row asks the page to go to the gallery.
+    assert !nullblood.Sim.asks<World>(w).leave
+    tap(mut w, .ArrowDown)
+    tap(mut w, .Enter)
+    assert nullblood.Sim.asks<World>(w).leave && w.screen == .Title
+}

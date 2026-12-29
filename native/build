@@ -1,0 +1,119 @@
+#!/bin/sh
+# Build the desktop host and the libraries of games: native/build [--target linux] [--host] [GAME...]
+# Result: .build/native/<mac|linux>/ with `nullblood` and games/<game>.<dylib|so> and games/<game>/assets.
+# Without a game it builds the host only. The host for Linux is built on Linux: native/linux does it.
+set -eu
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+root=$(pwd -P)
+. tools/lib/os.sh
+. tools/lib/blood.sh
+mac_only native/build
+mkdir -p .build/native
+# Two builds in one folder destroy each other, so the second one waits.
+[ -n "${NATIVE_BUILD:-}" ] || NATIVE_BUILD=1 exec lockf -k "$root/.build/native/lock" native/build "$@"
+cache="$HOME/.cache/ichor/native"
+llvm=/opt/homebrew/opt/llvm/bin
+oldest=15.0 # Blood needs this macOS.
+target=mac
+host=
+games=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --target) target=$2; shift ;;
+    --host) host=1 ;;
+    -*) sed -n 2,4p "$0" >&2; exit 2 ;;
+    *) games="$games $1" ;;
+  esac
+  shift
+done
+[ -n "$games" ] || host=1
+out="$root/.build/native/$target"
+mkdir -p "$out/games"
+
+# The linker flags for the browser in two manifests of `host/` stop a static library. So Blood builds a copy without them.
+work="$root/.build/native/work"
+sync_sources() {
+  mkdir -p "$work"
+  rsync -aR --delete --exclude package.blood engine host/web host/synth native/packages package.lock "$work/"
+  rsync -aR --delete --exclude assets --exclude stills games "$work/" # A game can need another game.
+  for file in engine/package.blood host/web/package.blood host/synth/package.blood native/packages/*/package.blood; do
+    sed '/common: Link/d' "$file" > "$work/$file.new"
+    cmp -s "$work/$file.new" "$work/$file" && rm "$work/$file.new" || mv "$work/$file.new" "$work/$file"
+  done
+  printf 'Workspace { members: ["engine", "games/*", "host/web", "host/synth", "web/*", "native/packages/*"], toolchain: "%s" }\n' "$(blood_version "$root")" > "$work/workspace.blood"
+  (cd "$work" && { blood pkg lock --offline > /dev/null 2>&1 || blood pkg lock > /dev/null; }) # Adds `image` of the same Blood release. The first time it gets the package.
+}
+
+# archive NAME PACKAGE [flags]: one static library of Blood code, and its C header.
+archive() {
+  name=$1 package=$2
+  shift 2
+  export BLOOD_DB="$(stores "$root")/native-$target-$name"
+  mkdir -p "$BLOOD_DB" "$out/lib"
+  triple=
+  [ "$target" = mac ] || triple="--target linux-x64"
+  (cd "$work" && blood build "$package" --emit staticlib $triple --emit-header "$out/lib/$name.h" -o "$out/lib/$name.a" "$@")
+}
+
+# library NAME: the static library of a game as one shared library. Only the names for the host are open.
+library() {
+  if [ "$target" = mac ]; then
+    file="$out/games/$1.dylib"
+    clang -O2 -mmacosx-version-min=$oldest -dynamiclib -install_name "@rpath/$1.dylib" native/glue/glue.c -Wl,-force_load,"$out/lib/$1.a" \
+      -Wl,-exported_symbol,_nullblood_\* -Wl,-exported_symbol,_blood_last_trap_\* -Wl,-dead_strip -o "$file.new"
+  else
+    file="$out/games/$1.so"
+    # The Mac has no libraries of Linux. The loader finds the names of libc in the host, and `native/linux` checks them.
+    "$llvm/clang" --target=x86_64-unknown-linux-gnu -O2 -fPIC -ffreestanding -c native/glue/glue.c -o "$out/lib/glue.o"
+    /opt/homebrew/bin/ld.lld -shared -soname "$1.so" --version-script native/glue/exports.map --gc-sections -z now -z relro \
+      "$out/lib/glue.o" --whole-archive "$out/lib/$1.a" -o "$file.new"
+  fi
+  mv "$file.new" "$file"
+}
+
+# assets NAME: the files of a game. Each sound file becomes a WAV file, because Linux has no decoder for it.
+assets() {
+  [ -d "games/$1/assets" ] || return 0
+  mkdir -p "$out/games/$1"
+  rsync -a --delete --exclude '*.m4a' --filter 'P *.m4a.wav' "games/$1/assets" "$out/games/$1/"
+  # The recordings of the band go only to a game that plays it, as in tools/build.
+  band=
+  ! grep -rqE --include='*.blood' '\.band\(|\.sleeper_[a-z]+\(' "games/$1" || band=engine/audio/band.m4a
+  for sound in "games/$1/assets"/*.m4a $band; do
+    wav="$out/games/$1/assets/$(basename "$sound").wav"
+    if [ -f "$sound" ] && [ ! "$wav" -nt "$sound" ]; then afconvert -f WAVE -d LEI16 "$sound" "$wav"; fi
+  done
+}
+
+# stills NAME: the pictures that the window shows while the game starts, as on its page. A game with none has its picture in the gallery.
+stills() {
+  to="$out/games/$1/stills"
+  mkdir -p "$to"
+  if [ -d "games/$1/stills" ]; then rsync -a --delete --include '*.webp' --exclude '*' "games/$1/stills/" "$to/"
+  elif [ -f "site/media/$1.webp" ]; then cp "site/media/$1.webp" "$to/wide.webp"
+  fi
+}
+
+for game in $games; do tools/exports "$game"; done
+sync_sources
+for game in $games; do
+  rsync -aR --delete "web/$game" "$work/"
+  archive "$game" "$game.web"
+  library "$game"
+  assets "$game"
+  stills "$game"
+  echo "$target: $game"
+done
+
+if [ -n "$host" ]; then
+  # Each has its own runtime inside, so each needs its own names for it.
+  archive pictures nullblood.pictures --rt-prefix nullblood_pictures_rt
+  archive synth nullblood.synth --rt-prefix nullblood_synth_rt
+fi
+if [ -n "$host" ] && [ "$target" = mac ]; then
+  clang -std=gnu11 -O2 -g -mmacosx-version-min=$oldest -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Inative/glue -I"$cache/mac/wgpu/include" -F"$cache/mac/sdl" \
+    native/src/*.c native/src/*.m "$out/lib/pictures.a" "$out/lib/synth.a" "$cache/mac/wgpu/lib/libwgpu_native.a" \
+    -framework SDL3 -framework Metal -framework QuartzCore -framework Cocoa -framework IOKit -Wl,-rpath,"$cache/mac/sdl" -o "$out/nullblood"
+fi
+[ -z "$host" ] || echo "$target: host"

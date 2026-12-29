@@ -1,0 +1,437 @@
+/// A strand is one layer of one playing sound. Its kernels fill `BLOCK` samples at a time.
+namespace nullblood.audio
+
+/// Length of the delay that makes a strand wide. It must be a power of two.
+priv const WIDE: u64 = 512
+const FOREVER: f32 = 1.0e9
+
+/// `Notes`: music that a game plays itself.
+@derive(Copy, Eq, bind.Pack)
+pub enum Bus { Effects, Loops, Music, Notes }
+
+@derive(Copy)
+pub struct Strand {
+    live: bool = false
+    voice: u32 = 0
+    bus: Bus = .Effects
+    layer: Layer
+    /// Samples before the start.
+    wait: u32 = 0
+    /// Seconds since the start.
+    age: f32 = 0.0
+    seed: u32 = 1
+
+    /// Level: `env` rises by `rise`, waits for `hold` seconds and then falls by `fade` each sample.
+    env: f32 = 0.0
+    rise: f32 = 1.0
+    fade: f32 = 0.999
+    falling: bool = false
+
+    gain: f32 = 1.0
+    place: Place
+    send: f32 = 0.0
+    left: f32 = 0.0
+    right: f32 = 0.0
+
+    phase: simd<f32, 4>
+    fm_phase: f32 = 0.0
+    wobble_phase: f32 = 0.0
+    drift: f32 = 0.0
+    drift_goal: f32 = 0.0
+    low: Svf
+    low2: Svf
+    air: f32 = 0.0
+    side: f32 = 0.0
+    head: u32 = 0
+    wide_delay: u32 = 300
+
+    y1: [simd<f32, 4>; 3]
+    y2: [simd<f32, 4>; 3]
+    b1: [simd<f32, 4>; 3]
+    b2: [simd<f32, 4>; 3]
+    drive4: [simd<f32, 4>; 3]
+    peak: f32 = 0.0
+    lane: u64 = 0
+    /// File: the next frame, and the seconds that it waited for the file.
+    frame: f64 = 0.0
+    late: f32 = 0.0
+}
+
+pub fn Strand.idle() -> Strand {
+    let zero = std.simd.f32x4.splat(0.0)
+    Strand {
+        layer: Layer {}, place: Place {}, phase: zero, low: Svf {}, low2: Svf {}
+        y1: [zero; 3], y2: [zero; 3], b1: [zero; 3], b2: [zero; 3], drive4: [zero; 3]
+    }
+}
+
+pub fn Strand.start(voice: u32, bus: Bus, layer: Layer, place: Place, send: f32, wait: u32, seed: u32) -> Strand {
+    let s = Strand.idle()
+    s.live = true
+    s.voice = voice
+    s.bus = bus
+    s.layer = layer
+    s.place = place
+    s.send = send
+    s.wait = wait + (layer.delay * RATE).to_u32()
+    s.seed = seed | 1
+    s.rise = 1.0 / std.num.max(layer.attack * RATE, 1.0)
+    s.fade = fall(layer.decay, RATE)
+    s.gain = layer.gain
+    s.wide_delay = 230 + next_random(mut s.seed) % 260
+    let (l, r) = s.pan()
+    s.left = l
+    s.right = r
+    let a = random01(mut s.seed)
+    // A single strike or tone starts at phase 0, so its first cycle always has the same punch.
+    let spread = if layer.detune > 0.0 { 1.0 } else { 0.0 }
+    s.phase = std.simd.f32x4.from_array([0.0, wrap(a * spread), wrap((a * 7.13 + 0.31) * spread), wrap((a * 3.77 + 0.62) * spread)])
+    s.wobble_phase = random01(mut s.seed)
+    s.tune_filter()
+    if layer.source == .Modal {
+        // The resonances fall by themselves.
+        s.layer.hold = FOREVER
+        s.strike()
+    }
+    if layer.source == .Grains || layer.source == .Modal { s.rise = 1.0 }
+    s
+}
+
+/// Equal-power pan of the strand, with the level of the sound in it.
+pub fn Strand.pan(s: Strand) -> (f32, f32) {
+    let x = limit(s.place.pan + s.layer.pan, -1.0, 1.0) * 0.125 + 0.125
+    let swell = std.num.max(1.0 + 0.6 * s.layer.wander * s.drift, 0.15)
+    let level = s.gain * s.place.volume * 1.4142 * swell
+    (level * sine(0.25 - x), level * sine(x))
+}
+
+pub fn Strand.release(mut s: Strand, seconds: f32) {
+    s.falling = true
+    s.fade = fall(seconds * 1.6, RATE)
+    if s.layer.source == .Modal { s.layer.contact = 0.0 }
+}
+
+@inline
+pub fn Strand.part(s: Strand, time: f32) -> f32 { 1.0 - exp(-s.age / std.num.max(time, 0.0005)) }
+
+pub fn Strand.pitch(s: Strand) -> f32 {
+    let l = s.layer
+    let f = (if l.freq_end > 0.0 { glide(l.freq, l.freq_end, s.part(l.freq_time)) } else { l.freq }) * s.place.pitch
+    if l.wobble == 0.0 { f } else { f * exp2(l.wobble * sine(s.wobble_phase) / 12.0) }
+}
+
+pub fn Strand.tune_filter(mut s: Strand) {
+    let l = s.layer
+    if l.filter == .None { return }
+    let c = if l.cutoff_end > 0.0 { glide(l.cutoff, l.cutoff_end, s.part(l.cutoff_time)) } else { l.cutoff }
+    c = c * std.f32.sqrt(s.place.pitch)
+    if l.wander > 0.0 { c = c * exp2(l.wander * s.drift) }
+    s.low.tune(c, l.q)
+    s.low2.tune(c, 0.7)
+}
+
+/// Fills `mono` with the strand and gives its peak level. `from` is the first sample to write.
+pub fn Strand.render(mut s: Strand, mut mono: [f32], from: u64, tapes: Vec<Tape>) {
+    let l = s.layer
+    let more = true
+    match l.source {
+        .File => if tape_of(tapes, l.file) is .Some(i) {
+            if s.age == 0.0 { s.frame = (l.from * tapes[i].rate).to_f64() }
+            more = tapes[i].play(mut mono, from, mut s.frame, l.to, s.place.pitch * cents(l.detune), l.side, s.bus == .Loops || s.bus == .Music)
+        }
+        .Noise => noise(mut mono, mut s.seed)
+        .Modal => s.modal(mut mono, from)
+        .Grains => s.grains(mut mono)
+        _ => s.tone(mut mono)
+    }
+    if l.wander > 0.0 {
+        if random01(mut s.seed) < BLOCK.to_f32() / (RATE * 0.45) { s.drift_goal = random11(mut s.seed) }
+        s.drift += (s.drift_goal - s.drift) * 0.0022
+    }
+    if l.filter != .None {
+        s.tune_filter()
+        filter(mut mono, mut s.low, mut s.low2, l.filter)
+    }
+    if l.drive > 0.0 {
+        let push = 1.0 + l.drive * 5.0
+        let back = 1.0 / tanh(push * 0.8)
+        for x in mut mono { x = tanh(x * push) * back * 0.8 }
+    }
+    s.envelope(mut mono, from)
+    if !more { s.live = false }
+    s.age += (BLOCK - from).to_f32() / RATE
+    s.wobble_phase = wrap(s.wobble_phase + l.wobble_rate * BLOCK.to_f32() / RATE)
+}
+
+pub fn Strand.envelope(mut s: Strand, mut mono: [f32], from: u64) {
+    let hold = s.layer.attack + s.layer.hold
+    let env = s.env
+    let rise = s.rise
+    let fade = s.fade
+    let air_c = 1.0 - exp(-6.2831853 * limit(s.place.air, 60.0, 21000.0) / RATE)
+    if s.place.air > 19000.0 { air_c = 1.0 }
+    let air = s.air
+    if !s.falling && env >= 1.0 && s.age >= hold { s.falling = true }
+    for i in 0..from { mono[i] = 0.0 }
+    let peak: f32 = 0.0
+    for i in from..mono.len() {
+        if s.falling { env = env * fade } else if env < 1.0 { env = std.num.min(env + rise, 1.0) }
+        air += (mono[i] - air) * air_c
+        let y = air * env
+        mono[i] = y
+        peak = std.num.max(peak, y.abs())
+    }
+    s.env = env
+    s.air = quiet(air)
+    s.peak = peak
+    let started = s.age > s.layer.contact + 0.02
+    if s.falling && env < 0.0002 { s.live = false }
+    if s.layer.source == .Modal && started && peak < 0.00005 { s.live = false }
+}
+
+priv fn noise(mut out: [f32], mut seed: u32) {
+    let x = seed
+    for y in mut out {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        y = (x >> 8).to_f32() * (1.0 / 8388608.0) - 1.0
+    }
+    seed = x
+}
+
+/// `Low` has a slope of 24 dB for each octave: a gentle slope lets hiss through.
+priv fn filter(mut xs: [f32], mut f: Svf, mut g: Svf, kind: Filter) {
+    let a = f
+    let b = g
+    match kind {
+        .Low => for x in mut xs { x = b.step(a.step(x).0).0 }
+        .Band => for x in mut xs { x = a.step(x).1 * a.k }
+        .High => for x in mut xs { x = a.step(x).2 }
+        .None => {}
+    }
+    a.s1 = quiet(a.s1)
+    a.s2 = quiet(a.s2)
+    b.s1 = quiet(b.s1)
+    b.s2 = quiet(b.s2)
+    f = a
+    g = b
+}
+
+/// Four oscillators at once: partials for a sine, detuned copies for the other waves.
+pub fn Strand.tone(mut s: Strand, mut out: [f32]) {
+    let l = s.layer
+    let step = limit(s.pitch() / RATE, 0.0, 0.45)
+    let ratios: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let levels: [f32; 4] = [1.0, l.bright, l.bright * l.bright, l.bright * l.bright * l.bright]
+    if l.source != .Sine {
+        if l.detune > 0.0 {
+            let d = l.detune / 1200.0
+            ratios = [exp2(-d), exp2(-d * 0.31), exp2(d * 0.37), exp2(d)]
+            levels = [0.5, 0.5, 0.5, 0.5]
+        } else {
+            ratios = [1.0; 4]
+            levels = [1.0, 0.0, 0.0, 0.0]
+        }
+    } else if l.detune > 0.0 {
+        let d = l.detune / 1200.0
+        ratios = [1.0, exp2(d), 2.0, 3.0]
+        levels = [0.6, 0.6, l.bright, l.bright * l.bright]
+    }
+    let sum = levels[0] + levels[1] + levels[2] + levels[3]
+    let norm = 1.0 / std.f32.sqrt(std.num.max(sum, 1.0))
+    // A partial above the audible range would fold back.
+    for i in 0..4 { if step * ratios[i] > 0.42 { levels[i] = 0.0 } }
+    let dt = std.simd.f32x4.from_array(ratios) * std.simd.f32x4.splat(step)
+    let level = std.simd.f32x4.from_array(levels) * std.simd.f32x4.splat(norm)
+    let phase = s.phase
+    let one = std.simd.f32x4.splat(1.0)
+    let two = std.simd.f32x4.splat(2.0)
+    match l.source {
+        .Saw => for y in mut out {
+            phase = wrap4(phase + dt)
+            y = std.simd.f32x4.reduce_add((phase * two - one - poly_blep4(phase, dt)) * level)
+        }
+        .Square => {
+            let half = std.simd.f32x4.splat(0.5)
+            for y in mut out {
+                phase = wrap4(phase + dt)
+                let other = wrap4(phase + half)
+                let a = phase - poly_blep4(phase, dt) * half
+                let b = other - poly_blep4(other, dt) * half
+                y = std.simd.f32x4.reduce_add((a - b) * level) * 1.6
+            }
+        }
+        .Triangle => {
+            let half = std.simd.f32x4.splat(0.5)
+            for y in mut out {
+                phase = wrap4(phase + dt)
+                y = std.simd.f32x4.reduce_add((std.simd.f32x4.abs(phase - half) * two * two - one) * level)
+            }
+        }
+        _ => if l.fm > 0.0 {
+            let depth = l.fm * exp(-s.age / std.num.max(l.fm_time, 0.001)) * 0.159
+            let m = s.fm_phase
+            let mdt = step * l.fm_ratio
+            for y in mut out {
+                phase = wrap4(phase + dt)
+                m = m + mdt
+                if m >= 1.0 { m = m - std.f32.floor(m) }
+                let bend = sine(m) * depth
+                let p = phase + std.simd.f32x4.splat(bend - std.f32.floor(bend))
+                y = std.simd.f32x4.reduce_add(sine4(wrap4(p)) * level)
+            }
+            s.fm_phase = m
+        } else {
+            for y in mut out {
+                phase = wrap4(phase + dt)
+                y = std.simd.f32x4.reduce_add(sine4(phase) * level)
+            }
+        }
+    }
+    s.phase = phase
+}
+
+/// Tunes the twelve resonances of the material. Each strike hits another place, so the balance
+/// of the resonances changes a little.
+pub fn Strand.strike(mut s: Strand) {
+    let l = s.layer
+    let m = l.material.modes()
+    let spot = 0.11 + 0.17 * random01(mut s.seed)
+    let base = l.freq * s.place.pitch
+    let y1: [f32; 12] = [0.0; 12]
+    let y2: [f32; 12] = [0.0; 12]
+    let y3: [f32; 12] = [0.0; 12]
+    let tilt = 0.35 + limit(l.bright, 0.0, 1.0) * 0.65
+    let weight: f32 = 1.0
+    for i in 0..12 {
+        let n = i.to_f32()
+        let f = base * m.ratio[i] * (1.0 + m.loose * random11(mut s.seed))
+        let place = 0.35 + 0.65 * sine(wrap((n + 1.0) * spot * 0.5)).abs()
+        let r = fall(l.decay / (1.0 + m.damping * (m.ratio[i] - m.ratio[0])), RATE)
+        let w = f / RATE
+        if w < 0.42 {
+            y1[i] = 2.0 * r * sine(wrap(w + 0.25))
+            y2[i] = -(r * r)
+            y3[i] = sine(w) * m.level[i] * weight * place
+        }
+        weight = weight * tilt
+    }
+    for i in 0..3 {
+        let k = i * 4
+        s.b1[i] = std.simd.f32x4.from_array([y1[k], y1[k + 1], y1[k + 2], y1[k + 3]])
+        s.b2[i] = std.simd.f32x4.from_array([y2[k], y2[k + 1], y2[k + 2], y2[k + 3]])
+        s.drive4[i] = std.simd.f32x4.from_array([y3[k], y3[k + 1], y3[k + 2], y3[k + 3]])
+    }
+    s.env = 1.0
+}
+
+/// The strike starts at the sample `from`.
+pub fn Strand.modal(mut s: Strand, mut out: [f32], from: u64 = 0) {
+    let l = s.layer
+    let length = std.num.max(l.contact * RATE, 3.0)
+    let at = s.age * RATE
+    let push = 2.0 / length
+    let rough = l.grit * std.f32.sqrt(push)
+    let (a, b, c) = (s.y1[0], s.y1[1], s.y1[2])
+    let (d, e, f) = (s.y2[0], s.y2[1], s.y2[2])
+    for i in 0..from { out[i] = 0.0 }
+    for i in from..out.len() {
+        let x: f32 = 0.0
+        if at < length {
+            let shape = 0.5 - 0.5 * sine(at / length + 0.25)
+            x = shape * (push + rough * random11(mut s.seed))
+            at += 1.0
+        }
+        let x4 = std.simd.f32x4.splat(x)
+        let a0 = a * s.b1[0] + d * s.b2[0] + x4 * s.drive4[0]
+        let b0 = b * s.b1[1] + e * s.b2[1] + x4 * s.drive4[1]
+        let c0 = c * s.b1[2] + f * s.b2[2] + x4 * s.drive4[2]
+        d = a
+        e = b
+        f = c
+        a = a0
+        b = b0
+        c = c0
+        out[i] = std.simd.f32x4.reduce_add(a0 + b0 + c0)
+    }
+    let floor = std.simd.f32x4.splat(1.0e-20)
+    s.y1 = [a + floor, b + floor, c + floor]
+    s.y2 = [d, e, f]
+}
+
+/// Each hit takes the next of twelve resonators and gives it a new pitch and level.
+pub fn Strand.grains(mut s: Strand, mut out: [f32]) {
+    let l = s.layer
+    let rate = if l.density_end > 0.0 { glide(l.density, l.density_end, s.part(l.freq_time)) } else { l.density }
+    let chance = rate * BLOCK.to_f32() / RATE
+    let hits = chance.to_u32() + (if random01(mut s.seed) < wrap(chance) { 1 } else { 0 })
+    let top = if l.freq_end > 0.0 { l.freq_end } else { l.freq * 4.0 }
+    let kick: [simd<f32, 4>; 3] = [std.simd.f32x4.splat(0.0); 3]
+    for _ in 0..std.num.min(hits, 4) {
+        let bank = s.lane / 4
+        let lane = s.lane % 4
+        s.lane = (s.lane + 1) % 12
+        let f = glide(l.freq, top, random01(mut s.seed)) * s.place.pitch
+        let w = limit(f / RATE, 0.0005, 0.4)
+        let r = fall(l.contact * (0.6 + 0.8 * random01(mut s.seed)) * 12.0, RATE)
+        // The factor of the sine gives low and high hits the same level.
+        let size = random01(mut s.seed)
+        let level = (0.12 + 0.88 * size * size * size) * sine(w) * 5.0
+        s.b1[bank] = with_lane(s.b1[bank], lane, 2.0 * r * sine(wrap(w + 0.25)))
+        s.b2[bank] = with_lane(s.b2[bank], lane, -(r * r))
+        // Most hits are small and a few are loud, as in real debris.
+        kick[bank] = with_lane(kick[bank], lane, level * (if random01(mut s.seed) < 0.5 { 1.0 } else { -1.0 }))
+    }
+    let at = (random01(mut s.seed) * BLOCK.to_f32()).to_u64()
+    for i in 0..out.len() {
+        let sum = std.simd.f32x4.splat(0.0)
+        for k in 0..3 {
+            let y = s.y1[k] * s.b1[k] + s.y2[k] * s.b2[k]
+            if i == at { y = y + kick[k] }
+            s.y2[k] = s.y1[k]
+            s.y1[k] = y
+            sum = sum + y
+        }
+        out[i] = std.simd.f32x4.reduce_add(sum)
+    }
+}
+
+priv fn with_lane(v: simd<f32, 4>, lane: u64, x: f32) -> simd<f32, 4> {
+    let a = std.simd.f32x4.to_array(v)
+    a[lane] = x
+    std.simd.f32x4.from_array(a)
+}
+
+/// Adds the strand to a stereo bus and to the reverb send. The pan moves smoothly over the block.
+pub fn Strand.mix(mut s: Strand, mono: [f32], mut ring: [f32], mut left: [f32], mut right: [f32], mut send: [f32]) {
+    let (goal_l, goal_r) = s.pan()
+    let share = 1.0 / BLOCK.to_f32()
+    let step_l = (goal_l - s.left) * share
+    let step_r = (goal_r - s.right) * share
+    let gl = s.left
+    let gr = s.right
+    let wet = s.send * s.place.wet
+    let width = s.layer.width * 0.8
+    let side = s.side
+    let head = s.head.to_u64()
+    let back = WIDE - s.wide_delay.to_u64()
+    for i in 0..mono.len() {
+        let x = mono[i]
+        // The side signal is a short delay without its bass, so the low end stays in the middle.
+        let old = ring[(head + back) & (WIDE - 1)]
+        ring[head & (WIDE - 1)] = x
+        head += 1
+        side += (old - side) * 0.035
+        let w = (old - side) * width
+        gl += step_l
+        gr += step_r
+        left[i] += (x + w) * gl
+        right[i] += (x - w) * gr
+        send[i] += x * (gl + gr) * 0.5 * wet
+    }
+    s.left = goal_l
+    s.right = goal_r
+    s.side = quiet(side)
+    s.head = (head & (WIDE - 1)).to_u32()
+}

@@ -1,0 +1,810 @@
+namespace nullblood.phys
+
+/// A room with a floor at y = 0 and one walker at the origin that looks along +z.
+priv struct Room { w: World, c: WalkerConfig = WalkerConfig {}, a: Walker }
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+priv fn Room.open(floor: bool = true) -> Room {
+    let w = World.new(v(0.0, -9.8, 0.0), 64)
+    if floor { let _ = w.add(box3(v(40.0, 0.5, 40.0), math.Quat.IDENTITY), v(0.0, -0.5, 0.0), 0.0) }
+    let c = WalkerConfig {}
+    let a = Walker.open(mut w, c, math.Vec3.ZERO)
+    Room { w: move w, c, a }
+}
+
+/// A box from its middle and its full sizes.
+priv fn Room.wall(mut r: Room, at: math.Vec3, size: math.Vec3, turn: math.Quat = math.Quat.IDENTITY, mass: f32 = 0.0) -> u64 {
+    r.w.add(box3(size.scale(0.5), turn), at, mass)
+}
+
+priv fn Room.go(mut r: Room, way: math.Vec3, ticks: u32, jump: bool = false) -> WalkerStep {
+    let last = WalkerStep {}
+    for t in 0..ticks {
+        last = r.a.tick(mut r.w, r.c, WalkerInput { way, jump_pressed: jump && t == 0, jump_held: jump })
+        r.w.step(nullblood.DT)
+    }
+    last
+}
+
+test "it stands still, runs at its speed and stops" {
+    let r = Room.open()
+    let _ = r.go(math.Vec3.ZERO, 60)
+    assert r.a.grounded && r.a.at == math.Vec3.ZERO
+    let _ = r.go(math.Vec3.Z, 60)
+    assert (r.a.velocity.z - r.c.run_speed).abs() < 0.001 && r.a.at.y.abs() < 0.0001
+    let _ = r.go(math.Vec3.ZERO, r.c.stop_ticks + 1)
+    assert r.a.velocity.length() == 0.0
+    // A turn back takes a moment and no more.
+    let _ = r.go(math.Vec3.NEG_Z, 30)
+    assert (nullblood.feel.wrap_angle(r.a.facing - std.f32.PI)).abs() < 0.01
+}
+
+test "it runs up and down stairs and never leaves the ground" {
+    let r = Room.open()
+    for i in 0..10 {
+        let k = i.to_f32()
+        let height = 0.25 * (k + 1.0)
+        let _ = r.wall(v(0.0, height * 0.5, 2.0 + 0.4 * k + 0.2), v(3.0, height, 0.4))
+    }
+    let _ = r.wall(v(0.0, 1.25, 7.0), v(3.0, 2.5, 2.0))
+    let high: f32 = 0.0
+    for _ in 0..90 {
+        let _ = r.go(math.Vec3.Z, 1)
+        assert r.a.grounded
+        // The picture of the feet moves softly: less than 13 cm in a tick.
+        assert (r.a.shown(1.0).y - r.a.shown(0.0).y).abs() < 0.13
+        high = std.f32.max(high, r.a.at.y)
+    }
+    assert (high - 2.5).abs() < 0.001 && r.a.at.z > 6.5
+    r.a.place(mut r.w, r.c, v(0.0, 2.5, 6.5), std.f32.PI)
+    for _ in 0..90 {
+        let _ = r.go(math.Vec3.NEG_Z, 1)
+        assert r.a.grounded
+    }
+    assert r.a.at.y.abs() < 0.001 && r.a.at.z < 1.5
+}
+
+test "a step that is too high is a wall, and a curb is not" {
+    let r = Room.open()
+    let _ = r.wall(v(0.0, 0.17, 3.0), v(3.0, 0.34, 1.0))
+    let _ = r.wall(v(0.0, 0.5, 8.0), v(3.0, 1.0, 1.0))
+    let top: f32 = 0.0
+    for _ in 0..180 { let _ = r.go(math.Vec3.Z, 1); top = std.f32.max(top, r.a.at.y) }
+    assert (top - 0.34).abs() < 0.001
+    assert r.a.at.y.abs() < 0.001 && r.a.at.z < 7.5 - r.c.radius + 0.01 && r.a.at.z > 7.1
+}
+
+test "it holds on a slope of 45 degrees and does not creep, and slides down one of 60" {
+    for part in [(45.0f32, true), (60.0, false)] {
+        let r = Room.open()
+        let angle = part.0 * std.f32.PI / 180.0
+        let _ = r.wall(v(0.0, 0.0, 6.0), v(10.0, 0.4, 14.0), math.Quat.from_rotation_x(-angle))
+        // Above the slope.
+        r.a.place(mut r.w, r.c, v(0.0, 3.2, 6.0), 0.0)
+        let _ = r.go(math.Vec3.ZERO, 40)
+        let from = r.a.at
+        let _ = r.go(math.Vec3.ZERO, 120)
+        if part.1 { assert r.a.grounded && r.a.at.distance(from) < 0.0005 } else { assert r.a.at.y < from.y - 1.0 || from.y < 0.5 }
+    }
+}
+
+test "it runs up and down a hill on the ground" {
+    let r = Room.open()
+    for angle in [-0.6f32, 0.6] {
+        let z: f32 = if angle < 0.0 { 5.0 } else { 5.0 + 2.0 * 6.0 * std.f32.cos(0.6) }
+        let _ = r.wall(v(0.0, 0.0, z).add(v(0.0, 6.0 * std.f32.sin(0.6) - 3.387, 0.0)), v(8.0, 0.4, 12.0), math.Quat.from_rotation_x(angle))
+    }
+    let top: f32 = 0.0
+    for t in 0..260 {
+        let _ = r.go(math.Vec3.Z, 1)
+        if t > 2 { assert r.a.grounded }
+        top = std.f32.max(top, r.a.at.y)
+    }
+    assert top > 2.0 && r.a.at.z > 12.0
+}
+
+test "the player cannot climb a slope that is too steep, also not with jumps" {
+    let r = Room.open()
+    let _ = r.wall(v(0.0, 0.0, 8.0), v(20.0, 0.4, 24.0), math.Quat.from_rotation_x(-(65.0 * std.f32.PI / 180.0)))
+    let top: f32 = 0.0
+    for _ in 0..12 { let _ = r.go(math.Vec3.Z, 30, true); top = std.f32.max(top, r.a.at.y) }
+    assert top < 2.5
+}
+
+test "a jump has the height of the config, a tap is lower, and a late or an early press works" {
+    let r = Room.open()
+    let top: f32 = 0.0
+    for t in 0..60 {
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: t == 5, jump_held: true })
+        top = std.f32.max(top, r.a.at.y)
+    }
+    assert (top - r.c.jump_height).abs() < 0.02 && r.a.grounded
+    let low: f32 = 0.0
+    for t in 0..60 {
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: t == 5, jump_held: t < 8 })
+        low = std.f32.max(low, r.a.at.y)
+    }
+    assert low < top * 0.75 && low > 0.15
+    // Off a block, then a press in the air.
+    for late in [r.c.coyote_ticks, r.c.coyote_ticks + 2] {
+        let r = Room.open()
+        let _ = r.wall(v(0.0, 1.0, 0.0), v(4.0, 2.0, 4.0))
+        r.a.place(mut r.w, r.c, v(0.0, 2.0, 0.0), 0.0)
+        let air: u32 = 0
+        let jumped = false
+        for _ in 0..90 {
+            let step = r.a.tick(mut r.w, r.c, WalkerInput { way: math.Vec3.Z, jump_pressed: air == late, jump_held: true })
+            if step.jumped { jumped = true }
+            if !r.a.grounded { air += 1 }
+        }
+        assert jumped == (late == r.c.coyote_ticks)
+    }
+    // A press some ticks before the landing.
+    let r = Room.open()
+    r.a.place(mut r.w, r.c, v(0.0, 2.0, 0.0), 0.0)
+    let jumped = false
+    for _ in 0..90 { if r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: r.a.velocity.y < -7.4 && !jumped, jump_held: true }).jumped { jumped = true } }
+    assert jumped
+}
+
+test "it rides a lift up and down, and jumps higher from one that rises" {
+    let r = Room.open()
+    let lift = r.wall(v(0.0, 0.1, 0.0), v(3.0, 0.2, 3.0))
+    r.a.place(mut r.w, r.c, v(0.0, 0.2, 0.0), 0.0)
+    for t in 0..240 {
+        r.w.bodies[lift].position.y = 0.1 + 2.0 - 2.0 * std.f32.cos(t.to_f32() / 240.0 * std.f32.TAU)
+        let _ = r.go(math.Vec3.ZERO, 1)
+        assert r.a.grounded && (r.a.at.y - r.w.bodies[lift].position.y - 0.1).abs() < 0.0005
+        assert r.a.ease == 0.0
+    }
+    let top: f32 = 0.0
+    for t in 0..60 {
+        r.w.bodies[lift].position.y += 3.0 * nullblood.DT
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: t == 10, jump_held: true })
+        top = std.f32.max(top, r.a.at.y)
+    }
+    assert top > 0.2 + r.c.jump_height + 1.2
+}
+
+test "it rides a floor that turns, turns with it, and lands on the same place after a jump from a floor that moves" {
+    let r = Room.open()
+    let bridge = r.wall(v(0.0, 0.5, 0.0), v(12.0, 0.2, 2.0))
+    r.a.place(mut r.w, r.c, v(5.0, 0.6, 0.0), 0.0)
+    let turned: f32 = 0.0
+    for t in 0..180 {
+        r.w.bodies[bridge].rotation = math.Quat.from_rotation_y(t.to_f32() * 0.01)
+        turned += r.go(math.Vec3.ZERO, 1).turned
+        assert r.a.grounded
+    }
+    assert (turned - 1.79).abs() < 0.001 && (r.a.facing - 1.79).abs() < 0.001
+    let on_floor = r.w.bodies[bridge].rotation.conjugate().mul_vec3(r.a.at.sub(v(0.0, 0.5, 0.0)))
+    assert on_floor.distance(v(5.0, 0.1, 0.0)) < 0.002
+
+    let r = Room.open()
+    let cart = r.wall(v(0.0, 0.5, 0.0), v(4.0, 0.2, 4.0))
+    r.a.place(mut r.w, r.c, v(0.0, 0.6, 0.0), 0.0)
+    let place: f32 = 0.0
+    for t in 0..120 {
+        if t == 20 { place = r.a.at.x - r.w.bodies[cart].position.x }
+        r.w.bodies[cart].position.x += 4.0 * nullblood.DT
+        r.w.bodies[cart].velocity.x = 4.0
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: t == 20, jump_held: true })
+    }
+    assert r.a.grounded && (r.a.at.x - r.w.bodies[cart].position.x - place).abs() < 0.001 && r.a.velocity.length() < 0.01
+}
+
+test "a wall that moves pushes it, and two walls squeeze it" {
+    let r = Room.open()
+    let wall = r.wall(v(0.0, 1.0, -3.0), v(4.0, 2.0, 1.0))
+    for _ in 0..120 {
+        r.w.bodies[wall].position.z += 2.0 * nullblood.DT
+        let step = r.go(math.Vec3.ZERO, 1)
+        assert !step.squeezed
+    }
+    assert (r.a.at.z - (r.w.bodies[wall].position.z + 0.5 + r.c.radius)).abs() < 0.01
+    let _ = r.wall(v(0.0, 1.0, r.a.at.z + 1.3), v(4.0, 2.0, 1.0))
+    let squeezed = false
+    for _ in 0..60 {
+        r.w.bodies[wall].position.z += 2.0 * nullblood.DT
+        if r.go(math.Vec3.ZERO, 1).squeezed { squeezed = true }
+    }
+    assert squeezed
+}
+
+test "a low ceiling stops a jump, a tunnel lets it pass, and it does not step up where its head has no room" {
+    let r = Room.open()
+    let _ = r.wall(v(0.0, 1.8, 3.0), v(3.0, 0.4, 3.0))            // free below 1.6
+    let _ = r.go(math.Vec3.Z, 36)
+    assert r.a.at.z > 2.0 && r.a.grounded
+    let bumped = false
+    for t in 0..30 {
+        let step = r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: t == 0, jump_held: true })
+        if step.bumped { bumped = true }
+        assert r.a.at.y < 0.101
+    }
+    assert bumped && r.a.grounded
+    let _ = r.wall(v(0.0, 0.1, 4.0), v(3.0, 0.2, 0.6))            // a step below the ceiling
+    let _ = r.go(math.Vec3.Z, 60)
+    assert r.a.at.z < 3.75 && r.a.at.y.abs() < 0.001
+}
+
+test "it slides along a wall, stops in a corner, and does not go through a thin wall at a high speed" {
+    let r = Room.open()
+    let _ = r.wall(v(2.0, 1.0, 0.0), v(0.1, 2.0, 30.0))
+    let _ = r.wall(v(0.0, 1.0, 8.0), v(10.0, 2.0, 0.1))
+    let _ = r.go(v(0.7071, 0.0, 0.7071), 60)
+    assert (r.a.at.x - (1.95 - r.c.radius)).abs() < 0.01 && r.a.at.z > 2.8
+    let _ = r.go(v(0.7071, 0.0, 0.7071), 120)
+    assert (r.a.at.z - (7.95 - r.c.radius)).abs() < 0.01 && r.a.at.x < 1.95 - r.c.radius + 0.001
+    let still = r.a.at
+    let _ = r.go(v(0.7071, 0.0, 0.7071), 30)
+    assert r.a.at.distance(still) < 0.003
+    r.c.run_speed = 400.0
+    let _ = r.go(math.Vec3.X, 60)
+    assert r.a.at.x < 1.95
+    r.a.place(mut r.w, r.c, v(0.0, 60.0, 0.0), 0.0)
+    r.c.max_fall = 300.0
+    let _ = r.go(math.Vec3.ZERO, 300)
+    assert r.a.grounded && r.a.at.y.abs() < 0.001
+}
+
+test "it pushes a light box fast, a heavy one slowly, and can stand on both" {
+    let gone: [f32; 2] = [0.0; 2]
+    let masses: [f32; 2] = [8.0, 200.0]
+    for k in 0..2 {
+        let r = Room.open()
+        let box = r.wall(v(0.0, 0.4, 1.5), v(0.8, 0.8, 0.8), math.Quat.IDENTITY, masses[k])
+        let _ = r.go(math.Vec3.ZERO, 20)
+        let from = r.w.bodies[box].position.z
+        let pushed = false
+        for _ in 0..90 { if r.go(math.Vec3.Z, 1).pushed is .Some(id) && id == box { pushed = true } }
+        assert pushed
+        gone[k] = r.w.bodies[box].position.z - from
+        let _ = r.go(math.Vec3.NEG_Z, 90)                              // it stops
+        r.a.place(mut r.w, r.c, r.w.bodies[box].position.add(v(0.0, 1.0, 0.0)), 0.0)
+        let _ = r.go(math.Vec3.ZERO, 90)
+        assert r.a.grounded && r.a.floor is .Some(id) && id == box && (r.a.at.y - 0.8).abs() < 0.05
+    }
+    assert gone[0] > 2.5 && gone[1] < gone[0] * 0.4
+}
+
+test "the feet hold at an edge until the middle of the foot is out, and then it falls" {
+    let r = Room.open()
+    let _ = r.wall(v(0.0, 1.0, 0.0), v(4.0, 2.0, 4.0))
+    r.a.place(mut r.w, r.c, v(0.0, 2.0, 2.15), 0.0)
+    let _ = r.go(math.Vec3.ZERO, 30)
+    assert r.a.grounded && (r.a.at.y - 2.0).abs() < 0.0001
+    r.a.place(mut r.w, r.c, v(0.0, 2.0, 2.26), 0.0)
+    let _ = r.go(math.Vec3.ZERO, 90)
+    assert r.a.grounded && r.a.at.y.abs() < 0.001 && r.a.at.z < 2.45
+}
+
+/// A run with all of it: a lift, a turning bridge, stairs, a loose box and jumps.
+priv fn tour(ticks: u32, check: bool) -> u64 {
+    let r = Room.open()
+    let lift = r.wall(v(0.0, 0.1, 6.0), v(3.0, 0.2, 3.0))
+    let bridge = r.wall(v(4.0, 0.2, 0.0), v(6.0, 0.2, 2.0))
+    for i in 0..5 { let _ = r.wall(v(-3.0 - 0.4 * i.to_f32(), 0.125 * (i.to_f32() + 1.0), 0.0), v(0.4, 0.25 * (i.to_f32() + 1.0), 4.0)) }
+    let _ = r.wall(v(1.0, 0.4, 2.0), v(0.8, 0.8, 0.8), math.Quat.IDENTITY, 10.0)
+    let before = std.perf.heap_allocs()
+    let hash: u64 = 7
+    for t in 0..ticks {
+        let k = t.to_f32()
+        r.w.bodies[lift].position.y = 1.1 - std.f32.cos(k * 0.02)
+        r.w.bodies[bridge].rotation = math.Quat.from_rotation_y(k * 0.01)
+        let way = way_of((t / 37).to_f32() * 2.4)
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { way, jump_pressed: t % 53 == 0, jump_held: t % 53 < 20 })
+        r.w.step(nullblood.DT)
+        hash = mixed(hash, r.a)
+    }
+    if check { assert std.perf.heap_allocs() == before }
+    hash
+}
+
+@overflow(wrap)
+priv fn mixed(hash: u64, a: Walker) -> u64 {
+    let h = hash
+    for x in [a.at.x, a.at.y, a.at.z, a.velocity.x, a.velocity.y, a.velocity.z, a.facing, a.ease] { h = h * 1099511628211 ^ x.to_bits().to_u64() }
+    h
+}
+
+test "a tick asks for no memory, and the same input gives the same run" { assert tour(1500, true) == tour(1500, false) }
+
+test "the camera does not go through a wall, and comes back after it" {
+    let r = Room.open()
+    let _ = r.wall(v(0.0, 2.0, -2.0), v(8.0, 4.0, 0.2))
+    let boom = Boom {}
+    let c = BoomConfig {}
+    let aim = Aim.new(0.0)
+    boom.step(c, r.w, r.a, aim, 1.0, nullblood.DT)
+    assert boom.eye.z > -1.9 && boom.eye.z < -1.0 && !boom.inside
+    // Around: the arm has its full length after a second.
+    aim = Aim.new(std.f32.PI)
+    for _ in 0..90 { boom.step(c, r.w, r.a, aim, 1.0, nullblood.DT) }
+    assert (boom.eye.distance(v(0.0, c.height, 0.0)) - c.distance).abs() < 0.1
+    // A small hop does not move the camera.
+    let y = boom.eye.y
+    for t in 0..12 {
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { jump_pressed: t == 0, jump_held: true })
+        boom.step(c, r.w, r.a, aim, 1.0, nullblood.DT)
+    }
+    assert r.a.at.y > 0.8 && (boom.eye.y - y).abs() < 0.25
+}
+
+test "the camera stays above a bank behind the walker" {
+    let r = Room.open()
+    let _ = r.go(math.Vec3.ZERO, 5)
+    for k in 0..12 {
+        let near = 1.0 + 0.2 * k.to_f32()
+        let boom = Boom {}
+        let aim = Aim.new(0.0, 0.0)
+        boom.step_on(BoomConfig {}, r.w, r.a, aim, 1.0, nullblood.DT) { _, z => shelf(z, near) }
+        assert boom.eye.y > shelf(boom.eye.z, near).y
+    }
+}
+
+priv fn shelf(z: f32, near: f32) -> nullblood.land.Spot { nullblood.land.Spot { y: std.f32.clamp((-z - near) / 0.2, 0.0, 1.0) * 1.5, gx: 0.0, gz: 0.0 } }
+
+test "the stick is relative to the view, and the view goes behind the walker" {
+    let aim = Aim.new(0.0)
+    let up = aim.way(math.Vec2.new(0.0, -1.0))
+    let right = aim.way(math.Vec2.new(1.0, 0.0))
+    assert up.distance(math.Vec3.Z) < 0.001 && right.distance(math.Vec3.NEG_X) < 0.001
+    let r = Room.open()
+    let c = AimConfig {}
+    for _ in 0..240 {
+        aim.turn(c, 0.0, 0.0)
+        aim.follow(c, r.a)
+        let _ = r.go(math.Vec3.NEG_X, 1)
+    }
+    assert aim.look().x < -0.9
+    // The first person turns with the mouse: right is right.
+    let first = Aim.new(0.0)
+    first.turn(c, 0.5, 0.0)
+    assert first.look().x < 0.0
+}
+
+/// Hills of 3 m, and a wall of land behind x = 20 that is too steep.
+priv fn hills(x: f32, z: f32) -> nullblood.land.Spot {
+    let steep = std.f32.max(x - 20.0, 0.0)
+    nullblood.land.Spot {
+        y: 1.5 * std.f32.sin(x * 0.35) + 1.5 * std.f32.cos(z * 0.35) + steep * 2.5
+        gx: 0.525 * std.f32.cos(x * 0.35) + (if steep > 0.0 { 2.5 } else { 0.0 }), gz: -0.525 * std.f32.sin(z * 0.35)
+    }
+}
+
+test "it runs on a land from a function, jumps there, and steps from the land to a bridge and back" {
+    let r = Room.open(false)
+    let deck = hills(0.0, 9.0).y + 0.3
+    let _ = r.wall(v(0.0, deck - 0.2, 9.0), v(3.0, 0.4, 3.0))
+    r.a.place(mut r.w, r.c, v(0.0, hills(0.0, 0.0).y, 0.0), 0.0)
+    let on_deck: u32 = 0
+    for _ in 0..240 {
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.Z }) { x, z => hills(x, z) }
+        assert r.a.grounded
+        if r.a.floor is .Some(_) { on_deck += 1; assert (r.a.at.y - deck).abs() < 0.001 }
+        else { assert (r.a.at.y - hills(r.a.at.x, r.a.at.z).y).abs() < 0.001 }
+    }
+    assert on_deck > 30 && r.a.at.z > 15.0
+    // It lands from a jump, and it does not climb the steep part.
+    let landed: u32 = 0
+    for t in 0..900 {
+        let step = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.X, jump_pressed: t % 90 == 20, jump_held: true }) { x, z => hills(x, z) }
+        if step.landed > 0.0 { landed += 1 }
+        assert r.a.at.y >= hills(r.a.at.x, r.a.at.z).y - 0.001
+    }
+    assert landed > 5 && r.a.at.x > 18.0 && r.a.at.x < 21.5
+}
+
+/// Flat, then a slope of 52 degrees: a little too steep. `gully` makes a fold in it that goes up.
+priv fn bank(x: f32, z: f32, gully: f32) -> nullblood.land.Spot {
+    let y = (z - 2.0) * 1.28 + x.abs() * gully
+    if y < 0.0 { return nullblood.land.Spot { y: 0.0, gx: 0.0, gz: 0.0 } }
+    nullblood.land.Spot { y, gx: if x < 0.0 { -gully } else { gully }, gz: 1.28 }
+}
+
+test "a land that is too steep stops it, also with jumps, a glide and a high speed" {
+    for part in 0..6 {
+        let gully = if part > 3 { 1.5 } else { 0.0 }
+        let r = Room.open(false)
+        if part == 5 { r.a.place(mut r.w, r.c, v(0.13, 0.0, 0.0), 0.0) }
+        let way = if part == 1 { v(0.8, 0.0, 0.6) } else { math.Vec3.Z }
+        if part == 3 { r.c.run_speed = 12.0 }
+        let top: f32 = 0.0
+        let dry: u32 = 0
+        for t in 0..900 {
+            let step = r.a.tick_on(mut r.w, r.c, WalkerInput { way, jump_pressed: t % 5 == 0, jump_held: true, glide: part == 2 }) { x, z => bank(x, z, gully) }
+            top = std.f32.max(top, r.a.at.y)
+            dry = if step.jumped { 0 } else { dry + 1 }
+            assert dry < 200
+        }
+        assert top < r.c.jump_height + 0.15
+    }
+}
+
+/// A cliff of 2 m that is as wide as one tick of a dash.
+priv fn cliff(x: f32) -> nullblood.land.Spot {
+    let y = std.f32.clamp(x / 0.15, 0.0, 1.0) * 2.0
+    nullblood.land.Spot { y, gx: if y > 0.0 && y < 2.0 { 2.0 / 0.15 } else { 0.0 }, gz: 0.0 }
+}
+
+test "a dash does not go up a cliff of the land, on the ground and in the air" {
+    for part in 0..8 {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, v(-0.6 - 0.03 * part.to_f32(), 0.0, 0.0), 0.0)
+        for t in 0..30 {
+            r.a.velocity.x = 14.0
+            let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { thrown: true, jump_pressed: part % 2 == 1 && t == 0, jump_held: true }) { x, _ => cliff(x) }
+            assert r.a.at.y < 1.3 && r.a.at.x < 0.15
+        }
+    }
+}
+
+test "a floor that moves does not carry it up a cliff of the land" {
+    for part in 0..3 {
+        let r = Room.open(false)
+        let raft = r.wall(v(-0.4, -0.1, 0.0), v(3.0, 0.2, 3.0))
+        r.a.place(mut r.w, r.c, v(-0.1, 0.0, 0.0), 0.0)
+        let low = if part == 2 { 0.0 } else { -1.0 }
+        for t in 0..40 {
+            if t == 5 || (t > 5 && part > 0) { r.w.bodies[raft].position.x += 0.3 }
+            let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.ZERO }) { x, _ =>
+                let y = std.f32.clamp(x / 0.15, 0.0, 1.0) * 3.0 - 1.0
+                nullblood.land.Spot { y: std.f32.max(y, low), gx: if y > low && y < 2.0 { 20.0 } else { 0.0 }, gz: 0.0 }
+            }
+            assert r.a.at.y < 0.6
+        }
+    }
+}
+
+test "jumps below a roof that comes down to the land do not press it into the land" {
+    let r = Room.open(false)
+    let _ = r.wall(v(3.0, 2.8, 0.0), v(8.0, 0.4, 8.0))
+    r.a.place(mut r.w, r.c, v(-2.0, -1.6, 0.0), 0.0)
+    // Into the narrow end, then back out.
+    for t in 0u32..480 {
+        let way = if t < 300 { math.Vec3.X } else { math.Vec3.NEG_X }
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way, jump_pressed: t % 17 == 0, jump_held: true }) { x, _ => nullblood.land.Spot { y: x * 0.8, gx: 0.8, gz: 0.0 } }
+        assert r.a.at.y >= r.a.at.x * 0.8 - 0.001
+        if t == 299 { assert r.a.at.x > 0.0 }
+    }
+    assert r.a.at.x < -3.0
+}
+
+test "at a cliff below a roof it comes down where the land is, and lands one time" {
+    for fall in [2.0f32, 24.0] {
+        let r = Room.open(false)
+        r.c.start_ticks = 1
+        let _ = r.wall(v(0.0, 3.6, 0.0), v(12.0, 0.4, 8.0))
+        r.a.place(mut r.w, r.c, v(0.10, 1.80, 0.0), 0.0)
+        r.a.grounded = false
+        r.a.velocity = v(5.0, -fall, 0.0)
+        let landed: u32 = 0
+        for _ in 0u32..60 {
+            let step = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.X }) { x, _ => cliff(x) }
+            let land = cliff(r.a.at.x).y
+            if step.landed > 0.0 { landed += 1; assert (r.a.at.y - land).abs() < 0.01 }
+            assert r.a.at.y >= land - 0.001 && (!r.a.grounded || r.a.at.y < land + 0.01)
+        }
+        assert landed == 1 && r.a.grounded
+    }
+}
+
+test "a roof that comes down on a walker in the air squeezes it on the land" {
+    let r = Room.open(false)
+    let roof = r.wall(v(0.0, 1.74, 0.0), v(8.0, 0.4, 8.0))
+    r.a.place(mut r.w, r.c, v(0.0, 0.03, 0.0), 0.0)
+    r.a.grounded = false
+    r.w.bodies[roof].position.y = 1.65
+    let step = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.ZERO }) { _, _ => nullblood.land.Spot { y: 0.0, gx: 0.0, gz: 0.0 } }
+    assert step.squeezed && r.a.at.y >= -0.001
+}
+
+test "a high jump does not go through a roof, and a jump from a fast floor not through a wall" {
+    let r = Room.open()
+    r.c.jump_height = 6.0
+    r.c.rise_ticks = 8
+    let _ = r.wall(v(0.0, 2.025, 0.0), v(4.0, 0.05, 4.0))
+    let _ = r.go(math.Vec3.ZERO, 5)
+    for _ in 0..40 { let _ = r.go(math.Vec3.ZERO, 1, true); assert r.a.at.y < 0.51 }
+
+    let r = Room.open()
+    let floor = r.wall(v(0.0, 0.5, 0.0), v(6.0, 0.2, 4.0))
+    let _ = r.wall(v(1.46, 2.0, 0.0), v(0.02, 2.6, 4.0))
+    r.a.place(mut r.w, r.c, v(0.0, 0.6, 0.0), 0.0)
+    let _ = r.go(math.Vec3.ZERO, 5)
+    r.w.bodies[floor].position.x += 0.9
+    for t in 0..40 { let _ = r.go(math.Vec3.ZERO, 1, t < 20); assert r.a.at.x < 1.2 }
+}
+
+test "jumps do not climb one steep face" {
+    let r = Room.open()
+    r.c.start_ticks = 1
+    r.c.air_control = 1.0
+    let _ = r.wall(v(3.0, 2.0, 0.0), v(12.0, 1.0, 6.0), math.Quat.from_rotation_z(1.249))
+    for t in 0..600 { let _ = r.go(math.Vec3.X, 1, t % 3 > 0); assert r.a.at.y < r.c.jump_height + 0.02 }
+}
+
+test "a floor that moves does not carry it below a steep land" {
+    let r = Room.open(false)
+    let raft = r.wall(v(-1.0, -0.1, 0.0), v(3.0, 0.2, 3.0))
+    r.a.place(mut r.w, r.c, v(-0.01, 0.0, 0.0), 0.0)
+    for t in 0..20 {
+        if t > 4 { r.w.bodies[raft].position.x += 0.04 }
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.ZERO }) { x, _ => nullblood.land.Spot { y: x * 10.0, gx: 10.0, gz: 0.0 } }
+        assert r.a.at.y < 0.05 && r.a.at.y > r.a.at.x * 10.0 - 0.001
+    }
+}
+
+test "the fold between two steep faces gives no height" {
+    let r = Room.open(false)
+    // Two walls that lean back and make a fold which goes up along +z.
+    for side in [1.0f32, -1.0] {
+        let n = v(-side * 0.998399, 0.04, -0.04).normalize_or_zero()
+        let _ = r.wall(n.scale(-1.0), v(2.0, 40.0, 40.0), math.Quat.from_rotation_arc(math.Vec3.X, n))
+    }
+    r.c.run_speed = 6.0
+    r.c.start_ticks = 1
+    r.c.air_control = 1.0
+    r.a.place(mut r.w, r.c, v(0.0, 6.0, -1.0), 0.0)
+    let last: f32 = 6.0
+    for _ in 0..90 { let _ = r.go(math.Vec3.Z, 1); assert r.a.at.y < last + 0.002; last = r.a.at.y }
+}
+
+test "a face that is almost a wall gives no height" {
+    // 25 up for 1 to the side.
+    let lean = std.f32.atan2(1.0, 25.0)
+    let r = Room.open(false)
+    r.c.run_speed = 10.0
+    r.c.start_ticks = 1
+    r.c.air_control = 1.0
+    let _ = r.wall(v(std.f32.cos(lean), -std.f32.sin(lean), 0.0), v(2.0, 80.0, 6.0), math.Quat.from_rotation_z(-lean))
+    for from in [-0.27404f32, -0.3, -0.5] {
+        r.a.place(mut r.w, r.c, v(from, 0.0, 0.0), 0.0)
+        for t in 0..60 { let _ = r.go(math.Vec3.X, 1); assert r.a.at.y < 0.01 && (t < 40 || r.a.at.y < -0.5) }
+    }
+}
+
+test "a roof that comes down on a fixed floor squeezes it" {
+    let r = Room.open()
+    let roof = r.wall(v(0.0, 2.0, 0.0), v(4.0, 0.2, 4.0))
+    let squeezed = false
+    for _ in 0..80 {
+        r.w.bodies[roof].position.y -= 0.01
+        if r.go(math.Vec3.ZERO, 1).squeezed { squeezed = true }
+        assert !squeezed || r.w.bodies[roof].position.y - 0.1 < r.c.height + 0.02
+    }
+    assert squeezed
+}
+
+test "a climb stops at a door that closes, and does not go over a thin wall that is too high" {
+    let r = Room.open()
+    r.c.climb = 1.5
+    r.c.climb_ticks = 4
+    let _ = r.wall(v(0.0, 0.6, 3.0), v(4.0, 1.2, 2.0))
+    let door = r.wall(v(0.0, -9.0, 3.05), v(4.0, 3.0, 1.0))
+    for _ in 0..90 {
+        let _ = r.go(math.Vec3.Z, 1)
+        if r.a.climbed > 0.5 { r.w.bodies[door].position.y = 2.7 }
+        assert r.a.at.z < 2.26
+    }
+    // A thin and low bar that comes up in the climb.
+    let r = Room.open()
+    r.c.climb = 1.5
+    r.c.climb_ticks = 4
+    let _ = r.wall(v(0.0, 0.7, 3.0), v(4.0, 1.4, 2.0))
+    let bar = r.wall(v(0.0, -9.0, 2.02), v(4.0, 1.65, 0.04))
+    for _ in 0..90 {
+        let _ = r.go(math.Vec3.Z, 1)
+        if r.a.climbed >= 0.5 { r.w.bodies[bar].position.y = 0.825 }
+        assert r.w.bodies[bar].position.y < 0.0 || r.a.at.z < 2.1
+    }
+    assert r.w.bodies[bar].position.y > 0.0
+    let r = Room.open()
+    r.c.climb = 1.5
+    let _ = r.wall(v(0.0, 0.85, 2.02), v(4.0, 1.7, 0.04))
+    let _ = r.wall(v(0.0, 0.7, 3.04), v(4.0, 1.4, 2.0))
+    let _ = r.go(math.Vec3.Z, 90)
+    assert r.a.at.z < 2.0 && r.a.at.y < 0.01
+}
+
+test "it climbs an edge from the ground and from a jump, also on a lift, and not one that is too high" {
+    // The height of the wall, a jump, and the result.
+    for part in [(1.2f32, false, true), (2.6, true, true), (1.8, false, false), (3.4, true, false)] {
+        let r = Room.open()
+        r.c.climb = 1.5
+        let _ = r.wall(v(0.0, part.0 * 0.5, 3.0), v(4.0, part.0, 2.0))
+        let caught = false
+        for t in 0..70 {
+            if r.go(math.Vec3.Z, 1, false).caught { caught = true }
+            if part.1 && t == 22 { for k in 0..40 { if r.a.tick(mut r.w, r.c, WalkerInput { way: math.Vec3.Z, jump_pressed: k == 0, jump_held: true }).caught { caught = true } } }
+            assert r.a.at.z < 4.0 || part.2
+        }
+        assert caught == part.2
+        if part.2 { assert r.a.at.z > 2.0 } else { assert r.a.at.y < 0.01 && r.a.at.z < 2.0 }
+    }
+    let r = Room.open()
+    r.c.climb = 1.5
+    let lift = r.wall(v(0.0, 0.6, 3.0), v(4.0, 1.2, 2.0))
+    for t in 0..90 {
+        r.w.bodies[lift].position.y = 0.6 + t.to_f32() * 0.01
+        let _ = r.go(if t < 40 { math.Vec3.Z } else { math.Vec3.ZERO }, 1)
+    }
+    assert r.a.grounded && r.a.floor is .Some(id) && id == lift && (r.a.at.y - 2.09).abs() < 0.02
+    // A low roof above the edge: no room.
+    let r = Room.open()
+    r.c.climb = 1.5
+    let _ = r.wall(v(0.0, 0.6, 3.0), v(4.0, 1.2, 2.0))
+    let _ = r.wall(v(0.0, 2.6, 3.0), v(4.0, 0.4, 2.0))
+    let _ = r.go(math.Vec3.Z, 120)
+    assert r.a.at.y < 0.001 && r.a.at.z < 2.0
+}
+
+test "a glide is slow down and far, and it ends on the ground" {
+    let r = Room.open()
+    r.a.place(mut r.w, r.c, v(0.0, 16.0, 0.0), 0.0)
+    for t in 0..200 {
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { way: math.Vec3.Z, glide: t > 30 })
+        if t > 60 && !r.a.grounded { assert r.a.gliding && (r.a.velocity.y + r.c.glide_fall).abs() < 0.2 }
+    }
+    assert !r.a.grounded && r.a.at.z > 15.0
+    for _ in 0..500 { let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true }) }
+    assert r.a.grounded && !r.a.gliding && r.a.velocity.length() == 0.0
+}
+
+test "in a wind up a glide rises to the speed of the air less its fall, and it stays open" {
+    let r = Room.open()
+    r.a.place(mut r.w, r.c, v(0.0, 4.0, 0.0), 0.0)
+    for t in 0..180 {
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true, lift: 6.0 })
+        if t > 0 { assert r.a.gliding }
+        if t > 60 { assert (r.a.velocity.y - 6.0 + r.c.glide_fall).abs() < 0.01 }
+    }
+    // The end of the wind: the glide goes down again, with no jump in its speed.
+    for t in 0..120 {
+        let was = r.a.velocity.y
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true })
+        assert (r.a.velocity.y - was).abs() < 0.8
+        if t > 60 { assert r.a.gliding && (r.a.velocity.y + r.c.glide_fall).abs() < 0.01 }
+    }
+    // Only a glide feels the wind.
+    let still = Room.open()
+    let _ = still.go(math.Vec3.ZERO, 2)
+    for _ in 0..60 { let _ = still.a.tick(mut still.w, still.c, WalkerInput { glide: true, lift: 20.0 }) }
+    assert still.a.grounded && still.a.at.y == 0.0
+}
+
+test "a glide in a wind up never makes a jump lower, and the end of the press does not stop the rise" {
+    // The height after each number of ticks, with the button held or let go while the body rises.
+    for lift in [0.5f32, 1.6, 3.0, 5.0, 7.0, 12.0] {
+        for held in [60u32, 6, 9] {
+            let (r, still) = (Room.open(), Room.open())
+            let _ = r.go(math.Vec3.ZERO, 2)
+            let _ = still.go(math.Vec3.ZERO, 2)
+            for t in 0u32..40 {
+                let i = WalkerInput { jump_pressed: t == 0, jump_held: t < held }
+                let _ = still.a.tick(mut still.w, still.c, i)
+                let was = r.a.velocity.y
+                let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true, lift, ..i })
+                assert r.a.at.y >= still.a.at.y - 0.001
+                if t == held { assert r.a.velocity.y >= std.f32.min(was, lift - r.c.glide_fall) - 0.001 }
+            }
+        }
+    }
+}
+
+test "a glide in one short gust is not lower than a jump, and a wind down is not faster than a fall" {
+    let (r, still) = (Room.open(), Room.open())
+    let _ = r.go(math.Vec3.ZERO, 2)
+    let _ = still.go(math.Vec3.ZERO, 2)
+    let (top, best) = (0.0f32, 0.0f32)
+    for t in 0u32..40 {
+        let i = WalkerInput { jump_pressed: t == 0, jump_held: true }
+        let _ = still.a.tick(mut still.w, still.c, i)
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true, lift: if t == 1 { 12.0 } else { 0.5 }, ..i })
+        top = std.f32.max(top, r.a.at.y)
+        best = std.f32.max(best, still.a.at.y)
+    }
+    assert top > best - 0.12
+    r.a.place(mut r.w, r.c, v(0.0, 300.0, 0.0), 0.0)
+    for _ in 0..240 { let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true, lift: -50.0 }); assert r.a.velocity.y >= -r.c.max_fall }
+}
+
+test "a glide that rises goes past a roof above it and lands on the ledge" {
+    let r = Room.open()
+    let _ = r.wall(v(0.0, 3.0, 12.0), v(6.0, 6.0, 20.0))
+    let _ = r.go(math.Vec3.ZERO, 2)
+    // Below a roof it stops, and it takes no harm.
+    let roof = r.wall(v(0.0, 5.0, 0.0), v(3.0, 0.4, 3.0))
+    let jump = WalkerInput { jump_pressed: true, jump_held: true, glide: true, lift: 6.0 }
+    let _ = r.a.tick(mut r.w, r.c, jump)
+    for _ in 0..180 { let _ = r.a.tick(mut r.w, r.c, WalkerInput { glide: true, lift: 6.0 }) }
+    assert r.a.at.y + r.c.height < 4.81 && r.a.at.y > 2.8 && r.a.at.x == 0.0
+    r.w.bodies[roof].enabled = false
+    // Along the wall and over its edge.
+    for _ in 0..240 { let _ = r.a.tick(mut r.w, r.c, WalkerInput { way: math.Vec3.Z, glide: true, lift: if r.a.at.z < 1.9 && r.a.at.y < 7.0 { 6.0 } else { 0.0 } }) }
+    assert r.a.grounded && !r.a.gliding && (r.a.at.y - 6.0).abs() < 0.01
+}
+
+test "a speed from the game lives as long as the player has no control" {
+    let r = Room.open()
+    for _ in 0..12 {
+        r.a.velocity = v(0.0, 0.0, 14.0)
+        let _ = r.a.tick(mut r.w, r.c, WalkerInput { way: math.Vec3.X, thrown: true })
+    }
+    assert (r.a.at.z - 14.0 * 12.0 * nullblood.DT).abs() < 0.001 && r.a.at.x == 0.0 && r.a.facing == 0.0
+    let _ = r.go(math.Vec3.X, 20)
+    assert r.a.velocity.z.abs() < 0.001 && r.a.velocity.x > 4.9
+}
+
+test "from a stand at the edge of a cliff of the land it walks over the edge" {
+    for i in 0..8u64 {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, v(-0.02 * i.to_f32() - 0.001, 0.0, 0.0), 0.0)
+        for _ in 0..90 {
+            let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: v(1.0, 0.0, 0.0) }) { x, _ => nullblood.land.Spot { y: std.f32.min(x * -2.0, 0.0), gx: if x > 0.0 { -2.0 } else { 0.0 }, gz: 0.0 } }
+        }
+        assert r.a.at.x > 1.0
+    }
+}
+
+/// A flat land that ends in a cliff of 20 m at z = 0.
+priv fn quay(z: f32) -> nullblood.land.Spot { let y = std.f32.clamp(z * -8.0, -20.0, 0.0); nullblood.land.Spot { y, gx: 0.0, gz: if y < 0.0 && y > -20.0 { -8.0 } else { 0.0 } } }
+
+test "in a step from a cliff the camera goes over the edge, and it does not jump" {
+    let r = Room.open(false)
+    r.a.place(mut r.w, r.c, v(0.0, 0.0, -3.0), 0.0)
+    let boom = Boom {}
+    let aim = Aim.new(0.0, 0.2)
+    let last = math.Vec3.ZERO
+    for t in 0..150 {
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.Z }) { _, z => quay(z) }
+        boom.step_on(BoomConfig {}, r.w, r.a, aim, 1.0, nullblood.DT) { _, z => quay(z) }
+        assert boom.eye.y > quay(boom.eye.z).y
+        // The walker falls 0.3 m in a tick at most.
+        if t > 0 { assert boom.eye.distance(last) < 1.0 }
+        last = boom.eye
+    }
+    assert r.a.at.y < -5.0
+}
+
+priv fn rise_or_ridge(z: f32, ridge: bool) -> f32 { if ridge { if z < -2.6 && z > -2.8 { 1.5 } else { 0.0 } } else if z < -3.5 { 2.0 } else { 0.0 } }
+
+test "the camera is not in a body that stands on the land, and not below a narrow ridge" {
+    // A step up behind the walker with a block on it, and a ridge in front of a wall.
+    for ridge in [false, true] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, v(0.0, 0.0, 0.0), 0.0)
+        let _ = if ridge { r.wall(v(0.0, 2.0, -3.4), v(6.0, 4.0, 0.8)) } else { r.wall(v(0.0, 2.5, -5.0), v(6.0, 1.0, 3.0)) }
+        let boom = Boom {}
+        // First the arm goes to a free side. Then the view turns to the bad side in one tick.
+        for t in 0..60 {
+            let aim = Aim.new(if t < 30 { std.f32.PI } else { 0.0 }, 0.0)
+            boom.step_on(BoomConfig {}, r.w, r.a, aim, 1.0, nullblood.DT) { _, z => nullblood.land.Spot { y: rise_or_ridge(z, ridge), gx: 0.0, gz: 0.0 } }
+            let e = boom.eye
+            assert e.y > rise_or_ridge(e.z, ridge)
+            if ridge { assert e.z > -3.0 } else { assert !(e.z < -3.5 && e.y > 2.0 && e.y < 3.0) }
+        }
+    }
+}
+
+test "on a flat land the player can look up, and with a steep land behind the walker the camera goes up" {
+    for steep in [false, true] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, math.Vec3.ZERO, 0.0)
+        let boom = Boom {}
+        let aim = Aim.new(0.0, if steep { 0.3 } else { -0.45 })
+        for _ in 0..240 {
+            boom.step_on(BoomConfig {}, r.w, r.a, aim, 1.0, nullblood.DT) { _, z =>
+                let y = if steep { std.f32.max(-z - 0.6, 0.0) * 2.0 } else { 0.0 }
+                nullblood.land.Spot { y, gx: 0.0, gz: if y > 0.0 { -2.0 } else { 0.0 } }
+            }
+        }
+        let look = boom.target.sub(boom.eye).normalize_or_zero()
+        if steep { assert look.y < -0.5 } else { assert (look.y - 0.435).abs() < 0.01 }
+        // In the first person the view is at once where the player looks.
+        boom.step(BoomConfig { distance: 0.0 }, r.w, r.a, aim, 1.0, nullblood.DT)
+        assert boom.target.sub(boom.eye).distance(aim.look()) < 0.001
+    }
+}

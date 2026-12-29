@@ -1,0 +1,260 @@
+/// WGSL that more than one pass uses. `shader_text` joins the parts of a module.
+namespace nullblood.r3d
+
+priv fn shader_text(parts: [str]) -> str {
+    let out: str = ""
+    for p in parts {
+        out.push(p)
+        out.push("\n")
+    }
+    out
+}
+
+pub const FRAME_BYTES: u64 = 1104
+
+/// The uniforms of one frame. `Scene.pack_frame` writes them in this order.
+/// Comments in WGSL are in the download of each game, so the values are explained here:
+///
+/// - `clip`: World to clip, with jitter.
+/// - `clean`: World to clip, no jitter.
+/// - `previous`: The clean matrix of the previous frame.
+/// - `eye`: Position, near plane.
+/// - `right`: Unit vector, tan(half horizontal field).
+/// - `up`: Unit vector, tan(half vertical field).
+/// - `ahead`: Unit vector, far limit of the light grid.
+/// - `size`: Pixels, 1 / pixels.
+/// - `jitter`: UV offset, reach of the contact shadow, brightest light.
+/// - `sun`: Unit vector to the sun, angular radius.
+/// - `sunlight`: Irradiance on a facing surface, number of cascades.
+/// - `space_light`: Irradiance above the air, sky brightness.
+/// - `splits`: Far distance of each cascade, shadow map pixels.
+/// - `texel`: Meters of a shadow texel in each cascade, `time` of the last frame.
+/// - `fog`: Density, falloff, base height, glow to the sun.
+/// - `fog_color`: Color, part of the sky color.
+/// - `top`: Sky gradient top, 1 for a gradient sky.
+/// - `horizon`: Sky gradient horizon, haze.
+/// - `ground`: Ground color, clouds.
+/// - `time`: Seconds, frame, lights, stars.
+/// - `tune`: Quality, ambient, 1 if ambient occlusion is on, 1 if the noise changes each frame.
+/// - `params`: Free values of the game, for `surface` code. Put a table of colors here: Safari is slow with a WGSL
+///   `const` array and an index that changes (measured: 20 to 30 % of the scene).
+pub const WGSL_FRAME: str = r"
+const PI = 3.14159265;
+struct Frame {
+    clip: mat4x4f,
+    clean: mat4x4f,
+    previous: mat4x4f,
+    sun_clip: array<mat4x4f, 3>,
+    eye: vec4f,
+    right: vec4f,
+    up: vec4f,
+    ahead: vec4f,
+    size: vec4f,
+    jitter: vec4f,
+    sun: vec4f,
+    sunlight: vec4f,
+    space_light: vec4f,
+    splits: vec4f,
+    texel: vec4f,
+    fog: vec4f,
+    fog_color: vec4f,
+    top: vec4f,
+    horizon: vec4f,
+    ground: vec4f,
+    time: vec4f,
+    tune: vec4f,
+    params: array<vec4f, 24>,
+}
+@group(0) @binding(0) var<uniform> frame: Frame;
+"
+
+/// The scene data that vertex and fragment shaders read.
+const WGSL_WORLD: str = r"
+struct Instance {
+    rows: array<vec4f, 3>,      // Object to world.
+    material: u32, tint: u32,
+    look: u32,                  // 12 bits: the look. The others: the number of vertices of a skin.
+    seed: u32,
+    data: vec4f,                // Free values of the game. x is the glow factor for the built-in surface.
+}
+struct Material {
+    color: vec3f, metal: f32,
+    second: vec3f, rough: f32,
+    glow: vec3f, relief: f32,
+    worn: vec3f, wear: f32,
+    layer: f32, scale: f32, mottle: f32, grain: f32,
+    worn_metal: f32, coat: f32, photo: f32, bump: f32,
+}
+@group(0) @binding(1) var<storage, read> instances: array<Instance>;
+@group(0) @binding(2) var<storage, read> befores: array<Instance>;
+@group(0) @binding(3) var<storage, read> materials: array<Material>;
+@group(0) @binding(6) var<storage, read> places: array<u32>;
+
+/// The position of a vertex in the vertex buffer.
+fn place_of(vertex: u32) -> vec3f { let k = vertex * 7; return bitcast<vec3f>(vec3u(places[k], places[k + 1], places[k + 2])); }
+
+fn look_of(i: Instance) -> u32 { return i.look & 4095; }
+fn skin_of(i: Instance) -> u32 { return i.look >> 12; }
+
+fn to_world(i: Instance, p: vec3f) -> vec3f {
+    let q = vec4f(p, 1);
+    return vec3f(dot(i.rows[0], q), dot(i.rows[1], q), dot(i.rows[2], q));
+}
+/// Correct for any scale: it divides by the squared length of each column.
+fn turn_normal(i: Instance, n: vec3f) -> vec3f { return normalize(bend_normal(i, n)); }
+/// The same with its length, which a vertex shader needs: the length is a weight between two vertices.
+fn bend_normal(i: Instance, n: vec3f) -> vec3f {
+    let a = vec3f(i.rows[0].x, i.rows[1].x, i.rows[2].x);
+    let b = vec3f(i.rows[0].y, i.rows[1].y, i.rows[2].y);
+    let c = vec3f(i.rows[0].z, i.rows[1].z, i.rows[2].z);
+    return a * (n.x / dot(a, a)) + b * (n.y / dot(b, b)) + c * (n.z / dot(c, c));
+}
+fn object_scale(i: Instance) -> vec3f {
+    return vec3f(
+        length(vec3f(i.rows[0].x, i.rows[1].x, i.rows[2].x)),
+        length(vec3f(i.rows[0].y, i.rows[1].y, i.rows[2].y)),
+        length(vec3f(i.rows[0].z, i.rows[1].z, i.rows[2].z)));
+}
+"
+
+/// The lamps, and the ones that reach a pixel: `masks[cluster_at(pixel, depth)]`, one bit for each.
+const WGSL_LIGHTS: str = r"
+struct Light {
+    at: vec3f, range: f32,
+    color: vec3f, radius: f32,
+    aim: vec3f, cone: f32,      // cos(half angle), or -2 for all directions.
+    soft: f32, slot: f32, spread: f32, hold: f32,
+}
+@group(0) @binding(4) var<storage, read> lights: array<Light>;
+@group(0) @binding(5) var<storage, read> masks: array<vec2u>;
+fn cluster_at(pixel: vec2f, depth: f32) -> u32 {
+    let tiles = (vec2u(frame.size.xy) + 63) / 64;
+    let slice = min(u32(max(log2(depth / 0.2) / log2(frame.ahead.w / 0.2), 0.0) * 24), 23);
+    let tile = min(vec2u(pixel) / 64, tiles - 1);
+    return (slice * tiles.y + tile.y) * tiles.x + tile.x;
+}
+"
+
+/// `hash21` is hash12 of "Hash without Sine" by David Hoskins (MIT): THIRD-PARTY-NOTICES.md.
+const WGSL_NOISE: str = r"
+fn hash21(p: vec2f) -> f32 {
+    var q = fract(vec3f(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+fn value_noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3 - 2 * f);
+    // `hash21` of the four corners at one time: less code to compile and to run.
+    let a = fract((i.x + vec4f(0, 1, 0, 1)) * 0.1031);
+    let b = fract((i.y + vec4f(0, 0, 1, 1)) * 0.1031);
+    let d = a * (b + 33.33) + b * (a + 33.33) + a * (a + 33.33);
+    let h = fract((a + b + 2 * d) * (a + d));
+    return mix(mix(h.x, h.y, u.x), mix(h.z, h.w, u.x), u.y);
+}
+fn fbm(p: vec2f, octaves: i32) -> f32 {
+    var q = p;
+    var sum = 0.0;
+    var gain = 0.5;
+    for (var i = 0; i < octaves; i++) {
+        sum += value_noise(q) * gain;
+        q = mat2x2f(1.6, 1.2, -1.2, 1.6) * q;
+        gain *= 0.5;
+    }
+    return sum;
+}
+"
+
+/// Radiance of the sky. `air` is the slow part and goes to a cube; the rest is cheap.
+const WGSL_SKY: str = r"
+const RAYLEIGH = vec3f(5.8, 13.5, 33.1) * 1e-6;
+const OZONE = vec3f(0.65, 1.88, 0.085) * 1e-6;
+const EARTH = 6360e3;
+const AIR_TOP = 6420e3;
+
+fn exit_distance(p: vec3f, d: vec3f, radius: f32) -> f32 {
+    let b = dot(p, d);
+    let h = b * b - dot(p, p) + radius * radius;
+    return select(-1.0, -b + sqrt(max(h, 0)), h > 0);
+}
+fn mie() -> f32 { return 4e-6 + 24e-6 * frame.horizon.w; }
+fn extinction(height: f32) -> vec3f {
+    return RAYLEIGH * exp(-height / 8000) + mie() * 1.1 * exp(-height / 1200) + OZONE * max(0.0, 1 - abs(height - 25e3) / 15e3);
+}
+fn sun_reach(p: vec3f, d: vec3f) -> vec3f {
+    let b = dot(p, d);
+    if (b < 0 && dot(p, p) - b * b < (EARTH - 8e3) * (EARTH - 8e3)) { return vec3f(0); }
+    let step = exit_distance(p, d, AIR_TOP) / 6;
+    var depth = vec3f(0);
+    for (var i = 0.5; i < 6; i += 1) { depth += extinction(max(length(p + d * step * i) - EARTH, 0)) * step; }
+    return exp(-depth);
+}
+fn gradient(d: vec3f) -> vec3f {
+    let glow = pow(max(dot(d, frame.sun.xyz), 0), 12) * 0.35 + pow(max(dot(d, frame.sun.xyz), 0), 90) * 0.8;
+    return mix(frame.horizon.rgb, frame.top.rgb, pow(saturate(d.y), 0.55)) + frame.space_light.rgb * glow * 0.08;
+}
+fn air(d: vec3f) -> vec3f {
+    if (frame.top.w > 0.5) { return gradient(d); }
+    let origin = vec3f(0, EARTH + 300, 0);
+    let ray = normalize(vec3f(d.x, max(d.y, 0.0) + 0.002, d.z));
+    let end = exit_distance(origin, ray, AIR_TOP);
+    let mu = dot(ray, frame.sun.xyz);
+    let phase_r = 0.0596831 * (1 + mu * mu);
+    let g = 0.78;
+    let phase_m = 0.0795775 * (1 - g * g) / pow(1 + g * g - 2 * g * mu, 1.5);
+    var depth = vec3f(0);
+    var sum = vec3f(0);
+    var from_t = 0.0;
+    for (var i = 1.0; i <= 24; i += 1) {
+        let t = end * pow(i / 24, 2.2);
+        let step = t - from_t;
+        let p = origin + ray * (from_t + step * 0.5);
+        from_t = t;
+        let h = max(length(p) - EARTH, 0);
+        depth += extinction(h) * step;
+        let reach = sun_reach(p, frame.sun.xyz);
+        let rayleigh = RAYLEIGH * exp(-h / 8000);
+        let haze = mie() * exp(-h / 1200);
+        // The last term stands for light that scattered more than one time.
+        let again = (rayleigh + haze) * 0.0795775 * (0.35 * reach + 0.12 * vec3f(0.6, 0.8, 1.0) * smoothstep(-0.25, 0.3, frame.sun.y));
+        sum += exp(-depth) * (reach * (rayleigh * phase_r + haze * phase_m) + again) * step;
+    }
+    return sum * frame.space_light.rgb * frame.space_light.w;
+}
+fn clouds(d: vec3f, base: vec3f) -> vec3f {
+    let cover = frame.ground.w;
+    if (cover <= 0 || d.y < 0.01) { return base; }
+    let p = d.xz / (d.y + 0.12) * 1.3 + vec2f(3.1, 7.7) + frame.time.x * vec2f(0.004, 0.0015);
+    let toward = normalize(frame.sun.xz + 1e-4) * 0.16;
+    // One call in a loop, because a compiler copies `fbm` to each call: two for the warp, the mass, and the mass nearer to the sun.
+    var n: array<f32, 4>;
+    for (var i = 0; i < 4; i++) {
+        let q = p + vec2f(n[0], n[1]) * 0.7;
+        n[i] = fbm(array<vec2f, 4>(p * 1.7, p * 1.7 + 9.2, q, q + toward)[i], array<i32, 4>(3, 3, 6, 4)[i]);
+    }
+    let mass = n[2];
+    let low = 1 - cover * 0.75;
+    let body = smoothstep(low * 0.75, low * 0.75 + 0.32, mass);
+    let shade = saturate((n[3] - mass) * 3.2 + 0.45);
+    let mu = max(dot(d, frame.sun.xyz), 0);
+    let bright = frame.sunlight.rgb * (0.025 + 0.085 * (1 - shade) + 0.35 * pow(mu, 10) * (1 - body * 0.7)) + base * 0.7;
+    return mix(base, bright, body * smoothstep(0.01, 0.2, d.y) * 0.92);
+}
+fn stars(d: vec3f) -> vec3f {
+    if (frame.time.w <= 0 || d.y < 0) { return vec3f(0); }
+    let p = d.xz / (1 + d.y) * 190;
+    let cell = floor(p);
+    let r = hash21(cell);
+    let at = cell + 0.5 + 0.35 * vec2f(hash21(cell + 7.1) * 2 - 1, hash21(cell + 3.7) * 2 - 1);
+    return mix(vec3f(0.6, 0.75, 1), vec3f(1, 0.85, 0.65), hash21(cell + 1.3)) * step(0.93, r) * exp(-dot(p - at, p - at) * 40) * frame.time.w * smoothstep(0, 0.2, d.y) * pow(hash21(cell + 5.5), 3) * 3;
+}
+"
+
+const WGSL_SCREEN: str = r"
+struct Screen { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Screen {
+    let uv = vec2f(f32((i << 1) & 2), f32(i & 2));
+    return Screen(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}
+"

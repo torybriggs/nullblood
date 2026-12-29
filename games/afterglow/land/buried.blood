@@ -1,0 +1,294 @@
+/// Things in the cut below the road: old bones, a burrow, old pipes, the mouth of a mine, crystals, a cave of ice, signs and fire
+/// ladders. Each one is a card on the cut face. Most of them wake with the wave of light.
+namespace afterglow.land
+
+@derive(Copy)
+struct Find { kind: f32, wide: f32, tall: f32, deep: f32 }
+
+priv const BURROW: Find = Find { kind: 0.0, wide: 1.7, tall: 1.1, deep: 0.75 }
+priv const POWER: Find = Find { kind: 1.0, wide: 1.2, tall: 1.5, deep: 0.65 }
+priv const PIPE: Find = Find { kind: 2.0, wide: 1.8, tall: 2.0, deep: 0.6 }
+priv const MINE: Find = Find { kind: 3.0, wide: 3.7, tall: 2.9, deep: 0.5 }
+priv const CRYSTAL: Find = Find { kind: 4.0, wide: 2.4, tall: 1.7, deep: 0.45 }
+priv const CAVE: Find = Find { kind: 5.0, wide: 3.4, tall: 2.5, deep: 0.75 }
+priv const SIGN: Find = Find { kind: 6.0, wide: 1.6, tall: 3.4, deep: 0.8 }
+priv const LADDER: Find = Find { kind: 7.0, wide: 2.5, tall: 11.6, deep: 1.6 }
+priv const BONES: Find = Find { kind: 8.0, wide: 7.4, tall: 2.5, deep: 0.55 }
+
+priv fn finds(theme: afterglow.ride.Theme) -> [Find; 6] {
+    match theme {
+        .Dusk => [BURROW, PIPE, BONES, BURROW, POWER, BURROW]
+        .Quarry => [CRYSTAL, MINE, BONES, CRYSTAL, POWER, MINE]
+        .City => [SIGN, LADDER, SIGN, SIGN, LADDER, SIGN]
+        .Summit => [CAVE, CRYSTAL, BONES, CAVE, POWER, CRYSTAL]
+    }
+}
+
+fn buried_look(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> nullblood.r3d.Look {
+    s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${ROOM_WGSL}${painted(BURIED_WGSL)}", true)
+}
+
+fn buried(mut s: nullblood.r3d.Scene, look: nullblood.r3d.Look, level: afterglow.ride.Level, line: Line) {
+    let list: Vec<nullblood.r3d.Instance> = []
+    let r = Rng.of(level, 6)
+    let kinds = finds(level.theme)
+    let next: u64 = 0
+    for g in level.grounds {
+        if g.kind == .Rail || (g.kind == .Slab && !is_roof(level, g)) { continue }
+        let p = if g.kind == .Open { land_line(line, g) } else { tidy(g) }
+        if p.len() < 2 { continue }
+        let end = p[p.len() - 1].x
+        let floor = storey(p)
+        let x = p[0].x + r.range(1.0, 5.0)
+        while x < end {
+            let f = kinds[next % 6]
+            // The windows of the city stand in a grid: a sign goes between two of them, a ladder over one.
+            let at = if line.city { (x / 2.5).round() * 2.5 + (if f.kind == LADDER.kind { 1.25 } else { 0.0 }) } else { x + f.wide * 0.5 }
+            if at + f.wide * 0.5 + 0.3 > end { break }
+            if at - f.wide * 0.5 - 0.3 < p[0].x { x += 1.0; continue }
+            // Long bones lie along the road. All other things stand level.
+            let tilt = if f.kind == BONES.kind { (height_on(p, at + f.wide * 0.5) - height_on(p, at - f.wide * 0.5)) / f.wide } else { 0.0 }
+            let (low, high) = span(p, at, f.wide * 0.5, tilt)
+            if high - low > 0.9 { x += 1.5; continue }
+            let y = low - f.deep - f.tall * 0.5
+            // A ladder follows the floors.
+            if f.kind == LADDER.kind { y = ((low - f.deep - floor) / 2.9).floor() * 2.9 + floor + 0.75 - f.tall * 0.5 }
+            let z = face_front(line, g.kind == .Slab, at, y, low, f)
+            list.push(nullblood.r3d.Instance { at: math.Vec3.new(at, y, z + 0.02), turn: math.Quat.from_axis_angle(math.Vec3.Z, tilt.atan()), scale: math.Vec3.new(f.wide, f.tall, 1.0), data: math.Vec4.new(f.kind, r.next(), f.wide, f.tall) })
+            next += 1
+            x = at + f.wide * 0.5 + r.range(3.5, 10.0)
+        }
+    }
+    if list.len() > 0 { let _ = s.group(s.mesh(sheet()), list, look, false) }
+}
+
+/// Lowest and highest road over a width, above a line with the slope `tilt`.
+priv fn span(p: [P], x: f32, half: f32, tilt: f32) -> (f32, f32) {
+    let (low, high): (f32, f32) = (1.0e9, -1.0e9)
+    for i in 0..9 {
+        let d = half * (i.to_f32() / 4.0 - 1.0)
+        let y = height_on(p, x + d) - tilt * d
+        low = std.f32.min(low, y)
+        high = std.f32.max(high, y)
+    }
+    (low, high)
+}
+
+/// The nearest place of the cut face behind a card.
+priv fn face_front(line: Line, roof: bool, x: f32, y: f32, top: f32, f: Find) -> f32 {
+    if roof { return LIP - 0.22 }
+    let z = LIP
+    for i in 0..7 {
+        for j in 0..5 {
+            let (u, v) = (x + f.wide * (i.to_f32() / 6.0 - 0.5), y + f.tall * (j.to_f32() / 4.0 - 0.5))
+            z = std.f32.max(z, front(line.city, u, v, top - v))
+        }
+    }
+    z
+}
+
+const BURIED_WGSL: str = r"
+fn buried_over(a: vec4f, c: vec3f, k: f32) -> vec4f { return vec4f(mix(a.rgb, c, k), max(a.a, k)); }
+fn buried_box(p: vec2f, half: vec2f) -> f32 { let q = abs(p) - half; return max(q.x, q.y); }
+fn buried_line(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+  let d = b - a;
+  return length(p - a - d * saturate(dot(p - a, d) / dot(d, d)));
+}
+/// Data: kind, seed, width and height in meters.
+fn glow(in: SurfaceIn) -> vec4f {
+  let kind = i32(in.data.x);
+  let seed = in.data.y;
+  let size = in.data.zw;
+  let p = in.uv * size * 0.5;
+  let time = frame.time.x;
+  let lit = relit(in.world.xz);
+  let px = in.distance * 0.0012 + 0.004;
+  let day = t.fill * 0.55 + t.lamp * lit * 0.6;
+  let rough = soft_fbm(in.world.xy * 1.7 + 30.0, 4) - 0.45;
+  var o = vec4f(0);
+  if (kind == 0) {
+    // Someone lives here. The eyes see you go by, and later there is a light in the house.
+    let e = length(p / vec2f(0.6, 0.36)) + rough * 0.5;
+    o = buried_over(o, t.ground * 0.35, smoothstep(1.35, 1.0, e) * 0.8);
+    o = buried_over(o, t.crest * 0.5 * (t.fill + t.lamp * lit), smoothstep(1.28, 1.16, e) * smoothstep(1.0, 1.1, e) * smoothstep(0.02, -0.2, p.y) * 0.9);
+    var inside = t.ground * 0.05 + t.lamp * (0.02 + 0.95 * lit) * exp(-length((p - vec2f(0.12, -0.06)) * vec2f(1.0, 1.7)) * 4.5) * vec3f(1.0, 0.72, 0.5);
+    let look = p - vec2f(-0.1 + 0.05 * sin(time * 0.7 + seed * 9.0), 0.0);
+    let eyes = smoothstep(0.036, 0.026, length(vec2f(abs(look.x) - 0.085, look.y))) * step(0.05, fract(time * 0.31 + seed));
+    let body = smoothstep(0.02, -0.02, min(length((p - vec2f(-0.1, -0.12)) / vec2f(1.0, 0.8)) - 0.2, length(vec2f(abs(p.x + 0.1) - 0.11, p.y - 0.09)) - 0.055));
+    inside = mix(inside, t.ground * 0.1, body);
+    inside += vec3f(1.0, 0.8, 0.4) * eyes * 0.75;
+    o = buried_over(o, inside, smoothstep(1.02, 0.96, e));
+  } else if (kind == 1) {
+    // A box of the grid with its cables.
+    let wire = min(abs(p.x + 0.16 + 0.05 * sin(p.y * 5.0)), abs(p.x - 0.14 - 0.06 * sin(p.y * 4.0 + 1.0)));
+    o = buried_over(o, t.ground * 0.25 * (1.0 + 2.0 * day), smoothstep(0.04, 0.04 - px, wire) * step(abs(p.y), 0.75));
+    let box = buried_box(p, vec2f(0.36, 0.4));
+    o = buried_over(o, t.ground * 0.2, smoothstep(0.16, 0.0, box) * 0.6);
+    let metal = mix(t.ground, t.crest, 0.25) * (0.9 + 0.8 * rough) * day * (1.3 + 0.8 * p.y) + t.crest * 0.16 * smoothstep(-0.05, -0.02, box) * step(0.0, p.y - p.x * 0.4);
+    o = buried_over(o, metal * mix(0.5, 1.0, smoothstep(0.0, px, abs(buried_box(p, vec2f(0.29, 0.33))) - 0.008)), smoothstep(0.0, -px, box));
+    let bolt = min(buried_line(p, vec2f(0.05, 0.2), vec2f(-0.06, 0.03)), min(buried_line(p, vec2f(-0.06, 0.03), vec2f(0.06, 0.05)), buried_line(p, vec2f(0.06, 0.05), vec2f(-0.05, -0.13))));
+    o = buried_over(o, mix(t.accent * 0.12, t.lamp * 1.8, lit), smoothstep(0.03, 0.03 - px, bolt));
+    let lamp = length(p - vec2f(0.2, -0.23));
+    let red = vec3f(1.0, 0.1, 0.05) * (0.25 + 0.5 * step(0.6, fract(time * 0.8 + seed)));
+    o = buried_over(o, mix(red, vec3f(0.3, 1.0, 0.5), lit), smoothstep(0.036, 0.036 - px, lamp));
+    o = buried_over(o, mix(o.rgb, t.lamp, 0.6), lit * 0.35 * exp(-length(p) * 5.0) * smoothstep(0.75, 0.5, length(p)));
+  } else if (kind == 2) {
+    // The end of an old pipe. Water still comes out of it.
+    let q = p - vec2f(0.0, 0.25);
+    let d = length(q);
+    let ring = t.ground * 1.5 * (1.0 + 1.2 * rough) * day * (0.8 + 0.7 * dot(q / max(d, 0.01), vec2f(-0.5, 0.8)));
+    o = buried_over(o, t.ground * 0.2, smoothstep(0.86, 0.68, d) * 0.7);
+    o = buried_over(o, ring, smoothstep(0.7, 0.7 - px, d));
+    let deep = q - vec2f(0.1, -0.05) * (1.0 - d);
+    let wall = 0.5 + 0.5 * sin(length(deep) * 34.0);
+    let inside = t.ground * (0.06 + 0.14 * wall * d) + t.lamp * lit * (exp(-length(q - vec2f(0.1, 0.05)) * 4.0) * 0.8 + 0.12 * wall * d);
+    o = buried_over(o, inside, smoothstep(0.54, 0.54 - px, d));
+    let run = abs(p.x + 0.03 * sin(p.y * 9.0 - time * 5.0)) - 0.05 - 0.03 * smoothstep(-0.2, -0.9, p.y);
+    let fall = 0.45 + 0.55 * soft_noise(vec2f(p.x * 26.0 + 50.0, p.y * 3.0 + time * 6.0));
+    o = buried_over(o, mix(t.low, t.lamp, lit * 0.5) * fall * 0.6, smoothstep(0.0, -0.03, run) * step(p.y, -0.2) * smoothstep(-1.0, -0.7, p.y) * 0.8);
+  } else if (kind == 3) {
+    // The mouth of a mine, with rails, frames of wood and a lamp in it.
+    let open = buried_box(p - vec2f(0.0, -0.18), vec2f(1.3, 1.08));
+    o = buried_over(o, t.ground * 0.12, smoothstep(0.42, 0.0, open + rough * 0.4) * 0.85);
+    if (open < 0.0) {
+      let room = vec3f(2.6, 2.16, 6.0);
+      let v = -in.view;
+      let hit = cut_box(vec3f(p.x + 1.3, p.y + 1.26, 0.0), room, vec3f(v.x, v.y, -v.z));
+      var c = mix(t.ground, t.crest, 0.2) * (0.7 + 0.9 * (soft_fbm(hit.xy * 1.6 + hit.z * vec2f(1.3, 0.7) + 30.0, 4)));
+      let frames = step(fract(hit.z / 1.3 + 0.12), 0.16);
+      c = mix(c, vec3f(0.3, 0.18, 0.1), frames * step(0.2, hit.y));
+      if (hit.w > 0.5 && hit.w < 1.5 && hit.y < 0.1) {
+        c = mix(c * 0.8, vec3f(0.24, 0.15, 0.09), step(fract(hit.z / 0.5), 0.3) * step(abs(hit.x - 1.3), 0.75));
+        c = mix(c, t.crest * 1.4, step(abs(abs(hit.x - 1.3) - 0.5), 0.05));
+      }
+      let l = vec3f(1.3, 1.75, 2.0);
+      let g = hit.xyz - l;
+      let back = 1.0 + 0.06 * sin(time * 2.0 + seed * 9.0);
+      c *= t.fill * 0.8 * exp(-hit.z * 0.9) + t.lamp * (0.06 + 1.9 * lit) * back / (0.45 + dot(g, g));
+      // The lamp itself, where the eye sees it.
+      let at = vec2f(p.x + 1.3, p.y + 1.26) + v.xy / max(-v.z, 0.05) * l.z - l.xy;
+      c += t.lamp * (0.1 + lit) * back * (smoothstep(0.1, 0.05, length(at)) * 2.2 + 0.5 * exp(-length(at) * 5.0));
+      o = buried_over(o, c, 1.0);
+    }
+    let q = vec2f(abs(p.x) - 1.3 - 0.05 * p.y, p.y);
+    let post = max(abs(q.x) - 0.13, abs(p.y + 0.18) - 1.1);
+    let beam = buried_box(p - vec2f(0.0, 1.02), vec2f(1.66, 0.15));
+    let grain = soft_fbm(select(p.xy * vec2f(1.0, 9.0), p.yx * vec2f(1.0, 9.0), beam > 0.0) + 40.0, 4);
+    let wood = vec3f(0.42, 0.27, 0.16) * (0.35 + 1.2 * grain) * (day * 1.5 + t.lamp * 0.25 * lit);
+    o = buried_over(o, wood * mix(0.7, 1.35, smoothstep(0.1, -0.12, q.x)), smoothstep(0.0, -px, post));
+    o = buried_over(o, wood * (1.0 + 0.6 * smoothstep(1.08, 1.16, p.y)), smoothstep(0.0, -px, beam));
+  } else if (kind == 4) {
+    // Crystals. They hold a little light all the time.
+    let hue = select(mix(vec3f(0.12, 0.62, 0.9), vec3f(0.5, 0.25, 0.95), step(0.5, seed)), t.accent, t.snow > 0.5);
+    let q = p + vec2f(0.0, 0.62);
+    o = vec4f(hue * (0.35 + 0.9 * lit), 0.42 * exp(-dot(q, q) * 1.8) * smoothstep(1.0, 0.6, abs(in.uv.x)) * smoothstep(1.0, 0.6, abs(in.uv.y)) * (0.35 + 0.65 * lit));
+    o = buried_over(o, t.ground * 0.12, smoothstep(0.5, 0.1, length(q / vec2f(1.7, 0.7)) + rough * 0.4));
+    for (var i = 0; i < 7; i++) {
+      let r = hash21(vec2f(f32(i) * 3.1 + seed * 70.0, 4.0));
+      let a = (f32(i) * 0.37 % 1.0 - 0.45) * 2.1;
+      let b = q - vec2f(a * 0.42, -0.04);
+      let y = b.x * sin(a) + b.y * cos(a);
+      let x = b.x * cos(a) - b.y * sin(a);
+      let long = 0.5 + 0.75 * r * (1.0 - 0.5 * abs(a));
+      let w = min(0.075 + 0.075 * r, (long - y) * 0.7);
+      let k = smoothstep(0.0, px, w - abs(x)) * step(0.0, y);
+      let side = select(0.35, 1.0, x < w * (0.15 + 0.3 * r)) + 0.9 * smoothstep(0.02, 0.0, abs(x - w * (0.15 + 0.3 * r)));
+      let c = hue * side * (0.16 + 0.16 * y / long + (0.55 + 0.75 * y / long) * lit * (0.8 + 0.2 * sin(time * 1.3 + r * 20.0))) + vec3f(0.5, 0.6, 0.7) * 0.2 * smoothstep(0.8, 1.0, side);
+      o = buried_over(o, c, k);
+    }
+  } else if (kind == 5) {
+    // A cave in the ice, blue at first. Someone has left a lamp in it.
+    let q = p + vec2f(0.0, 0.35);
+    let arch = length(vec2f(q.x, max(q.y, 0.0) * 1.25)) - 1.25 + rough * 0.5;
+    let floor_at = q.y + 0.6 + 0.1 * sin(q.x * 2.0) + rough * 0.2;
+    let open = max(arch, -floor_at);
+    o = buried_over(o, vec3f(0.4, 0.62, 0.85) * (0.35 + 0.5 * lit), smoothstep(0.24, 0.02, open) * 0.75);
+    let ribs = 0.6 + 0.4 * sin(arch * 15.0 + soft_noise(p * 3.0 + 20.0) * 5.0);
+    let far = saturate(-arch / 1.1);
+    let near = length(q - vec2f(0.35, -0.3));
+    var c = mix(vec3f(0.1, 0.3, 0.52), vec3f(0.01, 0.03, 0.12), far) * (0.35 + 0.7 * ribs * (1.0 - far));
+    c += t.lamp * (0.05 + 0.95 * lit) * (exp(-near * 2.3) * (0.35 + 0.5 * ribs) + 1.6 * smoothstep(0.085, 0.05, near));
+    c = mix(c, vec3f(0.42, 0.5, 0.72) * (0.25 + 0.3 * day + t.lamp * lit * exp(-abs(q.x - 0.35) * 1.6)), smoothstep(0.22, 0.12, floor_at));
+    let cell = q.x / 0.17;
+    let r = hash21(vec2f(floor(cell), seed * 50.0));
+    let tooth = (fract(cell) - 0.5) * 0.17;
+    let ice = smoothstep(0.0, px, 0.075 * (1.0 + arch / (0.12 + 0.5 * r * r)) - abs(tooth)) * step(arch, 0.0) * step(0.0, q.y);
+    c = mix(c, vec3f(0.4, 0.62, 0.8) * (0.5 + 0.6 * lit), ice);
+    o = buried_over(o, c, smoothstep(0.0, -px, open));
+  } else if (kind == 6) {
+    // A sign on the wall. Its tubes are dead until the wave.
+    let hue = select(t.accent, vec3f(0.25, 1.0, 0.75), seed > 0.5);
+    let on = lit * step(0.08, fract(sin(floor(time * 9.0) * 12.9 + seed * 40.0) * 437.5) + step(0.12, fract(time * 0.13 + seed)));
+    let box = buried_box(p, vec2f(0.42, 1.5));
+    o = vec4f(hue, 0.5 * on * exp(-max(box, 0.0) * 5.0) * smoothstep(1.0, 0.65, abs(in.uv.x)) * smoothstep(1.0, 0.9, abs(in.uv.y)));
+    o = buried_over(o, t.ground * 0.35 * (day + 0.2) + hue * on * 0.05, smoothstep(0.0, -px, box));
+    let tube = smoothstep(0.022, 0.022 - px, abs(box + 0.06));
+    let cell = vec2f(p.x / 0.5, p.y / 0.56);
+    let id = floor(cell.y + 0.5);
+    let g = vec2f(cell.x, fract(cell.y + 0.5) - 0.5) * vec2f(0.5, 0.56);
+    // Three strokes make one letter of a language that nobody reads.
+    var d = 9.0;
+    for (var i = 0; i < 3; i++) {
+      let r = hash21(vec2f(id + 9.0 * f32(i), floor(seed * 90.0)));
+      let r2 = hash21(vec2f(id + 9.0 * f32(i) + 40.0, floor(seed * 90.0)));
+      let a = vec2f(floor(r * 3.0) - 1.0, floor(fract(r * 7.0) * 3.0) - 1.0) * vec2f(0.15, 0.17);
+      let b = select(vec2f(-a.x + 0.02, a.y), vec2f(a.x, -a.y + 0.02), r2 > 0.5);
+      d = min(d, buried_line(g, a, b));
+    }
+    let letters = smoothstep(0.03, 0.03 - px, d) * step(abs(id), 2.0);
+    o = buried_over(o, mix(t.crest * 0.16, hue * 1.7 + 0.25, on), max(tube, letters));
+  } else if (kind == 8) {
+    // Something long died here before there were roads. The light wakes a spark in its eye.
+    let u = (p.x + 3.3) / 6.6;
+    let x = p.x + rough * 0.05;
+    let y = p.y - 0.42 - 0.2 * sin(p.x * 0.85 + 0.7) + rough * 0.05;
+    let body = smoothstep(0.0, 0.62, u);
+    let size = 0.025 + 0.095 * body;
+    let f = fract(x / 0.23) - 0.5;
+    // Bones of the back, each with a spine.
+    let disc = length(vec2f(f * 0.23 / 0.095, y / size));
+    let spine = max(abs(f + 0.12 * y / size) * 0.23 - 0.022, abs(y - size * 1.4) - size * 1.5);
+    var d = select(9.0, min((disc - 1.0) * 0.07, spine), u > 0.0 && u < 0.84);
+    // Ribs that bend to the tail.
+    let down = -y;
+    let long = 1.35 * pow(max(sin(3.14 * saturate((u - 0.3) / 0.5)), 0.0), 0.7);
+    let r = fract((x + 0.42 * down * down) / 0.31) - 0.5;
+    if (down > 0.0 && down < long) { d = min(d, abs(r) * 0.31 - 0.036 * (1.15 - down / long)); }
+    // The skull, with a jaw that is open.
+    let h = vec2f(x - 2.72, y + 0.02);
+    let skull = length(h / vec2f(0.62 - 0.12 * h.y, 0.27 - 0.17 * h.x)) - 1.0;
+    let jaw = max(abs(h.y + 0.3 + 0.32 * h.x - 0.12 * h.x * h.x) - 0.055, abs(h.x - 0.12) - 0.5);
+    let tooth = max(abs(fract(h.x / 0.1) - 0.5) * 0.1 - 0.03 * saturate((h.y + 0.34 + 0.3 * h.x) * 6.0), max(abs(h.y + 0.2 + 0.1 * h.x) - 0.07, abs(h.x - 0.3) - 0.28));
+    d = min(d, min(skull * 0.22, min(jaw, tooth)));
+    let eye = length((h - vec2f(-0.02, 0.05)) / vec2f(1.15, 1.0)) - 0.085;
+    o = buried_over(o, t.ground * 0.18, 0.75 * smoothstep(0.16, 0.0, d) + 0.35 * smoothstep(0.0, 0.3, long - down) * step(0.0, down));
+    let old = mix(mix(vec3f(0.62, 0.54, 0.42), t.crest, 0.35), vec3f(0.42, 0.62, 0.82), 0.75 * t.snow);
+    let round = saturate(-d * 26.0);
+    var c = old * (0.5 + 0.7 * round) * (0.8 + 0.9 * rough) * (day * 1.5 + 0.06) + old * t.lamp * lit * 0.35 * round;
+    o = buried_over(o, c, smoothstep(px, -px * 0.5, d));
+    o = buried_over(o, t.ground * 0.06 + t.lamp * lit * (0.25 + 1.6 * smoothstep(-0.03, -0.07, eye)), smoothstep(0.0, -px, eye));
+    o.a *= smoothstep(1.0, 0.93, abs(in.uv.x)) * smoothstep(1.0, 0.9, abs(in.uv.y));
+  } else {
+    // A fire ladder: a deck with a rail at each floor, and stairs from one to the next.
+    let level = (p.y - 5.05) / 2.9;
+    let y = fract(level) * 2.9;
+    let iron = t.ground * (0.28 + 0.5 * day) + t.lamp * lit * 0.05;
+    let turn = select(-1.0, 1.0, fract(floor(level) * 0.5) > 0.25);
+    let sx = p.x * turn;
+    let slope = (y - 0.6) / 2.9 * 1.9 - 0.95;
+    let stair = abs(sx - slope) * 0.83;
+    let tread = step(stair, 0.13) * step(fract(y / 0.24), 0.3);
+    let side = smoothstep(0.03 + px, 0.03, abs(stair - 0.14));
+    let deck = step(abs(y - 0.58), 0.05) * step(abs(p.x), 1.12);
+    let rail = (smoothstep(0.022 + px, 0.022, abs(y - 1.42)) + smoothstep(0.012 + px, 0.012, abs(fract(p.x / 0.28) - 0.5) * 0.28) * step(0.6, y) * step(y, 1.42)) * step(abs(p.x), 1.12);
+    let post = smoothstep(0.03 + px, 0.03, abs(abs(p.x) - 1.1));
+    let k = saturate(max(max(max(tread, side), max(deck, post)), rail * 0.85)) * smoothstep(1.0, 0.97, abs(in.uv.y));
+    let edge = step(0.6, y) * step(y, 0.63) + step(1.42, y) * step(y, 1.45);
+    o = vec4f(iron + t.crest * 0.22 * edge, k);
+  }
+  // The mist takes all that is deep.
+  let low = frame.params[2].z;
+  o.a *= 1.0 - smoothstep(8.0, 2.0, in.world.y - low);
+  return o;
+}
+"

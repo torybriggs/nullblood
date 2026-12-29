@@ -1,0 +1,87 @@
+/// Machines with one simple movement: planks, lifts, plates that fall and cannons.
+namespace afterglow.ride
+
+fn Live.seesaw(mut live: Live, mut w: nullblood.box2d.World, id: u32, anchor: nullblood.box2d.BodyId, pivot: Vec2, length: f64, thickness: f64, angle: f64, max_angle: f64) {
+    let b = w.create_body(nullblood.box2d.BodyDef { kind: .Dynamic, position: pivot.p2(), angle, angular_damping: 1.6 })
+    let _ = w.create_fixture(b, solid(nullblood.box2d.Shape.rect(length / 2.0, thickness / 2.0), 22.0 / thickness / 4.0, .Wood, id))
+    let _ = w.create_revolute(nullblood.box2d.RevoluteDef {
+        a: anchor, b, anchor_a: pivot.p2(), limit: true, lower: -max_angle, upper: max_angle, motor: true, max_motor_torque: 40.0
+    })
+    live.bodies.push(b)
+}
+
+fn Live.bridge(mut live: Live, mut w: nullblood.box2d.World, id: u32, anchor: nullblood.box2d.BodyId, a: Vec2, b: Vec2, planks: u32, sag: f64) {
+    let size = plank_size(a, b, planks, sag)
+    let before = anchor
+    for i in 0u32..planks {
+        let p = hang(a, b, sag, size.y, i.to_f64() / planks.to_f64())
+        let q = hang(a, b, sag, size.y, (i + 1).to_f64() / planks.to_f64())
+        let plank = w.create_body(nullblood.box2d.BodyDef {
+            kind: .Dynamic, position: p2((p.x + q.x) / 2.0, (p.y + q.y) / 2.0), angle: std.f64.atan2(q.y - p.y, q.x - p.x), linear_damping: 0.5, angular_damping: 2.0
+        })
+        let fixture = solid(nullblood.box2d.Shape.rect(size.x / 2.0, size.y / 2.0), 26.0 / (size.x * size.y), .Wood, id)
+        fixture.mask = BIKE | RIDER | PROP
+        let _ = w.create_fixture(plank, move fixture)
+        let _ = w.create_revolute_at(nullblood.box2d.RevoluteDef { a: before, b: plank, motor: true, max_motor_torque: 18.0 }, p)
+        live.bodies.push(plank)
+        before = plank
+    }
+    let _ = w.create_revolute_at(nullblood.box2d.RevoluteDef { a: before, b: anchor }, hang(a, b, sag, size.y, 1.0))
+}
+/// A bridge starts on a parabola, so it hangs at rest at once.
+fn hang(a: Vec2, b: Vec2, sag: f64, thickness: f64, t: f64) -> nullblood.box2d.V2 {
+    p2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t - 4.0 * sag * t * (1.0 - t) - thickness / 2.0)
+}
+
+fn Live.ride_path(live: Live, mut w: nullblood.box2d.World, path: [Vec2], h: f64, speed: f64, pause: f64, once: bool) {
+    let total: f64 = 0.0
+    for i in 1..path.len() { total += std.f64.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y) }
+    let run = (total / speed) * 1.5
+    let u = most(0.0, live.time - pause * 0.5)
+    if !once {
+        u = u % (2.0 * (run + pause))
+        if u > run + pause { u = most(0.0, 2.0 * run + pause - u) }
+    }
+    let k = clamp(u / run, 0.0, 1.0)
+    let d = k * k * (3.0 - 2.0 * k) * total
+    let i: u64 = 0
+    let part = std.f64.hypot(path[1].x - path[0].x, path[1].y - path[0].y)
+    while i + 2 < path.len() && d > part {
+        d -= part
+        i += 1
+        part = std.f64.hypot(path[i + 1].x - path[i].x, path[i + 1].y - path[i].y)
+    }
+    let f = if part != 0.0 { d / part } else { 0.0 }
+    let (p, q) = (path[i], path[i + 1])
+    let b = live.bodies[0]
+    let turn = w.angle(b)
+    move_to(mut w, b, p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f - h / 2.0, turn)
+}
+
+fn Live.shake(mut live: Live, mut w: nullblood.box2d.World, bike: Bike, id: u32, at: Vec2, wide: f64, delay: f64, mut facts: Vec<Fact>) {
+    if live.touched < 0.0 {
+        for i in 0u64..2 {
+            let h = bike.hub(i)
+            if h.grounded && (h.contact.x - at.x).abs() < wide / 2.0 + 0.05 && (h.contact.y - at.y).abs() < 0.15 { live.touched = 0.0 }
+        }
+        return
+    }
+    live.touched += STEP
+    live.warm = clamp(live.touched / delay, 0.0, 1.0)
+    let b = live.bodies[0]
+    if live.touched >= delay && w.is_static(b) {
+        w.set_dynamic(b)
+        w.set_angular_velocity(b, 0.3)
+        facts.push(.Fall { at, gadget: id })
+    }
+}
+
+fn Live.launch(mut live: Live, mut w: nullblood.box2d.World, bike: Bike, id: u32, at: Vec2, length: f64, angle: f64, speed: f64, mut facts: Vec<Fact>) {
+    live.warm = most(0.0, live.warm - STEP * 1.2)
+    if live.warm > 0.0 || !on_strip(at, length, 0.0, w.position(bike.front.body)) || !on_strip(at, length, 0.0, w.position(bike.rear.body)) { return }
+    live.warm = 1.0
+    let dir = rot(p2(1.0, 0.0), angle)
+    for i in 0u64..bike.count() { w.set_linear_velocity(bike.part(i), p2(dir.x * speed, dir.y * speed)) }
+    w.set_angular_velocity(bike.chassis, 0.0)
+    facts.push(.Launch { at, gadget: id })
+}

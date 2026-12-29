@@ -1,0 +1,154 @@
+namespace labgrove
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    green: nullblood.plant.Plants
+    fx: nullblood.fx.Effects
+    models: nullblood.asset.Models
+    /// Ferns and mushrooms from files: the body, and its place.
+    small: Vec<(nullblood.asset.Body, math.Mat4)>
+    /// The groups of the trees and of the grass, for the knobs that take them away.
+    trees: Vec<nullblood.r3d.Group>
+    grass: nullblood.r3d.Group
+    /// Trees, and grass.
+    shown: [bool; 2] = [true, true]
+    ball: nullblood.r3d.Group
+    red: nullblood.r3d.MaterialId
+    wind: f32 = -1.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The land: a flat clearing, hills around it, and a small bank where the big tree stands.
+priv fn land(x: f32, z: f32) -> f32 {
+    let far = (x * x + z * z).sqrt()
+    let hill = std.f32.smoothstep(16.0, 60.0, far)
+    hill * hill * (9.0 + 4.0 * (x * 0.07 + 1.0).sin() * (z * 0.06).cos()) + 0.22 * (x * 0.23).sin() * (z * 0.19 + 0.6).cos()
+        + 0.9 * std.f32.smoothstep(7.0, 0.0, ((x + 4.5) * (x + 4.5) + (z + 5.0) * (z + 5.0)).sqrt())
+}
+
+/// How far a place is from the middle of the path, in meters.
+priv fn off_path(x: f32, z: f32) -> f32 { (x - 2.6 - 2.4 * (z * 0.16).sin() - z * 0.05).abs() }
+
+/// Ferns and mushrooms: the file, the place and the size.
+const SMALL: [(str, f32, f32, f32); 9] = [
+    ("fern.glb", 1.5, 1.9, 1.0), ("fern.glb", 1.0, 0.9, 0.75), ("fern.glb", -2.9, -3.2, 1.1), ("fern.glb", 4.9, 1.7, 1.1), ("fern.glb", 1.2, -2.2, 1.2), ("fern.glb", 5.2, -3.4, 1.0)
+    ("mushroom.glb", 2.05, 2.75, 1.3), ("mushroom.glb", 2.3, 2.6, 0.85), ("mushroom.glb", 2.2, 2.95, 0.6)
+]
+
+/// 0 where a fern stands, and 1 away from it, so that the grass leaves it free.
+priv fn off_fern(x: f32, z: f32) -> f32 {
+    let free: f32 = 1.0
+    for (_, a, b, size) in SMALL { free = std.f32.min(free, std.f32.smoothstep(0.35 * size, 1.1 * size, ((x - a) * (x - a) + (z - b) * (z - b)).sqrt())) }
+    free
+}
+
+/// The course of the ball around the clearing.
+priv fn course(t: f32) -> math.Vec3 {
+    let (x, z) = (-1.6 + 2.0 * (t * 0.42).sin(), 1.6 + 1.7 * (t * 0.31 + 0.8).cos())
+    v(x, land(x, z), z)
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let green = nullblood.plant.Plants.open(mut gpu, mut s)
+        let earth = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5A4726), second: nullblood.r3d.rgb(0x7A5A32), mottle: 0.8, rough: 0.95, finish: .Stone, size: 1.4, relief: 0.6 })
+        let plank = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB9A98C), second: nullblood.r3d.rgb(0x7B6A52), mottle: 0.6, rough: 0.9, finish: .Brushed, size: 0.5 })
+        let sail = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xC8782A), second: nullblood.r3d.rgb(0xA85A20), mottle: 0.4, rough: 0.9, finish: .Brushed, size: 0.3 })
+        let red = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB5281E), second: nullblood.r3d.rgb(0xE8D8B8), mottle: 0.2, rough: 0.5 })
+        let _ = s.place(s.mesh(nullblood.r3d.heightfield(150.0, 150.0, 120, 120, land)), nullblood.r3d.Instance { material: earth }, nullblood.r3d.STANDARD, false)
+
+        // The trees of the clearing: each kind one time, and copies with a turn, a size and a color.
+        let big = green.tree(mut s, nullblood.plant.Tree { kind: .Maple, height: 9.0, seed: 3 })
+        let trees = green.put(mut s, big, [nullblood.plant.Spot { at: v(-4.5, land(-4.5, -5.0) - 0.05, -5.0), turn: 0.6 }])
+        let kinds = [
+            green.tree(mut s, nullblood.plant.Tree { kind: .Maple, seed: 11, leaf: nullblood.r3d.rgb(0xC4701C), other: nullblood.r3d.rgb(0xEDB53A) })
+            green.tree(mut s, nullblood.plant.Tree { kind: .Oak, seed: 5, leaf: nullblood.r3d.rgb(0x8A5A22), other: nullblood.r3d.rgb(0xC98F34) })
+            green.tree(mut s, nullblood.plant.Tree { kind: .Birch, seed: 8, leaf: nullblood.r3d.rgb(0xD2A02C), other: nullblood.r3d.rgb(0xF0CC52) })
+            green.tree(mut s, nullblood.plant.Tree { kind: .Pine, seed: 2 })
+            green.tree(mut s, nullblood.plant.Tree { kind: .Pine, seed: 9, height: 13.0 })
+        ]
+        let places: Vec<Vec<nullblood.plant.Spot>> = [[], [], [], [], []]
+        let rand = nullblood.feel.Rand.stream(4, 1)
+        for i in 0u32..520 {
+            let (around, far) = (i.to_f32() * 2.39996, 13.0 + 52.0 * (i.to_f32() / 520.0).sqrt())
+            let (x, z) = (around.cos() * far + rand.spread() * 1.5, around.sin() * far + rand.spread() * 1.5)
+            if off_path(x, z) < 2.2 { continue }
+            // The dark pines stand higher on the hills.
+            let pick = if rand.unit() < std.f32.smoothstep(18.0, 50.0, far) * 0.75 + 0.08 { 3 + rand.below(2) } else { rand.below(3) }
+            let warm = rand.range(0.75, 1.15)
+            places[pick.to_u64()].push(nullblood.plant.Spot { at: v(x, land(x, z) - 0.08, z), turn: rand.range(0.0, 6.28), size: rand.range(0.8, 1.25), tint: v(warm, warm * rand.range(0.85, 1.1), warm) })
+        }
+        for i in 0..5 { trees.append_copy(green.put(mut s, kinds[i], places[i])) }
+
+        let bush = green.tree(mut s, nullblood.plant.Tree { kind: .Bush, seed: 6, leaf: nullblood.r3d.rgb(0x6E6A24), other: nullblood.r3d.rgb(0xB8772A) })
+        let low: Vec<nullblood.plant.Spot> = []
+        for (x, z, size) in [(-7.5f32, -3.2f32, 1.0f32), (-2.2f32, -7.4f32, 0.8f32), (7.6f32, -4.6f32, 1.15f32), (8.7f32, -2.6f32, 0.8f32), (-8.6f32, 1.6f32, 1.1f32), (6.4f32, -8.4f32, 1.0f32)] {
+            low.push(nullblood.plant.Spot { at: v(x, land(x, z), z), turn: x * 3.0, size })
+        }
+        trees.append_copy(green.put(mut s, bush, low))
+
+        let grass = green.meadow(mut s, nullblood.plant.Meadow { wide: 60.0, deep: 60.0, tall: 0.5, color: nullblood.r3d.rgb(0x5B5A1C), other: nullblood.r3d.rgb(0xC9A24A), flowers: 0.03, petals: nullblood.r3d.rgb(0xF2EBD8), more_petals: nullblood.r3d.rgb(0xD9702A) }) { x, z =>
+            nullblood.plant.Ground { y: land(x, z), grass: std.f32.smoothstep(0.55, 1.6, off_path(x, z)) * off_fern(x, z) }
+        }
+
+        // The fence follows the path, and the flag stands where it starts.
+        let line: Vec<math.Vec3> = []
+        for i in 0..7 { let z = -9.5 + i.to_f32() * 1.9; let x = 5.1 + 2.4 * (z * 0.16).sin() + z * 0.05; line.push(v(x, land(x, z), z)) }
+        let _ = s.place(s.mesh(nullblood.plant.fence(line)), nullblood.r3d.Instance { material: plank })
+        let _ = s.place(s.mesh(nullblood.r3d.cylinder(0.035, 3.6)), nullblood.r3d.Instance { at: v(3.4, land(3.4, 0.4) + 1.8, 0.4), material: plank })
+        let _ = green.cloth(mut gpu, mut s, nullblood.plant.Cloth { wide: 1.5, high: 0.8, material: sail }, [nullblood.plant.Spot { at: v(3.44, land(3.4, 0.4) + 3.1, 0.4), turn: -0.4 }])
+        let models = nullblood.asset.Models.open(mut gpu, mut s, 1, 1)
+        let small: Vec<(nullblood.asset.Body, math.Mat4)> = []
+        for (file, x, z, size) in SMALL {
+            let place = math.Mat4.from_scale_rotation_translation(math.Vec3.splat(size), math.Quat.from_rotation_y(x * 5.0), v(x, land(x, z), z))
+            small.push((models.body(mut gpu, file), place))
+        }
+        let ball = s.group(s.mesh(nullblood.r3d.sphere(0.28, 32)), [])
+
+        s.sun = nullblood.r3d.Sun { to: v(-0.55, 0.42, -0.72), color: v(1.0, 0.82, 0.6), power: 9.0, reach: 55.0 }
+        s.sky = nullblood.r3d.Sky { clouds: 0.45, haze: 0.8, ground: nullblood.r3d.rgb(0x8A7440) }
+        s.fog = nullblood.r3d.Fog { density: 0.0045, falloff: 0.09, glow: 1.2 }
+        s.exposure = 0.95
+        let fx = nullblood.fx.Effects.open(mut gpu, mut s)
+        Picture { fx: move fx, scene: move s, green: move green, models: move models, small: move small, trees: move trees, grass, ball, red }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = w.seconds + alpha * nullblood.DT
+        let wind = w.tune.wind + 1.3 * w.gust
+        let shown = [w.tune.trees >= 0.5, w.tune.grass >= 0.5]
+        if (wind - p.wind).abs() > 0.01 || p.shown != shown {
+            p.wind = wind
+            p.shown = shown
+            p.green.blow(mut p.scene, v(0.9, 0.0, 0.42).scale(wind))
+            if !shown[0] { for g in p.trees { p.scene.set(g, []) } }
+            if !shown[1] { p.scene.set(p.grass, []) }
+        }
+        p.models.update(mut gpu, mut p.scene)
+        for (body, place) in p.small { p.models.show(mut p.scene, body, place) }
+        let at = course(time)
+        p.green.tread(mut gpu, [math.Vec4 { x: at.x, y: at.y, z: at.z, w: 0.75 }])
+        p.scene.set(p.ball, [nullblood.r3d.Instance { at: at.add(v(0.0, 0.26, 0.0)), turn: math.Quat.from_rotation_y(time * 0.4).mul(math.Quat.from_rotation_x(time * 4.0)), material: p.red }])
+
+        let tall = gpu.width < gpu.height
+        let away: f32 = (if tall { 12.5 } else { 10.0 }) * w.tune.near
+        let up = w.height + 0.02
+        let turn = w.turn + 0.12 + 0.04 * (time * 0.17).sin()
+        let target = v(-0.4, if tall { 2.6 } else { 2.0 }, -1.0)
+        let eye = target.add(v(turn.sin() * up.cos(), up.sin(), turn.cos() * up.cos()).scale(away))
+        eye.y = std.f32.max(eye.y, land(eye.x, eye.z) + 0.9)
+        p.scene.camera = nullblood.r3d.Camera { eye, target, fov: 0.85 }
+        p.scene.time = time
+        // The wood loses its leaves, more in a gust.
+        p.fx.begin(p.scene, time, v(0.9, 0.0, 0.42).scale(wind))
+        p.fx.shelter(mut gpu, land)
+        p.fx.fall(nullblood.fx.Fall { kind: .Leaves, amount: 0.3 + 0.25 * wind, color: nullblood.r3d.rgb(0xB5521A), other: nullblood.r3d.rgb(0xEDB53A) })
+        p.fx.mist(v(-3.0, 0.0, -17.0), 12.0, 1.6, 0.7, v(1.0, 0.86, 0.66))
+        let air = p.fx.ready(mut gpu, mut p.scene)
+        p.scene.draw_extra(mut gpu, { mut _s, mut gpu, m => air.part(mut gpu, m) })
+    }
+}

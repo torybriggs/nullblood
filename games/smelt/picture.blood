@@ -1,0 +1,467 @@
+/// The picture: one texture for the cells, the light in a window around the view, and one paint pass.
+namespace smelt
+
+const HDR: str = "rgba16float"
+const FRAME: u64 = 48
+/// Light comes from this many cells outside the view.
+const MARGIN: f32 = 64.0
+/// The light moves in steps of this many cells, so that it does not flicker when the camera moves.
+const SNAP: f32 = 64.0
+/// The most texels of the light with one cell for each texel, and with more cells for each texel.
+const MOST: u64 = 330000
+const MOST_WIDE: u64 = 120000
+
+/// What depends on the size of the land.
+struct Stage {
+    w: u64
+    h: u64
+    matter: nullblood.gfx.Texture
+    light: nullblood.r2d.Radiance
+    /// Cells for each texel of the light.
+    unit: f32
+    field_group: nullblood.gfx.BindGroup
+    /// The corner and the size of the light in cells, in the last frame.
+    window: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    /// The step of that light.
+    lit: u32 = 0
+    paint_group: nullblood.gfx.BindGroup
+}
+
+@derive(Copy)
+struct Screen { scene: nullblood.gfx.Texture, view: nullblood.gfx.TextureView, pass: nullblood.gfx.Pass, over: nullblood.gfx.Pass }
+
+struct Pipes {
+    frame: nullblood.gfx.Buffer
+    sampler: nullblood.gfx.Sampler
+    field_layout: nullblood.gfx.BindLayout
+    paint_layout: nullblood.gfx.BindLayout
+    wrap: nullblood.gfx.Sampler
+    noise: nullblood.gfx.TextureView
+    /// What the ground looks like, one texel for each cell.
+    rock: nullblood.gfx.TextureView
+    field: nullblood.gfx.RenderPipeline
+    paint: nullblood.gfx.RenderPipeline
+}
+
+pub struct Picture {
+    pipes: Pipes
+    stage: Stage
+    screen: Screen
+    post: nullblood.post.Post
+    c: nullblood.r2d.Canvas
+    texels: Vec<u32>
+    /// The step and the epoch of the cells that the GPU has.
+    seen: u32 = 0
+    epoch: u32 = 4294967295
+    /// The rows of chunks that changed after the GPU got them.
+    late: Vec<bool> = []
+    ember: f32 = 0.0
+    shake: nullblood.feel.Shake = nullblood.feel.Shake {}
+    facts: nullblood.feel.Reader = nullblood.feel.Reader {}
+    /// The same for the sound.
+    told: nullblood.feel.Reader = nullblood.feel.Reader {}
+    time: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    card: Option<nullblood.r2d.Result> = .None
+    voice: Voice = Voice.new()
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let pipes = Pipes.open(mut g)
+        let (lw, lh, unit) = light_size(g, w)
+        let stage = Stage.open(mut g, pipes, w.land.w, w.land.h, lw, lh, unit)
+        let screen = Screen.open(mut g)
+        let post = nullblood.post.Post.create(mut g, screen.view)
+        Picture {
+            pipes: move pipes, stage: move stage, screen, post: move post
+            c: nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64)), texels: Vec.filled<u32>(w.land.w * SEG / 2, 0)
+        }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        g.destroy_texture(p.screen.scene)
+        p.screen = Screen.open(mut g)
+        p.post.resize(mut g, p.screen.view)
+        p.c.resize(mut g)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let (lw, lh, unit) = light_size(g, w)
+        if p.stage.w != w.land.w || p.stage.h != w.land.h || p.stage.light.width != lw || p.stage.light.height != lh {
+            g.destroy_texture(p.stage.matter)
+            p.stage.light.destroy(mut g)
+            p.stage = Stage.open(mut g, p.pipes, w.land.w, w.land.h, lw, lh, unit)
+            p.texels = Vec.filled<u32>(w.land.w * SEG / 2, 0)
+            p.epoch = w.land.epoch + 1
+        }
+        let dt = p.time.advance((w.tick.to_f64() + alpha.to_f64()) / 60.0)
+        p.feel(w, dt)
+        let (width, height) = (g.width.to_f32(), g.height.to_f32())
+        let seconds = (w.tick % 36000).to_f32() * nullblood.DT + alpha * nullblood.DT
+        let (x, y, scale) = p.look(w, width, height, g.dpr, alpha, g.motion)
+        let f: [f32; 48] = [0.0; 48]
+        // The light of the last heart that started runs through the cracks of the rock.
+        let last = w.hearts[w.stage.to_u64()]
+        let age = (last.since.to_f32() + alpha) * nullblood.DT
+        let (run, power): (f32, f32) = if w.stage == 0 { (0.0, 0.0) } else { (HEART.to_f32() + 260.0 * age * (1.0 + age * 0.5), (-age * if w.phase == .Won { 0.35 } else { 0.9 }).exp()) }
+        let head: [f32; 16] = [
+            x, y, scale, seconds, width, height, w.land.w.to_f32(), w.land.h.to_f32()
+            w.ember.x.to_f32() + 0.5, w.ember.y.to_f32() + 0.5, p.ember * (0.9 + 0.1 * (seconds * 31.0).sin()), 0.0
+            run, power, last.at.x.to_f32(), last.at.y.to_f32()
+        ]
+        for i in 0..16 { f[i] = head[i] }
+        for i in 0..w.hearts.len() {
+            let h = w.hearts[i]
+            f[16 + i * 4] = h.at.x.to_f32() + 0.5
+            f[17 + i * 4] = h.at.y.to_f32() + 0.5
+            f[18 + i * 4] = HEART.to_f32()
+            f[19 + i * 4] = if i == 0 || w.bench > 0 { 0.0 } else if h.lit { pulse(h.since.to_f32() * nullblood.DT) } else { filled(h) * filled(h) * 0.9 }
+        }
+        // On low and medium the light comes in each second step. It stays in the world, so nobody sees it.
+        let fresh = p.stage.lit == 0 || w.tick < p.stage.lit || w.tick - p.stage.lit >= if g.graphics.level < 2 { 2 } else { 1 }
+        let window = if fresh { p.stage.window_at(x, y, width / scale, height / scale) } else { p.stage.window }
+        for i in 0..4 {
+            f[40 + i] = window[i]
+            f[44 + i] = p.stage.window[i]
+        }
+        p.stage.window = window
+        p.load(w.land, mut g, window)
+        g.write_f32(p.pipes.frame, 0, f)
+
+        if fresh {
+            p.stage.lit = w.tick
+            full(mut g, p.stage.light.into, p.pipes.field, p.stage.field_group)
+            // The field has values for two cells.
+            p.stage.light.run(mut g, window[2] / lw.to_f32() * 0.5)
+        }
+        full(mut g, p.screen.pass, p.pipes.paint, p.stage.paint_group)
+
+        p.c.dpr = g.dpr
+        p.c.safe = g.safe
+        p.c.begin(g, nullblood.r2d.Camera { x, y, see_w: width / scale, see_h: height / scale })
+        if w.bench == 0 { p.words(w, seconds) }
+        g.pause.draw(mut p.c, MENU, how())
+        p.c.upload(mut g)
+        p.c.draw_world(mut g, p.screen.over)
+        p.post.run(mut g, nullblood.post.Settings { agx: false, bloom: 0.20, threshold: 0.75, phone_bloom: true, vignette: 0.42, frame: w.tick })
+        p.c.draw_hud(mut g)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        if w.bench > 0 { return }
+        let heard = listen(w)
+        loop {
+            let .Some(e) = w.facts.next(mut p.told) else { break }
+            if e.what is .Blast { at: _ } { heard.blast = true }
+        }
+        p.voice.hear(heard, mut audio)
+    }
+}
+
+/// What the cells near the camera do now. Each third cell in each third row is enough for the ear.
+priv fn listen(w: World) -> Heard {
+    let (cx, cy) = (std.f32.clamp(w.x, 90.0, 930.0).to_u64(), std.f32.clamp(w.y, 130.0, 890.0).to_u64())
+    let (fire, flow, fall, steam): (u32, u32, u32, u32) = (0, 0, 0, 0)
+    let y = cy - 120
+    while y < cy + 120 {
+        let x = cx - 80
+        while x < cx + 80 {
+            let kind = w.land.kind(x, y)
+            if kind == FIRE { fire += 1 } else if kind == STEAM { steam += 1 } else if kind == ICHOR || kind == SAND {
+                if w.land.kind(x, y - 1) == AIR { if kind == ICHOR { flow += 1 } else { fall += 1 } }
+            }
+            x += 3
+        }
+        y += 3
+    }
+    // The heart that just started is full for some steps, so that its bell rings.
+    let last = w.hearts[w.stage.to_u64()]
+    let next = if w.stage > 0 && last.since < 6 { NEED } else if w.stage < HEARTS { w.hearts[w.stage.to_u64() + 1].gold } else { 0 }
+    Heard {
+        burn: w.burning, x: std.f32.clamp((w.ember.x.to_f32() - w.x) / 80.0, -1.0, 1.0)
+        fire: part(fire, 40), flow: part(flow, 45), fall: part(fall, 30), hiss: part(steam, 40)
+        heart: part(next, NEED), won: w.phase == .Won, lost: false
+    }
+}
+
+priv fn filled(h: Heart) -> f32 { part(h.gold, NEED) }
+
+priv fn part(n: u32, lot: u32) -> f32 { std.f32.min(n.to_f32() / lot.to_f32(), 1.0) }
+
+/// The middle of the view and the pixels for each cell. At the end the view opens, and it shows the full way.
+priv fn Picture.look(p: Picture, w: World, width: f32, height: f32, dpr: f32, alpha: f32, motion: f32) -> (f32, f32, f32) {
+    let (wide, high) = (w.land.w.to_f32(), w.land.h.to_f32())
+    if w.bench > 0 { return (wide * 0.5, high * 0.5, whole(w, width, height)) }
+    let (wx, wy, cell) = w.view(width / dpr, height / dpr)
+    let near = cell * dpr
+    let shake = p.shake.offset2(width / near, motion)
+    if w.phase != .Won { return (wx + shake.x, wy + shake.y, near) }
+    let k = std.f32.smoothstep(0.4, 3.2, (w.since.to_f32() + alpha) * nullblood.DT)
+    let (top, bottom) = (w.hearts[0].at.y.to_f32() + 40.0, w.hearts[HEARTS.to_u64()].at.y.to_f32() - 40.0)
+    // The card is at the left of a wide screen and at the bottom of a tall one.
+    let beside = width > height * 1.15
+    let all = std.f32.max(if beside { height / (top - bottom) } else { height * 0.66 / (top - bottom) }, width / 1000.0)
+    let (x, y): (f32, f32) = if beside { (512.0 - width * 0.17 / all, (top + bottom) * 0.5) } else { (512.0, top - height * 0.5 / all) }
+    // The zoom is even for the eye when the scale moves as a power.
+    let scale = near * std.f32.pow(all / near, k)
+    let m = (1.0 / near - 1.0 / scale) / (1.0 / near - 1.0 / all)
+    (w.x + (x - w.x) * m + shake.x, w.y + (y - w.y) * m + shake.y, scale)
+}
+
+/// A heart beat: two strokes in each second.
+fn pulse(t: f32) -> f32 {
+    let p = t - t.floor()
+    let a = (-p * 9.0).exp()
+    let b = if p > 0.26 { (-(p - 0.26) * 8.0).exp() * 0.7 } else { 0.0 }
+    0.35 + a + b
+}
+
+/// The values that belong to the picture only.
+priv fn Picture.feel(mut p: Picture, w: World, dt: f32) {
+    let goal: f32 = if w.burning { 1.0 } else { 0.0 }
+    p.ember += (goal - p.ember) * (1.0 - (-dt * 22.0).exp())
+    p.shake.step(dt)
+    loop {
+        let .Some(e) = w.facts.next(mut p.facts) else { break }
+        match e.what {
+            .Lit { heart: _ } => {
+                p.shake.add(0.55)
+            }
+            .Opened { heart: _ } => p.shake.add(0.3)
+            .Blast { at: _ } => p.shake.add(0.95)
+            .Started => {}
+        }
+    }
+    if w.phase != .Won { p.card = .None } else if p.card is .None {
+        let medal: nullblood.r2d.Medal = if w.time < 3600 { .Gold } else if w.time < 6000 { .Silver } else { .Bronze }
+        p.card = .Some(nullblood.r2d.Result {
+            name: "THE GOLD LIVES", medal, value: nullblood.r2d.seconds(w.time), best: nullblood.r2d.seconds(w.best), record: w.record
+            note: "${nullblood.r2d.points(w.land.count(ICHOR, 0, 0, w.land.w, w.land.h) + w.land.count(GOLD, 0, 0, w.land.w, w.land.h))} GRAINS OF GOLD"
+        })
+    }
+}
+
+/// Sends the rows of chunks that changed and that the light window sees. The others wait.
+priv fn Picture.load(mut p: Picture, l: Land, mut g: nullblood.gfx.Gpu, window: [f32; 4]) {
+    // A chunk that slept sends nothing. So after a rewind or a long jump, all rows are new.
+    let all = p.epoch != l.epoch || l.tick < p.seen || l.tick - p.seen >= PATIENCE.to_u32()
+    let news = p.seen != l.tick
+    if p.late.len() != l.band.len() { p.late = Vec.filled<bool>(l.band.len(), true) }
+    let (low, high) = (window[1].to_u64() / SEG, (window[1] + window[3]).to_u64() / SEG)
+    p.epoch = l.epoch
+    p.seen = l.tick
+    let rows = SEG
+    for cy in 0..l.h / SEG {
+        if all || (news && l.band[cy] > 0) { p.late[cy] = true }
+        if !p.late[cy] || cy < low || cy > high { continue }
+        p.late[cy] = false
+        let (from, words) = (cy * SEG * l.w / SPAN, rows * l.w / SPAN)
+        weave(l.words[from..from + words], mut p.texels)
+        g.write_texture(p.stage.matter, 0, 0, nullblood.gfx.Extent { width: l.w.to_u32(), height: rows.to_u32() }, (l.w * 2).to_u32(), p.texels, (cy * SEG).to_u32())
+    }
+}
+
+/// Puts the two bytes of each cell together: two cells in each word of the texture.
+fn weave(words: [Word], mut out: [u32]) {
+    let (cell, heat): ([u8; 128], [u8; 128]) = ([0; 128], [0; 128])
+    for w in 0..words.len() {
+        words[w].cells(mut cell)
+        words[w].heats(mut heat)
+        for i in 0..SPAN / 2 {
+            let j = i * 2
+            out[w * SPAN / 2 + i] = cell[j].to_u32() | (heat[j].to_u32() << 8) | (cell[j + 1].to_u32() << 16) | (heat[j + 1].to_u32() << 24)
+        }
+    }
+}
+
+const MENU: nullblood.ui.Look = nullblood.ui.Look { light: nullblood.r2d.Color.hex(0xff9a3c), paper: nullblood.r2d.Color.hex(0x120a08), mark: .Plate, round: 0.3, weight: 0.12, track: 0.06, size: 0.9, caps: true }
+
+fn how() -> nullblood.ui.Help {
+    nullblood.ui.Help {
+        goal: "Burn a way through the earth, so that the gold runs down to the next empty ring."
+        touch: "Drag to burn.\nThe fire is a little above your finger.\nHard rock does not burn: go around it."
+        keys: "Mouse: drag to burn. Or W A S D or the arrows.\nHard rock does not burn: go around it."
+    }
+}
+
+/// The title, the hint, the need of the next heart and the card.
+priv fn Picture.words(mut p: Picture, w: World, seconds: f32) {
+    p.c.on(6)
+    for i in 1..w.hearts.len() {
+        let h = w.hearts[i]
+        let part = filled(h)
+        // The ring trembles just before the heart starts.
+        let nervous = std.f32.max(part - 0.75, 0.0) * 2.4
+        let (x, y) = (h.at.x.to_f32() + 0.5 + nervous * (seconds * 71.0).sin(), h.at.y.to_f32() + 0.5 + nervous * (seconds * 57.0).cos())
+        if h.lit {
+            // One wave of light goes out when the heart starts.
+            let t = h.since.to_f32() * nullblood.DT / 1.3
+            if t < 1.0 {
+                let r = HEART.to_f32() + 200.0 * (1.0 - (1.0 - t) * (1.0 - t))
+                p.c.ring(x, y, r, 2.5 * (1.0 - t) + 0.4, nullblood.r2d.Style { fill: nullblood.r2d.GOLD.times(1.6).alpha((1.0 - t) * 0.7), blend: .Add, soft: 3.0 })
+            }
+            continue
+        }
+        let next = i.to_u32() == w.stage + 1
+        if !next { continue }
+        // The ring waits for the gold, and it fills from the top.
+        let beat = 0.5 + 0.5 * (seconds * 3.2).sin()
+        p.c.ring(x, y, HEART.to_f32() + 8.0, 1.0, nullblood.r2d.Style.of(nullblood.r2d.MARBLE.alpha(0.16 + 0.14 * beat)))
+        if part > 0.01 {
+            let top = std.f32.PI * 0.5
+            p.c.arc(x, y, HEART.to_f32() + 8.0, 1.8, top - part * 2.0 * std.f32.PI, top, nullblood.r2d.Style.of(nullblood.r2d.GOLD.times(1.5)))
+        }
+    }
+    // Glints run along a way that works, when the player does not get on.
+    for i in 0..w.clue.len() {
+        let s = w.clue[i]
+        let run = 0.5 + 0.5 * (i.to_f32() * 0.35 - seconds * 5.0).cos()
+        p.c.circle(s.x.to_f32() + 0.5, s.y.to_f32() + 0.5, 0.9 + run, nullblood.r2d.Style { fill: nullblood.r2d.GOLD.alpha(0.15 + 0.65 * run * run), blend: .Add, soft: 1.0 })
+    }
+    // Before the first gold flows, the place to burn calls.
+    if w.stage == 0 && w.hearts[1].gold == 0 {
+        let s = w.hearts[0].at
+        let call = 0.5 - 0.5 * (seconds * 6.2832).cos()
+        p.c.circle(s.x.to_f32() + 0.5, (s.y - SPRING - 4).to_f32(), 8.0 + 3.0 * call, nullblood.r2d.Style { fill: nullblood.r2d.GOLD.alpha(0.12 + 0.45 * call), blend: .Add, soft: 9.0 })
+    }
+    p.c.hud()
+    let since = w.since.to_f32() * nullblood.DT
+    if w.phase == .Wait {
+        p.c.wordmark("SMELT", 1.0)
+        p.c.hint("DRAG TO BURN A WAY", seconds, 1.0)
+    } else if w.phase == .Play {
+        let gone = 1.0 - std.f32.smoothstep(0.0, 0.5, w.time.to_f32() * nullblood.DT)
+        if gone > 0.0 { p.c.wordmark("SMELT", gone) }
+        if w.stage == 0 && w.time > 60 { p.c.hint("BURN A WAY TO THE EMPTY RING", seconds, std.f32.smoothstep(1.0, 1.6, w.time.to_f32() * nullblood.DT)) }
+    }
+    if p.card is .Some(_) {
+        let card = std.mem.take(mut p.card)
+        if card is .Some(r) { p.c.result(r, since - 0.9) }
+        p.card = move card
+    }
+}
+
+priv fn full(mut g: nullblood.gfx.Gpu, pass: nullblood.gfx.Pass, pipe: nullblood.gfx.RenderPipeline, group: nullblood.gfx.BindGroup) {
+    g.begin(pass)
+    g.use_render(pipe)
+    g.bind(0, group)
+    g.draw(3)
+    g.end()
+}
+
+priv fn Pipes.open(mut g: nullblood.gfx.Gpu) -> Pipes {
+    let f = nullblood.gfx.STAGE_FRAGMENT
+    let frame = g.buffer(nullblood.gfx.BufferDesc { label: "smelt frame", size: FRAME * 4, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let sampler = g.sampler(nullblood.gfx.SamplerDesc { label: "smooth", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+    let field_layout = g.bind_layout("smelt field", [nullblood.gfx.Slot.buffer(0, f, "uniform"), nullblood.gfx.Slot.sampler(1, f, "filtering"), nullblood.gfx.Slot.texture(2, f, "uint"), nullblood.gfx.Slot.texture(4, f, "float")])
+    let paint_layout = g.bind_layout("smelt paint", [
+        nullblood.gfx.Slot.buffer(0, f, "uniform"), nullblood.gfx.Slot.sampler(1, f, "filtering"), nullblood.gfx.Slot.texture(2, f, "uint")
+        nullblood.gfx.Slot.texture(3, f, "float"), nullblood.gfx.Slot.texture(4, f, "float"), nullblood.gfx.Slot.texture(5, f, "float")
+        nullblood.gfx.Slot.texture(6, f, "float"), nullblood.gfx.Slot.sampler(7, f, "filtering"), nullblood.gfx.Slot.texture(8, f, "float")
+    ])
+    let wrap = g.sampler(nullblood.gfx.SamplerDesc { label: "wrap" })
+    let noise = grain(mut g)
+    let light_module = g.shader("smelt light", "$FRAME_WGSL$FIELD_WGSL")
+    let paint_module = g.shader("smelt paint", "$FRAME_WGSL$NOISE_WGSL$PAINT_WGSL")
+    Pipes {
+        frame, sampler, field_layout, paint_layout, wrap, noise, rock: rock(mut g, noise, wrap)
+        field: pipe(mut g, "field_in", field_layout, light_module)
+        paint: pipe(mut g, "paint", paint_layout, paint_module)
+    }
+}
+
+priv fn pipe(mut g: nullblood.gfx.Gpu, entry: str, layout: nullblood.gfx.BindLayout, module: nullblood.gfx.Shader, format: str = HDR) -> nullblood.gfx.RenderPipeline {
+    g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "smelt $entry", layout: g.pipeline_layout([layout]), vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: entry.clone(), targets: [nullblood.gfx.Target { format: format.clone() }] })
+    })
+}
+
+priv fn texture(mut g: nullblood.gfx.Gpu, label: str, format: str, w: u64, h: u64, usage: u32) -> nullblood.gfx.Texture {
+    g.texture(nullblood.gfx.TextureDesc {
+        label: label.clone(), format: format.clone(), usage: usage | nullblood.gfx.TEXTURE_BINDING
+        size: nullblood.gfx.Extent { width: w.to_u32(), height: h.to_u32() }
+    })
+}
+
+/// The texels of the light for the cells in view and the margin, and the cells for each texel. When the view opens at the end, a texel has more cells.
+priv fn light_size(g: nullblood.gfx.Gpu, w: World) -> (u64, u64, u64) {
+    let (width, height) = (g.width.to_f32(), g.height.to_f32())
+    let scale = if w.bench > 0 { whole(w, width, height) } else { cell_size(width / g.dpr, height / g.dpr) * g.dpr }
+    let unit: u64 = 1
+    loop {
+        let (a, b) = (light_side(width / scale, w.land.w, unit), light_side(height / scale, w.land.h, unit))
+        if a * b <= if unit == 1 { MOST } else { MOST_WIDE } { return (a, b, unit) }
+        unit += 1
+    }
+}
+
+priv fn light_side(cells: f32, land: u64, unit: u64) -> u64 {
+    nullblood.r2d.Radiance.fit(std.num.min((cells + 2.0 * MARGIN).to_u64(), land) / unit)
+}
+
+/// Pixels for each cell when the full land is in view.
+priv fn whole(w: World, width: f32, height: f32) -> f32 { std.f32.max(width / w.land.w.to_f32(), height / w.land.h.to_f32()) }
+
+/// The cells that the light covers when the view is `wide` × `high` cells around `x`, `y`.
+priv fn Stage.window_at(s: Stage, x: f32, y: f32, wide: f32, high: f32) -> [f32; 4] {
+    let (w, h) = (s.light.width.to_f32(), s.light.height.to_f32())
+    let unit = std.f32.max(s.unit, std.f32.max(wide / w, high / h))
+    [corner(x, w * unit, s.w, unit), corner(y, h * unit, s.h, unit), w * unit, h * unit]
+}
+
+priv fn corner(middle: f32, size: f32, land: u64, unit: f32) -> f32 {
+    let snap = SNAP * unit
+    let at = ((middle - size * 0.5) / snap + 0.5).floor() * snap
+    std.f32.max(std.f32.min(at, land.to_f32() - size), 0.0)
+}
+
+/// 256 × 256 random texels.
+priv fn grain(mut g: nullblood.gfx.Gpu) -> nullblood.gfx.TextureView {
+    let t = texture(mut g, "smelt noise", "rgba8unorm", 256, 256, nullblood.gfx.TEXTURE_COPY_DST)
+    let r = nullblood.feel.Rand.stream(1, 1)
+    let texels = Vec.with_capacity<u32>(256 * 256)
+    for _ in 0..256 * 256 { texels.push((r.next() >> 32).to_u32()) }
+    g.write_texture(t, 0, 0, nullblood.gfx.Extent { width: 256, height: 256 }, 1024, texels)
+    g.view(nullblood.gfx.ViewDesc { texture: t })
+}
+
+/// The still part of the ground, made one time.
+priv fn rock(mut g: nullblood.gfx.Gpu, noise: nullblood.gfx.TextureView, wrap: nullblood.gfx.Sampler) -> nullblood.gfx.TextureView {
+    let f = nullblood.gfx.STAGE_FRAGMENT
+    let view = g.view(nullblood.gfx.ViewDesc { texture: texture(mut g, "smelt rock", "rgba8unorm", 1024, 1024, nullblood.gfx.TEXTURE_TARGET) })
+    let layout = g.bind_layout("smelt rock", [nullblood.gfx.Slot.texture(6, f, "float"), nullblood.gfx.Slot.sampler(7, f, "filtering")])
+    let module = g.shader("smelt rock", "$NOISE_WGSL$BAKE_WGSL")
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "smelt rock", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+    let group = g.bind_group("smelt rock", layout, [nullblood.gfx.Bind.view(6, noise), nullblood.gfx.Bind.sampler(7, wrap)])
+    let bake = pipe(mut g, "bake", layout, module, "rgba8unorm")
+    full(mut g, pass, bake, group)
+    view
+}
+
+priv fn Stage.open(mut g: nullblood.gfx.Gpu, p: Pipes, w: u64, h: u64, light_w: u64, light_h: u64, unit: u64) -> Stage {
+    let matter = texture(mut g, "smelt matter", "rg8uint", w, h, nullblood.gfx.TEXTURE_COPY_DST)
+    let matter_view = g.view(nullblood.gfx.ViewDesc { texture: matter })
+    let light = nullblood.r2d.Radiance.open(mut g, light_w, light_h)
+    Stage {
+        w, h, matter, unit: unit.to_f32()
+        field_group: g.bind_group("smelt field", p.field_layout, [
+            nullblood.gfx.Bind.buffer(0, p.frame, 0, FRAME * 4), nullblood.gfx.Bind.sampler(1, p.sampler)
+            nullblood.gfx.Bind.view(2, matter_view), nullblood.gfx.Bind.view(4, light.light)
+        ])
+        paint_group: g.bind_group("smelt paint", p.paint_layout, [
+            nullblood.gfx.Bind.buffer(0, p.frame, 0, FRAME * 4), nullblood.gfx.Bind.sampler(1, p.sampler), nullblood.gfx.Bind.view(2, matter_view)
+            nullblood.gfx.Bind.view(3, light.field), nullblood.gfx.Bind.view(4, light.light), nullblood.gfx.Bind.view(5, light.toward)
+            nullblood.gfx.Bind.view(6, p.noise), nullblood.gfx.Bind.sampler(7, p.wrap), nullblood.gfx.Bind.view(8, p.rock)
+        ])
+        light: move light
+    }
+}
+
+priv fn Screen.open(mut g: nullblood.gfx.Gpu) -> Screen {
+    let scene = texture(mut g, "smelt scene", HDR, g.width.to_u64(), g.height.to_u64(), nullblood.gfx.TEXTURE_TARGET)
+    let view = g.view(nullblood.gfx.ViewDesc { texture: scene })
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "smelt paint", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+    let over = g.pass(nullblood.gfx.PassDesc { label: "shapes", color_attachments: [nullblood.gfx.ColorAttachment { view, load_op: "load" }] })
+    Screen { scene, view, pass, over }
+}

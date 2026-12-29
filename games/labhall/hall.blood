@@ -1,0 +1,129 @@
+/// The plan of the hall: 64 x 64 statues on plinths, in 8 blocks across and 4 blocks along. A wide nave is in the
+/// middle. Columns with open arches stand between the blocks. There is no roof.
+namespace labhall
+
+pub const SIDE: u32 = 64
+pub const STATUES: u32 = SIDE * SIDE
+const TAU: f32 = 6.2831853
+
+/// Between two statues in a row, and between two rows.
+const ACROSS: f32 = 2.3
+const ALONG: f32 = 2.7
+/// Extra space between blocks: the side aisles, the nave and the cross aisles.
+const AISLE: f32 = 2.6
+const NAVE: f32 = 6.4
+const CROSS: f32 = 4.6
+const PLINTH: f32 = 0.46
+
+/// The statue at the end of the flight: next to the nave, at the front of a block. It has no turn and size 1.
+pub const HERO: u32 = 32 * SIDE + 32
+
+/// The place of column `i` from the left.
+priv fn across(i: u32) -> f32 {
+    let k = (i.to_f32() - 31.5) * ACROSS + ((i / 8).to_f32() - 3.5) * AISLE
+    if i < 32 { k - (NAVE - AISLE) * 0.5 } else { k + (NAVE - AISLE) * 0.5 }
+}
+
+/// The place of row `j` from the front.
+priv fn along(j: u32) -> f32 { (31.5 - j.to_f32()) * ALONG + (1.5 - (j / 16).to_f32()) * CROSS }
+
+@overflow(wrap)
+priv fn random(i: u32, salt: u32) -> f32 {
+    let h = (i * 0x9e37_79b1) ^ (salt * 0x85eb_ca77)
+    let m = (h ^ (h >> 15)) * 0x2c1b_3c6d
+    ((m ^ (m >> 12)) & 0xffff).to_f32() / 65535.0
+}
+
+/// The foot of statue `i`.
+pub fn foot(i: u32) -> math.Vec3 { math.Vec3.new(across(i % SIDE), PLINTH, along(i / SIDE)) }
+
+/// All statues. Each has its own small turn, height and tint.
+pub fn statues(material: nullblood.r3d.MaterialId) -> Vec<nullblood.r3d.Instance> {
+    let out: Vec<nullblood.r3d.Instance> = []
+    out.reserve(STATUES.to_u64())
+    for i in 0..STATUES {
+        let hero = i == HERO
+        let tall = if hero { 1.0 } else { 0.95 + 0.10 * random(i, 1) }
+        let turn = if hero { 0.0 } else { (random(i, 2) - 0.5) * 0.36 }
+        let warm = random(i, 3)
+        let pale = 0.86 + 0.14 * random(i, 4)
+        out.push(nullblood.r3d.Instance {
+            at: foot(i), turn: math.Quat.from_rotation_y(turn), scale: math.Vec3.new(1.0, tall, 1.0), material
+            tint: if hero { math.Vec3.ONE } else { math.Vec3.new(pale, pale * (0.965 + 0.035 * warm), pale * (0.90 + 0.10 * warm)) }
+        })
+    }
+    out
+}
+
+/// The floor, the plinths, the columns and the arches.
+pub fn build(mut s: nullblood.r3d.Scene) {
+    let floor = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x7A736A), second: nullblood.r3d.rgb(0x3E3B38), mottle: 0.55, rough: 0.17, finish: .Tiles, size: 5.4, relief: 0.22, grain: 0.5
+    })
+    let _ = s.place(s.mesh(nullblood.r3d.plane(3000.0, 3000.0)), nullblood.r3d.Instance { material: floor }, nullblood.r3d.STANDARD, false)
+
+    let base = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x9C9184), second: nullblood.r3d.rgb(0x5E564D), mottle: 0.5, rough: 0.45, finish: .Stone, size: 1.4, relief: 0.35
+    })
+    let block = nullblood.r3d.box(1.00, 0.12, 1.00, 0.02, 2)
+    block.add(nullblood.r3d.box(0.86, 0.36, 0.86, 0.015, 2), math.Vec3.new(0.0, 0.22, 0.0))
+    let simple = nullblood.r3d.box(0.88, 0.46, 0.88, 0.01, 1)
+    let low = nullblood.r3d.Shape.new()
+    low.add(simple, math.Vec3.new(0.0, 0.17, 0.0))
+    let plinths: Vec<nullblood.r3d.Instance> = []
+    for i in 0..STATUES {
+        let at = foot(i)
+        plinths.push(nullblood.r3d.Instance { at: math.Vec3.new(at.x, 0.06, at.z), material: base, tint: math.Vec3.splat(0.85 + 0.15 * random(i, 5)) })
+    }
+    let _ = s.group(s.mesh_levels([block, low]), plinths)
+
+    let stone = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0xCBBBA2), second: nullblood.r3d.rgb(0x7D6C58), mottle: 0.6, rough: 0.7, finish: .Stone, size: 2.8, relief: 0.6
+    })
+    // Column lines at both sides of the nave, in two of the side aisles and at the outer sides.
+    let columns: Vec<nullblood.r3d.Instance> = []
+    let arches: Vec<nullblood.r3d.Instance> = []
+    let lines: Vec<f32> = [across(31) + 1.5, across(32) - 1.5, across(0) - 2.2, across(63) + 2.2]
+    for b in [1u32, 5] { lines.push((across(b * 8 + 7) + across(b * 8 + 8)) * 0.5) }
+    // The start keeps the shadows of the columns and the arches off the statue at the end of the flight.
+    let (start, bay) = (along(63) - 12.4, (along(0) - along(63) + 17.6) / BAYS.to_f32())
+    for x in lines {
+        for k in 0..=BAYS {
+            let z = start + k.to_f32() * bay
+            columns.push(nullblood.r3d.Instance { at: math.Vec3.new(x, 0.0, z), material: stone, tint: math.Vec3.splat(0.85 + 0.15 * random(columns.len().to_u32(), 6)) })
+            if k < BAYS { arches.push(nullblood.r3d.Instance { at: math.Vec3.new(x, SPRING, z + bay * 0.5), turn: math.Quat.from_rotation_y(TAU * 0.25), material: stone }) }
+        }
+    }
+    let _ = s.group(s.mesh_levels([column(64), column(20), column(8)]), columns)
+    let _ = s.group(s.mesh_levels([arch(bay * 0.5, 40), arch(bay * 0.5, 12)]), arches)
+}
+
+const BAYS: u32 = 21
+/// The arches start at this height.
+const SPRING: f32 = 9.0
+
+priv fn column(sides: u32) -> nullblood.r3d.Shape {
+    let points: Vec<math.Vec2> = []
+    for (r, y) in [(0.0f32, 0.0f32), (0.62, 0.0), (0.62, 0.30), (0.56, 0.34), (0.58, 0.42), (0.50, 0.52), (0.44, 0.60), (0.43, 3.5), (0.37, 8.2), (0.42, 8.26), (0.38, 8.34), (0.44, 8.55), (0.60, 8.78), (0.62, 9.0), (0.0, 9.0)] {
+        points.push(math.Vec2.new(r, y))
+    }
+    nullblood.r3d.lathe(points, sides)
+}
+
+/// Half a ring with a smaller ring below it.
+priv fn arch(radius: f32, steps: u32) -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    for (outer, inner, depth) in [(radius + 0.24, radius - 0.24, 0.86f32), (radius - 0.20, radius - 0.42, 0.52)] {
+        let line: Vec<math.Vec2> = []
+        for i in 0..=steps {
+            let (sin, cos) = (i.to_f32() / steps.to_f32() * TAU * 0.5).sin_cos()
+            line.push(math.Vec2.new(cos * outer, sin * outer * 1.12))
+        }
+        for i in 0..=steps {
+            let (sin, cos) = ((1.0 - i.to_f32() / steps.to_f32()) * TAU * 0.5).sin_cos()
+            line.push(math.Vec2.new(cos * inner, sin * inner * 1.12))
+        }
+        out.add(nullblood.r3d.extrude(line, depth, 0.04))
+    }
+    out
+}

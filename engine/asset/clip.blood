@@ -1,0 +1,93 @@
+/// Moves the nodes of a model with a clip.
+namespace nullblood.asset
+
+@derive(Copy)
+enum Path { At, Turn, Size }
+@derive(Copy)
+enum Blend { Step, Linear, Cubic }
+
+pub struct Clip { pub name: str, pub seconds: f32, tracks: Vec<Track> }
+
+struct Track { node: u32, path: Path, blend: Blend, times: Vec<f32>, values: Vec<f32> }
+
+/// The matrix of each node, in the space of the model, at `seconds` of a clip. The clip starts again at its end.
+/// With no clip, each node is at rest.
+pub fn Glb.pose(g: Glb, clip: Option<u32>, seconds: f32) -> Vec<math.Mat4> { g.places(g.poses(clip, seconds)) }
+
+/// The place of each node in relation to its parent.
+fn Glb.poses(g: Glb, clip: Option<u32>, seconds: f32) -> Vec<Pose> {
+    let poses = Vec.with_capacity<Pose>(g.nodes.len())
+    for n in g.nodes { poses.push(n.rest) }
+    if clip is .Some(i) {
+        let c = g.clips[i.to_u64()]
+        let turns = if c.seconds > 0.0 { seconds / c.seconds } else { 0.0 }
+        let time = (turns - turns.floor()) * c.seconds
+        for t in c.tracks { t.apply(time, mut poses[t.node.to_u64()]) }
+    }
+    poses
+}
+
+/// From the places in relation to the parents to the places in the model.
+fn Glb.places(g: Glb, poses: [Pose]) -> Vec<math.Mat4> {
+    let out: Vec<math.Mat4> = Vec.filled<math.Mat4>(g.nodes.len(), math.Mat4.IDENTITY)
+    for index in order_of(g.nodes) {
+        let i = index.to_u64()
+        let (n, p) = (g.nodes[i], poses[i])
+        let own = n.fixed ?? math.Mat4.from_scale_rotation_translation(p.size, p.turn, p.at)
+        out[i] = if n.parent is .Some(up) { out[up.to_u64()].mul(own) } else { own }
+    }
+    out
+}
+
+/// The matrix of each bone: from the rest shape to its place in the space of the model.
+pub fn Rig.bones(r: Rig, places: [math.Mat4]) -> Vec<math.Mat4> {
+    let out = Vec.with_capacity<math.Mat4>(r.joints.len())
+    for i in 0..r.joints.len() { out.push(places[r.joints[i].to_u64()].mul(r.inverse[i])) }
+    out
+}
+
+priv fn Track.apply(t: Track, time: f32, mut pose: Pose) {
+    // The last key at or before `time`.
+    let (low, high): (u64, u64) = (0, t.times.len())
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if t.times[middle] <= time { low = middle } else { high = middle }
+    }
+    let next = std.num.min(low + 1, t.times.len() - 1)
+    let span = t.times[next] - t.times[low]
+    let part = if span > 0.0 { std.f32.clamp((time - t.times[low]) / span, 0.0, 1.0) } else { 0.0 }
+    if t.path is .Turn {
+        let turn = if t.blend is .Linear { t.quat(low).slerp(t.quat(next), part) } else {
+            let v = t.blended(low, next, part, span, 4)
+            math.Quat.from_xyzw(v[0], v[1], v[2], v[3])
+        }
+        pose.turn = turn.normalize_or_identity()
+        return
+    }
+    let v = t.blended(low, next, part, span, 3)
+    let value = math.Vec3.new(v[0], v[1], v[2])
+    if t.path is .At { pose.at = value } else { pose.size = value }
+}
+
+priv fn Track.quat(t: Track, key: u64) -> math.Quat {
+    let k = key * 4
+    math.Quat.from_xyzw(t.values[k], t.values[k + 1], t.values[k + 2], t.values[k + 3]).normalize_or_identity()
+}
+
+/// A cubic key has three rows: the slope before it, the value and the slope after it.
+priv fn Track.blended(t: Track, low: u64, next: u64, part: f32, span: f32, lanes: u64) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    let (x, x2, x3) = (part, part * part, part * part * part)
+    for i in 0..lanes {
+        out[i] = match t.blend {
+            .Step => t.values[low * lanes + i]
+            .Linear => { let a = t.values[low * lanes + i]; a + (t.values[next * lanes + i] - a) * x }
+            .Cubic => {
+                let (a, b) = (low * 3 * lanes + i, next * 3 * lanes + i)
+                (2.0 * x3 - 3.0 * x2 + 1.0) * t.values[a + lanes] + (x3 - 2.0 * x2 + x) * span * t.values[a + 2 * lanes]
+                    + (3.0 * x2 - 2.0 * x3) * t.values[b + lanes] + (x3 - x2) * span * t.values[b]
+            }
+        }
+    }
+    out
+}

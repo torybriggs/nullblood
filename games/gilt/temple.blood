@@ -1,0 +1,213 @@
+/// All things that stand on the island and in the sea. It fills the scene one time.
+/// The parts that change (halos, bowls) stay in `Temple`.
+namespace gilt
+
+pub struct Temple {
+    halos: nullblood.r3d.Group
+    bowls: nullblood.r3d.Group
+    fires: nullblood.r3d.Group
+    metal: nullblood.r3d.MaterialId
+    /// The lists of one picture. They stay, so a frame allocates nothing.
+    halo_list: Vec<nullblood.r3d.Instance> = []
+    bowl_list: Vec<nullblood.r3d.Instance> = []
+    fire_list: Vec<nullblood.r3d.Instance> = []
+}
+
+const IDOL_SIZE: f32 = 1.25
+const LAMP_SIZE: f32 = 0.9
+
+/// The turn of a shape that looks to -Z, for a heading.
+fn facing(heading: f32) -> math.Quat { math.Quat.from_rotation_y(-heading) }
+
+fn Temple.build(mut s: nullblood.r3d.Scene, l: Level, stone: nullblood.r3d.Look) -> Temple {
+    let floor = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x4B4759), second: nullblood.r3d.rgb(0x282534), mottle: 0.8, rough: 0.62, finish: .Stone
+        size: 2.4, relief: 1.0, wear: 0.45, worn: nullblood.r3d.rgb(0x5C586C), worn_metal: 0.0
+    })
+    let wall = s.material(nullblood.r3d.Material {
+        color: nullblood.r3d.rgb(0x45424F), second: nullblood.r3d.rgb(0x2A2834), mottle: 0.6, rough: 0.78, finish: .Stone
+        size: 3.2, relief: 1.3, wear: 0.12, worn: nullblood.r3d.rgb(0x504C5C), worn_metal: 0.0
+    })
+    let metal = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x4A3A2A), second: nullblood.r3d.rgb(0x20303A), mottle: 0.6, metal: 1.0, rough: 0.5, finish: .Metal, size: 0.8 })
+    let water = s.material(nullblood.r3d.Material { finish: .Smooth, relief: 0.0, grain: 0.0 })
+    // y: the gilt map lies below this stone.
+    let ground = math.Vec4.new(1.0, 1.0, 0.0, 0.0)
+    let plain = math.Vec4.new(1.0, 0.0, 0.0, 0.0)
+
+    for i in 0..l.strips.len() {
+        let p = l.strips[i]
+        if p.shape == .Disc {
+            let _ = s.place(s.mesh(round_paving(p, i.to_u32())), nullblood.r3d.Instance { material: floor, data: ground }, stone)
+            let _ = s.place(s.mesh(drum(p, i.to_u32())), nullblood.r3d.Instance { material: wall, data: plain }, stone)
+        } else {
+            let disc_before = i > 0 && l.strips[i - 1].shape == .Disc
+            let disc_after = i + 1 < l.strips.len() && l.strips[i + 1].shape == .Disc
+            let _ = s.place(s.mesh(paving(p, i.to_u32())), nullblood.r3d.Instance { material: floor, data: ground }, stone)
+            let _ = s.place(s.mesh(viaduct(p, disc_before, disc_after, i.to_u32())), nullblood.r3d.Instance { material: wall, data: plain }, stone)
+        }
+    }
+
+    let idols: Vec<nullblood.r3d.Instance> = []
+    let arches: Vec<nullblood.r3d.Instance> = []
+    let ruins: Vec<nullblood.r3d.Instance> = []
+    for i in 0..IDOLS {
+        let d = l.idols[i]
+        idols.push(nullblood.r3d.Instance { at: d.at, turn: facing(d.heading), scale: math.Vec3.splat(IDOL_SIZE), material: wall, data: ground })
+        // The way out goes through an arch, so the player sees where to go.
+        let one = nullblood.r3d.Instance { at: d.arch(), turn: facing(d.exit), scale: math.Vec3.new(1.62, 1.55, 1.15), material: wall, data: plain }
+        if i % 3 == 1 { ruins.push(one) } else { arches.push(one) }
+    }
+    let _ = s.group(s.mesh(idol()), idols, stone)
+    let _ = s.group(s.mesh(arch(3, false)), arches, stone)
+    let _ = s.group(s.mesh(arch(8, true)), ruins, stone)
+
+    let _ = s.place(s.mesh(ring()), nullblood.r3d.Instance {
+        at: l.gate.add(math.Vec3.new(0.0, RING - 0.75, 0.0)).add(ahead(l.gate_heading).scale(2.4)), turn: facing(l.gate_heading), material: wall, data: plain
+    }, stone)
+
+    let posts: Vec<nullblood.r3d.Instance> = []
+    for p in l.lamps { posts.push(nullblood.r3d.Instance { at: p.at, turn: facing(p.heading), scale: math.Vec3.splat(LAMP_SIZE), material: wall, data: plain }) }
+    let _ = s.group(s.mesh(lamp_post()), posts, stone)
+
+    columns(mut s, l, wall, stone)
+    let _ = s.place(s.mesh(nullblood.r3d.plane(1400.0, 1400.0)), nullblood.r3d.Instance { at: math.Vec3.new(0.0, SEA, 0.0), material: water, data: math.Vec4.new(1.0, 0.0, KIND_SEA, 0.0) }, stone, false)
+
+    let halo = s.mesh(nullblood.r3d.torus(0.62, 0.035, 72))
+    let bowl_light = s.mesh(nullblood.r3d.sphere(0.24, 24))
+    Temple {
+        halos: s.group(halo, [], stone)
+        bowls: s.group(bowl_light, [], stone, false)
+        fires: s.group(bowl_light, [], stone, false)
+        metal
+    }
+}
+
+/// Ruined columns in the sea, a colonnade that leads to the moon, and giants in the fog.
+priv fn columns(mut s: nullblood.r3d.Scene, l: Level, wall: nullblood.r3d.MaterialId, stone: nullblood.r3d.Look) {
+    let r = nullblood.feel.Rand.stream(41, 11)
+    let plain = math.Vec4.new(1.0, 0.0, 0.0, 0.0)
+    let kinds: Vec<Vec<nullblood.r3d.Instance>> = [[], [], []]
+    let tries: u32 = 0
+    let made: u32 = 0
+    while made < 64 && tries < 2000 {
+        tries += 1
+        let a = r.unit() * TAU
+        let far = 18.0 + r.unit() * 72.0
+        let at = math.Vec3.new(a.cos() * far, SEA - 1.0, a.sin() * far)
+        if from_path(l, at) < 8.5 { continue }
+        made += 1
+        let size = r.range(0.9, 1.5)
+        kinds[r.below(3).to_u64()].push(nullblood.r3d.Instance {
+            at, turn: facing(r.below(4).to_f32() * TAU / 4.0 + r.spread() * 0.2).mul(math.Quat.from_rotation_x(r.spread() * 0.05))
+            scale: math.Vec3.new(size, size, size), material: wall, data: plain
+        })
+    }
+    // Two rows from the start to the horizon.
+    for i in 0..11 {
+        for side in [-1.0f32, 1.0] {
+            let at = math.Vec3.new(-41.0 + side * 11.0 + i.to_f32() * 2.0, SEA - 1.0, 14.0 - i.to_f32() * 13.0)
+            if from_path(l, at) < 6.0 { continue }
+            let kind: u64 = if i % 4 == 1 && side > 0.0 { 2 } else if i % 5 == 3 { 1 } else { 0 }
+            kinds[kind].push(nullblood.r3d.Instance { at, scale: math.Vec3.new(1.5, 1.45, 1.5), material: wall, data: plain })
+        }
+    }
+    let _ = s.group(s.mesh(column(19.0, true, 1)), kinds[0], stone)
+    let _ = s.group(s.mesh(column(13.0, false, 2)), kinds[1], stone)
+    let _ = s.group(s.mesh(column(16.5, false, 3)), kinds[2], stone)
+
+    let giants: Vec<nullblood.r3d.Instance> = []
+    for g in [[-4.0f32, -92.0, 0.0], [-92.0, -46.0, 1.9], [88.0, -30.0, -1.7], [30.0, 96.0, 3.3], [-78.0, 62.0, 2.5]] {
+        giants.push(nullblood.r3d.Instance { at: math.Vec3.new(g[0], SEA - 4.0, g[1]), turn: facing(g[2] + TAU * 0.5), scale: math.Vec3.splat(15.0), material: wall, data: plain })
+    }
+    let _ = s.group(s.mesh(idol()), giants, stone)
+}
+
+priv fn from_path(l: Level, at: math.Vec3) -> f32 {
+    let least: f32 = 1000.0
+    for i in 0..(l.marks.len() / 4) {
+        let m = l.marks[i * 4].at
+        least = std.f32.min(least, std.f32.hypot(m.x - at.x, m.z - at.z))
+    }
+    least
+}
+
+/// `heat` is the light of each idol, 0 to 1. `now` is in ticks.
+fn Temple.update(mut t: Temple, mut s: nullblood.r3d.Scene, w: World, heat: [f32; 6], dawn: f32, time: f32) {
+    t.halo_list.clear()
+    t.bowl_list.clear()
+    t.fire_list.clear()
+    let calm = 1.0 - dawn * 0.8
+    let next: u64 = 0
+    while next < IDOLS && w.woke[next] > 0 { next += 1 }
+    for i in 0..IDOLS {
+        let d = w.level.idols[i]
+        let turn = facing(d.heading)
+        let k = heat[i]
+        // The next idol waits with a small light that breathes.
+        let call = if i == next { 0.10 + 0.06 * (time * 2.4).sin() } else { 0.0 }
+        let flare = k * (1.0 + 2.0 * std.f32.max(1.0 - (k - 0.6).abs() * 2.5, 0.0) * (1.0 - k))
+        let place = d.at.add(turn.mul_vec3(HALO.scale(IDOL_SIZE)))
+        t.halo_list.push(nullblood.r3d.Instance {
+            at: place, turn: turn.mul(math.Quat.from_rotation_x(TAU / 4.0)), scale: math.Vec3.splat(IDOL_SIZE * (1.0 + 0.10 * k))
+            material: t.metal, data: math.Vec4.new(flare + call * 0.6, 3.2 * calm, KIND_FLAME, 0.0)
+        })
+        let at = d.at.add(turn.mul_vec3(BOWL.scale(IDOL_SIZE)))
+        let size = 0.55 + 0.5 * k + 0.04 * nullblood.feel.wave(i.to_u32() + 9, time * 5.0)
+        t.bowl_list.push(nullblood.r3d.Instance { at, scale: math.Vec3.new(size, size * (1.0 + 0.3 * k), size), material: t.metal, data: math.Vec4.new(flare + call, 7.0 * calm, KIND_FLAME, 0.0) })
+        if k > 0.0 || call > 0.0 {
+            s.lights.push(nullblood.r3d.Light {
+                at: at.add(math.Vec3.new(0.0, 0.5, 0.0)).add(ahead(d.heading).scale(0.5)), color: math.Vec3.new(1.0, 0.42, 0.10)
+                power: (36.0 * flare + 10.0 * call) * calm, range: 24.0, radius: 0.4
+            })
+        }
+    }
+    for i in 0..w.level.lamps.len() {
+        let p = w.level.lamps[i]
+        if !w.burns(i) {
+            // An ember waits in the bowl.
+            let size = 0.26 + 0.05 * nullblood.feel.wave(i.to_u32() + 40, time * 3.0)
+            t.fire_list.push(nullblood.r3d.Instance { at: p.at.add(math.Vec3.new(0.0, 0.80 * LAMP_SIZE, 0.0)), scale: math.Vec3.splat(size), material: t.metal, data: math.Vec4.new(0.7, 3.0 * calm, KIND_FLAME, 0.0) })
+            continue
+        }
+        let young = if i == w.last_lamp.to_u64() { std.f32.min((w.tick - w.lit_tick).to_f32() / 14.0, 1.0) } else { 1.0 }
+        let flicker = 1.0 + 0.10 * nullblood.feel.wave(i.to_u32() + 40, time * 6.0)
+        let at = p.at.add(math.Vec3.new(0.0, 0.86 * LAMP_SIZE, 0.0))
+        let size = young * 0.62 * flicker
+        t.fire_list.push(nullblood.r3d.Instance { at, scale: math.Vec3.new(size, size * 1.35, size), material: t.metal, data: math.Vec4.new(1.0 + (1.0 - young) * 2.0, 6.0 * calm, KIND_FLAME, 0.0) })
+        // Only the near lamps give light. The far ones are points in the fog.
+        if s.lights.len() < 60 && at.distance(s.camera.eye) < 48.0 {
+            s.lights.push(nullblood.r3d.Light { at: at.add(math.Vec3.new(0.0, 0.25, 0.0)), color: math.Vec3.new(1.0, 0.46, 0.13), power: 6.5 * young * flicker * calm, range: 7.0, radius: 0.15 })
+        }
+    }
+    s.set(t.halos, t.halo_list)
+    s.set(t.bowls, t.bowl_list)
+    s.set(t.fires, t.fire_list)
+}
+
+/// The light of all flames in the mist.
+fn Temple.glow(_t: Temple, mut p: Sparks, w: World, heat: [f32; 6], dawn: f32, time: f32) {
+    let calm = 1.0 - dawn * 0.85
+    for i in 0..IDOLS {
+        let d = w.level.idols[i]
+        let turn = facing(d.heading)
+        if heat[i] > 0.0 {
+            let flash = 1.0 - heat[i]
+            p.glow(d.at.add(turn.mul_vec3(BOWL.scale(IDOL_SIZE))), 2.4 + 5.0 * flash, (0.30 + 1.2 * flash * heat[i]) * calm)
+            p.glow(d.at.add(turn.mul_vec3(HALO.scale(IDOL_SIZE))), 2.6, 0.14 * heat[i] * calm)
+        }
+    }
+    // The next idol calls: a slow light above its bowl.
+    for i in 0..IDOLS {
+        if w.woke[i] > 0 { continue }
+        let d = w.level.idols[i]
+        p.glow(d.at.add(facing(d.heading).mul_vec3(BOWL.scale(IDOL_SIZE))), 1.5, 0.20 + 0.10 * (time * 2.4).sin())
+        break
+    }
+    for i in 0..w.level.lamps.len() {
+        if !w.burns(i) {
+            p.glow(w.level.lamps[i].at.add(math.Vec3.new(0.0, 0.8, 0.0)), 0.7, 0.12 * calm)
+            continue
+        }
+        p.glow(w.level.lamps[i].at.add(math.Vec3.new(0.0, 0.95, 0.0)), 1.25, 0.26 * calm * (1.0 + 0.12 * nullblood.feel.wave(i.to_u32() + 40, time * 6.0)))
+    }
+}

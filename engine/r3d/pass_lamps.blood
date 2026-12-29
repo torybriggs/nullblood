@@ -1,0 +1,227 @@
+/// Shadows of lamps. A lamp with `shadow` gets squares in the layers behind the cascades of the sun map: one large square
+/// for a spot, six small ones for a lamp that shines to all sides. The cost follows the lamps whose light the camera can see.
+///
+/// A layer has 16 cells in Morton order, so four cells in a row from a multiple of four are one large square.
+namespace nullblood.r3d
+
+const LAYER_CELLS: u32 = 16
+/// Two layers: eight spots, or five lamps to all sides.
+const MAX_CELLS: u32 = 32
+/// A square is a little wider than its light, so the filter does not read the next square.
+const MARGIN: f32 = 1.04
+
+/// One view of a lamp. `cell` is its first cell, `cells` is 1 or 4.
+@derive(Copy)
+struct Square { cell: u32, cells: u32, view: CullView, end: u64 = 0 }
+
+/// What the shader gets: the first cell + 1 or 0, the tangent of half of a square, and how strong the shadow is.
+@derive(Copy)
+struct LampSlot { cell: f32 = 0.0, tan: f32 = 1.0, strength: f32 = 1.0 }
+
+/// The WGSL parts. A scene has them only after `lamp_shadows`, so other games do not download them.
+struct LampText {
+    /// The filters for softness 0 and for the softness of the scene.
+    hard: str = ""
+    soft: str = ""
+    at_vertex: str = ""
+    at_pixel: str = ""
+}
+
+/// Lets each lamp with `shadow: true` make shadows. Call it in each frame before `draw`, after you set the camera and the lamps.
+/// The first call makes a new shadow map with two more layers and compiles the looks again. So also call it one time in `open`,
+/// before other parts take `inputs`.
+pub fn Scene.lamp_shadows(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.lamps.text.hard.is_empty() {
+        let layer = s.shadow_pass.layers.len().to_u32()
+        s.lamps.text = LampText {
+            hard: lamp_code(0, layer), soft: lamp_code(s.softness(), layer)
+            at_vertex: "if (power > 0) { power *= lamp_shadow(u32(k), v.world, n, vec2f(0)); }"
+            at_pixel: "if (any(power > vec3f(0))) { power *= lamp_shadow(k, v.world, in.normal, pixel); }"
+        }
+        s.stale = true
+        s.shadow_pass.add_lamps(mut gpu, MAX_CELLS)
+        if s.screen is .Some(passes) {
+            let t = s.targets
+            let p = passes
+            p.shafts.resize(mut gpu, t.hdr, t.depth, WGSL_FRAME, s.buffers.frame, FRAME_BYTES, s.shadow_pass.view, s.shadow_pass.sampler, t.width, t.height)
+            s.screen = .Some(p)
+        }
+        s.link(mut gpu)
+    }
+    s.lamps.plan(s.lights, s.camera.eye, cull_view(s.clean_projection(), true, 0.0, 0.0))
+    s.lamps.send(mut gpu, s.shadow_pass.which)
+}
+
+struct Lamps {
+    text: LampText = LampText {}
+    /// `lamp_shadows` ran for this frame.
+    ready: bool = false
+    squares: Vec<Square> = []
+    slots: Vec<LampSlot> = []
+    /// The numbers of the lamps with a shadow, near ones first, and their distances.
+    order: Vec<u64> = []
+    away: Vec<f32> = []
+    matrices: Vec<f32> = []
+}
+
+fn Light.casts(l: Light) -> bool { l.shadow && l.power > 0.0 && l.range > l.near() * 1.01 }
+priv fn Light.cells(l: Light) -> u32 { if l.cone > 0.0 { 4 } else { 6 } }
+/// Nothing nearer to the lamp than this makes a shadow, so its own glass does not.
+priv fn Light.near(l: Light) -> f32 { std.f32.max(l.radius, 0.04) }
+
+/// Selects the squares of this frame. `camera` is the view of the picture.
+fn Lamps.plan(mut p: Lamps, lights: [Light], eye: math.Vec3, camera: CullView) {
+    p.squares.clear()
+    p.slots.clear()
+    p.order.clear()
+    p.away.clear()
+    p.matrices.clear()
+    p.ready = true
+    for i in 0..std.num.min(lights.len(), MAX_LIGHTS.to_u64()) {
+        p.slots.push(LampSlot {})
+        let l = lights[i]
+        if !l.casts() || !camera.sees(l.at.x, l.at.y, l.at.z, l.range) { continue }
+        // Sorted by the distance to the light, not to the lamp.
+        let far = l.at.sub(eye).length() - l.range * 0.5
+        let k = p.order.len()
+        p.order.push(i)
+        p.away.push(far)
+        while k > 0 && p.away[k - 1] > far {
+            p.order[k] = p.order[k - 1]
+            p.away[k] = p.away[k - 1]
+            k -= 1
+        }
+        p.order[k] = i
+        p.away[k] = far
+    }
+    // The first lamp with no room sets the distance at which the shadows of the others go away: so no shadow jumps.
+    let (kept, room): (u64, u32) = (0, MAX_CELLS)
+    while kept < p.order.len() && lights[p.order[kept]].cells() <= room {
+        room -= lights[p.order[kept]].cells()
+        kept += 1
+    }
+    let limit = if kept < p.order.len() { p.away[kept] } else { 1.0e9 }
+    let cell: u32 = 0
+    // Spots first, because a large square starts at a multiple of four.
+    for spots in [true, false] {
+        for k in 0..kept {
+            let l = lights[p.order[k]]
+            if (l.cone > 0.0) != spots { continue }
+            let strength = std.f32.clamp((limit - p.away[k]) * 2.0, 0.0, 1.0)
+            let tan = MARGIN * if spots { std.f32.min(l.cone, 1.45).tan() } else { 1.0 }
+            p.slots[p.order[k]] = LampSlot { cell: (cell + 1).to_f32(), tan, strength }
+            if spots {
+                let (right, up, aim) = spot_axes(l.aim)
+                p.square(camera, l, cell, 4, right, up, aim, tan)
+                cell += 4
+                continue
+            }
+            for side in [
+                (math.Vec3.Z, math.Vec3.Y, math.Vec3.X), (math.Vec3.X, math.Vec3.Z, math.Vec3.Y), (math.Vec3.X, math.Vec3.Y, math.Vec3.Z)
+            ] {
+                let (right, up, aim) = side
+                p.square(camera, l, cell, 1, right, up, aim, tan)
+                p.square(camera, l, cell + 1, 1, right, up, aim.neg(), tan)
+                cell += 2
+            }
+        }
+    }
+}
+
+/// The same axes as in `lamp_shadow`.
+priv fn spot_axes(aim: math.Vec3) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let ahead = aim.normalize_or_zero()
+    let right = ahead.cross(if ahead.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+    (right, right.cross(ahead), ahead)
+}
+
+priv fn Lamps.square(mut p: Lamps, camera: CullView, l: Light, cell: u32, cells: u32, right: math.Vec3, up: math.Vec3, aim: math.Vec3, tan: f32) {
+    // A ball around the light of this square. The camera does not need a square that it cannot see.
+    let middle = l.at.add(aim.scale(l.range * 0.58))
+    if cells == 1 && !camera.sees(middle.x, middle.y, middle.z, l.range * 0.83) { return }
+    let (near, k) = (l.near(), 1.0 / tan)
+    let deep = l.range / (l.range - near)
+    let m = math.Mat4.from_cols(
+        math.Vec4.new(right.x * k, up.x * k, aim.x * deep, aim.x), math.Vec4.new(right.y * k, up.y * k, aim.y * deep, aim.y)
+        math.Vec4.new(right.z * k, up.z * k, aim.z * deep, aim.z)
+        math.Vec4.new(0.0 - right.dot(l.at) * k, 0.0 - up.dot(l.at) * k, (0.0 - aim.dot(l.at) - near) * deep, 0.0 - aim.dot(l.at))
+    )
+    p.squares.push(Square { cell, cells, view: cull_view(m, false, 0.0, 0.0) })
+    push_mat(mut p.matrices, m)
+}
+
+/// Writes the matrices for `to_shadow`.
+fn Lamps.send(mut p: Lamps, mut gpu: nullblood.gfx.Gpu, which: nullblood.gfx.Buffer) {
+    for i in 0..p.squares.len() {
+        let at = (MAX_CASCADES + i.to_u32()) * 256
+        gpu.write_u32(which, at, [0, 1, 0, 0])
+        gpu.write_f32(which, at + 16, p.matrices.view_of()[i * 16..i * 16 + 16])
+    }
+}
+
+/// The place of a cell in its layer, in cells: the even bits are x and the odd bits are y.
+fn cell_place(cell: u32) -> (u32, u32) { ((cell & 1) | ((cell >> 1) & 2), ((cell >> 1) & 1) | ((cell >> 2) & 2)) }
+
+/// `lamp_shadow`: 1 is light. `k` is the number of the lamp in `lights`.
+const WGSL_LAMPS: str = r"
+fn lamp_shadow(k: u32, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
+    let lamp = lights[k];
+    if (lamp.slot < 1) { return 1; }
+    let spot = lamp.cone > -1.5;
+    var cell = u32(lamp.slot) - 1;
+    var d = world - lamp.at;
+    let far = length(d);
+    let lean = dot(normal, d) / far;
+    let layer_size = f32(textureDimensions(sun_map).x);
+    let size = layer_size * select(0.25, 0.5, spot);
+    // One texel along the surface, and more where the light comes from the side.
+    d -= normal * sign(lean) * (2 * lamp.spread * far / size) * (3.2 - 2.2 * abs(lean));
+    var p = d;
+    if (spot) {
+        let right = normalize(cross(lamp.aim, select(vec3f(0, 1, 0), vec3f(1, 0, 0), abs(lamp.aim.y) > 0.99)));
+        p = vec3f(dot(d, right), dot(d, cross(right, lamp.aim)), dot(d, lamp.aim));
+    } else {
+        let a = abs(d);
+        if (a.x >= a.y && a.x >= a.z) { p = d.zyx; }
+        else if (a.y >= a.z) { p = d.xzy; cell += 2; }
+        else { cell += 4; }
+        if (p.z < 0) { cell += 1; p.z = -p.z; }
+    }
+    if (p.z <= 0) { return 1; }
+    let near = max(lamp.radius, 0.04);
+    let place = vec2u((cell & 1) | ((cell >> 1) & 2), ((cell >> 1) & 1) | ((cell >> 2) & 2));
+    let edge = 2 / size;
+    let uv = clamp(p.xy / (p.z * lamp.spread) * vec2f(0.5, -0.5) + 0.5, vec2f(edge), vec2f(1 - edge));
+    let at = vec3f((vec2f(place) + uv * select(1.0, 2.0, spot)) / 4, lamp.range / (lamp.range - near) * (1 - near / p.z));
+    return mix(1.0, lamp_filter(LAMP_LAYER + i32(cell / 16), at, pixel, lamp.radius / (lamp.spread * 2 * p.z), near / lamp.range, select(0.25, 0.5, spot)), lamp.hold);
+}
+"
+
+/// The same filter as the sun.
+const LAMP_SMOOTH: str = "fn lamp_filter(layer: i32, at: vec3f, pixel: vec2f, wide: f32, near: f32, part: f32) -> f32 { return sun_filter(layer, at, pixel); }"
+/// With TAA the edge gets softer with the distance to the caster. `wide`: the size of the lamp in the map at this distance.
+const LAMP_SOFT: str = r"
+fn lamp_filter(layer: i32, at: vec3f, pixel: vec2f, wide: f32, near: f32, part: f32) -> f32 {
+    let cell = floor(at.xy / part) * part;
+    let turn = dither(pixel) * 6.2831853;
+    let spin = mat2x2f(cos(turn), sin(turn), -sin(turn), cos(turn));
+    let low = 1.5 / frame.splits.w;
+    let search = clamp(wide * part * 4, low * 2, 0.08 * part);
+    // Depth is not linear here: 1 - z is near / distance, and `open` is this for the surface.
+    let open = 1 - at.z * (1 - near);
+    var sum = 0.0;
+    var count = 0.0;
+    for (var i = 0; i < 8; i++) {
+        // The first one is the middle, or a small thing that is exactly in the way makes no shadow.
+        let uv = clamp(at.xy + spin * TAPS[i] * select(search, 0.0, i == 0), cell + low, cell + part - low);
+        let z = textureLoad(sun_map, vec2i(uv * frame.splits.w), layer, 0);
+        if (z < at.z) { sum += 1 - z * (1 - near); count += 1; }
+    }
+    if (count == 0) { return 1; }
+    let radius = clamp(wide * part * (sum / count / open - 1), low, 0.08 * part);
+    sum = 0;
+    for (var i = 0; i < 8; i++) { sum += sun_lookup(layer, vec3f(clamp(at.xy + spin * TAPS[i + 8] * radius, cell + low, cell + part - low), at.z)); }
+    return sum / 8;
+}
+"
+fn lamp_code(softness: u32, layer: u32) -> str { "${if softness == 2 { LAMP_SOFT } else { LAMP_SMOOTH }}${WGSL_LAMPS.replace("LAMP_LAYER", "${layer}")}" }

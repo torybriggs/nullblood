@@ -1,0 +1,178 @@
+/// Joints of the rider in the world, and the small tools that lay them: springs, places, limbs with two bones.
+namespace afterglow.bike
+
+const HAND_Z: f32 = 0.345
+const FOOT_Z: f32 = 0.175
+const SHOULDER_Z: f32 = 0.178
+const HIP_Z: f32 = 0.092
+/// Reach of an arm and of a leg in the plane of the ride.
+const ARM_REACH: f32 = 0.60552
+const LEG_REACH: f32 = 0.86604
+/// Place on the boot that stands on the peg, from the ankle.
+const PEG_X: f32 = 0.045
+const SOLE: f32 = -0.107
+const PI: f32 = 3.14159265
+
+/// The side of the camera is 0.
+fn side_of(i: u64) -> f32 { if i == 0 { 1.0 } else { -1.0 } }
+fn clamp(x: f32, a: f32, b: f32) -> f32 { std.f32.clamp(x, a, b) }
+fn wrap(a: f32) -> f32 { let (s, c) = a.sin_cos(); std.f32.atan2(s, c) }
+fn about(axis: math.Vec3, a: f32) -> math.Quat { math.Quat.from_axis_angle(axis, a) }
+fn spin(a: f32) -> math.Quat { math.Quat.from_rotation_z(a) }
+/// A boot points a little to the outside.
+fn boot(a: f32, i: u64) -> math.Quat { spin(a).mul(math.Quat.from_rotation_y(if i == 1 { 0.12 } else { -0.12 })) }
+
+/// A value on a spring.
+@derive(Copy)
+struct Bob { hz: f32, damping: f32, x: f32 = 0.0, v: f32 = 0.0 }
+fn Bob.to(mut b: Bob, goal: f32, dt: f32) -> f32 {
+    nullblood.feel.Spring { hz: b.hz, damping: b.damping }.step(dt).apply(mut b.x, mut b.v, goal)
+    b.x
+}
+fn Bob.rest(mut b: Bob, x: f32 = 0.0) { b.x = x; b.v = 0.0 }
+
+/// A place and a direction.
+@derive(Copy)
+struct Place { at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY }
+fn Place.put(a: Place, q: math.Vec3) -> math.Vec3 { a.turn.mul_vec3(q).add(a.at) }
+/// `b` in the space of `a`.
+fn Place.mul(a: Place, b: Place) -> Place { Place { at: a.put(b.at), turn: a.turn.mul(b.turn) } }
+/// A turn about a point.
+fn turn_at(turn: math.Quat, c: math.Vec3) -> Place { Place { at: c.sub(turn.mul_vec3(c)), turn } }
+
+@derive(Copy)
+struct Limb { root: math.Vec3 = math.Vec3.ZERO, mid: math.Vec3 = math.Vec3.ZERO, end: math.Vec3 = math.Vec3.ZERO }
+
+@derive(Copy)
+struct Bones {
+    /// Length of the limbs. 1 is real.
+    stretch: f32 = 1.0
+    hip: math.Vec3 = math.Vec3.ZERO, neck: math.Vec3 = math.Vec3.ZERO, head: math.Vec3 = math.Vec3.ZERO
+    /// x is front, y is up along the spine.
+    torso_turn: math.Quat = math.Quat.IDENTITY, hip_turn: math.Quat = math.Quat.IDENTITY, head_turn: math.Quat = math.Quat.IDENTITY
+    feet: [math.Quat; 2] = [math.Quat.IDENTITY; 2]
+    arms: [Limb; 2] = [Limb {}; 2], legs: [Limb; 2] = [Limb {}; 2]
+    /// 0 holds the bar, 1 is an open hand.
+    open: [f32; 2] = [0.0; 2]
+}
+
+priv fn Limb.lerp(a: Limb, b: Limb, t: f32) -> Limb { Limb { root: a.root.lerp(b.root, t), mid: a.mid.lerp(b.mid, t), end: a.end.lerp(b.end, t) } }
+
+fn Bones.blend(a: Bones, b: Bones, t: f32) -> Bones {
+    let k = a
+    k.hip = a.hip.lerp(b.hip, t)
+    k.neck = a.neck.lerp(b.neck, t)
+    k.head = a.head.lerp(b.head, t)
+    k.torso_turn = a.torso_turn.slerp(b.torso_turn, t)
+    k.hip_turn = a.hip_turn.slerp(b.hip_turn, t)
+    k.head_turn = a.head_turn.slerp(b.head_turn, t)
+    k.stretch = mixf(a.stretch, b.stretch, t)
+    for i in 0u64..2 {
+        k.feet[i] = a.feet[i].slerp(b.feet[i], t)
+        k.arms[i] = a.arms[i].lerp(b.arms[i], t)
+        k.legs[i] = a.legs[i].lerp(b.legs[i], t)
+        k.open[i] = mixf(a.open[i], b.open[i], t)
+    }
+    k
+}
+
+/// Which way the elbow or the knee points.
+fn Limb.bend(l: Limb) -> math.Vec3 {
+    let line = l.end.sub(l.root).normalize_or_zero()
+    let out = l.mid.sub(l.root)
+    out.sub(line.scale(out.dot(line))).normalize_or_zero()
+}
+
+/// Two bones of length `la` and `lb`. The middle joint goes towards `pole`. An end that is too far comes in.
+fn Limb.solve(mut l: Limb, la: f32, lb: f32, pole: math.Vec3) {
+    let d = l.end.sub(l.root)
+    let far = std.f32.max(d.length(), 0.0001)
+    d = d.scale(1.0 / far)
+    let len = clamp(far, 0.05, la + lb - 0.002)
+    if far > len { l.end = l.root.add(d.scale(len)) }
+    let along = (la * la - lb * lb + len * len) / (2.0 * len)
+    let high = std.f32.max(0.0, la * la - along * along).sqrt()
+    let out = pole.sub(d.scale(pole.dot(d))).normalize_or_zero()
+    l.mid = l.root.add(d.scale(along)).add(out.scale(high))
+}
+
+/// Direction of a bone from joint `a` down to joint `b`. Its +x side looks to `front`.
+fn bone(a: math.Vec3, b: math.Vec3, front: math.Vec3) -> math.Quat {
+    let y = a.sub(b).normalize_or_zero()
+    let x = front.sub(y.scale(front.dot(y))).normalize_or_zero()
+    if x.length_sq() < 0.5 || y.length_sq() < 0.5 { return math.Quat.IDENTITY }
+    let first = math.Quat.from_rotation_arc(math.Vec3.Y, y)
+    let now = first.mul_vec3(math.Vec3.X)
+    about(y, std.f32.atan2(now.cross(x).dot(y), now.dot(x))).mul(first)
+}
+
+/// The six bodies of a crash. The other arm and leg copy them with an offset, so that both show.
+fn fallen(rag: [afterglow.ride.Pose; 6], t: f32) -> Bones {
+    let k = Bones {}
+    let a: [f32; 6] = [0.0; 6]
+    for i in 0u64..6 { a[i] = rag[i].a.to_f32() }
+    let chest = rag[0].at()
+    let up = v3(-a[0].sin(), a[0].cos(), 0.0)
+    k.neck = chest.add(up.scale(TORSO * 0.5))
+    k.hip = chest.sub(up.scale(TORSO * 0.5))
+    k.head = rag[1].at()
+    k.torso_turn = spin(a[0])
+    k.head_turn = spin(a[1])
+    k.hip_turn = spin(a[0] + wrap(a[4] - a[0]) * 0.35)
+    let shoulder = chest.add(up.scale(TORSO * 0.4))
+    for i in 0u64..2 {
+        let z = side_of(i)
+        let off = if i == 1 { 0.42 + 0.3 * (t * 9.0).sin() * std.f32.exp(-t * 2.5) } else { 0.0 }
+        k.arms[i] = chain(shoulder, a[2] + off * 1.3, a[3] + off * 1.9, UPPER_ARM, FORE_ARM, [z * SHOULDER_Z, z * 0.27, z * 0.33])
+        k.legs[i] = chain(k.hip, a[4] - off * 0.8, a[5] - off * 1.5, THIGH, SHIN, [z * HIP_Z, z * 0.17, z * 0.2])
+        k.feet[i] = boot(a[5] - off * 1.5 - 0.35, i)
+    }
+    k
+}
+
+priv fn chain(root: math.Vec3, a: f32, b: f32, la: f32, lb: f32, z: [f32; 3]) -> Limb {
+    let mid = v3(root.x + a.sin() * la, root.y - a.cos() * la, z[1])
+    Limb { root: v3(root.x, root.y, z[0]), mid, end: v3(mid.x + b.sin() * lb, mid.y - b.cos() * lb, z[2]) }
+}
+
+/// From the space of the chassis to the world, and where the hands and the ankles must be when they hold on.
+@derive(Copy)
+struct Space { x: f32 = 0.0, y: f32 = 0.0, a: f32 = 0.0, cos: f32 = 1.0, sin: f32 = 0.0, grips: [math.Vec3; 2] = [math.Vec3.ZERO; 2], pegs: [math.Vec3; 2] = [math.Vec3.ZERO; 2] }
+
+fn Space.of(c: afterglow.ride.Pose) -> Space {
+    let a = c.a.to_f32()
+    Space { x: c.x.to_f32(), y: c.y.to_f32(), a, cos: a.cos(), sin: a.sin() }
+}
+fn Space.put(f: Space, q: math.Vec3) -> math.Vec3 { v3(f.x + q.x * f.cos - q.y * f.sin, f.y + q.x * f.sin + q.y * f.cos, q.z) }
+fn Space.dir(f: Space, x: f32, y: f32, z: f32) -> math.Vec3 { v3(x * f.cos - y * f.sin, x * f.sin + y * f.cos, z) }
+/// Angle of a bone, up from straight back.
+fn Space.angle(f: Space, a: math.Vec3, b: math.Vec3) -> f32 {
+    let (x, y) = (b.x - a.x, b.y - a.y)
+    std.f32.atan2(y * f.cos - x * f.sin, -(x * f.cos + y * f.sin))
+}
+/// The end of a bone at an angle and a depth. It keeps its length.
+fn Space.lay(f: Space, from: math.Vec3, angle: f32, long: f32, depth: f32) -> math.Vec3 {
+    let w = depth - from.z
+    let l = std.f32.max(0.01, long * long - w * w).sqrt()
+    let (x, y) = (-angle.cos() * l, angle.sin() * l)
+    v3(from.x + x * f.cos - y * f.sin, from.y + x * f.sin + y * f.cos, depth)
+}
+
+/// How a trick turns the bike in the picture. On the ground it is always zero again.
+@derive(Copy)
+struct Tilt {
+    /// Top away from the camera, nose to the camera, nose up, bars.
+    roll: f32 = 0.0, yaw: f32 = 0.0, nose: f32 = 0.0, steer: f32 = 0.0
+    /// Height of the point that stays in place, in the space of the chassis.
+    pivot: f32 = 0.0
+    frame: Place = Place {}
+    bars: Place = Place {}
+}
+/// The bars and the front wheel turn about this line.
+const HEAD_AT: math.Vec3 = math.Vec3 { x: 0.355, y: 0.4, z: 0.0 }
+
+fn Tilt.build(mut t: Tilt, k: f32) {
+    let turn = spin(t.nose * k).mul(math.Quat.from_rotation_y(-t.yaw * k)).mul(math.Quat.from_rotation_x(-t.roll * k))
+    t.frame = turn_at(turn, v3(0.0, t.pivot, 0.0))
+    t.bars = turn_at(about(v3(AXIS_F.x, AXIS_F.y, 0.0).normalize_or_zero(), t.steer * k), HEAD_AT)
+}

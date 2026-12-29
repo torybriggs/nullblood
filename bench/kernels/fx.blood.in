@@ -1,0 +1,113 @@
+namespace nullblood.fx
+
+pub extern service Decoder {
+    fn submit(words: [u32], staging: [f32]) = "fx_submit";
+}
+
+priv struct Run {
+    gpu: nullblood.gfx.Gpu
+    cloud: Cloud
+    pool: Particles
+    emitter: Emitter
+    target: nullblood.gfx.Buffer
+}
+
+@export("fx_open")
+pub fn fx_open() -> u64 needs { Decoder } {
+    let gpu = nullblood.gfx.Gpu.new(16,16,0)
+    let cloud = Cloud.new(mut gpu,1000000,42)
+    let pool = Particles.new(200000,42)
+    let emitter = Emitter { velocity: math.Vec3.Y, extent: math.Vec3.new(1.0,0.0,1.0), spread: math.Vec3.new(0.25,0.0,0.25), lifetime: 4.0 }
+    let _ = pool.burst(emitter,200000)
+    let target = gpu.buffer(nullblood.gfx.BufferDesc { label: "CPU instances", size: 6400000, usage: 40 })
+    Decoder.submit(gpu.words,gpu.staging_view())
+    std.hot.box_new<Run>(Run { gpu: move gpu, cloud: move cloud, pool: move pool, emitter, target })
+}
+
+@export("fx_gpu")
+pub fn fx_gpu(id: u64, read: bool) needs { Decoder } {
+    let r = std.hot.box_take<Run>(id)
+    r.gpu.clear()
+    r.cloud.step(mut r.gpu,r.emitter,Forces {},Curve {},1.0/128.0)
+    if read { let _ = r.gpu.read(r.cloud.instances,0,32000000) }
+    Decoder.submit(r.gpu.words,r.gpu.staging_view())
+    std.hot.box_put<Run>(id,move r)
+}
+
+@export("fx_cpu")
+pub fn fx_cpu(id: u64) -> u32 {
+    let r = std.hot.box_take<Run>(id)
+    r.gpu.clear()
+    r.pool.step(Forces {},1.0/128.0)
+    let count = r.pool.upload(Curve {},mut r.gpu,r.target)
+    assert r.gpu.staging_view()[1] > 0.0
+    std.hot.box_put<Run>(id,move r)
+    count
+}
+
+priv struct Draw {
+    gpu: nullblood.gfx.Gpu
+    cloud: Cloud
+    pass: nullblood.gfx.Pass
+    layer: Layer
+    cpu: Particles
+    buffer: nullblood.gfx.Buffer
+}
+
+@export("fx_draw_open")
+pub fn fx_draw_open(count: u32, spatial: bool, cpu_count: u32) -> u64 needs { Decoder } {
+    let g = nullblood.gfx.Gpu.new(1920,1080,2)
+    let cloud = Cloud.new(mut g,count,7)
+    let style: Shading = if spatial { .Lit } else { .Additive }
+    let layer = Layer.new(mut g,style,spatial)
+    let extent = nullblood.gfx.Extent { width: 1920, height: 1080 }
+    let tex = g.texture(nullblood.gfx.TextureDesc { label: "FX HDR", size: extent, format: "rgba16float",
+        usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_COPY_SRC })
+    let hdr = g.view(nullblood.gfx.ViewDesc { texture: tex })
+    let depth: Option<nullblood.gfx.DepthAttachment> = .None
+    if spatial {
+        let z = g.texture(nullblood.gfx.TextureDesc { label: "FX depth", size: nullblood.gfx.Extent { width: 1920, height: 1080 },
+            format: "depth32float", usage: nullblood.gfx.TEXTURE_TARGET })
+        depth = .Some(nullblood.gfx.DepthAttachment { view: g.view(nullblood.gfx.ViewDesc { texture: z }) })
+        let proj = math.Mat4.perspective_infinite_reverse_rh(1.5707963,1920.0/1080.0,1.0)
+        let view = math.Mat4.look_at_rh(math.Vec3.new(0.0,0.0,540.0),math.Vec3.ZERO,math.Vec3.Y)
+        layer.prepare(mut g,proj.mul(view),proj.x_axis.x,proj.y_axis.y,math.Vec3.new(-0.4,0.6,0.7))
+    } else {
+        layer.flat(mut g,0.0,0.0,960.0,540.0)
+    }
+    let pass = g.pass(nullblood.gfx.PassDesc { label: "FX draw",
+        color_attachments: [nullblood.gfx.ColorAttachment { view: hdr }],
+        depth_stencil_attachment: move depth })
+    let cpu = Particles.new(cpu_count.to_u64(),5)
+    let _ = cpu.burst(draw_emitter(),cpu_count.to_u64())
+    let buffer = g.buffer(nullblood.gfx.BufferDesc { label: "CPU instances", size: 32*(cpu_count.to_u64()+1), usage: 40 })
+    Decoder.submit(g.words,g.staging_view())
+    std.hot.box_new<Draw>(Draw { gpu: move g, cloud: move cloud, pass, layer, cpu: move cpu, buffer })
+}
+
+priv fn draw_emitter() -> Emitter {
+    Emitter { extent: math.Vec3.new(880.0,480.0,32.0), spread: math.Vec3.splat(5.0), lifetime: 8.0 }
+}
+
+@export("fx_draw")
+pub fn fx_draw(id: u64) needs { Decoder } {
+    let d = std.hot.box_take<Draw>(id)
+    d.gpu.clear()
+    let k = Key { radius: 2.0, color: math.Vec4.new(1.5,0.6,0.2,0.75) }
+    let curve = Curve { start: k, middle: k, end: k }
+    let f = Forces { acceleration: math.Vec3 { y: -2.0 } }
+    let instances = d.cloud.instances
+    let count = d.cloud.count
+    if d.cpu.count > 0 {
+        instances = d.buffer
+        d.cpu.step(f,1.0/128.0)
+        count = d.cpu.upload(curve,mut d.gpu,d.buffer)
+    } else {
+        d.cloud.step(mut d.gpu,draw_emitter(),f,curve,1.0/128.0)
+    }
+    d.gpu.begin(d.pass)
+    d.layer.draw(mut d.gpu,instances,count)
+    d.gpu.end()
+    Decoder.submit(d.gpu.words,d.gpu.staging_view())
+    std.hot.box_put<Draw>(id,move d)
+}

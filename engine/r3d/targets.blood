@@ -1,0 +1,89 @@
+/// The images that the passes share. They depend on the canvas size, so `Scene.resize` makes them again.
+namespace nullblood.r3d
+
+struct Targets {
+    width: u32
+    height: u32
+    textures: Vec<nullblood.gfx.Texture>
+    hdr: nullblood.gfx.TextureView
+    depth: nullblood.gfx.TextureView
+    /// The depth, and the copy that the shaders of `scene` read. They cannot read their own attachment.
+    depth_images: Option<(nullblood.gfx.Texture, nullblood.gfx.Texture)>
+    depth_copy: nullblood.gfx.TextureView
+    normal: nullblood.gfx.TextureView
+    motion: nullblood.gfx.TextureView
+    /// What the surface reflects (rgb) and its roughness (a), for screen reflections.
+    mirror: nullblood.gfx.TextureView
+    prepass: Option<nullblood.gfx.Pass>
+    /// Adds to the images of `prepass`.
+    prepass_more: Option<nullblood.gfx.Pass>
+    scene: nullblood.gfx.Pass
+    /// Layers draw here if `scene` has more than one color image.
+    layers: Option<nullblood.gfx.Pass>
+}
+
+/// Pixels of the 3D picture for a part of the canvas.
+fn targets_size(gpu: nullblood.gfx.Gpu, scale: f32, part: nullblood.post.Part = nullblood.post.Part {}) -> (u32, u32) {
+    (std.num.max((gpu.width.to_f32() * part.wide * scale).round().to_u32(), 1), std.num.max((gpu.height.to_f32() * part.high * scale).round().to_u32(), 1))
+}
+
+/// `name` comes before the names of the passes, so a time says which camera it is.
+fn Targets.open(mut gpu: nullblood.gfx.Gpu, samples: u32, screen: bool, size: (u32, u32), name: str = "", hdr_use: u32 = 0) -> Targets {
+    let (width, height) = size
+    let made: Vec<nullblood.gfx.Texture> = []
+    let hdr = target(mut gpu, mut made, "hdr", HDR_FORMAT, width, height, 1, hdr_use)
+    let nothing = nullblood.gfx.TextureView { id: 0 }
+    if screen {
+        let depth = target(mut gpu, mut made, "depth", "depth32float", width, height, 1, nullblood.gfx.TEXTURE_COPY_SRC)
+        let depth_copy = target(mut gpu, mut made, "depth copy", "depth32float", width, height, 1, nullblood.gfx.TEXTURE_COPY_DST)
+        let depth_images = (made[made.len() - 2], made[made.len() - 1])
+        let normal = target(mut gpu, mut made, "normal", "rg16float", width, height, 1)
+        let motion = target(mut gpu, mut made, "motion", "rg16float", width, height, 1)
+        let mirror = target(mut gpu, mut made, "mirror", "rgba8unorm", width, height, 1)
+        let prepass = gpu.pass(nullblood.gfx.PassDesc {
+            label: "${name}prepass"
+            color_attachments: [
+                nullblood.gfx.ColorAttachment { view: normal, clear_value: [0.0, 0.0, 0.0, 0.0] }
+                nullblood.gfx.ColorAttachment { view: motion, clear_value: [0.0, 0.0, 0.0, 0.0] }
+            ]
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: depth })
+        })
+        let prepass_more = gpu.pass(nullblood.gfx.PassDesc {
+            label: "prepass late"
+            color_attachments: [nullblood.gfx.ColorAttachment { view: normal, load_op: "load" }, nullblood.gfx.ColorAttachment { view: motion, load_op: "load" }]
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment.load(depth))
+        })
+        let scene = gpu.pass(nullblood.gfx.PassDesc {
+            label: "${name}scene", color_attachments: [nullblood.gfx.ColorAttachment { view: hdr }, nullblood.gfx.ColorAttachment { view: mirror, clear_value: [0.0, 0.0, 0.0, 1.0] }]
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment.load(depth))
+        })
+        let layers = gpu.pass(nullblood.gfx.PassDesc {
+            label: "${name}layers", color_attachments: [nullblood.gfx.ColorAttachment { view: hdr, load_op: "load" }]
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment.load(depth))
+        })
+        return Targets { width, height, textures: move made, hdr, depth, depth_images: .Some(depth_images), depth_copy, normal, motion, mirror, prepass: .Some(prepass), prepass_more: .Some(prepass_more), scene, layers: .Some(layers) }
+    }
+    // One pass. The tile memory of a phone holds the samples, and only `hdr` goes to memory.
+    let depth = target(mut gpu, mut made, "depth samples", "depth32float", width, height, samples)
+    let color = if samples == 1 { nullblood.gfx.ColorAttachment { view: hdr } } else {
+        nullblood.gfx.ColorAttachment { view: target(mut gpu, mut made, "scene samples", HDR_FORMAT, width, height, samples), resolve_target: .Some(hdr), store_op: "discard" }
+    }
+    let scene = gpu.pass(nullblood.gfx.PassDesc {
+        label: "${name}scene", color_attachments: [move color]
+        depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: depth, depth_store_op: "discard" })
+    })
+    Targets { width, height, textures: move made, hdr, depth: nothing, depth_images: .None, depth_copy: nothing, normal: nothing, motion: nothing, mirror: nothing, prepass: .None, prepass_more: .None, scene, layers: .None }
+}
+
+priv fn target(mut gpu: nullblood.gfx.Gpu, mut made: Vec<nullblood.gfx.Texture>, label: str, format: str, width: u32, height: u32, samples: u32, more: u32 = 0) -> nullblood.gfx.TextureView {
+    let texture = gpu.texture(nullblood.gfx.TextureDesc {
+        label: label.clone(), size: nullblood.gfx.Extent { width, height }, format: format.clone(), sample_count: samples
+        usage: if samples > 1 { nullblood.gfx.TEXTURE_TARGET } else { nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING | more }
+    })
+    made.push(texture)
+    gpu.view(nullblood.gfx.ViewDesc { texture })
+}
+
+fn Targets.close(t: Targets, mut gpu: nullblood.gfx.Gpu) {
+    for x in t.textures { gpu.destroy_texture(x) }
+}

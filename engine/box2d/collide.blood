@@ -1,0 +1,308 @@
+namespace nullblood.box2d
+
+/// The manifold of two shapes that touch. The first shape has the lower rank.
+fn collide(a: Shape, child: u32, xa: Xf, b: Shape, xb: Xf) -> Manifold {
+    match a.form {
+        .Circle => collide_circles(a, xa, b, xb)
+        .Polygon => if b.form == .Circle { collide_polygon_circle(a, xa, b, xb) } else { collide_polygons(a, xa, b, xb) }
+        .Edge => collide_line(a, child, xa, b, xb)
+        .Chain => collide_line(a, child, xa, b, xb)
+    }
+}
+fn collide_line(a: Shape, child: u32, xa: Xf, b: Shape, xb: Xf) -> Manifold {
+    if b.form == .Circle { collide_line_circle(a.line(child), xa, b, xb) } else { collide_line_polygon(a.line(child), xa, b, xb) }
+}
+
+fn one_point(kind: ManifoldKind, normal: V2, point: V2, circle: V2, id: u32) -> Manifold {
+    let m = Manifold { kind, normal, point, count: 1 }
+    m.points[0].local = circle
+    m.points[0].id = id
+    m
+}
+
+fn collide_circles(a: Shape, xa: Xf, b: Shape, xb: Xf) -> Manifold {
+    let radius = a.radius + b.radius
+    if xb.out(b.center).dist2(xa.out(a.center)) > radius * radius { return Manifold {} }
+    one_point(.Circles, V2 {}, a.center, b.center, 0)
+}
+
+fn collide_line_circle(l: Line, xa: Xf, circle: Shape, xb: Xf) -> Manifold {
+    let q = xa.into(xb.out(circle.center))
+    let e = l.b.sub(l.a)
+    let u = e.dot(l.b) - e.dot(q)
+    let v = e.dot(q) - e.dot(l.a)
+    let radius = POLYGON_RADIUS + circle.radius
+    if v <= 0.0 {
+        if q.dist2(l.a) > radius * radius { return Manifold {} }
+        if l.has_before {
+            // The line before this one has the contact.
+            let e1 = l.a.sub(l.before)
+            if e1.dot(l.a) - e1.dot(q) > 0.0 { return Manifold {} }
+        }
+        return one_point(.Circles, V2 {}, l.a, circle.center, feature(0, VERTEX, 0, VERTEX))
+    }
+    if u <= 0.0 {
+        if q.dist2(l.b) > radius * radius { return Manifold {} }
+        if l.has_after {
+            let e2 = l.after.sub(l.b)
+            if e2.dot(q) - e2.dot(l.b) > 0.0 { return Manifold {} }
+        }
+        return one_point(.Circles, V2 {}, l.b, circle.center, feature(1, VERTEX, 0, VERTEX))
+    }
+    let den = e.len2()
+    if q.dist2(mix(u / den, l.a, v / den, l.b)) > radius * radius { return Manifold {} }
+    let n = spin(1.0, e)
+    if n.dot(q) - n.dot(l.a) < 0.0 { n = n.neg() }
+    one_point(.FaceA, n.unit(), l.a, circle.center, feature(0, FACE, 0, VERTEX))
+}
+
+fn collide_polygon_circle(a: Shape, xa: Xf, circle: Shape, xb: Xf) -> Manifold {
+    let c = xa.into(xb.out(circle.center))
+    let radius = a.radius + circle.radius
+    let side: u64 = 0
+    let gap = std.f64.NEG_INFINITY
+    for i in 0..a.count {
+        let s = a.normals[i].dot(c) - a.normals[i].dot(a.points[i])
+        if s > radius { return Manifold {} }
+        if s > gap {
+            gap = s
+            side = i
+        }
+    }
+    let v1 = a.points[side]
+    let v2 = a.points[a.after(side)]
+    let normal = a.normals[side]
+    let middle = mix(0.5, v1, 0.5, v2)
+    if gap < EPSILON { return one_point(.FaceA, normal, middle, circle.center, 0) }
+    let u1 = c.dot(v2) - c.dot(v1) - v1.dot(v2) + v1.dot(v1)
+    let u2 = c.dot(v1) - c.dot(v2) - v2.dot(v1) + v2.dot(v2)
+    if u1 <= 0.0 {
+        if c.dist2(v1) > radius * radius { return Manifold {} }
+        return one_point(.FaceA, c.sub(v1).unit(), v1, circle.center, 0)
+    }
+    if u2 <= 0.0 {
+        if c.dist2(v2) > radius * radius { return Manifold {} }
+        return one_point(.FaceA, c.sub(v2).unit(), v2, circle.center, 0)
+    }
+    if c.dot(normal) - middle.dot(normal) > radius { return Manifold {} }
+    one_point(.FaceA, normal, middle, circle.center, 0)
+}
+
+/// The side of `a` with the largest gap to `b`.
+fn widest_gap(a: Shape, xa: Xf, b: Shape, xb: Xf) -> (f64, u64) {
+    let m = xb.see(xa)
+    let best: u64 = 0
+    let gap = std.f64.NEG_INFINITY
+    for i in 0..a.count {
+        let n = m.q.turn(a.normals[i])
+        let on = n.dot(m.out(a.points[i]))
+        let low = std.f64.INFINITY
+        for j in 0..b.count { low = less(low, n.dot(b.points[j]) - on) }
+        if low > gap {
+            gap = low
+            best = i
+        }
+    }
+    (gap, best)
+}
+
+fn collide_polygons(a: Shape, xa: Xf, b: Shape, xb: Xf) -> Manifold {
+    let skins = a.radius + b.radius
+    let (gap_a, side_a) = widest_gap(a, xa, b, xb)
+    if gap_a > skins { return Manifold {} }
+    let (gap_b, side_b) = widest_gap(b, xb, a, xa)
+    if gap_b > skins { return Manifold {} }
+    if gap_b > gap_a + 0.1 * LINEAR_SLOP {
+        clip_polygons(b, xb, side_b, a, xa, true)
+    } else {
+        clip_polygons(a, xa, side_a, b, xb, false)
+    }
+}
+/// `a` has the reference side. `b` gives the points. `flip`: `a` is the second shape of the contact.
+fn clip_polygons(a: Shape, xa: Xf, side: u64, b: Shape, xb: Xf, flip: bool) -> Manifold {
+    let skins = a.radius + b.radius
+    let facing = xa.q.turn(xb.q.back(a.normals[side]))
+    let i1: u64 = 0
+    let low = std.f64.INFINITY
+    for i in 0..b.count {
+        let d = facing.dot(b.normals[i])
+        if d < low {
+            low = d
+            i1 = i
+        }
+    }
+    let i2 = b.after(i1)
+    let next = a.after(side)
+    let face = side.to_u32()
+    let incident = [
+        Clip { v: xb.out(b.points[i1]), id: feature(face, FACE, i1.to_u32(), VERTEX) },
+        Clip { v: xb.out(b.points[i2]), id: feature(face, FACE, i2.to_u32(), VERTEX) },
+    ]
+    let local_tangent = a.points[next].sub(a.points[side]).unit()
+    let tangent = xa.q.turn(local_tangent)
+    let normal = tangent.right()
+    let v11 = xa.out(a.points[side])
+    let v12 = xa.out(a.points[next])
+    let .Some(once) = clip(incident, tangent.neg(), -tangent.dot(v11) + skins, face) else { return Manifold {} }
+    let .Some(twice) = clip(once, tangent, tangent.dot(v12) + skins, next.to_u32()) else { return Manifold {} }
+    let m = Manifold {
+        kind: if flip { .FaceB } else { .FaceA },
+        normal: local_tangent.right(),
+        point: mix(0.5, a.points[side], 0.5, a.points[next]),
+    }
+    let front = normal.dot(v11)
+    for c in twice {
+        if normal.dot(c.v) - front <= skins {
+            m.points[m.count].local = xb.into(c.v)
+            m.points[m.count].id = if flip { swap_feature(c.id) } else { c.id }
+            m.count += 1
+        }
+    }
+    m
+}
+
+/// Where the normal of a line can point: `normal`, and the limits `low` and `high` that the neighbours give.
+@derive(Copy)
+struct Fan { front: bool, normal: V2, low: V2, high: V2 }
+fn Line.fan(l: Line, center: V2) -> Fan {
+    let e1 = l.b.sub(l.a).unit()
+    let n1 = e1.right()
+    let o1 = n1.dot(center) - n1.dot(l.a)
+    let n0 = V2 {}
+    let n2 = V2 {}
+    let o0 = 0.0
+    let o2 = 0.0
+    let convex1 = false
+    let convex2 = false
+    if l.has_before {
+        let e0 = l.a.sub(l.before).unit()
+        n0 = e0.right()
+        convex1 = e0.cross(e1) >= 0.0
+        o0 = n0.dot(center) - n0.dot(l.before)
+    }
+    if l.has_after {
+        let e2 = l.after.sub(l.b).unit()
+        n2 = e2.right()
+        convex2 = e1.cross(e2) > 0.0
+        o2 = n2.dot(center) - n2.dot(l.b)
+    }
+    let back = n1.neg()
+    if l.has_before && l.has_after {
+        if convex1 && convex2 {
+            if o0 >= 0.0 || o1 >= 0.0 || o2 >= 0.0 { Fan { front: true, normal: n1, low: n0, high: n2 } } else { Fan { front: false, normal: back, low: back, high: back } }
+        } else if convex1 {
+            if o0 >= 0.0 || (o1 >= 0.0 && o2 >= 0.0) { Fan { front: true, normal: n1, low: n0, high: n1 } } else { Fan { front: false, normal: back, low: n2.neg(), high: back } }
+        } else if convex2 {
+            if o2 >= 0.0 || (o0 >= 0.0 && o1 >= 0.0) { Fan { front: true, normal: n1, low: n1, high: n2 } } else { Fan { front: false, normal: back, low: back, high: n0.neg() } }
+        } else {
+            if o0 >= 0.0 && o1 >= 0.0 && o2 >= 0.0 { Fan { front: true, normal: n1, low: n1, high: n1 } } else { Fan { front: false, normal: back, low: n2.neg(), high: n0.neg() } }
+        }
+    } else if l.has_before {
+        if convex1 {
+            if o0 >= 0.0 || o1 >= 0.0 { Fan { front: true, normal: n1, low: n0, high: back } } else { Fan { front: false, normal: back, low: n1, high: back } }
+        } else {
+            if o0 >= 0.0 && o1 >= 0.0 { Fan { front: true, normal: n1, low: n1, high: back } } else { Fan { front: false, normal: back, low: n1, high: n0.neg() } }
+        }
+    } else if l.has_after {
+        if convex2 {
+            if o1 >= 0.0 || o2 >= 0.0 { Fan { front: true, normal: n1, low: back, high: n2 } } else { Fan { front: false, normal: back, low: back, high: n1 } }
+        } else {
+            if o1 >= 0.0 && o2 >= 0.0 { Fan { front: true, normal: n1, low: back, high: n1 } } else { Fan { front: false, normal: back, low: n2.neg(), high: n1 } }
+        }
+    } else {
+        if o1 >= 0.0 { Fan { front: true, normal: n1, low: back, high: back } } else { Fan { front: false, normal: back, low: n1, high: n1 } }
+    }
+}
+
+fn collide_line_polygon(l: Line, xa: Xf, b: Shape, xb: Xf) -> Manifold {
+    // All in the frame of the line.
+    let m = xa.see(xb)
+    let fan = l.fan(m.out(b.center))
+    let normal = fan.normal
+    let ps: [V2; 12] = [V2 {}; 12]
+    let ns: [V2; 12] = [V2 {}; 12]
+    for i in 0..b.count {
+        ps[i] = m.out(b.points[i])
+        ns[i] = m.q.turn(b.normals[i])
+    }
+    let radius = b.radius + POLYGON_RADIUS
+
+    let line_gap = std.f64.INFINITY
+    for i in 0..b.count { line_gap = less(line_gap, normal.dot(ps[i]) - normal.dot(l.a)) }
+    if line_gap > radius { return Manifold {} }
+
+    // The best side of the polygon inside the fan. `side == b.count` means none.
+    let side = b.count
+    let side_gap = std.f64.NEG_INFINITY
+    let across = V2 { x: -normal.y, y: normal.x }
+    for i in 0..b.count {
+        let n = ns[i].neg()
+        let s = less(n.dot(ps[i]) - n.dot(l.a), n.dot(ps[i]) - n.dot(l.b))
+        if s > radius { return Manifold {} }
+        let limit = if n.dot(across) >= 0.0 { fan.high } else { fan.low }
+        if n.dot(normal) - limit.dot(normal) < -ANGULAR_SLOP { continue }
+        if s > side_gap {
+            side = i
+            side_gap = s
+        }
+    }
+
+    if side < b.count && side_gap > 0.98 * line_gap + 0.001 {
+        // A side of the polygon is the reference.
+        let face = side.to_u32()
+        let next = b.after(side)
+        let incident = [
+            Clip { v: l.a, id: feature(face, FACE, 0, VERTEX) },
+            Clip { v: l.b, id: feature(face, FACE, 1, VERTEX) },
+        ]
+        let kept = clip_face(incident, ns[side], ps[side], face, ps[next], next.to_u32(), radius)
+        let r = Manifold { kind: .FaceB, normal: b.normals[side], point: b.points[side], count: kept.count }
+        for i in 0..kept.count {
+            r.points[i].local = kept.points[i].v
+            r.points[i].id = swap_feature(kept.points[i].id)
+        }
+        return r
+    }
+
+    let i1: u64 = 0
+    let low = normal.dot(ns[0])
+    for i in 1..b.count {
+        let d = normal.dot(ns[i])
+        if d < low {
+            low = d
+            i1 = i
+        }
+    }
+    let i2 = b.after(i1)
+    let incident = [
+        Clip { v: ps[i1], id: feature(0, FACE, i1.to_u32(), VERTEX) },
+        Clip { v: ps[i2], id: feature(0, FACE, i2.to_u32(), VERTEX) },
+    ]
+    let v1 = if fan.front { l.a } else { l.b }
+    let v2 = if fan.front { l.b } else { l.a }
+    let from: u32 = if fan.front { 0 } else { 1 }
+    let kept = clip_face(incident, normal, v1, from, v2, 1 - from, radius)
+    let r = Manifold { kind: .FaceA, normal, point: v1, count: kept.count }
+    for i in 0..kept.count {
+        r.points[i].local = m.into(kept.points[i].v)
+        r.points[i].id = kept.points[i].id
+    }
+    r
+}
+
+@derive(Copy)
+struct Kept { points: [Clip; 2] = [Clip {}; 2], count: u64 = 0 }
+/// Cuts at the two ends of a reference face, and keeps the points that are near.
+fn clip_face(incident: [Clip; 2], normal: V2, v1: V2, i1: u32, v2: V2, i2: u32, radius: f64) -> Kept {
+    let side = normal.right()
+    let .Some(once) = clip(incident, side, side.dot(v1), i1) else { return Kept {} }
+    let .Some(twice) = clip(once, side.neg(), side.neg().dot(v2), i2) else { return Kept {} }
+    let k = Kept {}
+    for c in twice {
+        if normal.dot(c.v) - normal.dot(v1) <= radius {
+            k.points[k.count] = c
+            k.count += 1
+        }
+    }
+    k
+}

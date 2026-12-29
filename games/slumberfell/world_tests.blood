@@ -1,0 +1,706 @@
+namespace slumberfell
+
+/// A world in play, with the hero at a place and the view to `yaw`.
+fn start(x: f32, z: f32, yaw: f32) -> World {
+    let w = World.open(1)
+    w.phase = .Play
+    w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), yaw)
+    w
+}
+fn World.put(mut w: World, at: math.Vec3, yaw: f32) {
+    let c = w.feel.walk
+    w.hero.walk.place(mut w.room, c, at, yaw)
+    w.aim = nullblood.phys.Aim.new(yaw, 0.1)
+}
+fn World.run(mut w: World, mut i: nullblood.Input, ticks: u32) { for _ in 0..ticks { w.tick(i); i.end_tick() } }
+
+test "the hero walks and sprints at the speed of the numbers, and stops soon" {
+    // The palm of the hand is flat.
+    let w = start(120.0, -110.0, std.f32.PI * 0.5)
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    w.run(mut i, 12)
+    assert w.hero.speed() > 4.8
+    i.signal("sprint", 1.0)
+    w.run(mut i, 60)
+    assert w.hero.speed() > 7.4
+    i.signal("walkY", 0.0)
+    i.signal("sprint", 0.0)
+    w.run(mut i, 14)
+    assert w.hero.speed() < 0.1
+}
+
+test "a sprint costs no breath, and the breath comes back in it" {
+    let w = start(120.0, -110.0, 0.0)
+    let i = nullblood.Input.new()
+    w.hero.stamina = 20.0
+    i.signal("walkY", -1.0)
+    i.signal("sprint", 1.0)
+    let fast: u32 = 0
+    // 60 s in a circle on the flat palm.
+    for t in 0u32..3600 {
+        w.aim.yaw = t.to_f32() * 0.03
+        w.run(mut i, 1)
+        if w.hero.sprinting { fast += 1 }
+        assert t < 900 || w.hero.stamina == w.hero.most_stamina
+    }
+    // Over a small edge the hero is in the air, and that is no sprint.
+    assert fast > 2400
+}
+
+test "a foot on the ground does not move while the hero walks and runs" {
+    let w = start(120.0, -110.0, std.f32.PI * 0.5)
+    let i = nullblood.Input.new()
+    let g = Gait.new()
+    let old = [math.Vec3.ZERO, math.Vec3.ZERO]
+    let slid: f32 = 0.0
+    let planted: u32 = 0
+    for (stick, sprint) in [(-0.45f32, 0.0f32), (-1.0, 0.0), (-1.0, 1.0)] {
+        i.signal("walkY", stick)
+        i.signal("sprint", sprint)
+        for t in 0..120 {
+            w.tick(i)
+            i.end_tick()
+            let v = w.valley
+            let was = [g.feet[0].down, g.feet[1].down]
+            g.step(w.hero, .None, .None, 1.0, nullblood.DT, t.to_f32() * nullblood.DT) { x, z => v.height(x, z) }
+            let speed = std.f32.hypot(w.hero.walk.velocity.x, w.hero.walk.velocity.z)
+            for k in 0..2 {
+                // The heel goes up around the toe, so the toe is the point that stays.
+                let (sin, cos) = std.f32.max(g.pose.pitch[k], 0.0).sin_cos()
+                let ahead = (0.155 * cos - 0.095 * sin) / std.f32.max(speed, 0.001)
+                let toe = g.pose.feet[k].add(math.Vec3.new(w.hero.walk.velocity.x * ahead, 0.0, w.hero.walk.velocity.z * ahead))
+                if was[k] && g.feet[k].down && t > 30 {
+                    slid = std.f32.max(slid, std.f32.hypot(toe.x - old[k].x, toe.z - old[k].z))
+                    planted += 1
+                }
+                old[k] = toe
+            }
+        }
+    }
+    assert planted > 100
+    if slid >= 0.002 { dbg("a foot slides ${slid} m in a tick") }
+    assert slid < 0.002
+}
+
+test "a step aside is safe, and the same hit without it is not" {
+    let w = start(BROW.x, BROW.z, VIEW)
+    let i = nullblood.Input.new()
+    i.signal("step", 1.0)
+    w.run(mut i, 4)
+    assert w.hero.act == .Step
+    let f = w.feel
+    let from = w.hero.at().add(math.Vec3.X)
+    assert !w.hero.hurt(f, from, 24.0)
+    i.signal("step", 0.0)
+    w.run(mut i, 40)
+    assert w.hero.hurt(f, from, 24.0) && w.hero.health == 76.0
+}
+
+test "a tick makes no heap allocation, also in a fight" {
+    let w = start(-204.0, 178.0, 3.1)
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    i.signal("strike", 1.0)
+    w.run(mut i, 60)
+    nullblood.no_alloc(mut w, mut i, 240)
+    let fight = false
+    for s in w.shards { if s.awake() { fight = true } }
+    assert fight
+}
+
+test "a pilot plays the game from the start to the end" {
+    let w = World.open(1)
+    let bot = Pilot {}
+    let ok = nullblood.solve(mut w, mut bot, 26000)
+    let at = w.hero.at()
+    if !ok || w.phase != .Ended { dbg("tick ${w.tick} leg ${bot.leg} stop ${bot.next} x ${at.x} y ${at.y} z ${at.z} health ${w.hero.health} warden ${w.warden.health}") }
+    assert ok && w.phase == .Ended && w.wells == [true, true, true]
+    assert w.warden.stand == .Broken
+}
+
+test "a column makes a dark way over the water, and the light folds the lilies beside it" {
+    let w = start(SHRINE.x, SHRINE.z + 26.0, 0.0)
+    let lamp = around(column_turn(0), 21.8, RING_FLOOR + FLAME)
+    for t in 0u32..200 { w.pool.tick(mut w.room, lamp, false, t, false) }
+    let (dark, open): (u32, u32) = (0, 0)
+    for l in w.pool.lilies {
+        if l.open == 1.0 { open += 1 }
+        let turn = std.f32.atan2(l.at.x - SHRINE.x, l.at.z - SHRINE.z)
+        if (turn - column_turn(0)).abs() < 0.01 { dark += 1; assert l.open == 1.0 }
+    }
+    assert dark == 4 && open < 30
+    // The well is awake: the light does nothing.
+    for t in 0u32..200 { w.pool.tick(mut w.room, lamp, false, t, true) }
+    assert w.pool.lilies.all({ l => l.open == 1.0 })
+}
+
+test "a lamp that a person puts down 1.4 m beside the line still makes a way to the isle" {
+    // One world for all places: in 200 ticks each leaf has the time to open or to close.
+    let w = start(SHRINE.x, SHRINE.z + 26.0, 0.0)
+    for i in [0u32, 3, 8] {
+        for (far, side) in [(19.4f32, 1.0f32), (20.2, 1.4), (21.5, -1.4), (22.6, 0.8), (22.6, 0.0)] {
+            let turn = column_turn(i)
+            let (s, c) = turn.sin_cos()
+            let lamp = behind_column(around(turn, far, RING_FLOOR).add(math.Vec3.new(c, 0.0, -s).scale(side))).add(math.Vec3.Y.scale(FLAME))
+            for t in 0u32..200 { w.pool.tick(mut w.room, lamp, false, t, false) }
+            for l in w.pool.lilies {
+                let off = nullblood.feel.wrap_angle(std.f32.atan2(l.at.x - SHRINE.x, l.at.z - SHRINE.z) - turn).abs()
+                if off < 0.01 { assert l.open == 1.0 }
+                // Straight behind the column, only the one row is open. Near the isle an odd row has no leaf, and its two neighbours carry.
+                if side == 0.0 && off > 0.01 && off < 1.0 && std.f32.hypot(l.at.x - SHRINE.x, l.at.z - SHRINE.z) > 6.0 { assert l.open == 0.0 }
+            }
+        }
+    }
+    // In the middle of an arch the lamp stays where the person puts it.
+    let free = around(column_turn(0) + std.f32.PI / COLUMNS.to_f32(), 21.0, RING_FLOOR)
+    assert behind_column(free) == free
+}
+
+test "the water of the shrine gives the hero back to the ring" {
+    let w = start(SHRINE.x, SHRINE.z + 20.0, std.f32.PI)
+    let c = w.feel.walk
+    w.hero.walk.place(mut w.room, c, math.Vec3.new(SHRINE.x, RING_FLOOR, SHRINE.z + 20.0), std.f32.PI)
+    let i = nullblood.Input.new()
+    w.run(mut i, 30)
+    i.signal("walkY", -1.0)
+    w.run(mut i, 70)
+    i.signal("walkY", 0.0)
+    w.run(mut i, 120)
+    assert w.hero.health == w.hero.most_health && !in_pool(w.hero.at()) && w.hero.at().y > 1.0
+}
+
+test "the save keeps the wells, the gold, the growth and the last knot" {
+    let w = start(-166.0, 206.0, 0.0)
+    w.knot = .Some(3)
+    w.wells = [true, false, true]
+    w.found[4] = true
+    w.grown = [2, 1]
+    w.hero.gold = 77
+    w.found[6] = true
+    w.gentle = true
+    w.tale.flown = true
+    w.loss = Loss { gold: 31, at: math.Vec3.new(12.5, 8.0, -40.0) }
+    let text = nullblood.saved(mut w)
+    let n = World.open(1)
+    nullblood.restore(mut n, text)
+    assert n.wells == [true, false, true] && n.found[4] && !n.found[3] && n.hero.gold == 77 && n.gifts == [true, false, false] && n.gentle && n.tale.flown
+    assert n.hero.most_health == 140.0 && n.hero.most_stamina == 120.0 && n.warden.stand == .Broken
+    assert n.loss.gold == 31 && n.loss.at == math.Vec3.new(12.5, 8.0, -40.0)
+    assert n.hero.at().distance(n.wild.knots[3]) < 3.0 && n.phase == .Title
+}
+
+test "a Warden that fell stays down after a save, also when its well still sleeps" {
+    let w = start(-166.0, 206.0, 0.0)
+    let _ = w.warden.hit(1000.0)
+    let text = nullblood.saved(mut w)
+    let n = World.open(1)
+    nullblood.restore(mut n, text)
+    assert !n.wells[2] && n.warden.stand == .Broken
+}
+
+/// A step aside in the last moment is safe, and the same blow hits a person who stands.
+priv fn blow_is_fair(b: u32) {
+    for dodge in [false, true] {
+        let w = start(HAND.x, HAND.z + 3.4, std.f32.PI)
+        let i = nullblood.Input.new()
+        w.warden.stand = .Wind
+        w.warden.blow = b
+        w.warden.facing = 0.0
+        let hit = BLOWS[b].wind + BLOWS[b].hit
+        for t in 0..hit + 4 {
+            i.signal("step", if dodge && t == hit - 10 { 1.0 } else { 0.0 })
+            w.tick(i)
+            i.end_tick()
+        }
+        assert (w.hero.health == 100.0) == dodge
+    }
+}
+test "the sweep of the Warden is fair" { blow_is_fair(0) }
+test "the column of the Warden is fair" { blow_is_fair(1) }
+test "the stamp of the Warden is fair" { blow_is_fair(2) }
+
+test "the level of the valley has no fault, and three wells" {
+    let level = nullblood.level.load<World>(VALLEY)
+    assert level.report() == "" && level.things.filter({ t => t.kind == "well" }).len() == 3 && level.things.filter({ t => t.kind == "cairn" }).len() == 17
+}
+
+test "a tent of the camp stands where the level puts it, and it is solid" {
+    let w = nullblood.level.Stage.enter<World>(1, nullblood.level.load<World>(VALLEY.replace("tent            at -177.6 218.6", "tent            at -186 206")))
+    let tent = w.wild.tents[0]
+    assert (tent.turn - 2.2).abs() < 0.01 && w.wild.beds[0].at.x == -186.0 && w.wild.people[0].at.distance(w.wild.fire.at) < 4.0
+    assert w.room.bodies.any({ b => b.position.x == tent.at.x && b.position.z == tent.at.z })
+}
+
+/// A new hero runs off the first cliff: the cloak opens by itself, and a wall makes a slide slower. One test for each direction, so that they run together.
+priv fn off_the_cliff(k: u64) {
+    let w = start(BROW.x, BROW.z, VIEW + (k.to_f32() - 3.0) * 0.4)
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    i.signal("sprint", 1.0)
+    w.run(mut i, 1000)
+    assert w.hero.health > 60.0 && !w.tale.glided
+}
+test "a new hero can go off the first cliff, direction 1 of 7" { off_the_cliff(0) }
+test "a new hero can go off the first cliff, direction 2 of 7" { off_the_cliff(1) }
+test "a new hero can go off the first cliff, direction 3 of 7" { off_the_cliff(2) }
+test "a new hero can go off the first cliff, direction 4 of 7" { off_the_cliff(3) }
+test "a new hero can go off the first cliff, direction 5 of 7" { off_the_cliff(4) }
+test "a new hero can go off the first cliff, direction 6 of 7" { off_the_cliff(5) }
+test "a new hero can go off the first cliff, direction 7 of 7" { off_the_cliff(6) }
+
+/// A wick on the flat palm, 8 m in front of the hero, awake and with its stones.
+priv fn before_wick() -> World {
+    let w = start(120.0, -104.0, std.f32.PI)
+    let at = math.Vec3.new(120.0, w.valley.height(120.0, -112.0), -112.0)
+    w.wicks.clear()
+    w.wicks.push(Wick { at, home: at, glow: .Float, high: 2.1 })
+    w.warden.stand = .Broken
+    w
+}
+
+test "a wick throws at a person who stands, and misses one who runs to the side at the right time" {
+    let w = before_wick()
+    let i = nullblood.Input.new()
+    w.run(mut i, 160)
+    assert w.hero.health < 100.0 && w.hero.health >= 70.0
+}
+
+test "the staff sends a stone back, and that puts the wick out" {
+    for early in 6u32..11 {
+        let w = before_wick()
+        let i = nullblood.Input.new()
+        for _ in 0..400 {
+            let near = w.shots.any({ s => s.live && !s.back && s.at.distance(w.hero.at()) < 3.0 + early.to_f32() * 0.25 })
+            i.signal("strike", if near && w.hero.act == .Free { 1.0 } else { 0.0 })
+            w.run(mut i, 1)
+        }
+        assert w.wicks[0].glow == .Out && w.hero.health > 60.0
+    }
+}
+
+test "two strikes put out a wick that is near" {
+    let w = before_wick()
+    w.put(w.wicks[0].at.add(math.Vec3.new(0.0, 0.0, 1.6)), std.f32.PI)
+    let i = nullblood.Input.new()
+    for t in 0u32..90 { i.signal("strike", if t % 10 == 0 { 1.0 } else { 0.0 }); w.run(mut i, 1) }
+    assert w.wicks[0].glow == .Out && w.hero.gold == 18
+}
+
+
+test "the stag stands on the way to the first well, and it runs ahead of a person who comes near" {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.put(math.Vec3.new(-346.0, w.valley.height(-346.0, 250.0), 250.0), 0.0)
+    let still = nullblood.Input.new()
+    w.run(mut still, 700)
+    assert w.stag.here
+    let (_, near, _) = along_guide(0, w.stag.body.at)
+    assert near < 6.0
+    let was = w.stag.body.at
+    // A person comes near.
+    let at = was.add(math.Vec3.new(-6.0, 0.0, 8.0))
+    w.hero.walk.at = math.Vec3.new(at.x, w.valley.height(at.x, at.z), at.z)
+    w.run(mut still, 420)
+    assert w.stag.here
+    assert w.stag.body.at.distance(w.hero.at()) > 25.0
+    assert w.valley.dry(w.stag.body.at.x, w.stag.body.at.z) > 1.0
+    // At the end of the way it leaves.
+    let (end, _) = guide(0, 9999.0)
+    w.hero.walk.at = math.Vec3.new(end.x, w.valley.height(end.x, end.z), end.z)
+    w.run(mut still, 900)
+    assert !w.stag.here || w.stag.body.at.distance(w.hero.at()) > 30.0
+}
+
+test "a person who runs to the herd frightens each of them, not in the same tick, and they stop in another meadow" {
+    let w = World.open(1)
+    w.enter(.Play)
+    w.put(math.Vec3.new(-346.0, w.valley.height(-346.0, 250.0), 250.0), 0.0)
+    let still = nullblood.Input.new()
+    w.run(mut still, 90)
+    assert w.herd.here && w.herd.does.all() { d => d.body.velocity == math.Vec3.ZERO || d.body.velocity.length() < 1.3 }
+    let was = w.herd.meadow
+    let at = w.herd.does[0].body.at.add(math.Vec3.new(-4.0, 0.0, 6.0))
+    w.hero.walk.at = math.Vec3.new(at.x, w.valley.height(at.x, at.z), at.z)
+    // The tick in which each one goes.
+    let goes: [u32; 5] = [0; 5]
+    for t in 1u32..120 {
+        w.run(mut still, 1)
+        for i in 0u64..5 { if goes[i] == 0 && w.herd.does[i].body.velocity.length() > 2.0 { goes[i] = t } }
+    }
+    let (first, last) = (999u32, 0u32)
+    for g in goes { first = std.num.min(first, g); last = std.num.max(last, g) }
+    assert first > 10 && last > first + 10 && last < 80
+    w.run(mut still, 900)
+    assert w.herd.meadow.distance(was) > 40.0
+    for d in w.herd.does {
+        assert d.body.at.distance(w.herd.meadow) < 25.0
+        assert w.valley.dry(d.body.at.x, d.body.at.z) > 1.0
+        assert d.body.velocity.length() < 1.5
+    }
+}
+
+test "a step at the last moment makes the staff keen, and an early step does not" {
+    for early in [6u32, 24] {
+        let w = before_wick()
+        w.wicks.clear()
+        let at = w.hero.at()
+        let ahead = nullblood.phys.way_of(w.hero.walk.facing)
+        let i = 0u64
+        w.shards[i].at = at.add(ahead.scale(1.8))
+        w.shards[i].home = w.shards[i].at
+        w.shards[i].facing = w.hero.walk.facing + std.f32.PI
+        w.shards[i].mood = .Lift
+        w.shards[i].since = 0
+        let still = nullblood.Input.new()
+        w.run(mut still, LIFT + 6 - early)
+        still.signal("step", 1.0)
+        w.run(mut still, 1)
+        still.signal("step", 0.0)
+        w.run(mut still, early + 6)
+        assert w.hero.health == w.hero.most_health || early == 24
+        assert w.hero.keen.live() == (early == 6)
+        if early == 6 { assert w.force(20.0) > 30.0 }
+    }
+}
+
+test "a strike closes the gap to an enemy that is 4 m away" {
+    let w = before_wick()
+    w.wicks.clear()
+    let at = w.hero.at().add(nullblood.phys.way_of(w.hero.walk.facing).scale(4.0))
+    w.shards[0] = Shard { at, home: at, group: 31, mood: .Tired }
+    let i = nullblood.Input.new()
+    w.run(mut i, 1)
+    i.signal("strike", 1.0)
+    w.run(mut i, 1)
+    i.signal("strike", 0.0)
+    w.run(mut i, 12)
+    assert w.shards[0].health < SHARD_HEALTH
+}
+
+test "a cairn and the Warden play their fall after the last hit" {
+    let (w, i) = (start(-300.0, 330.0, 0.0), nullblood.Input.new())
+    let _ = w.shards[0].hit(w.hero.at(), 1000.0, 0.0)
+    let _ = w.warden.hit(1000.0)
+    w.run(mut i, 80)
+    assert(w.shards[0].mood == .Fallen && w.shards[0].since >= 80)
+    assert(w.warden.stand == .Broken && w.warden.since >= 80)
+}
+
+test "the help gets stronger for a person who is lost or who falls, and it starts again nearer to the goal" {
+    let f = PullFeel {}
+    let p = Pull {}
+    assert p.need(f) == 0.0
+    p.lost = (f.lost_full / nullblood.DT).to_u32() + 1
+    assert p.need(f) == 1.0
+    p.lost = 0
+    p.falls = 3
+    assert p.need(f) == 1.0
+    let w = World.open(1)
+    w.phase = .Play
+    w.pull.falls = 3
+    // A place on the way that is nearer than each place before.
+    w.pull.best = 100000.0
+    w.pull.stage = w.stage()
+    w.pulls()
+    assert w.pull.falls == 0 && w.pull.lost == 0
+}
+
+test "the light of the lamp comes when the player rests, and not at a knot" {
+    let w = World.open(1)
+    w.phase = .Play
+    let lights: u32 = 0
+    for _ in 0u32..60 * 16 { w.pulls(); w.hero.walk.grounded = true; if w.pull.since == 0 { lights += 1 } }
+    assert lights >= 1 && lights <= 3 && w.pull.goal is .Some(_)
+    w.camp = true
+    w.pulls()
+    assert w.pull.goal is .None
+}
+
+test "the light of the lamp goes out in a fight, and it waits a second after the fight" {
+    let w = World.open(1)
+    w.phase = .Play
+    w.pull.since = 20
+    w.shards[0].mood = .Hunt
+    w.shards[0].at = w.hero.at().add(math.Vec3.X.scale(10.0))
+    assert w.shards[0].awake()
+    for _ in 0u32..60 * 8 { w.hero.walk.grounded = true; w.pulls(); assert w.pull.since > 0 }
+    assert w.pull.peace == 0.0 && w.pull.since > LIGHT_GONE
+    w.shards[0].at = w.hero.at().add(math.Vec3.X.scale(60.0))
+    let wait = 0u32
+    while w.pull.since > 0 && wait < 200 { w.pulls(); wait += 1 }
+    assert wait >= 58 && wait < 70
+}
+
+test "before the first well the light and the stag show the well that the player sees, and there is no enemy" {
+    let w = World.open(1)
+    w.phase = .Play
+    // Where new players came down, and where they went after that.
+    for (x, z) in [(-300.0f32, 330.0f32), (-292.0, 298.0), (-280.0, 259.0), (-277.0, 240.0), (-279.0, 216.0), (-291.0, 198.0), (-300.0, 173.0), (-323.0, 152.0), (-300.0, 125.0), (-257.0, 145.0), (-335.0, 75.0), (-347.0, 0.0)] {
+        w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), 0.0)
+        let (goal, ahead, _) = goal_of(w)
+        assert goal == w.wild.wells[0] && (ahead == goal || ahead == WARM.at())
+        for s in w.shards { assert s.at.distance(w.hero.at()) > 50.0 }
+        for s in w.wicks { assert s.at.distance(w.hero.at()) > 50.0 }
+    }
+    // The stag stands beside the line from the player to the well, on dry land.
+    for k in 0u32..8 {
+        let (p, _) = guide(0, k.to_f32() * 24.0)
+        let (q, way) = guide(0, k.to_f32() * 24.0 + AHEAD)
+        let (to_well, to_stag) = (std.f32.atan2(LONE.x - p.x, LONE.z - p.z), std.f32.atan2(q.x - p.x, q.z - p.z))
+        if q.distance(p) > 10.0 { assert nullblood.feel.wrap_angle(to_well - to_stag).abs() < 0.45 }
+        assert w.valley.dry(q.x, q.z) > 1.0 && w.valley.floor(q.x + way.x, q.z + way.z).y - w.valley.floor(q.x, q.z).y < 0.7
+    }
+}
+
+test "a player who turns away from the first well gets the light again in 5 seconds" {
+    let w = World.open(1)
+    w.phase = .Play
+    w.put(math.Vec3.new(-300.0, w.valley.floor(-300.0, 173.0).y, 173.0), 0.0)
+    w.pull.since = 0
+    let wait = 0u32
+    for _ in 0u32..900 {
+        w.hero.walk.grounded = true
+        w.pulls()
+        wait = if w.pull.since < LIGHT_GONE { 0 } else { wait + 1 }
+        assert wait < 300
+    }
+}
+
+test "with the first well near, nobody leads past it to a far one" {
+    let w = World.open(1)
+    w.phase = .Play
+    // Places of a new player who lost the way.
+    for (x, z) in [(-262.0f32, 146.0f32), (-234.0, 164.0), (-229.0, 165.0), (-231.0, 204.0), (-203.0, 223.0), (-187.0, 240.0)] {
+        w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), 0.0)
+        assert goal_of(w).0 == w.wild.wells[0]
+    }
+}
+
+test "a person who looks along the way is not called back to the goal, and between the two the light goes to the way" {
+    // From the bank the bell is straight ahead behind the hills, and the way goes round over the camp.
+    let w = World.open(1)
+    w.phase = .Play
+    w.wells[0] = true
+    w.put(math.Vec3.new(-194.0, w.valley.floor(-194.0, 164.0).y, 164.0), 0.0)
+    let at = w.hero.at()
+    let (goal, ahead, _) = goal_of(w)
+    let (a, b) = (std.f32.atan2(goal.x - at.x, goal.z - at.z), std.f32.atan2(ahead.x - at.x, ahead.z - at.z))
+    let wide = nullblood.feel.wrap_angle(b - a)
+    assert wide.abs() > 0.8
+    for (part, side) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.5, 1.0), (-0.5, 1.0), (1.5, -1.0)] {
+        w.pull = Pull { stage: w.stage() }
+        w.aim.yaw = a + wide * part
+        for _ in 0u32..40 { w.hero.walk.grounded = true; w.pulls() }
+        assert w.pull.side == if wide > 0.0 { -side } else { side }
+    }
+}
+
+test "at the foot of the first well the light goes to the warm wind, also in front of a wall" {
+    let w = World.open(1)
+    w.phase = .Play
+    // Places of a new player who swam to the pillar and found no way up.
+    for (x, z) in [(-243.0f32, 58.0f32), (-241.0, 55.0), (-232.0, 55.0), (-226.0, 55.0), (-247.0, 75.0)] {
+        w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), 0.0)
+        w.pull = Pull { stage: w.stage() }
+        for _ in 0u32..60 { w.hero.walk.grounded = true; w.pulls() }
+        assert w.pull.goal is .Some(_) && w.pull.ahead == WARM.at()
+    }
+    // Behind the pillar, with the wind straight ahead: the light goes past the stone, at one side.
+    w.put(math.Vec3.new(-246.5, w.valley.floor(-246.5, 52.0).y, 52.0), std.f32.atan2(WARM.x + 246.5, WARM.z - 52.0))
+    w.pull = Pull { stage: w.stage() }
+    for _ in 0u32..60 { w.hero.walk.grounded = true; w.pulls() }
+    assert w.pull.turned == 1.0 && w.pull.hidden && w.pull.side != 0.0
+    // In the wind the leaves show the way.
+    w.put(WARM.at(), 0.0)
+    w.pulls()
+    assert w.pull.goal is .None
+    // The pillar is between the eye and the light: the light comes nearer. On the open beach it does not.
+    w.pull.side = 1.0
+    w.pull.ahead = WARM.at()
+    let south = Lens { eye: math.Vec3.new(LONE.x, 2.0, LONE.z + 6.0), right: math.Vec3.X.scale(-1.0), ahead: math.Vec3.Z.scale(-1.0), half: 0.4 }
+    assert w.reach(south) < 0.6
+    let north = Lens { eye: math.Vec3.new(WARM.x, 3.0, WARM.z), right: math.Vec3.X, ahead: math.Vec3.Z, half: 0.4 }
+    assert w.reach(north) == 1.0
+    // On the pillar the well itself shows what to do.
+    w.put(w.wild.wells[0].add(math.Vec3.X.scale(2.0)), 0.0)
+    w.pulls()
+    assert w.pull.goal is .None
+}
+
+test "a goal outside of the picture: a light comes at once, and it waits at the edge of that side" {
+    for off in [-1.0f32, -0.6, 0.6, 1.0] {
+        let w = World.open(1)
+        w.phase = .Play
+        w.hero.walk.grounded = true
+        w.pull.since = LIGHT_GONE
+        // The way goes straight to the well here.
+        w.put(math.Vec3.new(-187.0, w.valley.floor(-187.0, 240.0).y, 240.0), 0.0)
+        w.pulls()
+        let at = w.hero.at()
+        let to = goal_of(w).0.sub(at)
+        w.aim.yaw = std.f32.atan2(to.x, to.z) - off
+        for _ in 0u32..60 * 4 { w.hero.walk.grounded = true; w.pulls() }
+        assert w.pull.turned == 1.0 && w.pull.since == HOLD_AT && w.pull.side == if off > 0.0 { -1.0 } else { 1.0 }
+        // A small phone, a large phone and a desktop: the light is in the picture, on the side of the goal.
+        let (sin, cos) = w.aim.yaw.sin_cos()
+        let ahead = math.Vec3.new(sin, 0.0, cos)
+        for wide in [0.66f32, 1.4, 1.78] {
+            let see = Lens { eye: at.sub(ahead.scale(5.0)), right: math.Vec3.new(-cos, 0.0, sin), ahead, half: 0.495 * wide }
+            let light = w.way_at(see, at, 1.0, 13.0).sub(see.eye)
+            let x = light.dot(see.right) / (light.dot(ahead) * see.half) * w.pull.side
+            assert x > 0.6 && x < 0.85
+        }
+        // The player turns to the goal, and the light flies on to it.
+        w.aim.yaw += off
+        for _ in 0u32..30 { w.pulls() }
+        assert w.pull.turned == 0.0 && w.pull.since > HOLD_AT
+    }
+}
+
+/// The hero at (x, z) looks `off` radians away from the first well.
+priv fn looks_away(x: f32, z: f32, off: f32) -> World {
+    let w = World.open(1)
+    w.phase = .Play
+    w.put(math.Vec3.new(x, w.valley.floor(x, z).y, z), 0.0)
+    w.hero.walk.grounded = true
+    let to = goal_of(w).1.sub(w.hero.at())
+    w.aim.yaw = std.f32.atan2(to.x, to.z) - off
+    w
+}
+
+test "a goal at the side or behind: the light flies past the hero the true way and out of the picture, and it waits nowhere" {
+    for off in [1.5708f32, -1.5708, 2.0944, -2.0944, 3.1416] {
+        let w = looks_away(-187.0, 240.0, off)
+        w.pull.since = LIGHT_GONE
+        let (lights, at) = (0u32, w.hero.at())
+        for _ in 0u32..600 {
+            w.hero.walk.grounded = true
+            let was = w.pull.since
+            w.pulls()
+            assert w.pull.since != was && w.pull.held == 0
+            if w.pull.since == 0 { lights += 1; assert w.pull.past }
+        }
+        // For a player who goes on it comes again in less than 6 s.
+        assert lights >= 2
+        let (sin, cos) = w.aim.yaw.sin_cos()
+        let (ahead, right) = (math.Vec3.new(sin, 0.0, cos), math.Vec3.new(-cos, 0.0, sin))
+        let see = Lens { eye: at.sub(ahead.scale(5.0)), right, ahead, half: 0.495 * 0.9 }
+        let way = w.pull.ahead.sub(at).mul(math.Vec3.new(1.0, 0.0, 1.0)).normalize_or_zero()
+        let shown = 0u32
+        for k in 0u32..21 {
+            let to = w.way_at(see, at, k.to_f32() / 20.0, 13.0).sub(see.eye)
+            let deep = to.dot(ahead)
+            let seen = deep > 1.0 && (to.dot(right) / (deep * see.half)).abs() < 1.0
+            if seen { shown += 1; assert shown == k + 1 }
+        }
+        dbg("$off radians: $lights lights, in the picture for ${shown * 5} % of the flight")
+        // It starts in the picture, and it goes out of it one time.
+        assert shown >= 6 && shown < 19
+        let end = w.way_at(see, at, 1.0, 13.0).sub(at)
+        assert end.x * way.x + end.z * way.z > PAST_FAR - 0.1
+        // Not through the hero.
+        for k in 6u32..21 { let p = w.way_at(see, at, k.to_f32() / 20.0, 13.0).sub(at); assert std.f32.hypot(p.x, p.z) > 0.7 }
+    }
+}
+
+test "the side of the light does not flip while the view shakes" {
+    for (off, shake) in [(3.1416f32, 0.4f32), (2.4, 0.3), (-1.6, 0.4), (1.0, 0.3)] {
+        let w = looks_away(-187.0, 240.0, off)
+        for _ in 0u32..60 { w.pulls() }
+        let (side, middle) = (w.pull.side, w.aim.yaw)
+        assert side != 0.0
+        for t in 0u32..900 {
+            w.hero.walk.grounded = true
+            w.aim.yaw = nullblood.feel.wrap_angle(middle + shake * (t.to_f32() * 0.05).sin())
+            w.pulls()
+            assert w.pull.side == side
+        }
+    }
+}
+
+test "a player who walks away from the first well sees the light fly back, and after a rest the view is to the well" {
+    // The place and the view of a new player who followed a light at the edge of the picture and never found the well.
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.enter(.Play)
+    w.tale.flown = true
+    w.put(math.Vec3.new(-239.0, w.valley.floor(-239.0, 86.0).y, 86.0), 0.0)
+    i.signal("walkY", -1.0)
+    let lights = 0u32
+    for _ in 0u32..900 {
+        w.run(mut i, 1)
+        if w.pull.since == 0 && w.pull.goal is .Some(goal) {
+            lights += 1
+            let at = w.hero.at()
+            let end = w.on_way(at, 1.0, 13.0).sub(at)
+            assert w.pull.past && end.x * (goal.x - at.x) + end.z * (goal.z - at.z) > 0.0
+        }
+    }
+    dbg("$lights lights in 15 s")
+    assert lights >= 3
+    // The first knot.
+    i.signal("walkY", 0.0)
+    let knot = w.wild.knots[1]
+    for swipe in [false, true] {
+        w.camp = false
+        w.put(knot.add(math.Vec3.new(1.2, 0.0, 0.0)), 0.3)
+        w.run(mut i, 10)
+        i.signal("act", 1.0)
+        w.run(mut i, 1)
+        i.signal("act", 0.0)
+        w.run(mut i, 20)
+        assert w.camp
+        if swipe {
+            i.signal("lookX", 1.0)
+            w.run(mut i, 3)
+            i.signal("lookX", 0.0)
+            w.run(mut i, 1)
+        }
+        let yaw = w.aim.yaw
+        w.run(mut i, 50)
+        let to = goal_of(w).1.sub(w.hero.at())
+        let off = nullblood.feel.wrap_angle(std.f32.atan2(to.x, to.z) - w.aim.yaw)
+        dbg("after the rest: $off")
+        if swipe { assert (w.aim.yaw - yaw).abs() < 0.001 } else { assert off.abs() < 0.05 }
+    }
+}
+
+test "a new walk is a first visit: only the options stay" {
+    let w = start(-166.0, 206.0, 0.0)
+    w.knot = .Some(3)
+    w.wells = [true, false, true]
+    w.found[4] = true
+    w.found[6] = true
+    w.grown = [2, 1]
+    w.hero.gold = 77
+    w.gentle = true
+    w.tale.flown = true
+    w.tale.glided = true
+    w.hour = 20.0
+    w.loss = Loss { gold: 31, at: math.Vec3.new(12.5, 8.0, -40.0) }
+    w.warden.stand = .Broken
+    assert nullblood.Sim.asks<World>(w).fresh == .Walk
+    // A hit stop of the old walk ends with it.
+    w.clock.world.stop(20)
+    let (tick, facts) = (w.tick, w.events.total)
+    nullblood.Sim.fresh<World>(mut w)
+    let n = World.open(w.seed)
+    assert nullblood.Sim.asks<World>(n).fresh == .Never && nullblood.Sim.asks<World>(w).fresh == .Never
+    n.gentle = true
+    assert nullblood.saved(mut w) == nullblood.saved(mut n)
+    assert w.tick == tick && w.events.total == facts
+    // The same walk from here: the state is equal but for the count of the ticks.
+    n.tick = w.tick
+    let (i, j) = (nullblood.Input.new(), nullblood.Input.new())
+    i.key(.Space, true)
+    j.key(.Space, true)
+    w.run(mut i, 60)
+    n.run(mut j, 60)
+    assert nullblood.Sim.state<World>(w) == nullblood.Sim.state<World>(n)
+    assert nullblood.Sim.asks<World>(w).fresh == .Walk
+}
+
+test "each place has a name of capital letters only, so no word of the code gets into it" {
+    for place in NAMED { for i in 0u64..place.name.len { assert std.text.is_ascii_upper(place.name.byte(i)) || place.name.byte(i) == 32 } }
+}

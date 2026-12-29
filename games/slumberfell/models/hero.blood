@@ -1,0 +1,367 @@
+/// The traveller in motion. The game gives a `Stance` for each picture, and this file bends the body,
+/// swings the lamp and lets the wind move the cloak. Nothing of it goes into the rules.
+///
+///     let cloth = scene.look(mut gpu, slumberfell.models.CLOTH_LOOK)
+///     let hero = slumberfell.models.Hero.open(mut scene, .Traveller, cloth)
+///     let stance = slumberfell.models.stride(at, yaw, phase, speed)
+///     hero.draw(mut scene, stance, wind, seconds)
+///
+/// The scene needs `nullblood.r3d.skin_part` in its draw call, because the body bends.
+namespace slumberfell.models
+
+/// How the traveller stands now. The left side is first in each pair, and it is at +X when `yaw` is 0.
+@derive(Copy)
+pub struct Stance {
+    /// The place on the ground below the body, and the direction of the front: 0 looks to +Z.
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    /// The chest in radians: to the front, to the right side, and a twist to the left.
+    pub lean: math.Vec3 = math.Vec3.ZERO
+    /// The hips in radians, like `lean`. Without it they follow the chest a little.
+    pub pelvis: Option<math.Vec3> = .None
+    /// The hips from their place at rest, in the space of the body: y below 0 bends the knees.
+    pub hips: math.Vec3 = math.Vec3.ZERO
+    /// The ankles in the world, and how much each toe points down in radians. An ankle is `ANKLE_HIGH` above the ground.
+    pub feet: [math.Vec3; 2]
+    pub pitch: [f32; 2] = [0.0, 0.0]
+    /// The places of the wrists in the space of the chest: the body at rest, with its feet at y = 0. They follow `lean`.
+    pub hands: [math.Vec3; 2] = WRISTS
+    /// 1: the elbow hangs below the hand. 0: it goes back.
+    pub hang: [f32; 2] = [0.0, 0.0]
+    /// The head turns to this point in the world.
+    pub look: math.Vec3
+    /// 1 for the glide: the arms hold the cloak out. The game leans the body to the front.
+    pub spread: f32 = 0.0
+    /// The steps that the hero made: a number that only grows, with no jumps. It is whole when a foot lands, left or right.
+    /// It stops in the air, in an act and at rest.
+    pub steps: f32 = 0.0
+    /// 1 in a walk and in a run, 0 for a hero that stands, flies, strikes or dodges. It changes softly.
+    pub walks: f32 = 0.0
+    /// How fast the body turns to the left, in radians each second, soft over some pictures.
+    pub turning: f32 = 0.0
+    /// The lamp is in the left hand.
+    pub lamp: bool = true
+    /// 1 when the staff is in the right hand, 0 when it is on the back.
+    pub armed: f32 = 0.0
+    /// The direction from the right hand to the hook of the staff, in the space of the chest. It counts when `armed` is above 0.
+    pub blade: math.Vec3 = math.Vec3 { x: 0.0, y: 0.62, z: 0.78 }
+    /// The side to which the hook bends, in the space of the chest.
+    pub edge: math.Vec3 = math.Vec3 { x: 0.0, y: -0.6, z: 0.8 }
+    /// 1 when the lower end of the staff stands on the ground at `spot`, a place in the world.
+    pub prop: f32 = 0.0
+    pub spot: math.Vec3 = math.Vec3.ZERO
+    /// 1 when the lamp hangs from the belt, so that the left hand is free.
+    pub belt: f32 = 0.0
+    /// 1 when the right elbow is up and out to the side, for example to drink.
+    pub flare: f32 = 0.0
+    /// A turn of the whole body around its hips, in the space of the body: a roll. The feet and `look` keep their places in the world.
+    pub tumble: math.Quat = math.Quat.IDENTITY
+    /// 1: the chin is on the chest, and the head is out of the way at the left side.
+    pub tuck: f32 = 0.0
+    /// How much the cloak stays at the hips, 0 to 1: in a roll it goes around with the body.
+    pub wrap: f32 = 0.0
+}
+
+/// The place in the world of a point of the body, before the legs and the chest bend: `tumble` moves it.
+pub fn Stance.out(s: Stance, p: math.Vec3) -> math.Vec3 {
+    let hips = HIPS.add(s.hips)
+    s.at.add(math.Quat.from_rotation_y(s.yaw).mul_vec3(s.tumble.mul_vec3(p.sub(hips)).add(hips)))
+}
+
+/// The point `p` of the world in the space of the chest, for `hands`.
+pub fn Stance.to_chest(s: Stance, p: math.Vec3) -> math.Vec3 {
+    let hips = HIPS.add(s.hips)
+    let body = s.tumble.conjugate().mul_vec3(math.Quat.from_rotation_y(s.yaw).conjugate().mul_vec3(p.sub(s.at)).sub(hips)).add(hips)
+    turn_of(s.lean).conjugate().mul_vec3(body.sub(s.waist())).add(WAIST)
+}
+
+/// Round parts of the head, the arms, the back, the seat, the knees and the two wrists in the world. `w` is the radius.
+pub fn Stance.outline(s: Stance) -> [math.Vec4; 12] {
+    let f = Frame.of(s)
+    [
+        ball(f, B_HEAD, v(0.0, 1.61, 0.0), 0.135), ball(f, B_CHEST, SHOULDER, 0.095), ball(f, B_CHEST, other(SHOULDER), 0.095), ball(f, B_CHEST, v(0.0, 1.28, -0.04), 0.135)
+        ball(f, B_CHEST, v(0.0, 1.10, -0.03), 0.135), ball(f, B_HIPS, v(0.0, 0.94, -0.03), 0.155), ball(f, B_FORE, ELBOW, 0.05), ball(f, B_FORE + SIDE, other(ELBOW), 0.05)
+        ball(f, B_SHIN, KNEE, 0.065), ball(f, B_SHIN + SIDE, other(KNEE), 0.065)
+        ball(f, B_FORE, WRIST, 0.05), ball(f, B_FORE + SIDE, other(WRIST), 0.05)
+    ]
+}
+
+priv fn ball(f: Frame, bone: u32, p: math.Vec3, r: f32) -> math.Vec4 { let at = f.place(bone, p); math.Vec4.new(at.x, at.y, at.z, r) }
+
+/// The turn of the hips or of the chest: to the front, to the right side, and a twist to the left.
+pub fn turn_of(lean: math.Vec3) -> math.Quat { math.Quat.from_rotation_y(lean.z).mul(math.Quat.from_rotation_x(lean.x)).mul(math.Quat.from_rotation_z(lean.y)) }
+
+/// The wrists at rest, left and right, in the space of the chest.
+pub const WRISTS: [math.Vec3; 2] = [math.Vec3 { x: 0.300, y: 0.905, z: 0.02 }, math.Vec3 { x: -0.300, y: 0.905, z: 0.02 }]
+
+/// An ankle on flat ground is this high.
+pub const ANKLE_HIGH: f32 = 0.095
+
+pub struct Hero {
+    skins: Vec<(nullblood.r3d.Mesh, nullblood.r3d.Group, nullblood.r3d.MaterialId)>
+    /// One for the traveller, none for the others.
+    gear: Vec<Gear>
+    swing: Swing
+    bones: Vec<nullblood.r3d.Bone>
+    ends: [math.Vec3; 2]
+}
+
+struct Gear { lamp: nullblood.model.Prop, staff: nullblood.model.Prop, cloth: Cloth }
+
+/// Makes the meshes and the materials. Call it one time, in `View.open`. Oda and Pell have no lamp, no staff and no cloak.
+/// `look` is the look of the clothes, one for all persons: `scene.look(mut gpu, slumberfell.models.CLOTH_LOOK)`.
+pub fn Hero.open(mut s: nullblood.r3d.Scene, who: Who = .Traveller, look: nullblood.r3d.Look = nullblood.r3d.STANDARD) -> Hero {
+    let skins: Vec<(nullblood.r3d.Mesh, nullblood.r3d.Group, nullblood.r3d.MaterialId)> = []
+    let list = pieces(who)
+    let names = paints(who)
+    for i in 0..list.len() {
+        let (_, paint) = names[i]
+        let shape = nullblood.r3d.Shape.new()
+        shape.add(list[i].shape)
+        let holds = list[i].holds.clone()
+        if i == 0 && who == .Traveller {
+            let cloak = cloak_skin()
+            shape.add(cloak.shape)
+            for h in cloak.holds { holds.push(h) }
+        }
+        let mesh = s.skin_with(shape, holds)
+        skins.push((mesh, s.group(mesh, [], look), s.material(paint)))
+    }
+    let gear: Vec<Gear> = []
+    if who == .Traveller { gear.push(Gear { lamp: lamp().open(mut s), staff: staff().open(mut s), cloth: Cloth.new() }) }
+    Hero { skins: move skins, gear: move gear, swing: Swing {}, bones: [], ends: [math.Vec3.ZERO, math.Vec3.ZERO] }
+}
+
+/// The flame of the lamp in the world, for a light and for sparks.
+pub fn Hero.lamp(h: Hero) -> math.Vec3 { h.swing.flame }
+
+/// Both ends of the staff in the world. The second one is the bronze hook.
+pub fn Hero.staff(h: Hero) -> [math.Vec3; 2] { h.ends }
+
+/// The cloak starts again where the body is.
+pub fn Hero.begin(mut h: Hero) { for g in mut h.gear { g.cloth = Cloth.new() } }
+
+/// Bends the body to `stance`. `wind` is in meters each second. `seconds` is the time of the picture: the cloak and the
+/// lamp move with it, and they start again after a step back or a gap of more than a quarter second.
+pub fn Hero.draw(mut h: Hero, mut s: nullblood.r3d.Scene, stance: Stance, wind: math.Vec3, seconds: f32) {
+    let f = Frame.of(stance)
+    let bones = std.mem.take(mut h.bones)
+    bones.clear()
+    for b in f.bones { bones.push(b) }
+    for g in mut h.gear {
+        g.cloth.step(f, stance, wind, seconds)
+        g.cloth.bones(f, mut bones)
+    }
+    for i in 0..h.skins.len() {
+        let (mesh, group, material) = h.skins[i]
+        s.pose(mesh, bones)
+        s.set(group, [nullblood.r3d.Instance { at: stance.at, turn: f.yaw, material }])
+    }
+    h.bones = move bones
+    for g in mut h.gear { g.draw(mut s, f, stance, mut h.swing, wind, seconds, mut h.ends) }
+}
+
+priv fn Gear.draw(mut g: Gear, mut s: nullblood.r3d.Scene, f: Frame, stance: Stance, mut swing: Swing, wind: math.Vec3, seconds: f32, mut ends: [math.Vec3; 2]) {
+    // The lamp hangs from the left hand. In the glide and in a fight it hangs from the belt.
+    let hand = f.place(B_FORE, WRIST.add(v(0.006, -0.088, 0.012)))
+    let belt = f.place(B_HIPS, v(0.215, 0.99, -0.03))
+    swing.step(hand.lerp(belt, std.f32.clamp(std.f32.max(stance.spread, stance.belt), 0.0, 1.0)), wind, seconds)
+    let turn = math.Quat.from_rotation_arc(v(0.0, -1.0, 0.0), swing.down).mul(f.yaw)
+    let copy = nullblood.r3d.Instance { at: swing.top.sub(turn.mul_vec3(v(0.0, LAMP_HIGH, 0.0))), turn }
+    // In a roll it lies on the ground.
+    copy.at.y = std.f32.max(copy.at.y, stance.at.y + 0.03)
+    let shown: [nullblood.r3d.Instance] = if stance.lamp { [copy] } else { [] }
+    g.lamp.show(mut s, shown)
+    swing.flame = copy.at.add(turn.mul_vec3(v(0.0, 0.12, 0.0)))
+
+    let (at, turn) = f.staff(stance)
+    g.staff.show(mut s, [nullblood.r3d.Instance { at, turn }])
+    ends = [at, at.add(turn.mul_vec3(v(0.0, STAFF_LONG, 0.0)))]
+}
+
+/// All bones of the body for one stance, in the space of the instance.
+struct Frame { at: math.Vec3, yaw: math.Quat, bones: [nullblood.r3d.Bone; 13] }
+
+/// The place in the world of a point of the rest shape, when `bone` moves it.
+fn Frame.place(f: Frame, bone: u32, p: math.Vec3) -> math.Vec3 {
+    let b = f.bones[bone.to_u64()]
+    f.at.add(f.yaw.mul_vec3(b.turn.mul_vec3(p).add(b.shift)))
+}
+
+fn Frame.turn(f: Frame, bone: u32) -> math.Quat { f.yaw.mul(f.bones[bone.to_u64()].turn) }
+
+/// The middle of the right fist.
+fn Frame.grip(f: Frame) -> math.Vec3 { f.place(B_FORE + SIDE, other(WRIST).add(v(0.006, -0.062, 0.020))) }
+
+/// The lower end and the turn of the staff. In the right hand it points up and to the front, or it stands on the ground. On the back it is diagonal below the bedroll.
+fn Frame.staff(f: Frame, s: Stance) -> (math.Vec3, math.Quat) {
+    let grip = f.grip()
+    let chest = f.turn(B_CHEST)
+    let k = std.f32.smoothstep(0.0, 1.0, s.armed)
+    let pole = grip.sub(s.spot)
+    let stands = std.f32.clamp(s.prop, 0.0, 1.0)
+    // The hook is in the plane of the strike: its bent side looks away from the chest.
+    let blade = chest.mul_vec3(s.blade).lerp(pole.normalize_or_zero(), stands).normalize_or_zero()
+    let held = frame_turn(v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0), blade, chest.mul_vec3(s.edge.lerp(v(-0.9, -0.1, 0.3), stands)))
+    // On the back its hook bends away from the hood.
+    let rest = chest.mul(math.Quat.from_rotation_z(0.72)).mul(math.Quat.from_rotation_y(-1.75))
+    let turn = rest.slerp(held, k)
+    let long = (0.65 - 0.20 * k) * (1.0 - stands * k) + pole.length() * stands * k
+    (f.place(B_CHEST, v(0.02, 1.10, -0.345)).lerp(grip, k).sub(turn.mul_vec3(v(0.0, long, 0.0))), turn)
+}
+
+/// Where the hands are in the glide, in the space of the chest: above the back, so the body hangs from them, and the elbows bend.
+const WING: math.Vec3 = math.Vec3 { x: 0.620, y: 1.495, z: -0.14 }
+
+/// In the glide the legs follow the chest. On the ground the hips lean less.
+priv fn Stance.hips_turn(s: Stance) -> math.Quat {
+    let follow = 0.35 + 0.55 * s.spread
+    turn_of(s.pelvis ?? v(s.lean.x * follow, s.lean.y * 0.4, s.lean.z * -0.3))
+}
+
+/// Where the chest turns, in the space of the body.
+fn Stance.waist(s: Stance) -> math.Vec3 { HIPS.add(s.hips).add(s.hips_turn().mul_vec3(WAIST.sub(HIPS))) }
+
+fn Frame.of(s: Stance) -> Frame {
+    let bones: [nullblood.r3d.Bone; 13] = [nullblood.r3d.Bone {}; 13]
+    let yaw = math.Quat.from_rotation_y(s.yaw)
+    let hips_turn = s.hips_turn()
+    let chest_turn = turn_of(s.lean)
+    let hips = HIPS.add(s.hips)
+    // The world as the body sees it before its roll.
+    let (over, under) = (s.tumble, s.tumble.conjugate().mul(yaw.conjugate()))
+    let waist = s.waist()
+    bones[B_HIPS] = nullblood.r3d.Bone.new(HIPS, hips, hips_turn)
+    bones[B_CHEST] = nullblood.r3d.Bone.new(WAIST, waist, chest_turn)
+
+    let neck = waist.add(chest_turn.mul_vec3(NECK.sub(WAIST)))
+    let far = under.mul_vec3(s.look.sub(s.at).sub(yaw.mul_vec3(hips))).add(hips).sub(neck.add(v(0.0, 0.14, 0.0)))
+    let side = std.f32.clamp(far.x.atan2(far.z), -1.15, 1.15)
+    let up = std.f32.clamp(far.y.atan2(std.f32.hypot(far.x, far.z)), -0.7, 0.8)
+    let aim = math.Quat.from_rotation_y(side * 0.85).mul(math.Quat.from_rotation_x(0.0 - up))
+    // The neck takes a part of the lean, so the head never breaks off in the glide.
+    let head_turn = chest_turn.slerp(aim, if s.look == s.at { 0.0 } else { 0.82 - 0.22 * s.spread })
+    let tucked = chest_turn.mul(turn_of(v(0.60, -0.40, 0.60)))
+    bones[B_HEAD] = nullblood.r3d.Bone.new(NECK, neck, head_turn.slerp(tucked, s.tuck))
+
+    for i in 0u32..2 {
+        let k: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let one = i * SIDE
+        let mirror = v(k, 1.0, 1.0)
+
+        // Arm: the elbow goes back and out.
+        let (a0, b0, c0) = (SHOULDER.mul(mirror), ELBOW.mul(mirror), WRIST.mul(mirror))
+        let hand = s.hands[i.to_u64()].lerp(WING.mul(mirror), s.spread)
+        let root = waist.add(chest_turn.mul_vec3(a0.sub(WAIST)))
+        let end = waist.add(chest_turn.mul_vec3(hand.sub(WAIST)))
+        let out = if i == 0 { 0.0 } else { s.flare }
+        let back = v((0.45 + 0.9 * out) * k, 0.25 * out - 1.1 * s.spread, 0.85 * out - 1.0 + 0.7 * s.spread)
+        let bend = chest_turn.mul_vec3(back.lerp(v(0.35 * k, -1.0, -0.15), s.hang[i.to_u64()]))
+        let elbow = nullblood.r3d.knee(root, end, a0.distance(b0), b0.distance(c0), bend)
+        let rest_bend = v(0.45 * k, 0.0, -1.0)
+        let upper = limb(b0.sub(a0), rest_bend, elbow.sub(root), bend)
+        let lower = limb(c0.sub(b0), rest_bend, end.sub(elbow), bend)
+        bones[B_ARM + one] = nullblood.r3d.Bone.new(a0, root, upper)
+        bones[B_FORE + one] = nullblood.r3d.Bone.new(b0, elbow, lower)
+
+        // Leg: the knee goes to the front. When the foot is in front, the knee goes up.
+        let (h0, k0, f0) = (THIGH.mul(mirror), KNEE.mul(mirror), ANKLE.mul(mirror))
+        let root = hips.add(hips_turn.mul_vec3(h0.sub(HIPS)))
+        let end = under.mul_vec3(s.feet[i.to_u64()].sub(s.at).sub(yaw.mul_vec3(hips))).add(hips)
+        let high = std.f32.max(end.sub(root).normalize_or_zero().dot(hips_turn.mul_vec3(math.Vec3.Z)), 0.0)
+        let ahead = hips_turn.mul_vec3(v(0.12 * k, high, 1.0))
+        let knee = nullblood.r3d.knee(root, end, h0.distance(k0), k0.distance(f0), ahead)
+        let foot = knee.add(end.sub(knee).normalize_or_zero().scale(k0.distance(f0)))
+        let front = v(0.12 * k, 0.0, 1.0)
+        bones[B_THIGH + one] = nullblood.r3d.Bone.new(h0, root, limb(k0.sub(h0), front, knee.sub(root), ahead))
+        bones[B_SHIN + one] = nullblood.r3d.Bone.new(k0, knee, limb(f0.sub(k0), front, foot.sub(knee), ahead))
+        bones[B_FOOT + one] = nullblood.r3d.Bone.new(f0, foot, math.Quat.from_rotation_y(0.10 * k).mul(math.Quat.from_rotation_x(s.pitch[i.to_u64()])))
+    }
+    for i in 0u64..13 {
+        let b = bones[i]
+        bones[i] = nullblood.r3d.Bone { turn: over.mul(b.turn), shift: over.mul_vec3(b.shift.sub(hips)).add(hips) }
+    }
+    Frame { at: s.at, yaw, bones }
+}
+
+/// The turn that takes a limb from its line at rest to a new line, and keeps the side of the elbow or the knee.
+priv fn limb(from: math.Vec3, side: math.Vec3, to: math.Vec3, bend: math.Vec3) -> math.Quat { frame_turn(from, side, to, bend) }
+
+/// The turn between two frames. Each one has a main line and a second line that is only a hint.
+fn frame_turn(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) -> math.Quat {
+    let first = math.Quat.from_rotation_arc(a.normalize_or_zero(), c.normalize_or_zero())
+    // After the first turn the main lines agree. Turn around that line until the hints agree.
+    let line = c.normalize_or_zero()
+    let now = first.mul_vec3(b)
+    let now = now.sub(line.scale(now.dot(line)))
+    let goal = d.sub(line.scale(d.dot(line)))
+    let angle = line.dot(now.cross(goal)).atan2(now.dot(goal))
+    math.Quat.from_axis_angle(line, angle).mul(first)
+}
+
+/// The lamp is a weight on a short line below the hand.
+struct Swing { down: math.Vec3 = math.Vec3 { x: 0.0, y: -1.0, z: 0.0 }, speed: math.Vec3 = math.Vec3.ZERO, top: math.Vec3 = math.Vec3.ZERO, push: math.Vec3 = math.Vec3.ZERO, flame: math.Vec3 = math.Vec3.ZERO, last: f32 = -1.0 }
+
+fn Swing.step(mut w: Swing, top: math.Vec3, wind: math.Vec3, seconds: f32) {
+    let dt = seconds - w.last
+    w.last = seconds
+    if dt < 0.0 || dt > 0.25 {
+        w.down = v(0.0, -1.0, 0.0)
+        w.speed = math.Vec3.ZERO
+        w.push = math.Vec3.ZERO
+        w.top = top
+        return
+    }
+    if dt == 0.0 { return }
+    let moved = top.sub(w.top).scale(1.0 / dt)
+    w.top = top
+    let steps = (dt * 120.0).ceil()
+    let h = dt / steps
+    for _ in 0..steps.to_u32() {
+        // A hand that speeds up leaves the lamp behind.
+        let before = w.push
+        w.push = w.push.lerp(moved, 1.0 - (-14.0 * h).exp())
+        let pull = v(0.0, -1.0, 0.0).add(wind.sub(w.push).scale(0.018)).sub(w.push.sub(before).scale(0.35 / (h * 9.8)))
+        let side = pull.sub(w.down.scale(pull.dot(w.down)))
+        w.speed = w.speed.add(side.scale(42.0 * h)).scale((-2.2 * h).exp())
+        w.speed = w.speed.sub(w.down.scale(w.speed.dot(w.down)))
+        w.down = w.down.add(w.speed.scale(h)).normalize_or_zero()
+        // The leg is there: not more than about 50 degrees.
+        if w.down.y > -0.64 { w.down = v(w.down.x, 0.0, w.down.z).normalize_or_zero().scale(0.768).add(v(0.0, -0.64, 0.0)); w.speed = w.speed.scale(0.3) }
+    }
+}
+
+/// A walk or a run for one moment: `phase` goes from 0 to 1 for two steps, and `speed` is in meters each second.
+/// It is for flat ground. A game with hills puts its own feet in the stance.
+pub fn stride(at: math.Vec3, yaw: f32, phase: f32, speed: f32) -> Stance {
+    let turn = math.Quat.from_rotation_y(yaw)
+    let run = std.f32.smoothstep(2.4, 5.0, speed)
+    let go = std.f32.clamp(speed / 1.2, 0.0, 1.0)
+    let long = std.f32.min(0.34 + 0.16 * speed, 1.05) * go
+    let s = Stance { at, yaw, feet: [at, at], look: at.add(turn.mul_vec3(v(0.0, 1.55, 8.0))) }
+    for i in 0u64..2 {
+        let k: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let t = phase + 0.5 * i.to_f32()
+        let t = t - t.floor()
+        // The foot is on the ground for a part of the time, and then it swings to the front.
+        let down = 0.60 - 0.22 * run
+        let (z, y, pitch) = if t < down {
+            let q = t / down
+            (0.5 - q, 0.10 * std.f32.max(q - 0.72, 0.0), 0.0 - 0.28 * std.f32.max(1.0 - q * 6.0, 0.0) + 1.9 * std.f32.max(q - 0.72, 0.0))
+        } else {
+            let q = (t - down) / (1.0 - down)
+            let e = std.f32.smoothstep(0.0, 1.0, q)
+            (e - 0.5, (0.10 + 0.26 * run) * (q * 3.1416).sin() * (1.35 - 0.7 * q) + 0.028 * (1.0 - q), 0.53 * (1.0 - e) + (0.25 + 0.5 * run) * (q * 3.1416).sin() * (1.0 - q) - 0.28 * e)
+        }
+        let foot = v(ANKLE.x * k * (1.0 - 0.45 * run), ANKLE_HIGH + y * go, z * long - 0.02 - 0.10 * run)
+        s.feet[i] = at.add(turn.mul_vec3(foot))
+        s.pitch[i] = pitch * go
+        // The arm goes with the other leg. The left one holds the lamp and moves less.
+        let arm = ((t + 0.22) * std.f32.TAU).cos() * go * (if i == 0 { 0.45f32 } else { 1.0 })
+        s.hands[i] = WRISTS[i].add(v(-0.03 * k * run, 0.10 * run + 0.05 * arm.abs() + 0.10 * run * arm, 0.0 - arm * (0.17 + 0.13 * run) + 0.10 * run))
+    }
+    let bounce = (phase * 2.0 * std.f32.TAU).cos()
+    s.hips = v(0.018 * (phase * std.f32.TAU).sin() * go, -0.022 - (0.022 + 0.035 * run) * go * (0.5 + 0.5 * bounce) - 0.045 * run, 0.0)
+    s.lean = v(0.03 + 0.05 * go + 0.20 * run, 0.02 * (phase * std.f32.TAU).sin() * go, (0.05 + 0.10 * run) * go * (phase * std.f32.TAU).cos())
+    s
+}

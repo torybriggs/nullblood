@@ -1,0 +1,226 @@
+/// Lamp posts beside the road, the strings of bulbs between them, their halos and beams, and their real light.
+/// They are dark until the relight wave comes.
+namespace afterglow.land
+
+@derive(Copy)
+struct Lamp { at: math.Vec3, foot: f32, near: bool, phase: f32 }
+
+pub struct Lamps { bulb: nullblood.r3d.Look, halo: nullblood.r3d.Look, list: Vec<Lamp> = [], theme: f32 = 0.0, order: Vec<(f32, u64)> = [] }
+
+@derive(Copy)
+struct Post { gap: f32, height: f32, arm: f32, string: bool, size: f32 }
+
+const Z: f32 = -2.7
+/// After each relay stand four lamps close together. They go on one after the other in front of the bike.
+const GUIDES: [f32; 4] = [6.5, 13.0, 19.5, 26.0]
+const LIGHTS: u64 = 16
+/// Seconds that the light of a new wave runs, and its speed in meters per second (`relight_age`).
+const RUN: f32 = 1.3
+const NEAR_SPEED: f32 = 24.0
+/// Width of the sheet that has the reflection of a lamp in a wet roof. `HALO_WGSL` has the same number.
+const GLEAM: f32 = 6.0
+
+priv fn post(theme: afterglow.ride.Theme) -> Post {
+    match theme {
+        .Dusk => Post { gap: 19.0, height: 4.4, arm: 0.9, string: true, size: 2.1 }
+        .Quarry => Post { gap: 21.0, height: 5.4, arm: 1.3, string: false, size: 2.7 }
+        .City => Post { gap: 17.0, height: 4.2, arm: 0.8, string: true, size: 2.0 }
+        .Summit => Post { gap: 18.0, height: 3.4, arm: 0.5, string: true, size: 1.9 }
+    }
+}
+
+fn Lamps.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Lamps {
+    Lamps {
+        bulb: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${themes()}${BULB_WGSL}")
+        halo: s.look(mut gpu, "${afterglow.art.RELIGHT_WGSL}${themes()}${ADDED}${HALO_WGSL}", true)
+    }
+}
+
+/// Foot at 0, lamp at (arm, height).
+priv fn post_shape(p: Post) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let v: fn(f32, f32) -> math.Vec3 = { x, y => math.Vec3.new(x, y, 0.0) }
+    s.add(nullblood.r3d.box(0.42, 0.9, 0.42, 0.04), v(0.0, -0.2))
+    s.add(nullblood.r3d.cylinder(0.12, 0.1, -1.0, 0.02, 12), v(0.0, 0.3))
+    bar(mut s, v(0.0, -0.5), v(0.0, p.height - 0.25), 0.17, 10, 0.1)
+    bar(mut s, v(0.0, p.height - 0.28), v(p.arm, p.height), 0.09, 8, 0.07)
+    bar(mut s, v(0.0, p.height - 0.75), v(p.arm * 0.5, p.height - 0.14), 0.045, 6)
+    s.add(nullblood.r3d.box(0.56, 0.12, 0.32, 0.04), v(p.arm + 0.1, p.height + 0.01))
+    s
+}
+
+fn Lamps.load(mut l: Lamps, mut s: nullblood.r3d.Scene, level: afterglow.ride.Level, line: Line, palette: afterglow.art.Palette) {
+    let p = post(level.theme)
+    let r = Rng.of(level, 4)
+    l.theme = number(level.theme)
+    l.list.clear()
+    let spots: Vec<(f32, bool)> = []
+    for q in level.relays { for d in GUIDES { spots.push((q.x.to_f32() + d, true)) } }
+    let guides = spots.len()
+    let x = line.x0 + 6.0
+    while x < line.x1 - 4.0 {
+        let free = true
+        for i in 0..guides { if (spots[i].0 - x).abs() < 7.0 { free = false } }
+        if free { spots.push((x, false)) }
+        x += p.gap * r.range(0.75, 1.25)
+    }
+    spots.sort_by({ a, b => if a.0 < b.0 { .Less } else { .Greater } })
+
+    let iron = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(palette.near).scale(1.4), metal: 0.4, rough: 0.55, finish: .Metal, size: 0.5 })
+    let posts: Vec<nullblood.r3d.Instance> = []
+    let bulbs: Vec<nullblood.r3d.Instance> = []
+    let halos: Vec<nullblood.r3d.Instance> = []
+    let last = math.Vec3.ZERO
+    let strung = false
+    for spot in spots {
+        let (x, guide) = spot
+        let (y, a, b) = (line.any(x), line.any(x - 0.8), line.any(x + 0.8))
+        let free = y > GAP && a > GAP && b > GAP && (a - y).abs() < 0.7 && (b - y).abs() < 0.7
+        for q in level.relays { if (q.x.to_f32() - x).abs() < 4.0 { free = false } }
+        if !free { strung = false; continue }
+        let tall: f32 = if guide { 0.72 } else { 1.0 }
+        let foot = if line.open_ground(x) > GAP && !line.city { line.back(x, y, Z) } else { y }
+        // A deck is narrow: the post stands behind it, on a longer leg.
+        posts.push(nullblood.r3d.Instance { at: math.Vec3.new(x, foot, Z), scale: math.Vec3.new(1.0, (y + p.height * tall - foot) / p.height, 1.0), material: iron })
+        let head = math.Vec3.new(x + p.arm + 0.1, y + p.height * tall - 0.1, Z)
+        let phase = r.next()
+        l.list.push(Lamp { at: head, foot: y, near: guide, phase })
+        bulbs.push(nullblood.r3d.Instance { at: head, data: math.Vec4.new(l.theme, phase, 0.0, 0.0) })
+        let size = p.size * (if guide { 2.6 } else { 3.1 })
+        halos.push(nullblood.r3d.Instance { at: head.add(math.Vec3.new(0.0, 0.0, 0.35)), scale: math.Vec3.new(size, size, 1.0), data: math.Vec4.new(l.theme, 2.0, phase, 1.3) })
+        let long = head.y - y + 0.7
+        halos.push(nullblood.r3d.Instance { at: head.add(math.Vec3.new(0.0, -0.5 * long, 0.25)), scale: math.Vec3.new(long * 1.24, long, 1.0), data: math.Vec4.new(l.theme, 1.0, phase, if guide { 0.8 } else { 1.1 }) })
+        if line.city {
+            // The light of the lamp in the wet roof: a sheet on the roof, with the slope of the roof.
+            let tilt = math.Quat.from_rotation_z(((b - a) / 1.6).atan())
+            halos.push(nullblood.r3d.Instance { at: math.Vec3.new(head.x, y + (b - a) / 1.6 * (head.x - x) + 0.012, -0.75), turn: tilt.mul(math.Quat.from_rotation_x(-1.5707963)), scale: math.Vec3.new(GLEAM, 3.9, 1.0), data: math.Vec4.new(l.theme, 3.0, phase, 1.0) })
+        }
+        let top = math.Vec3.new(x, y + p.height * tall - 0.3, Z)
+        if p.string && strung && x - last.x < 26.0 && r.next() < 0.75 {
+            let sag = r.range(0.9, 1.4)
+            let wire = nullblood.r3d.Shape.new()
+            let mid = last.lerp(top, 0.5)
+            for i in 0..18 { bar(mut wire, hang(last, top, sag, i.to_f32() / 18.0).sub(mid), hang(last, top, sag, (i + 1).to_f32() / 18.0).sub(mid), 0.032, 4) }
+            let _ = s.place(s.mesh(wire), nullblood.r3d.Instance { at: mid, material: iron })
+            let n = ((x - last.x) / 1.4).round().to_u32()
+            for i in 1..n {
+                let at = hang(last, top, sag, i.to_f32() / n.to_f32()).sub(math.Vec3.new(0.0, 0.1, 0.0))
+                halos.push(nullblood.r3d.Instance { at: at.add(math.Vec3.new(0.0, 0.0, 0.1)), scale: math.Vec3.new(0.95, 0.95, 1.0), data: math.Vec4.new(l.theme, 0.0, r.next(), 1.0) })
+            }
+        }
+        last = top
+        strung = true
+    }
+    if posts.is_empty() { return }
+    let _ = s.group(s.mesh(post_shape(p)), posts)
+    let _ = s.group(s.mesh(nullblood.r3d.box(0.44, 0.09, 0.24, 0.04)), bulbs, l.bulb, false)
+    let _ = s.group(s.mesh(sheet()), halos, l.halo, false)
+}
+
+/// A point of a wire, `t` from 0 to 1.
+priv fn hang(a: math.Vec3, b: math.Vec3, sag: f32, t: f32) -> math.Vec3 { a.lerp(b, t).sub(math.Vec3.new(0.0, sag * 4.0 * t * (1.0 - t), 0.0)) }
+
+/// The nearest lamps are real lights.
+fn Lamps.step(mut l: Lamps, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame) {
+    let x = s.camera.target.x
+    l.order.clear()
+    for i in 0..l.list.len() {
+        let d = (l.list[i].at.x - x).abs()
+        if d > 48.0 { continue }
+        let at = l.order.len()
+        l.order.push((d, i))
+        while at > 0 && l.order[at - 1].0 > d {
+            l.order[at] = l.order[at - 1]
+            at -= 1
+        }
+        l.order[at] = (d, i)
+    }
+    let color = nullblood.r3d.rgb(f.palette.lamp)
+    // The front of each new wave carries a light to both sides over the land.
+    for w in f.relight.waves {
+        if w.age < 0.0 || w.age > RUN { continue }
+        // It starts dark and stands behind the bike, so the rider keeps their form.
+        let fade = (1.0 - w.age / RUN) * std.f32.smoothstep(0.08, 0.3, w.age)
+        for side in [-1.0f32, 1.0] {
+            s.lights.push(nullblood.r3d.Light { at: math.Vec3.new(w.pole + side * NEAR_SPEED * w.age, s.camera.target.y + 2.5, -2.5), color, power: 240.0 * fade, range: 17.0, radius: 0.5 })
+        }
+    }
+    for k in 0..std.num.min(l.order.len(), LIGHTS) {
+        let q = l.list[l.order[k].1]
+        let age = f.relight.age(q.at.x, q.at.z) - q.phase * 0.12
+        if age <= 0.0 { continue }
+        let on = spark(age, q.phase) * (1.0 - std.f32.smoothstep(38.0, 48.0, l.order[k].0))
+        let high = q.at.y - q.foot
+        s.lights.push(nullblood.r3d.Light {
+            at: q.at.add(math.Vec3.new(0.0, -0.15, 0.5)), color, power: 7.5 * high * high * on, range: high * 2.6 + 3.0, radius: 0.22, aim: math.Vec3.new(0.0, -1.0, 0.42), cone: 1.12
+        })
+    }
+}
+
+/// A lamp that goes on: a flash, a short stop, then steady light. The halo has the same curve.
+priv fn spark(age: f32, phase: f32) -> f32 {
+    let _ = phase
+    std.f32.smoothstep(0.0, 0.08, age) * (1.0 + 1.6 * (0.0 - age * 7.0).exp()) * (if age > 0.12 && age < 0.2 { 0.35 } else { 1.0 })
+}
+
+const BULB_WGSL: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+  let t = theme();
+  let on = relit(in.world.xz) + 1.3 * relight_front(in.world.xz);
+  (*s).color = vec3f(0.12);
+  (*s).rough = 0.2;
+  (*s).glow = (t.lamp + 0.12) * on * 11.0 + t.lamp * 0.02;
+}
+"
+
+/// `data`: chapter, kind (0 small bulb with its halo, 1 beam, 2 halo only, 3 reflection in a wet roof), phase, power.
+const HALO_WGSL: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+  let q = in.uv;
+  let t = theme();
+  let on = (relit(in.world.xz) + 1.3 * relight_front(in.world.xz)) * in.data.w;
+  if (on < 0.004) { return vec4f(0); }
+  let time = frame.time.x;
+  if (in.data.y == 1.0) {
+    let d = 0.5 - q.y * 0.5;
+    let w = 0.06 + d * 0.8;
+    let x = abs(q.x) / w;
+    if (x > 1.0) { return vec4f(0); }
+    let edge = pow(1.0 - x * x, 1.5);
+    // Mist goes through the beam, and bright dust, rain or snow with it.
+    let air = 0.5 + 1.0 * soft_fbm(in.world.xy * vec2f(0.9, 0.6) + vec2f(time * 0.22, time * -0.1) + 60.0, 3);
+    let wet = step(0.5, t.rain);
+    var spark = 0.0;
+    if (wet > 0.5) {
+      spark = smoothstep(0.66, 0.9, soft_noise(vec2f(in.world.x * 17.0 + in.world.y * 2.3, in.world.y * 1.1 + time * 15.0) + 30.0)) * 1.3;
+    } else {
+      // One grain in each cell of the air.
+      let g = in.world.xy * 4.2 + vec2f(time * 0.5, time * (0.2 + 2.4 * t.snow));
+      let id = floor(g);
+      let r = hash21(id);
+      let at = vec2f(0.5) + 0.32 * vec2f(sin(time * 0.9 + r * 40.0), cos(time * 0.7 + r * 90.0));
+      spark = smoothstep(0.15, 0.02, length(g - id - at)) * step(0.45, r) * (0.5 + 3.5 * r * r);
+    }
+    let fall = mix(0.24, 1.0, pow(1.0 - d, 2.0)) * smoothstep(1.0, 0.86, d) * smoothstep(0.0, 0.05, d);
+    return added(t.lamp * on * edge * fall * 0.42 * (air + spark) * (1.0 + 0.5 * wet));
+  }
+  if (in.data.y == 3.0) {
+    // A mirror image points at the camera. The joints and the waves of the water break it.
+    let foot = in.world.x - q.x * 3.0;
+    let go = (in.world.z + 2.7) / (frame.eye.z + 2.7);
+    let wave = soft_noise(in.world.xz * vec2f(1.6, 9.0) + vec2f(0.0, time * 1.3)) - 0.5;
+    let x = (in.world.x - mix(foot, frame.eye.x, go)) + wave * 0.5;
+    let wide = 0.16 + 0.12 * (in.world.z + 2.7);
+    let line = exp(-x * x / (wide * wide));
+    if (line < 0.01) { return vec4f(0); }
+    let pool = smoothstep(0.42, 0.62, soft_fbm(in.world.xz * vec2f(0.5, 0.9) + 40.0, 3));
+    return added(t.lamp * on * line * smoothstep(1.0, 0.7, abs(q.y)) * (0.12 + 0.5 * pool) * (0.75 + wave));
+  }
+  let r = length(q);
+  if (r >= 1.0) { return vec4f(0); }
+  // A hot heart in a wide, soft skirt that is redder.
+  let halo = (exp(-7.0 * r) * 0.95 + exp(-2.6 * r) * 0.16 * vec3f(1.0, 0.78, 0.6)) * (1.0 - r) * (1.0 - r);
+  let core = smoothstep(0.1, 0.03, r) * step(in.data.y, 1.0);
+  return added((t.lamp * halo + (t.lamp + 0.1) * core * 4.0) * on);
+}
+"

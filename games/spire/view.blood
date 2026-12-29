@@ -1,0 +1,400 @@
+/// The picture and the sound. All motion comes from the world and its clock.
+namespace spire
+
+const SLABS: u32 = 160
+const DUST: u32 = 28
+const LANTERNS: u32 = 4
+const FAR: u32 = 22
+const PUFFS: u32 = 30
+/// Sheets of the cloud sea, one above the other.
+const SHEETS: u32 = 4
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    c: nullblood.r2d.Canvas
+    stones: nullblood.r3d.Group
+    trims: nullblood.r3d.Group
+    dust: nullblood.r3d.Group
+    stone: nullblood.r3d.MaterialId
+    gold: nullblood.r3d.MaterialId
+    mote: nullblood.r3d.MaterialId
+    spark: nullblood.r3d.MaterialId
+    blocks: Vec<nullblood.r3d.Instance>
+    bands: Vec<nullblood.r3d.Instance>
+    motes: Vec<nullblood.r3d.Instance>
+    sun: nullblood.r3d.Group
+    clouds: nullblood.r3d.Group
+    sea: nullblood.r3d.Group
+    puffs: Vec<nullblood.r3d.Instance>
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn hex(c: u32) -> math.Vec3 { nullblood.r3d.rgb(c) }
+priv fn clamp01(x: f32) -> f32 { std.f32.max(0.0, std.f32.min(1.0, x)) }
+
+/// A blend of the values for night, sunrise and the high sky. `k` goes from 0 to 2.
+priv fn by_height(k: f32, night: math.Vec3, dawn: math.Vec3, high: math.Vec3) -> math.Vec3 {
+    if k < 1.0 { night.lerp(dawn, clamp01(k)) } else { dawn.lerp(high, clamp01(k - 1.0)) }
+}
+
+priv fn num(k: f32, night: f32, dawn: f32, high: f32) -> f32 {
+    by_height(k, v(night, 0.0, 0.0), v(dawn, 0.0, 0.0), v(high, 0.0, 0.0)).x
+}
+
+/// A number from 0 to 1 that is always the same for `n`.
+priv fn noise(n: u32) -> f32 {
+    let r = nullblood.feel.Rand.at(7, n.to_u64(), 0)
+    r.unit()
+}
+
+priv fn zero_instances(n: u32) -> Vec<nullblood.r3d.Instance> {
+    let list: Vec<nullblood.r3d.Instance> = Vec.with_capacity<nullblood.r3d.Instance>(n.to_u64())
+    for _ in 0..n { list.push(nullblood.r3d.Instance { scale: math.Vec3.ZERO }) }
+    list
+}
+
+priv fn lay_scenery(mut s: nullblood.r3d.Scene) {
+    let soil = s.material(nullblood.r3d.Material { color: hex(0x4a4652), second: hex(0x2a2833), mottle: 0.5, rough: 0.95, finish: .Sand, size: 5.0, relief: 0.35 })
+    let floor = s.mesh(nullblood.r3d.cylinder(19.0, 0.2, 19.0, 0.05, 96))
+    let _ = s.place(floor, nullblood.r3d.Instance { at: v(0.0, -0.1, 0.0), material: soil })
+    let rock = s.material(nullblood.r3d.Material { color: hex(0x857c86), second: hex(0x6b6372), mottle: 0.35, rough: 0.8, finish: .Stone, size: 4.0, relief: 0.35 })
+    let unit = s.mesh(nullblood.r3d.box(1.0, 1.0, 1.0, 0.04))
+    let step = s.mesh(nullblood.r3d.box(4.4, 0.16, 4.4, 0.03))
+    let _ = s.place(step, nullblood.r3d.Instance { at: v(0.0, 0.08, 0.0), material: rock })
+    let plinth = s.mesh(nullblood.r3d.box(3.3, 0.18, 3.3, 0.03))
+    let _ = s.place(plinth, nullblood.r3d.Instance { at: v(0.0, 0.25, 0.0), material: rock })
+    // Old standing stones far behind the tower give depth.
+    let far: Vec<nullblood.r3d.Instance> = []
+    for i in 0..FAR {
+        let a = 2.4 + i.to_f32() * 0.14 + noise(i) * 0.1
+        let r = 13.0 + noise(i + 40) * 5.0
+        let tall = 0.6 + noise(i + 80) * noise(i + 80) * 3.2
+        far.push(nullblood.r3d.Instance {
+            at: v(a.cos() * r, tall * 0.5, a.sin() * r)
+            turn: math.Quat.from_rotation_y(noise(i + 120) * 3.0)
+            scale: v(0.9 + noise(i + 160), tall, 0.9 + noise(i + 200))
+            material: rock
+        })
+    }
+    let _ = s.group(unit, far)
+    let flame = s.material(nullblood.r3d.Material { color: hex(0x331a08), glow: v(4.0, 1.5, 0.25) })
+    for i in 0..LANTERNS {
+        let x: f32 = if i % 2 == 0 { -1.95 } else { 1.95 }
+        let z: f32 = if i < 2 { -1.95 } else { 1.95 }
+        let _ = s.place(unit, nullblood.r3d.Instance { at: v(x, 0.42, z), scale: v(0.16, 0.24, 0.16), material: flame })
+        s.lights.push(nullblood.r3d.Light { at: v(x * 1.1, 0.7, z * 1.1), color: v(1.0, 0.55, 0.2), power: 5.0, range: 7.0 })
+    }
+}
+
+/// Stone slabs and their gold bands. At the end the tower shows from the ground.
+priv fn fill_tower(mut p: Picture, w: World, alpha: f32) {
+    p.blocks.clear()
+    p.bands.clear()
+    let age = (w.t - w.land_t).to_f32() + alpha
+    let n = w.slabs.len().to_u32()
+    let first = if n > SLABS - 8 { n - (SLABS - 8) } else { 0 }
+    let slow: f32 = if w.streak > 0 { 0.6 } else { 1.0 }
+    let settle: f32 = if w.land_t == 0 || w.over { 0.0 } else { 0.11 * std.f32.exp(0.0 - age * 0.1 * slow) * (age * 0.42 * slow).cos() }
+    for i in first..n {
+        let s = w.slabs.get_cloned(i.to_u64()) ?? w.top()
+        let y = (i.to_f32() + 0.5) * HEIGHT + 0.34 + (if i + 1 == n && i > 0 { settle } else { 0.0 })
+        push_block(mut p, s, y, i, math.Quat.IDENTITY)
+        if s.gold {
+            let flash: f32 = if i + 1 == n { 1.0 + 6.0 * std.f32.exp(0.0 - age * 0.07) } else { 1.0 }
+            push_band(mut p, s, y + HEIGHT * 0.5, flash)
+        }
+    }
+    if w.started && !w.over {
+        let s = w.slider()
+        push_block(mut p, s, (n.to_f32() + 0.5) * HEIGHT + 0.34 + 0.11, n, math.Quat.IDENTITY)
+    }
+    for c in w.cuts.view_of() {
+        let time = (w.t - c.born).to_f32() * nullblood.DT + alpha * nullblood.DT
+        if time > 2.2 || p.blocks.len().to_u32() >= SLABS { continue }
+        let s = c.part
+        let out = c.dir * time * 0.9
+        if c.along_x { s.x += out } else { s.z += out }
+        let y = std.f32.max((c.level.to_f32() + 0.5) * HEIGHT + 0.34 - 6.0 * time * time, 0.1)
+        let spin = c.dir * time * 2.4
+        let turn = if c.along_x { math.Quat.from_rotation_z(0.0 - spin) } else { math.Quat.from_rotation_x(spin) }
+        push_block(mut p, s, y, c.level, turn)
+    }
+    while p.blocks.len().to_u32() < SLABS { p.blocks.push(nullblood.r3d.Instance { scale: math.Vec3.ZERO }) }
+    while p.bands.len().to_u32() < SLABS * 4 { p.bands.push(nullblood.r3d.Instance { scale: math.Vec3.ZERO }) }
+}
+
+priv fn push_block(mut p: Picture, s: Slab, y: f32, level: u32, turn: math.Quat) {
+    let shade = 0.82 + noise(level + 300) * 0.18
+    let warm = 0.5 + 0.5 * (level.to_f32() * 0.35).sin()
+    let tint = v(shade, shade * (0.94 + 0.04 * warm), shade * (0.86 + 0.14 * (1.0 - warm)))
+    p.blocks.push(nullblood.r3d.Instance { at: v(s.x, y, s.z), turn, scale: v(s.w, HEIGHT - 0.012, s.d), material: p.stone, tint })
+}
+
+priv fn push_band(mut p: Picture, s: Slab, y: f32, flash: f32) {
+    let data = math.Vec4.new(flash, 0.0, 0.0, 0.0)
+    let thick: f32 = 0.085
+    for side in 0..4 {
+        let way: f32 = if side % 2 == 0 { -1.0 } else { 1.0 }
+        let at = if side < 2 { v(s.x + way * (s.w - thick) * 0.5, y, s.z) } else { v(s.x, y, s.z + way * (s.d - thick) * 0.5) }
+        let scale = if side < 2 { v(thick + 0.012, 0.05, s.d + 0.012) } else { v(s.w + 0.012, 0.05, thick + 0.012) }
+        p.bands.push(nullblood.r3d.Instance { at, scale, material: p.gold, data })
+    }
+}
+
+/// Dust at the contact, or gold sparks after a perfect drop.
+priv fn fill_dust(mut p: Picture, w: World, alpha: f32) {
+    p.motes.clear()
+    let time = ((w.t - w.land_t).to_f32() + alpha) * nullblood.DT * (if w.streak > 0 { 0.6 } else { 1.0 })
+    let live = w.land_t > 0 && !w.over && time < 0.8
+    let s = w.top()
+    let y = (w.slabs.len().to_f32() - 1.0) * HEIGHT + 0.34
+    for i in 0..DUST {
+        if !live {
+            p.motes.push(nullblood.r3d.Instance { scale: math.Vec3.ZERO })
+            continue
+        }
+        let a = i.to_f32() / DUST.to_f32() * std.f32.TAU + noise(i + 500)
+        let cx = a.cos()
+        let cz = a.sin()
+        let edge = 1.0 / std.f32.max(cx.abs(), cz.abs())
+        let go = (1.0 - std.f32.exp(0.0 - time * 5.0)) * (0.25 + noise(i + 600) * 0.45)
+        let at = v(
+            s.x + cx * edge * (s.w * 0.5 + go)
+            y + noise(i + 700) * 0.14 + go * 0.25 - time * time * 0.4
+            s.z + cz * edge * (s.d * 0.5 + go)
+        )
+        let size = (0.025 + noise(i + 800) * 0.045) * (1.0 - time / 0.8)
+        let material = if w.streak > 0 { p.spark } else { p.mote }
+        p.motes.push(nullblood.r3d.Instance { at, scale: v(size, size, size), material })
+    }
+}
+
+/// A ball with a soft edge. `data` is the light that it sends out, and how much the noise eats from it.
+/// Below 0 it is a sun: a bright center with a wide halo, and the number is its strength.
+const PUFF_CODE: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let front = saturate(dot(in.normal, in.view));
+    if (in.data.w < 0) { return vec4f(in.data.rgb, (pow(front, 9) * 0.55 + smoothstep(0.975, 0.985, front) * 0.45) * -in.data.w); }
+    // The edge of the ball has no cloud, so it needs no noise.
+    if (front * 1.15 <= 0.1) { return vec4f(0); }
+    let p = in.world.xy * vec2f(0.32, 0.62) + in.world.z * 0.21;
+    let mass = fbm(p + fbm(p * 1.7, 2) * 0.6, 4);
+    let alpha = smoothstep(0.1, 0.75, front * 1.15 - (1 - mass) * in.data.w) * 0.85;
+    let lit = 0.5 + 0.5 * dot(in.normal, frame.sun.xyz);
+    return vec4f(in.data.rgb * (0.55 + 0.75 * lit * mass * 1.5), alpha);
+}
+"
+
+/// One sheet of the cloud sea. `data` is the light, and the level of the sheet from 0 to 1.
+const SEA_CODE: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let level = in.data.w;
+    let far = smoothstep(18, 64, in.distance);
+    let clear = smoothstep(1.2, 3.4, length(in.world.xz));
+    let show = frame.params[0].x * mix(0.25, 1, clear) * (1 - far);
+    if (show <= 0) { return vec4f(0); }
+    let p = in.world.xz * 0.24 + frame.time.x * vec2f(0.012, 0.007);
+    let bend = fbm(p * 0.8, 2) * 0.9;
+    let mass = fbm(p + bend, 4);
+    let alpha = smoothstep(level * 0.42 + 0.16, level * 0.42 + 0.42, mass) * show;
+    // The holes in the sheet need no light.
+    if (alpha <= 0) { return vec4f(0); }
+    let toward = fbm(p + bend + normalize(frame.sun.xz) * 0.14, 3);
+    let lit = saturate(0.45 + (mass - toward) * 3.0 + level * 0.3);
+    return vec4f(in.data.rgb * mix(0.42, 1.15, lit), alpha);
+}
+"
+
+/// The sun, soft clouds behind the tower, and a sea of clouds that the tower goes through.
+priv fn fill_clouds(mut p: Picture, w: World, k: f32, alpha: f32) {
+    p.puffs.clear()
+    let eye = p.s.camera.eye
+    let ahead = p.s.camera.target.sub(eye)
+    let fwd = v(ahead.x, 0.0, ahead.z).normalize_or_zero()
+    let side = v(0.0 - fwd.z, 0.0, fwd.x)
+    let grow = clamp01((k - 0.35) * 1.8)
+    let light = by_height(k, v(0.10, 0.12, 0.26), v(1.15, 0.62, 0.42), v(0.92, 0.94, 1.0))
+    let drift = (w.t.to_f32() + alpha) * nullblood.DT * 0.12
+    for i in 0..PUFFS {
+        let bank = i / 6
+        let part = (i % 6).to_f32() - 2.5
+        let across = (noise(bank + 900) * 2.0 - 1.0) * 14.0 + part * 1.9 + drift * (if bank % 2 == 0 { 1.0 } else { -1.0 })
+        let up = eye.y - 3.0 + (bank % 5).to_f32() * 2.0 + noise(i + 950) * 0.7
+        let size = (2.0 + noise(i + 1000) * 1.4) * (1.0 - part.abs() * 0.16)
+        let at = eye.add(fwd.scale(46.0 - bank.to_f32() * 2.5)).add(side.scale(across))
+        p.puffs.push(nullblood.r3d.Instance { at: v(at.x, up, at.z), scale: v(size * 1.7, size * (0.6 + noise(i + 990) * 0.3), size), data: math.Vec4.new(light.x, light.y, light.z, 0.85 + 1.6 * (1.0 - grow)) })
+    }
+    p.s.set(p.clouds, p.puffs)
+    // The sun comes up over the edge of the sea.
+    let at = eye.add(fwd.scale(56.0)).add(side.scale(-5.5))
+    let up = eye.y - 7.0 + clamp01(k) * 7.0 + clamp01(k - 1.0) * 3.5
+    let big = 6.0
+    let warm = by_height(k, v(3.0, 0.9, 0.2), v(5.0, 2.0, 0.55), v(5.0, 3.9, 2.4))
+    p.s.set(p.sun, [nullblood.r3d.Instance { at: v(at.x, up, at.z), scale: v(big, big, big), data: math.Vec4.new(warm.x, warm.y, warm.z, 0.0 - clamp01(k * 3.0) - 0.001) }])
+    let sheets: [nullblood.r3d.Instance; 4] = [nullblood.r3d.Instance { scale: math.Vec3.ZERO }; 4]
+    let high = 0.5 + 1.7 * clamp01(k - 0.4)
+    for i in 0..SHEETS {
+        let level = i.to_f32() / (SHEETS - 1).to_f32()
+        sheets[i.to_u64()] = nullblood.r3d.Instance { at: v(0.0, high + level * 0.55, 0.0), data: math.Vec4.new(light.x, light.y, light.z, level) }
+    }
+    p.s.set(p.sea, sheets)
+    p.s.params[0] = math.Vec4.new(grow, 0.0, 0.0, 0.0)
+}
+
+/// Night at the ground, then sunrise, then high clouds.
+priv fn light_sky(mut s: nullblood.r3d.Scene, k: f32) {
+    s.sky = nullblood.r3d.Sky {
+        gradient: true
+        top: by_height(k, hex(0x060a1e), hex(0x3a3f8c), hex(0x1450b4))
+        horizon: by_height(k, hex(0x2a3264), hex(0xff8a34), hex(0x9cc8fa))
+        ground: by_height(k, hex(0x0d0f1b), hex(0xe8906c), hex(0x9fbdea))
+        stars: num(k, 1.0, 0.15, 0.0)
+        clouds: num(k, 0.15, 0.4, 0.5)
+        haze: 0.5
+        ambient: num(k, 1.5, 1.0, 1.0)
+    }
+    s.sun.to = by_height(k, v(-0.5, 0.8, 0.45), v(-0.75, 0.34, 0.5), v(-0.6, 0.65, 0.45))
+    s.sun.color = by_height(k, v(0.45, 0.58, 1.0), v(1.0, 0.6, 0.34), v(1.0, 0.92, 0.8))
+    s.sun.power = num(k, 1.8, 6.5, 6.0)
+    s.sun.width = 0.035
+    s.exposure = num(k, 1.0, 1.0, 0.85)
+    s.sun.reach = 45.0
+    s.fog = nullblood.r3d.Fog {
+        density: num(k, 0.0028, 0.005, 0.004)
+        // Thin air to a large height: the horizon has no hard edge.
+        falloff: 0.05
+        color: by_height(k, v(0.8, 0.9, 1.3), v(1.25, 0.9, 0.68), v(0.98, 1.0, 1.06))
+    }
+    for i in 0..s.lights.len() {
+        let lamp = s.lights.get_cloned(i)
+        if lamp is .Some(l) {
+            let lit = l
+            lit.power = num(k, 5.0, 1.5, 0.0)
+            s.lights[i] = lit
+        }
+    }
+}
+
+priv fn aim(mut s: nullblood.r3d.Scene, w: World, aspect: f32, alpha: f32) {
+    let tan: f32 = 0.2553
+    let play = std.f32.max(3.3 / tan, 3.0 / (tan * aspect))
+    let k = if w.over { clamp01(((w.t - w.end_t).to_f32() + alpha) * nullblood.DT / 1.6) } else { 0.0 }
+    let ease = k * k * (3.0 - 2.0 * k)
+    let tall = w.slabs.len().to_f32() * HEIGHT + 0.34
+    let whole = std.f32.max((tall * 0.5 + 2.2) / tan, play)
+    let age = (w.t - w.land_t).to_f32() + alpha
+    let push: f32 = if w.land_t == 0 || w.over { 0.0 } else { (if w.streak > 0 { 0.05 } else { 0.025 }) * std.f32.exp(0.0 - age * 0.09) }
+    let dist = (play + (whole - play) * ease) * (1.0 - push)
+    let look = w.rise - 0.5
+    let high = clamp01((look - 1.0) / 4.0) * (1.0 - ease)
+    let target = v(0.0, (look + 1.5 - 0.6 * high) * (1.0 - ease) + tall * 0.45 * ease, 0.0)
+    // A low camera shows the sky and the horizon from the first second.
+    let dir = v(1.0, 0.28 - 0.08 * high, 1.0).normalize_or_zero()
+    // On a wide screen the card is on the left, so the tower goes to the right.
+    let away = if aspect > 1.15 { 0.36 * dist * tan * aspect * ease } else { 0.0 }
+    target = target.add(v(-0.7071, 0.0, 0.7071).scale(away))
+    s.camera = nullblood.r3d.Camera { eye: target.add(dir.scale(dist)), target, fov: 0.5 }
+}
+
+const MENU: nullblood.ui.Look = nullblood.ui.Look { mark: .Plate, round: 0.12, weight: 0.1, track: 0.1, size: 0.86, caps: true }
+
+fn how() -> nullblood.ui.Help {
+    nullblood.ui.Help {
+        goal: "Build the highest spire. What hangs over the edge falls off."
+        touch: "Tap to drop the slab.\nA perfect drop loses nothing."
+        keys: "Space or a click: drop the slab.\nA perfect drop loses nothing."
+    }
+}
+
+priv fn hud(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu) {
+    p.c.begin(g, nullblood.r2d.Camera {})
+    p.c.hud()
+    let (width, height) = p.c.hud_size()
+    let seconds = w.t.to_f32() * nullblood.DT
+    let unit = p.c.unit()
+    if !w.started {
+        p.c.wordmark("SPIRE", 1.0)
+        p.c.hint("TAP TO BUILD", seconds, 1.0)
+    } else if w.over {
+        let medal: nullblood.r2d.Medal = if w.score >= 30 { .Gold } else if w.score >= 15 { .Silver } else if w.score >= 8 { .Bronze } else { .None }
+        let card = nullblood.r2d.Result { name: "THE SPIRE STANDS", medal, value: nullblood.r2d.points(w.score), best: nullblood.r2d.points(w.best), record: w.record, note: "SLABS HIGH" }
+        let since = (w.t - w.end_t).to_f32() * nullblood.DT - 1.0
+        if since > 0.0 { p.c.result(card, since) }
+    } else {
+        // The sky is bright, so the score gets soft ink.
+        p.c.ink_band(width * 0.5, p.c.safe[0] + 64.0 * unit, 110.0 * unit, 116.0 * unit, 1.0)
+        let big = nullblood.r2d.Type { size: 46.0 * unit, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD) }
+        let _ = p.c.number(w.score.to_i64(), width * 0.5, p.c.safe[0] + 66.0 * unit, big)
+        if w.streak > 1 {
+            let small = nullblood.r2d.Type { size: 17.0 * unit, align: .Center, look: nullblood.r2d.Style { fill: nullblood.r2d.GOLD, edge: nullblood.r2d.INK.alpha(0.8), outline: 1.5 * unit } }
+            let _ = p.c.text("PERFECT ${w.streak}", width * 0.5, p.c.safe[0] + 94.0 * unit, small)
+        }
+        if w.score < 2 { p.c.hint("TAP TO DROP", seconds, 1.0) }
+    }
+    g.pause.draw(mut p.c, MENU, how())
+    p.c.end_over(mut g)
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        let stone = s.material(nullblood.r3d.Material { color: hex(0xbfb1a2), second: hex(0xa79a94), mottle: 0.3, rough: 0.6, finish: .Stone, size: 3.6, relief: 0.22 })
+        let gold = s.material(nullblood.r3d.Material { color: hex(0xffa81e), metal: 1.0, rough: 0.18, glow: v(0.55, 0.24, 0.015), finish: .Brushed, size: 0.6 })
+        let mote = s.material(nullblood.r3d.Material { color: hex(0xd8c8b4), rough: 0.9 })
+        let spark = s.material(nullblood.r3d.Material { color: hex(0xffd070), glow: v(6.0, 2.8, 0.3) })
+        lay_scenery(mut s)
+        let unit = s.mesh(nullblood.r3d.box(1.0, 1.0, 1.0, 0.035))
+        let blocks = zero_instances(SLABS)
+        let bands = zero_instances(SLABS * 4)
+        let motes = zero_instances(DUST)
+        let stones = s.group(unit, blocks)
+        let trims = s.group(unit, bands)
+        let ball = s.mesh(nullblood.r3d.sphere(1.0, 8))
+        let dust = s.group(ball, motes, nullblood.r3d.STANDARD, false)
+        let orb = s.mesh(nullblood.r3d.sphere(1.0, 24))
+        let puff = s.look(mut g, PUFF_CODE, true)
+        let puffs = zero_instances(PUFFS)
+        let sun = s.group(orb, zero_instances(1), puff, false)
+        let clouds = s.group(orb, puffs, puff, false)
+        let sheet = s.mesh(nullblood.r3d.cylinder(70.0, 0.01, 70.0, 0.0, 48))
+        let sea = s.group(sheet, zero_instances(SHEETS), s.look(mut g, SEA_CODE, true), false)
+        s.bloom = 0.18
+        let c = nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64))
+        Picture { s: move s, c: move c, stones, trims, dust, stone, gold, mote, spark, blocks: move blocks, bands: move bands, motes: move motes, sun, clouds, sea, puffs: move puffs }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        p.s.resize(mut g)
+        p.c.resize(mut g)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let width = g.width
+        let height = g.height
+        aim(mut p.s, w, width.to_f32() / height.to_f32(), alpha)
+        light_sky(mut p.s, (w.rise / HEIGHT - 2.0) / 7.0)
+        p.s.time = (w.t.to_f32() + alpha) * nullblood.DT
+        fill_tower(mut p, w, alpha)
+        fill_clouds(mut p, w, (w.rise / HEIGHT - 2.0) / 7.0, alpha)
+        fill_dust(mut p, w, alpha)
+        p.s.set(p.stones, p.blocks)
+        p.s.set(p.trims, p.bands)
+        p.s.set(p.dust, p.motes)
+        p.s.draw(mut g)
+        hud(mut p, w, mut g)
+    }
+
+    fn hear(mut _p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        if w.land_t != w.t || w.t == 0 { return }
+        if w.over {
+            audio.play(nullblood.audio.lose())
+        } else if w.streak > 0 {
+            let step = std.num.min(w.streak, 12).to_i32() - 1
+            audio.play(nullblood.audio.bell(nullblood.audio.pentatonic(step), 0.9, 0.6))
+            audio.play(nullblood.audio.thud(), 0.35)
+        } else {
+            audio.play(nullblood.audio.thud())
+            audio.play(nullblood.audio.whoosh(0.5), 0.5)
+        }
+    }
+}

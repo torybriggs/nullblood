@@ -1,0 +1,237 @@
+/// Letters that the font of the engine does not have: Greek, Cyrillic, Chinese, Japanese, Korean, Arabic, Hebrew, Hindi
+/// and more, and all letters of a font file of the game.
+///
+/// The host draws each letter one time with a font of the device or of the game, and makes the distance to its edge
+/// (`Gpu.draw_letters`). This file puts it on the sheet of the font, so a letter has any size, weight, outline and glow, as
+/// the others. Until the answer is there, a text has the estimated width and the letter is not visible.
+/// Arabic, Hebrew and the scripts of India join or change their letters, so the host draws whole words of them.
+namespace nullblood.r2d
+
+/// A font file of the game. `Canvas.face` gives it, and `Type.face` uses it.
+@derive(Copy, Eq)
+pub struct Face { id: u32 = 0 }
+
+/// The strange letters that a game has shown, and those that the host draws.
+struct Script {
+    files: Vec<str> = []
+    glyphs: Vec<Glyph> = []
+    /// For each glyph, the hash of its text and its font. `table` has the place of a hash in it plus 1, and 0 is free.
+    keys: Vec<u64> = []
+    table: Vec<u32> = []
+    wanted: Vec<Ask> = []
+    asked: Vec<Ask> = []
+    /// Frames since the sheet was empty.
+    age: u32 = 0
+}
+
+struct Ask { place: u64, text: str, read: nullblood.gfx.Readback = nullblood.gfx.Readback { id: 0 } }
+
+/// One step of the pen: a letter with its marks, or a word of a script that joins its letters.
+@derive(Copy)
+struct Unit {
+    /// The first code point, and the bytes of the unit.
+    code: u32
+    len: u64
+    /// 0: the font of the engine has the letter.
+    key: u64 = 0
+}
+
+/// The distance goes this many texels around the ink: `REACH` without half of a regular stroke.
+const MARGIN: u32 = 17
+/// The longest word in bytes: about 20 letters. The sheet has 1024 columns.
+const WORD: u64 = 60
+/// The place of an answer that nobody needs.
+const NOWHERE: u64 = 0xffff_ffff
+/// A regular text (`weight` 0.1) shows the letters as the font has them.
+const REGULAR: f32 = 7.0
+/// A full sheet starts again after this many frames, so a picture with too many letters does not ask in each frame.
+const REST: u32 = 120
+
+/// The font `games/<name>/assets/<file>` (WOFF2, TTF or OTF). Call it one time, in `View.open`, and put it in `Type.face`.
+/// All letters of the text come from it, and a letter that it does not have comes from the device.
+pub fn Canvas.face(mut c: Canvas, file: str) -> Face {
+    c.script.files.push(file.clone())
+    Face { id: c.script.files.len().to_u32() }
+}
+
+/// The unit at the byte `at`.
+@inline
+fn Canvas.unit_at(c: Canvas, text: str, at: u64, t: Type) -> Unit {
+    let d = std.text.decode_char(text, at)
+    let code: u32 = d.c
+    let next = at + d.len
+    let bytes: [u8] = text
+    // The first bytes of the accents that stand alone: `e` and U+0301.
+    let marked = next < bytes.len() && (bytes[next] == 0xcc || bytes[next] == 0xcd)
+    if space_of(code) > 0.0 || code == 10 || (code < 0x250 && t.face.id == 0 && !marked) { Unit { code, len: d.len } } else { c.strange_unit(text, at, code, d.len, t) }
+}
+
+@inline(never)
+priv fn Canvas.strange_unit(c: Canvas, text: str, at: u64, code: u32, len: u64, t: Type) -> Unit {
+    let end = at + len
+    let (word, last) = (joins(code), code)
+    while end < text.len() {
+        let d = std.text.decode_char(text, end)
+        let next: u32 = d.c
+        if !clings(next) && last != 0x200d && !(word && joins(next) && end - at < WORD) && !(flag(last) && flag(next) && end == at + len) { break }
+        last = next
+        end += d.len
+    }
+    if t.face.id == 0 && end == at + len && c.font.has(code) { return Unit { code, len } }
+    // FNV-1a. One letter has another form in each language of East Asia.
+    let key: u64 = 0xcbf2_9ce4_8422_2325
+    key = mixed(key, t.face.id * 4 + if t.caps { 2 } else { 0 })
+    let lang: [u8] = c.lang.code()
+    for b in lang { key = mixed(key, b.to_u32()) }
+    let bytes: [u8] = text
+    for i in at..end { key = mixed(key, bytes[i].to_u32()) }
+    Unit { code, len: end - at, key: std.num.max(key, 1) }
+}
+
+@inline
+priv fn mixed(key: u64, x: u32) -> u64 { (key ^ x.to_u64()).wrapping_mul(0x100_0000_01b3) }
+
+/// The place of a letter in `glyphs`.
+fn Script.find(s: Script, key: u64) -> Option<u64> {
+    let room = s.table.len()
+    if room == 0 { return .None }
+    let at = key % room
+    loop {
+        let n = s.table[at].to_u64()
+        if n == 0 { return .None }
+        if s.keys[n - 1] == key { return .Some(n - 1) }
+        at = (at + 1) % room
+    }
+}
+
+fn Script.add(mut s: Script, key: u64, g: Glyph) -> u64 {
+    s.glyphs.push(g)
+    s.keys.push(key)
+    if s.keys.len() * 2 > s.table.len() {
+        s.table = Vec.filled<u32>(s.table.len() * 2 + 512, 0)
+        for i in 0..s.keys.len() { s.enter(i) }
+    } else { s.enter(s.keys.len() - 1) }
+    s.keys.len() - 1
+}
+
+priv fn Script.enter(mut s: Script, place: u64) {
+    let at = s.keys[place] % s.table.len()
+    while s.table[at] != 0 { at = (at + 1) % s.table.len() }
+    s.table[at] = place.to_u32() + 1
+}
+
+/// The advance of a strange letter, in glyph units. `Canvas.glyph` adds the space of a regular stroke to each letter.
+fn Script.advance(s: Script, u: Unit) -> f32 {
+    match s.find(u.key) {
+        .Some(at) => s.glyphs[at].advance
+        .None => if wide(u.code) { EM * 0.96 } else { u.len.to_f32() * 22.0 }
+    }
+}
+
+/// The letter of the unit `u` at the byte `from`. The first time, it asks the host.
+@inline(never)
+fn Canvas.strange_glyph(mut c: Canvas, text: str, from: u64, u: Unit, t: Type) -> Glyph {
+    if c.script.find(u.key) is .Some(at) { return c.script.glyphs[at] }
+    let face = t.face.id.to_u64()
+    let file = if face == 0 || face > c.script.files.len() { "" } else { c.script.files[face - 1].clone() }
+    let ask = "${c.lang.code()}\t${file}\t${if t.caps { "A" } else { "" }}\t${text[from..from + u.len]}"
+    let g = Glyph { advance: c.script.advance(u) }
+    let place = c.script.add(u.key, g)
+    c.script.wanted.push(Ask { place, text: move ask })
+    g
+}
+
+/// Puts the letters that the host has drawn on the sheet. A text that starts after it can show them.
+@inline(never)
+fn Canvas.take_letters(mut c: Canvas, g: nullblood.gfx.Gpu) {
+    c.script.age += 1
+    if c.font.full && c.script.age > REST {
+        // The letters of this picture come back by themselves.
+        c.font.restart()
+        c.script.glyphs.clear()
+        c.script.keys.clear()
+        c.script.table.clear()
+        for i in 0..c.script.asked.len() { c.script.asked[i].place = NOWHERE }
+        c.script.age = 0
+    }
+    for a in c.script.asked { if a.place != NOWHERE && g.answer(a.read) is .Some(words) { c.script.glyphs[a.place] = c.font.ink(words) } }
+}
+
+/// Asks the host for the new letters, and forgets the answers that `take_letters` has used.
+@inline(never)
+fn Canvas.ask_letters(mut c: Canvas, mut g: nullblood.gfx.Gpu) {
+    let waits: Vec<Ask> = []
+    for a in c.script.asked { if g.result(a.read).is_none() { waits.push(Ask { place: a.place, text: "", read: a.read }) } }
+    for a in c.script.wanted { waits.push(Ask { place: a.place, text: "", read: g.draw_letters(a.text, DENSITY * EM, MARGIN) }) }
+    c.script.wanted.clear()
+    c.script.asked = move waits
+}
+
+/// Makes a glyph from an answer of the host: width | height << 16 in texels, the advance, the left and the top of the box from
+/// the pen in texels, then the distance to the edge for each texel. The width is even, because two texels share one word.
+fn Font.ink(mut f: Font, words: [u32]) -> Glyph {
+    let (w, h) = (words[0] & 0xffff, words[0] >> 16)
+    let none = Glyph { advance: std.f32.from_bits(words[1]) / DENSITY - 0.04 * EM }
+    if w == 0 || !f.room(w, h) { return none }
+    let at: u64 = 4
+    for y in f.y..f.y + h {
+        let to = ((y * SHEET_W + f.x) / 2).to_u64()
+        for pair in 0..(w / 2).to_u64() {
+            f.sheet[to + pair] = half2(from_edge(words[at]), from_edge(words[at + 1]))
+            at += 2
+        }
+    }
+    let (hw, hh) = (w.to_f32() * 0.5 / DENSITY, h.to_f32() * 0.5 / DENSITY)
+    let (cx, cy) = (std.f32.from_bits(words[2]) / DENSITY + hw - SIDE - 0.02 * EM, std.f32.from_bits(words[3]) / DENSITY - hh)
+    f.taken(w, h, Glyph { cx, cy, hw, hh, ..none })
+}
+
+/// The sheet has the distance to the middle of a stroke.
+priv fn from_edge(bits: u32) -> f32 { std.f32.min(std.f32.from_bits(bits) / DENSITY + REGULAR, REACH) }
+
+// What a script does.
+
+/// The letter takes a full em: Han, Kana and Hangul.
+fn wide(code: u32) -> bool { (code >= 0x1100 && code < 0x1200) || (code >= 0x2e80 && code < 0xd7a4) || (code >= 0xf900 && code < 0xfb00) || (code >= 0xfe30 && code < 0xfe50) || (code >= 0xff00 && code < 0xff61) || code >= 0x1_f000 }
+
+/// A line can break before and after the letter: Han and Kana. Korean has spaces.
+fn breaks(code: u32) -> bool { wide(code) && !(code >= 0x1100 && code < 0x1200) && !(code >= 0xac00 && code < 0xd7a4) }
+
+/// The script reads from right to left: Hebrew and Arabic.
+fn leftward(code: u32) -> bool { (code >= 0x590 && code < 0x900 && !digit(code)) || (code >= 0xfb1d && code < 0xfe00) || (code >= 0xfe70 && code < 0xfeff) }
+
+/// The digits of Arabic, Persian and Hindi. A number is one letter after the other, from left to right.
+priv fn digit(code: u32) -> bool { (code >= 0x660 && code < 0x66a) || (code >= 0x6f0 && code < 0x6fa) || (code >= 0x966 && code < 0x970) }
+
+/// The letters of a word join or change their form.
+priv fn joins(code: u32) -> bool { leftward(code) || (code >= 0x900 && code < 0xe00 && !digit(code)) || (code >= 0xf00 && code < 0x10a0) || (code >= 0x1780 && code < 0x1800) || code == 0x200c || code == 0x200d }
+
+/// The code point belongs to the letter before it: accents, the marks of Kana and Thai, the parts of Hangul, and the forms of an emoji.
+priv fn clings(code: u32) -> bool {
+    if code < 0x300 { return false }
+    code < 0x370 || code == 0x3099 || code == 0x309a || code == 0xe31 || (code >= 0xe34 && code < 0xe3b) || (code >= 0xe47 && code < 0xe4f)
+        || (code >= 0x1160 && code < 0x1200) || code == 0x200d || (code >= 0xfe00 && code < 0xfe10) || (code >= 0x1_f3fb && code < 0x1_f400)
+}
+
+priv fn flag(code: u32) -> bool { code >= 0x1_f1e6 && code < 0x1_f200 }
+
+/// A line cannot start with these.
+const NOT_FIRST: str = "、。，．・：；！？）］｝」』】〉》〕〟ーぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ々〻!?,.:;)]}%…‥–"
+/// A line cannot end with these.
+const NOT_LAST: str = "（［｛「『【〈《〔〝([{"
+
+@inline(never)
+fn holds(list: str, code: u32) -> bool {
+    for c in list.chars() { if c == code { return true } }
+    false
+}
+
+/// Pairs of letters that open and close.
+const PAIRS: str = "()[]<>{}"
+
+/// The place in `PAIRS` of the other letter of the pair: `(` is `)` in a line that reads from right to left.
+fn other(code: u32) -> Option<u64> {
+    let bytes: [u8] = PAIRS
+    for i in 0..bytes.len() { if bytes[i].to_u32() == code { return .Some(if i % 2 == 0 { i + 1 } else { i - 1 }) } }
+    .None
+}

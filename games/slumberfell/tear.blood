@@ -1,0 +1,319 @@
+/// The tear: water from the eye of the Sleeper. It runs from the inner corner down beside the lids, then on a root (`tear_root.blood`). The root goes
+/// over the stairs, and the water falls from its broken end on the side of the valley. So the stairs go behind the fall.
+namespace slumberfell
+
+/// The middle of the lip where the water falls, and the direction of the fall (away from the stairs).
+const TEAR_LIP: Place = Place { x: 167.8, z: -155.3, y: 41.2 }
+const TEAR_WAY: [f32; 2] = [-0.328, 0.944]
+/// The open lanes to it, as `LANES`: the last part of the view from the first cliff, the view from the ring, and the way from the hand to the stairs.
+const TEAR_LANES: [[f32; 3]; 4] = [[64.0, -47.0, 6.0], [-58.0, -14.0, 5.0], [134.0, -141.0, 7.0], [138.0, -118.0, 6.0]]
+fn hides_tear(x: f32, z: f32) -> bool {
+    for l in TEAR_LANES { if in_lane(x, z, l, TEAR_LIP, 5.0) { return true } }
+    false
+}
+
+/// The water that falls: meters from the lip to the ground below, half of the width of its sheet, and its speed at the lip.
+const FALL_HALF: f32 = 3.4
+const FALL_START: f32 = 1.7
+const GRAVITY: f32 = 9.8
+
+/// The place of the water `drop` meters below the lip: it keeps its first speed, so its way is a curve.
+priv fn falls_to(drop: f32) -> math.Vec3 {
+    let long = ((FALL_START * FALL_START + 2.0 * GRAVITY * drop).sqrt() - FALL_START) / GRAVITY
+    math.Vec3.new(TEAR_LIP.x + TEAR_WAY[0] * FALL_START * long, TEAR_LIP.y - drop, TEAR_LIP.z + TEAR_WAY[1] * FALL_START * long)
+}
+/// Meters from the lip to the ground.
+fn fall_high(v: Valley) -> f32 {
+    let drop: f32 = 1.0
+    while drop < 30.0 { let p = falls_to(drop); if p.y <= v.height(p.x, p.z) { break }; drop += 0.1 }
+    drop
+}
+
+/// Two sheets, one behind the other. Each one is round, so that the water has a depth from the side. `uv`: meters across and meters of the fall.
+priv fn fall_form(v: Valley) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let (rows, sides, high) = (14u32, 8u32, fall_high(v) + 0.4)
+    let (out, side) = (math.Vec3.new(TEAR_WAY[0], 0.0, TEAR_WAY[1]), math.Vec3.new(TEAR_WAY[1], 0.0, -TEAR_WAY[0]))
+    for sheet in 0u32..2 {
+        let first = s.count()
+        for i in 0..=rows {
+            let drop = high * i.to_f32() / rows.to_f32()
+            let at = falls_to(drop)
+            for j in 0..=sides {
+                let part = j.to_f32() / sides.to_f32() * 2.0 - 1.0
+                // Near the lip the water is as narrow as the groove.
+                let wide = FALL_HALF * part
+                let deep = (if sheet == 0 { 0.0 } else { -0.55 }) - 1.1 * part * part
+                let _ = s.vertex(at.add(side.scale(wide)).add(out.scale(deep * std.f32.min(0.25 + drop * 0.2, 1.0))), out.add(side.scale(part * 0.8)), wide, drop, sheet.to_f32())
+            }
+        }
+        let w = sides + 1
+        for i in 0..rows { for j in 0..sides { let k = first + i * w + j; s.quad(k, k + 1, k + w, k + w + 1) } }
+    }
+    s
+}
+
+/// A point of a stream: its place, the direction away from the ground, and half of its width.
+@derive(Copy)
+priv struct Bank { at: math.Vec3, up: math.Vec3, half: f32 }
+
+/// A flat band of water. `uv`: across from -1 to 1, and meters along. `edge` is 0 at its two ends.
+priv fn band(line: [Bank]) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let (last, long) = (line.len() - 1, 0.0f32)
+    for i in 0..=last {
+        let b = line[i]
+        let way = line[std.num.min(i + 1, last)].at.sub(line[if i == 0 { 0 } else { i - 1 }].at).normalize_or_zero()
+        let side = way.cross(b.up).normalize_or_zero()
+        if i > 0 { long += b.at.distance(line[i - 1].at) }
+        for part in [-1.0f32, 0.0, 1.0] { let _ = s.vertex(b.at.add(side.scale(part * b.half)), b.up, part, long, if i == 0 || i == last { 0.0 } else { 1.0 }) }
+    }
+    for i in 0..last { for j in 0u32..2 { let k = i.to_u32() * 3 + j; s.quad(k, k + 3, k + 1, k + 4) } }
+    s
+}
+/// A soft curve through the points, with four parts between two of them.
+priv fn soft_line(line: [Bank]) -> Vec<Bank> {
+    let out: Vec<Bank> = []
+    let last = line.len() - 1
+    for i in 0..last {
+        let (p, a, b, n) = (line[if i == 0 { 0 } else { i - 1 }], line[i], line[i + 1], line[std.num.min(i + 2, last)])
+        for k in 0u32..4 {
+            let t = k.to_f32() * 0.25
+            let at = a.at.scale(2.0).add(b.at.sub(p.at).scale(t)).add(p.at.scale(2.0).sub(a.at.scale(5.0)).add(b.at.scale(4.0)).sub(n.at).scale(t * t)).add(a.at.scale(3.0).sub(p.at).sub(b.at.scale(3.0)).add(n.at).scale(t * t * t)).scale(0.5)
+            out.push(Bank { at, up: a.up.lerp(b.up, t).normalize_or_zero(), half: a.half + (b.half - a.half) * t })
+        }
+    }
+    out.push(line[last])
+    out
+}
+
+/// The line on the face, from the seam at the inner corner of the eye down beside the lids to the root: x and y in the face (`from_face`), and half of
+/// the width of the water. It is outside of the opening, so it is the same for the closed and for the open eye.
+const CHEEK: [[f32; 3]; 8] = [
+    [-0.0585, -0.031, 0.12], [-0.065, -0.019, 0.35], [-0.072, -0.006, 0.70], [-0.085, 0.003, 1.05]
+    [-0.103, 0.0095, 1.3], [-0.122, 0.0145, 1.3], [-0.140, 0.020, 1.2], [-0.153, 0.0325, 1.1]
+]
+/// Each point lies flat on the stone. The first ones are below it: the water comes out of the seam.
+fn on_cheek(v: Valley) -> Vec<Bank> {
+    let flat: Vec<Bank> = []
+    for k in CHEEK { flat.push(Bank { at: math.Vec3.new(k[0], k[1], 0.0), up: math.Vec3.Z, half: k[2] }) }
+    let line: Vec<Bank> = []
+    let i: f32 = 0.0
+    for b in soft_line(flat) {
+        let at = on_skin(v, b.at.x, b.at.y, 0.0)
+        let up = off_giant(v, at)
+        line.push(Bank { at: at.add(up.scale(std.f32.min(-0.6 + 0.25 * i, 0.32))), up, half: b.half })
+        i += 1.0
+    }
+    line
+}
+/// Between the strands of the root.
+priv fn on_the_root(v: Valley) -> Vec<Bank> {
+    let above = on_cheek(v)
+    let line: Vec<Bank> = [Bank { at: above[above.len() - 1].at, up: math.Vec3.Y, half: 0.8 }]
+    for i in 4u32..=20 { line.push(Bank { at: root_water(i.to_f32() / 20.0), up: math.Vec3.Y, half: 0.8 }) }
+    line.push(Bank { at: falls_to(0.15), up: math.Vec3.Y, half: 0.75 })
+    line
+}
+
+/// The stream from the foot of the fall to its pool: x and z. `Valley.new` makes a low bed below it.
+const BROOK: [[f32; 2]; 6] = [[166.8, -152.4], [164.4, -150.7], [161.7, -152.5], [159.0, -150.9], [156.5, -152.1], [153.8, -153.2]]
+/// Meters that the pool is deep, and its half width.
+const POOL_DEEP: f32 = 1.1
+const POOL_WIDE: f32 = 4.2
+/// Meters that the bed takes from the land.
+fn brook_bed(x: f32, z: f32) -> f32 {
+    if (x - 160.0).abs() > 12.0 || (z + 152.0).abs() > 8.0 { return 0.0 }
+    let near: f32 = 9.0
+    for i in 1..BROOK.len() { near = std.f32.min(near, beside(x, z, BROOK[i - 1][0], BROOK[i - 1][1], BROOK[i][0], BROOK[i][1]).0) }
+    let pool = std.f32.hypot(x - BROOK[5][0], z - BROOK[5][1])
+    std.f32.max(0.55 * soft(1.0 - near / 2.2), POOL_DEEP * soft(1.0 - pool / POOL_WIDE))
+}
+/// The height of the water in the pool. A test compares it with `pool`.
+const POOL_TOP: f32 = 24.664
+/// The top of the water at the feet of a person: the lake is at 0, the pool is flat, and the stream lies on the land.
+fn water_top(at: math.Vec3) -> math.Vec3 {
+    let still = std.f32.hypot(at.x - BROOK[5][0], at.z - BROOK[5][1]) < 3.1
+    math.Vec3.new(at.x, if at.y <= 1.0 { 0.0 } else if still { std.f32.max(at.y, POOL_TOP) } else { at.y + 0.17 }, at.z)
+}
+/// A point of the stream in each 0.7 m, on the land.
+fn brook(v: Valley) -> Vec<math.Vec3> {
+    let line: Vec<Bank> = []
+    for k in BROOK { line.push(Bank { at: math.Vec3.new(k[0], 0.0, k[1]), up: math.Vec3.Y, half: 1.0 }) }
+    let out: Vec<math.Vec3> = []
+    for b in soft_line(line) { out.push(math.Vec3.new(b.at.x, v.height(b.at.x, b.at.z), b.at.z)) }
+    out
+}
+fn pool(v: Valley) -> math.Vec3 { math.Vec3.new(BROOK[5][0], v.height(BROOK[5][0], BROOK[5][1]) + POOL_DEEP - 0.38, BROOK[5][1]) }
+/// Meters to the bare ground of the stream.
+fn brook_floor(x: f32, z: f32, line: [math.Vec3]) -> f32 {
+    if std.f32.hypot(x - TEAR_LIP.x, z - TEAR_LIP.z) > 60.0 { return 24.0 }
+    let near: f32 = 24.0
+    for p in line { near = std.f32.min(near, std.f32.hypot(x - p.x, z - p.z)) }
+    near + 1.0
+}
+/// x and z of each stone, and its size: two large ones at the foot of the fall, both banks of the stream, a few in the water, and around the pool.
+fn brook_stones(v: Valley) -> Vec<math.Vec3> {
+    let r = nullblood.feel.Rand.stream(631, 1)
+    let line = brook(v)
+    let out: Vec<math.Vec3> = [math.Vec3.new(168.9, -152.6, 1.05), math.Vec3.new(165.6, -154.3, 0.85), math.Vec3.new(168.2, -150.9, 0.62)]
+    for i in 1..line.len() - 3 {
+        let way = line[i + 1].sub(line[i])
+        let side = math.Vec3.new(-way.z, 0.0, way.x).normalize_or_zero()
+        for hand in [-1.0f32, 1.0] {
+            if r.unit() < 0.25 { continue }
+            let at = line[i].add(side.scale(hand * r.range(1.15, 1.75)))
+            out.push(math.Vec3.new(at.x, at.z, 0.20 + 0.42 * r.unit() * r.unit()))
+        }
+        if i % 4 == 2 { let at = line[i].add(side.scale(r.range(-0.6, 0.6))); out.push(math.Vec3.new(at.x, at.z, r.range(0.26, 0.40))) }
+    }
+    let p = pool(v)
+    for i in 0u32..15 {
+        let (s, c) = ((i.to_f32() + r.range(-0.3, 0.3)) / 15.0 * std.f32.TAU).sin_cos()
+        let (far, size) = (r.range(2.5, 3.1), r.range(0.24, 0.62))
+        // The stream comes in from the east.
+        if s < 0.8 { out.push(math.Vec3.new(p.x + s * far, p.z + c * far, size)) }
+    }
+    out
+}
+priv fn brook_band(v: Valley) -> Vec<Bank> {
+    let line: Vec<Bank> = []
+    let i: f32 = 0.0
+    for p in brook(v) {
+        let s = v.at(p.x, p.z)
+        line.push(Bank { at: p.add(math.Vec3.Y.scale(0.17)), up: math.Vec3.new(-s.gx, 1.0, -s.gz).normalize_or_zero(), half: 1.2 + 0.2 * (i * 0.9).sin() + 0.5 * (-i * 0.5).exp() })
+        i += 1.0
+    }
+    line
+}
+
+/// Where the fall meets the ground. A test compares it with the land.
+const TEAR_FOOT: math.Vec3 = math.Vec3 { x: 166.9, y: 28.5, z: -152.9 }
+/// Drops that jump from the stones, and a low cloud of fine drops. They stay at the foot: the picture stays clear.
+fn tear_spray(mut fx: nullblood.fx.Effects, eye: math.Vec3) {
+    let far = eye.distance(TEAR_FOOT)
+    if far > 70.0 { return }
+    let near = 1.0 - std.f32.smoothstep(45.0, 70.0, far)
+    let white = math.Vec3.new(0.86, 0.92, 0.98)
+    let fine = nullblood.fx.Puff {
+        cell: nullblood.fx.SOFT, life: 2.4, vary: 0.4, size: [0.35, 0.95, 1.5], color: [rgba(white, 1.0, 0.0), rgba(white, 1.0, 0.24), rgba(white, 1.0, 0.0)]
+        lit: 1.0, speed: 1.1, wide: 0.7, drag: 1.3, lift: 0.05, drift: 0.35, spin: 0.2, soft: 0.6
+    }
+    fx.flow(fine, nullblood.fx.Source { at: TEAR_FOOT.add(math.Vec3.Y.scale(0.4)), reach: math.Vec3.new(1.2, 0.3, 1.0), floor: TEAR_FOOT.y - 0.6 }, 11.0 * near)
+    if far > 40.0 { return }
+    fx.flow(nullblood.fx.Puff { speed: 2.4, wide: 0.6, ..nullblood.fx.drops() }, nullblood.fx.Source { at: TEAR_FOOT.add(math.Vec3.Y.scale(0.15)), reach: math.Vec3.new(1.0, 0.1, 0.8) }, 46.0)
+}
+
+/// The ground beside the stream, a hand above the land: it is wet, so it is dark.
+priv fn wet_ground(v: Valley) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let line = brook(v)
+    for i in 0..line.len() {
+        let way = line[std.num.min(i + 1, line.len() - 1)].sub(line[if i == 0 { 0 } else { i - 1 }])
+        let side = math.Vec3.new(-way.z, 0.0, way.x).normalize_or_zero()
+        for j in 0u32..=6 {
+            let part = j.to_f32() / 3.0 - 1.0
+            let p = line[i].add(side.scale(part * 3.0))
+            let _ = s.vertex(math.Vec3.new(p.x, v.height(p.x, p.z) + 0.05, p.z), math.Vec3.Y, part, i.to_f32() * 0.7, if i == 0 { 0.0 } else { 1.0 })
+        }
+    }
+    for i in 0..(line.len() - 1).to_u32() { for j in 0u32..6 { let k = i * 7 + j; s.quad(k, k + 7, k + 1, k + 8) } }
+    s
+}
+/// A flat round water. `uv`: from the middle to the edge, and meters.
+priv fn disc(at: math.Vec3, wide: f32) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for ring in 0u32..4 { for i in 0u32..=20 {
+        let ((sin, cos), part) = ((i.to_f32() / 20.0 * std.f32.TAU).sin_cos(), ring.to_f32() / 3.0)
+        let _ = s.vertex(at.add(math.Vec3.new(sin * part * wide, 0.0, cos * part * wide)), math.Vec3.Y, part, cos * part * wide, 1.0)
+    } }
+    for ring in 0u32..3 { for i in 0u32..20 { let k = ring * 21 + i; s.quad(k, k + 21, k + 1, k + 22) } }
+    s
+}
+
+/// `data`: 0 falls, 1 runs, 2 is wet ground and 3 lies still. Then the half width of the water, its speed, and how white it is.
+fn show_tear(mut s: nullblood.r3d.Scene, water: nullblood.r3d.Look, v: Valley) {
+    let list: [(nullblood.r3d.Shape, math.Vec4); 7] = [
+        (wet_ground(v), math.Vec4.new(2.0, 3.0, 0.0, 0.0))
+        (band(on_cheek(v)), math.Vec4.new(1.0, 1.0, 2.2, 1.0))
+        (band(on_the_root(v)), math.Vec4.new(1.0, 0.8, 2.6, 0.50))
+        (band(brook_band(v)), math.Vec4.new(1.0, 1.3, 2.4, 0.36))
+        (disc(pool(v), 3.1), math.Vec4.new(3.0, 3.1, 0.12, 0.02))
+        (disc(TEAR_FOOT.add(math.Vec3.Y.scale(0.30)), 1.7), math.Vec4.new(3.0, 1.7, 0.9, 0.98))
+        (fall_form(v), math.Vec4.new(0.0, 0.0, FALL_START, 1.0))
+    ]
+    for (shape, data) in list { let _ = s.place(s.mesh(shape), nullblood.r3d.Instance { data }, water, false) }
+}
+
+/// The groups of a fall come from the lip: the pattern follows the second in which the water left it. So each group falls faster and faster, becomes longer and
+/// breaks up, as in the pictures of real thin falls. The side to the wind is sharp and has teeth. The other side goes over into mist.
+const TEAR_CODE: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let now = frame.time.x;
+    let gold = vale.veins.w;
+    let mu = max(dot(-in.view, vale.sun.xyz), 0);
+    let sun = frame.sunlight.rgb * far_sun(in.world).x * cloud_sun(in.world);
+    // White water sends the light on in all directions, most of all forward.
+    let white = (vale.up.rgb * 0.55 + vale.side.rgb * 0.40) * 0.85 + sun * (0.15 + 0.22 * pow(mu, 5.0));
+    var c = vec3f(0); var a = 0.0; var thread = 0.0;
+    if (in.data.x < 0.5) {
+        let x = in.uv.x; let drop = in.uv.y;
+        let wide_pixel = length(vec2f(in.uv_dx.x, in.uv_dy.x));
+        let start = in.data.z;
+        let long = (sqrt(start * start + 19.6 * drop) - start) / 9.8;
+        let born = now - long + in.edge * 0.43;
+        // How far the pattern is finer than a pixel: from there it is its mean value.
+        let far = smoothstep(0.10, 0.45, wide_pixel);
+        let slow = textureSampleLevel(air_noise, around_it, vec3f(x / 7.0 + in.edge * 0.31, born / 2.1, 0.21 + born * 0.013), 0);
+        let quick = textureSampleLevel(air_noise, around_it, vec3f(x / 2.3 + in.edge * 0.47, born / 0.74, 0.63 + born * 0.021), 0);
+        let fine = textureSampleLevel(air_noise, around_it, vec3f(x / 0.8, born / 0.31, 0.11 + born * 0.05), 0);
+        let group = mix(slow.a, 0.5, far); let tooth = mix(quick.a, 0.5, far); let grain = mix(fine.g, 0.5, far);
+        let open = min(long / 1.4, 1.0);
+        let middle = (group - 0.5) * 1.5 * open + 0.10 * long;
+        let half = max(0.42 + 0.66 * open, wide_pixel * 0.7);
+        let left = smoothstep(-half - 0.16, -half + 0.10 + 0.35 * open, x - middle + (tooth - 0.5) * 2.0 * open + (grain - 0.5) * 0.35);
+        let right = 1 - smoothstep(half * 0.45, half + 0.25 + 0.6 * open, x - middle - (tooth - 0.5) * 1.5 * open);
+        let body = left * right;
+        let whole = smoothstep(0.02 + 0.46 * open, 0.36 + 0.38 * open, 0.62 * tooth + 0.38 * grain + 0.30 * body + 0.5 * (group - 0.5) * open);
+        // A thin veil leaves the main water some meters below the lip.
+        let off = x - middle - half - 0.55 * open;
+        let veil = exp(-off * off / (0.35 + 0.9 * open * open)) * smoothstep(0.12, 0.7, open) * (0.25 + 0.75 * smoothstep(0.42, 0.62, group * 0.4 + tooth * 0.6));
+        let mist = exp(-x * x / 5.0) * smoothstep(0.55, 1.0, open) * 0.20;
+        a = saturate(body * whole * mix(0.96, 0.80, open) + veil * 0.34 + mist);
+        a *= smoothstep(FALL_WIDE, FALL_WIDE - 0.9, abs(x)) * smoothstep(-0.02, 0.10, drop);
+        let bright = smoothstep(0.34, 0.68, 0.6 * tooth + 0.4 * grain) * body;
+        c = white * mix(0.50 + 0.85 * bright, 1.5, far);
+        thread = body * smoothstep(0.60, 0.70, slow.g * 0.4 + quick.g * 0.6);
+    } else if (in.data.x == 2) {
+        // Wet earth is dark. Its edge is not even.
+        let edge = textureSampleLevel(air_noise, around_it, in.world / 3.0, 0).a;
+        a = 0.32 * smoothstep(0.95, 0.35, abs(in.uv.x) + (edge - 0.5) * 0.9) * in.edge;
+    } else {
+        let half = in.data.y; let flat = in.data.x == 3;
+        let run = select(in.uv.y, in.world.z, flat) - now * in.data.z;
+        let x = select(in.uv.x * half, in.world.x, flat);
+        let wide_pixel = length(vec2f(in.uv_dx.x, in.uv_dy.x)) * half;
+        let far = smoothstep(0.10, 0.45, wide_pixel);
+        let bank = textureSampleLevel(air_noise, around_it, vec3f(in.world.xz / 5.0, in.world.y / 5.0), 0).a;
+        let one = textureSampleLevel(air_noise, around_it, vec3f(x / 2.6, run / 8.0, 0.31 + now * 0.017), 0).a;
+        let two = textureSampleLevel(air_noise, around_it, vec3f(x / 1.1 + 0.4, (run - now * 0.8) / 3.1, 0.77 + now * 0.029), 0).g;
+        let inside = 1 - abs(in.uv.x) - (bank - 0.35) * 0.9;
+        let shore = smoothstep(0.0, 0.22, inside) * smoothstep(0.0, 0.6, in.edge);
+        let foam = mix(smoothstep(0.60 - 0.30 * in.data.w, 0.86 - 0.30 * in.data.w, 0.55 * one + 0.45 * two + 0.22 * smoothstep(0.35, 0.05, inside)), in.data.w * 0.8, far);
+        let n = normalize(in.normal + vec3f(one - 0.5, 0, two - 0.5) * 0.5);
+        let r = reflect(-in.view, n);
+        let shine = 0.04 + 0.96 * pow(1 - saturate(dot(n, in.view)), 5.0);
+        c = mix(vec3f(0.030, 0.042, 0.046) * vale.up.rgb + sky_clear(vec3f(r.x, abs(r.y), r.z)) * shine * 0.8, white * mix(0.9, 1.7, smoothstep(0.98, 1.0, in.data.w)), foam);
+        // The stone beside the water is wet and dark.
+        let damp = smoothstep(-0.30, 0.05, inside) * smoothstep(0.0, 0.6, in.edge) * 0.45;
+        a = mix(damp, mix(0.62, 0.92, foam), shore);
+        c *= shore / max(a, 0.01) * mix(0.62, 0.92, foam);
+        thread = shore * smoothstep(0.58, 0.70, one) * smoothstep(0.1, 0.4, in.data.w) * 0.7;
+    }
+    if (a < 0.004) { return vec4f(0); }
+    // The open eye gives its gold to a few threads. The water stays white.
+    c = mix(moonlit(c), vec3f(1.5, 0.80, 0.20) * (0.35 + dot(c, vec3f(0.4))), gold * thread * 0.7);
+    return vec4f(aired(c, in.world), a);
+}
+"
+fn tear_code() -> str { "const FALL_WIDE = f32($FALL_HALF);\n$TEAR_CODE" }

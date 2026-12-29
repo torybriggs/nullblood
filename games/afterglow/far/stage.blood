@@ -1,0 +1,354 @@
+/// The stage of one level: layers of land, copies of props, and lights. A chapter puts its things here.
+namespace afterglow.far
+
+/// The top line of a layer of land, in even steps. The mesh and the things on it read the same line.
+struct Ridge { z: f32, left: f32, step: f32, top: Vec<f32> }
+
+/// Copies of one mesh. All land and all props get their color from `Instance.data`, see `looks.blood`.
+struct Prop { mesh: nullblood.r3d.Mesh, copies: Vec<nullblood.r3d.Instance> = [], look: nullblood.r3d.Look }
+
+/// Something that turns when the light is there.
+@derive(Copy)
+struct Spin { at: math.Vec3, size: f32, speed: f32, phase: f32, angle: f32 = 0.0, pace: f32 = 0.0, data: math.Vec4 }
+
+/// Something that goes from a to b along a rope or a track, and starts again at a.
+@derive(Copy)
+struct Rider { a: math.Vec3, b: math.Vec3, sag: f32 = 0.0, phase: f32, pace: f32, data: math.Vec4, size: f32 = 1.0 }
+
+fn Rider.at(c: Rider, time: f32) -> math.Vec3 {
+    let t = std.f32.rem_euclid(c.phase + time * c.pace, 1.0)
+    c.a.lerp(c.b, t).sub(v3(0.0, c.sag * 4.0 * t * (1.0 - t), 0.0))
+}
+
+/// Many copies of one thing that all move: a train, trucks, cabins, birds.
+struct Fleet { group: nullblood.r3d.Group, riders: Vec<Rider>, flap: f32 = 0.0 }
+
+@derive(Copy, Eq)
+enum Glow { Steady, Blink, Neon, Cone, Haze }
+
+struct Stage {
+    road: Road
+    palette: afterglow.art.Palette
+    theme: f32
+    seed: f32
+    r: std.rand.Rng
+    looks: Looks
+    halos: Vec<nullblood.r3d.Instance> = []
+    riders: Vec<Rider> = []
+    fleets: Vec<Fleet> = []
+    vapors: Vec<nullblood.r3d.Instance> = []
+    /// Which level of the chapter: 0, 1 or 2. Each one has its own landmark.
+    variant: u32 = 0
+    /// Height of black water. Far below all when there is none.
+    water: f32 = -1.0e6
+    /// The color of the next things, see `Stage.color`.
+    ink: f32 = 0.0
+}
+
+fn Stage.range(mut st: Stage, a: f32, b: f32) -> f32 { a + (b - a) * st.r.unit_f32() }
+fn Stage.chance(mut st: Stage, p: f32) -> bool { st.r.unit_f32() < p }
+
+/// The x range that the camera can see at depth z, anywhere in the level.
+fn Stage.span(st: Stage, z: f32) -> (f32, f32) {
+    let m = 40.0 + z.abs() * 0.85
+    (st.road.left - m, st.road.right + m)
+}
+
+/// A skyline at depth z. `tan`: how high it stands in the picture (0 is the eye, 0.3 is the top edge). `amp`: the
+/// height of its relief in the same unit. `size`: the width of the hills in meters.
+fn Stage.ridge(st: Stage, z: f32, tan: f32, amp: f32, size: f32, sharp: bool, step: f32) -> Ridge {
+    let (left, right) = st.span(z)
+    let n = std.f32.ceil((right - left) / step).to_u64() + 1
+    let d = z.abs() + 18.0
+    let shift = st.seed * 97.0 + z * 3.1
+    let top: Vec<f32> = []
+    for i in 0..n {
+        let x = left + i.to_f32() * step
+        let f = folds(x / size + shift, z)
+        let relief = if sharp { 1.0 - 2.2 * f.abs() } else { f }
+        top.push(st.road.y(x, 24.0 + z.abs() * 1.1) + 2.2 + d * (tan + amp * relief))
+    }
+    Ridge { z, left, step, top: move top }
+}
+
+/// Peaks: a large sharp line and small sharp detail on it.
+fn Stage.peaks(st: Stage, z: f32, tan: f32, amp: f32, size: f32, step: f32) -> Ridge {
+    let r = st.ridge(z, tan, amp, size, true, step)
+    let d = z.abs() + 18.0
+    for i in 0..r.top.len() {
+        let x = r.left + i.to_f32() * step
+        r.top[i] += (0.5 - folds(x / (size * 0.17), z).abs()) * d * amp * 0.5
+    }
+    r
+}
+
+fn Ridge.y(r: Ridge, x: f32) -> f32 {
+    let t = std.f32.clamp((x - r.left) / r.step, 0.0, (r.top.len() - 2).to_f32())
+    let i = t.to_u64()
+    std.f32.lerp(r.top[i], r.top[i + 1], t - i.to_f32())
+}
+
+/// The lowest point under something `w` wide: it stands in the hill, never over it.
+fn Ridge.seat(r: Ridge, x: f32, w: f32) -> f32 { std.f32.min(r.y(x), std.f32.min(r.y(x - w * 0.5), r.y(x + w * 0.5))) - 0.15 }
+
+/// Places at uneven distances along a layer.
+fn Stage.along(mut st: Stage, z: f32, min: f32, max: f32) -> Vec<f32> {
+    let (a, b) = st.span(z)
+    let out: Vec<f32> = []
+    let x = a + st.range(0.0, max)
+    while x < b {
+        out.push(x)
+        x += st.range(min, max)
+    }
+    out
+}
+
+priv fn to_srgb(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 } }
+
+priv fn byte(x: f32) -> u32 { (std.f32.clamp(to_srgb(x), 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+
+/// 24 bits of color in one float. The look reads it back.
+fn ink_of(c: math.Vec3) -> f32 {
+    ((byte(c.x) << 16) | (byte(c.y) << 8) | byte(c.z)).to_f32()
+}
+
+/// The color between the near and the far shade of the chapter, times k.
+fn Stage.shade(st: Stage, t: f32, k: f32 = 1.0) -> math.Vec3 { nullblood.r3d.rgb(st.palette.near).lerp(nullblood.r3d.rgb(st.palette.far), t).scale(k) }
+fn Stage.color(mut st: Stage, t: f32, k: f32 = 1.0) { st.ink = ink_of(st.shade(t, k)) }
+/// `haze` is 1 for land and 0 for things on it.
+fn Stage.data(st: Stage, seed: f32 = 0.0, haze: f32 = 0.0) -> math.Vec4 { math.Vec4.new(st.ink, seed, haze, st.theme) }
+
+/// `size`: the radius of the halo in meters. A cone hangs `size` down.
+fn Stage.halo(mut st: Stage, at: math.Vec3, size: f32, color: u32, power: f32, kind: Glow = .Steady, phase: f32 = 0.0) {
+    let code = match kind { .Steady => 0.0, .Blink => 1.0, .Neon => 2.0, .Cone => 3.0, .Haze => 4.0 }
+    let (w, h, down): (f32, f32, f32) = if kind == .Cone { (size * 0.62, size * 0.5, size * 0.5) } else { (size, size, 0.0) }
+    let one = nullblood.r3d.Instance { at: v3(at.x, at.y - down, at.z), scale: v3(w, h, 1.0), data: math.Vec4.new(color.to_f32(), phase, code, power) }
+    st.halos.push(one)
+    // The same light in the water.
+    if at.y > st.water && st.water > -1.0e5 && kind != .Cone && kind != .Haze {
+        one.at.y = 2.0 * st.water - one.at.y
+        one.data.w = 0.0 - power
+        st.halos.push(one)
+    }
+}
+
+/// Lamps along a road on a hill. They go on one after the other. `rise`: meters toward the camera for each meter to the right.
+fn Stage.lane(mut st: Stage, r: Ridge, h: Slope, x: f32, ahead: f32, count: u32, gap: f32, rise: f32, size: f32, power: f32) {
+    let start = st.r.unit_f32() * 0.3
+    for i in 0..count {
+        let k = i.to_f32()
+        let deep = std.f32.clamp(ahead + k * gap * rise + folds(k * 0.21 + x, 3.0) * h.run * 0.12, 0.5, h.run * 0.9)
+        st.halo(st.on(r, h, x + k * gap, deep).add(v3(0.0, size * 0.8, 0.0)), size, st.palette.lamp, power, .Steady, start + 0.7 * k / count.to_f32())
+    }
+}
+
+/// `flap`: how often in a second the thing beats its wings.
+fn Stage.fleet(mut st: Stage, mut s: nullblood.r3d.Scene, kit: Kit, move riders: Vec<Rider>, flap: f32 = 0.0) {
+    if riders.is_empty() { return }
+    st.fleets.push(Fleet { group: s.group(s.mesh(kit.shape), [], st.looks.land, false), riders: move riders, flap })
+}
+
+/// The height of still water: `level` meters from the road, without its hills. Dusk has flat roads and so a flat lake. In
+/// the other chapters the road falls far, and the water stays below the lowest part near it.
+fn Stage.shore(st: Stage, x: f32, level: f32) -> f32 {
+    if st.theme == 0.0 { return st.road.y(x, 420.0) + 2.2 + level }
+    let y = st.road.y(x, 200.0)
+    for i in 0..5 { y = std.f32.min(y, st.road.y(x + i.to_f32() * 35.0 - 70.0, 90.0) + 3.0) }
+    y + 2.2 + level
+}
+
+/// A lake from z `near` to z `far`. `bank`: how high the other side stands in the picture, see `Stage.ridge`.
+fn Stage.lake(st: Stage, mut s: nullblood.r3d.Scene, near: f32, far: f32, level: f32, bank: f32) {
+    let (left, right) = st.span(far)
+    let line = Ridge { z: far, left, step: 8.0, top: [] }
+    for i in 0..std.f32.ceil((right - left) / line.step).to_u64() + 2 { line.top.push(st.shore(left + i.to_f32() * line.step, level)) }
+    st.sheet(mut s, line, near, far, .Water, bank)
+}
+
+/// Flat ground or water from z `near` to z `far` at the height of `line`. Its near bank goes down steeply: where the road
+/// falls, the eye comes below it.
+fn Stage.sheet(st: Stage, mut s: nullblood.r3d.Scene, line: Ridge, near: f32, far: f32, paint: Paint, tone: f32) {
+    let water = paint == .Water
+    let up = math.Vec3.Y
+    // Haze, z, height and the direction of each row.
+    let top = [(0.0f32, far, 0.0f32, up), (if water { 0.4 } else { 0.1 }, std.f32.lerp(far, near, 0.4), 0.0, up), (if water { 1.0 } else { 0.0 }, near, 0.0, up)]
+    let side = [(0.02f32, near - 0.5, 0.5f32, v3(0.1, 0.6, 0.7)), (0.2, near + 2.5, -3.0, v3(0.3, 0.5, 0.7)), (0.6, near + 14.0, -60.0, v3(-0.2, 0.5, 0.7))]
+    st.rows(mut s, line, far, top, paint, tone, if water { 0.0 } else { 1.0 })
+    st.rows(mut s, line, near, side, if st.theme == 3.0 { .Snow } else { .Body }, 0.5, 1.0)
+}
+
+/// Three rows of points along a layer, the far one first.
+priv fn Stage.rows(st: Stage, mut s: nullblood.r3d.Scene, line: Ridge, z: f32, rows: [(f32, f32, f32, math.Vec3)], paint: Paint, tone: f32, haze: f32) {
+    let p = st.strip(z)
+    let n = std.f32.ceil(p.width / 8.0).to_u64()
+    for i in 0..p.kits.len() {
+        let mid = p.middle(i)
+        let k = Kit.new()
+        k.paint = paint
+        k.tone = tone
+        for j in 0..=n {
+            let x = mid - p.width * 0.5 + p.width * j.to_f32() / n.to_f32()
+            for (mist, at, down, dir) in rows {
+                k.haze = mist
+                let _ = k.point(v3(x - mid, line.y(x) + down, at - z), dir)
+            }
+        }
+        for j in 0..n {
+            let a = (j * 3).to_u32()
+            for b in [a, a + 1] {
+                k.shape.triangle(b, b + 1, b + 4)
+                k.shape.triangle(b, b + 4, b + 3)
+            }
+        }
+        p.kits[i] = move k
+    }
+    st.lay(mut s, p, haze)
+}
+
+/// A long mesh in pieces, so the camera draws only the ones it sees. The middle of piece i is `middle(i)`.
+struct Strip { z: f32, left: f32, width: f32, kits: Vec<Kit> }
+
+fn Stage.strip(st: Stage, z: f32) -> Strip {
+    let (left, right) = st.span(z)
+    let width = std.f32.max(70.0, z.abs() * 0.9)
+    let n = std.f32.ceil((right - left) / width).to_u64()
+    let kits: Vec<Kit> = []
+    for _ in 0..n { kits.push(Kit.new()) }
+    Strip { z, left, width, kits: move kits }
+}
+
+fn Strip.middle(p: Strip, i: u64) -> f32 { p.left + (i.to_f32() + 0.5) * p.width }
+/// The piece at x.
+fn Strip.piece(p: Strip, x: f32) -> u64 { std.num.min(std.f32.max((x - p.left) / p.width, 0.0).to_u64(), p.kits.len() - 1) }
+
+/// How a hill comes down to the camera from its ridge. With `bench` it has hard steps, four rows for each one.
+/// `cut`: how deep the blocks are that the machines took out of a wall.
+@derive(Copy)
+struct Slope { run: f32, drop: f32, fold: f32, size: f32, rows: u32 = 8, bench: bool = false, curve: f32 = 1.4, haze: f32 = 0.5, tone: f32 = 0.5, paint: Paint = .Body, rib: bool = false, skirt: f32 = 60.0, cut: f32 = 1.0 }
+
+/// The place of column i and row j of a hill. Row 0 lies behind the ridge: from a high place the camera sees it.
+priv fn Slope.spot(h: Slope, r: Ridge, seed: f32, i: i32, j: u32) -> math.Vec3 {
+    let x = r.left + i.to_f32() * r.step
+    let top = r.top[std.num.clamp(i, 0, r.top.len().to_i32() - 1).to_u64()]
+    if j == 0 { return v3(x, top - h.run * 0.06, r.z - h.run * 0.6) }
+    let t = std.f32.min(1.0, (j - 1).to_f32() / h.rows.to_f32())
+    let fall = h.drop * std.f32.pow(t, h.curve)
+    if h.bench {
+        // Rows: the top of a wall, its foot two times, and the lip two times. So each edge is hard.
+        let (q, steps) = (std.num.min(j - 1, h.rows - 1), (h.rows / 4).to_f32())
+        let level = ((q + 3) / 4).to_f32()
+        t = (((q + 1) / 4).to_f32() + (if q % 4 == 1 || q % 4 == 2 { 0.2f32 } else { 0.0 })) / steps
+        fall = h.drop / steps * (level + (if q == 0 { 0.0f32 } else { 0.3 * folds(x / (h.size * 2.4) + seed, level * 3.0) }))
+        // The machines cut blocks out of the wall.
+        let wall = ((q + 1) / 4).to_f32()
+        let block = (noise(std.f32.floor(x / h.size + wall * 0.37), wall + 9.0) - 0.5) * h.cut
+        return v3(x, top - fall - (if j > h.rows + 1 { h.skirt } else { 0.0 }), r.z + h.run * t + (block + 0.5 * folds(x / (h.size * 3.0) + seed, wall)) * h.fold)
+    }
+    let f = if h.rib { (1.0 - folds(x / h.size + seed + t * 0.7, t * 1.3).abs() * 2.4) * h.fold } else { folds(x / h.size + seed, t * 1.8) * h.fold }
+    v3(x, top - fall - (if j > h.rows + 1 { h.skirt } else { 0.0 }), r.z + h.run * t + f * std.f32.min(1.0, t * 3.0))
+}
+
+/// The brightness of row j. The lip of a bench catches the light, the wall under it does not.
+priv fn Slope.shade(h: Slope, j: u32) -> f32 {
+    if !h.bench || j == 0 { return h.tone }
+    h.tone * (match (j - 1) % 4 { 0 => 1.3, 1 => 0.42, 2 => 0.8, _ => 1.7 })
+}
+
+/// The ground `ahead` meters before the ridge. Things on a hill stand here.
+fn Stage.on(st: Stage, r: Ridge, h: Slope, x: f32, ahead: f32) -> math.Vec3 {
+    let t = (x - r.left) / r.step
+    let i = std.f32.floor(t).to_i32()
+    let (a, b) = (h.height(r, st.seed, i, ahead), h.height(r, st.seed, i + 1, ahead))
+    v3(x, std.f32.lerp(a, b, t - i.to_f32()) - 0.12, r.z + ahead)
+}
+
+/// Is the ground here flat enough for a thing to stand on it? On a steep place it would hang in the air.
+fn Stage.flat(st: Stage, r: Ridge, h: Slope, x: f32, ahead: f32) -> bool {
+    let y = st.on(r, h, x, ahead).y
+    for (dx, dz) in [(0.0f32, 0.8f32), (0.0, -0.8), (1.2, 0.0), (-1.2, 0.0)] { if (st.on(r, h, x + dx, ahead + dz).y - y).abs() > 0.5 { return false } }
+    true
+}
+
+priv fn Slope.height(h: Slope, r: Ridge, seed: f32, i: i32, ahead: f32) -> f32 {
+    let a = h.spot(r, seed, i, 0)
+    for j in 1..=h.rows + 1 {
+        let b = h.spot(r, seed, i, j)
+        if b.z >= r.z + ahead { return std.f32.lerp(a.y, b.y, std.f32.clamp((r.z + ahead - a.z) / std.f32.max(b.z - a.z, 0.01), 0.0, 1.0)) }
+        a = b
+    }
+    a.y
+}
+
+/// Land from the ridge down to the camera, with folds.
+fn Stage.hill(st: Stage, mut p: Strip, r: Ridge, h: Slope) {
+    let rows = h.rows + 2
+    let cells = r.top.len().to_i32() - 1
+    for piece in 0..p.kits.len() {
+        let from = std.f32.floor(piece.to_f32() * p.width / r.step).to_i32()
+        let to = std.num.min(std.f32.floor((piece + 1).to_f32() * p.width / r.step).to_i32(), cells)
+        if from >= to { continue }
+        let middle = v3(p.middle(piece), 0.0, p.z)
+        if h.bench {
+            for j in 0..rows {
+                // These two rows are at one place.
+                if j > 0 && j % 2 == 0 { continue }
+                for i in from..to { st.facet(mut p.kits[piece], r, h, middle, i, j) }
+            }
+            continue
+        }
+        let k = p.kits[piece].shape.count()
+        for j in 0..=rows {
+            for i in from..=to {
+                let at = h.spot(r, st.seed, i, j)
+                let n = h.spot(r, st.seed, i + 1, j).sub(h.spot(r, st.seed, i - 1, j)).cross(h.spot(r, st.seed, i, if j == 0 { 0 } else { j - 1 }).sub(h.spot(r, st.seed, i, std.num.min(j + 1, h.rows + 1))))
+                let haze = if j == 0 { 0.0 } else { std.f32.pow(std.f32.min((j - 1).to_f32() / h.rows.to_f32(), 1.0), h.curve) * h.haze }
+                let _ = p.kits[piece].shape.vertex(at.sub(middle), n, haze, h.paint.code(), h.shade(j))
+            }
+        }
+        let w = (to - from + 1).to_u32()
+        for j in 0..rows {
+            for i in 0..w - 1 {
+                let a = k + j * w + i
+                p.kits[piece].shape.triangle(a, a + w, a + 1)
+                p.kits[piece].shape.triangle(a + 1, a + w, a + w + 1)
+            }
+        }
+    }
+}
+
+/// One flat face of cut stone.
+priv fn Stage.facet(st: Stage, mut k: Kit, r: Ridge, h: Slope, middle: math.Vec3, i: i32, j: u32) {
+    let (a, b, c, d) = (h.spot(r, st.seed, i, j + 1), h.spot(r, st.seed, i + 1, j + 1), h.spot(r, st.seed, i + 1, j), h.spot(r, st.seed, i, j))
+    let n = b.sub(a).cross(d.sub(a))
+    let (low, high) = (h.haze * std.f32.min(j.to_f32() / h.rows.to_f32(), 1.0), if j == 0 { 0.0f32 } else { h.haze * std.f32.min((j - 1).to_f32() / h.rows.to_f32(), 1.0) })
+    // No crest line here: the lip has its own light.
+    let cut = 1.0 + 0.3 * h.cut * (noise(i.to_f32() * 0.31 + j.to_f32() * 5.3, 2.0) - 0.5)
+    let first = k.shape.count()
+    for (at, haze, tone) in [(a, low, h.shade(j + 1)), (b, low, h.shade(j + 1)), (c, high, h.shade(j)), (d, high, h.shade(j))] { let _ = k.shape.vertex(at.sub(middle), n, haze + 0.02, h.paint.code(), tone * cut) }
+    k.shape.triangle(first, first + 1, first + 2)
+    k.shape.triangle(first, first + 2, first + 3)
+}
+
+/// Puts the pieces of a layer into the scene.
+fn Stage.lay(st: Stage, mut s: nullblood.r3d.Scene, p: Strip, haze: f32 = 1.0) {
+    for i in 0..p.kits.len() {
+        if p.kits[i].shape.count() == 0 { continue }
+        let mesh = s.mesh(p.kits[i].shape)
+        let _ = s.place(mesh, nullblood.r3d.Instance { at: v3(p.middle(i), 0.0, p.z), data: st.data(0.0, haze) }, st.looks.land, false)
+    }
+}
+
+fn Prop.of(mut s: nullblood.r3d.Scene, kit: Kit, look: nullblood.r3d.Look) -> Prop { Prop { mesh: s.mesh(kit.shape), look } }
+
+/// One copy, and its picture in the water.
+fn Prop.put(mut p: Prop, st: Stage, at: math.Vec3, scale: math.Vec3, data: math.Vec4, turn: math.Quat = math.Quat.IDENTITY) {
+    p.copies.push(nullblood.r3d.Instance { at, scale, turn, data })
+    if st.water < -1.0e5 { return }
+    let below = data
+    below.w += 8.0
+    p.copies.push(nullblood.r3d.Instance { at: v3(at.x, 2.0 * st.water - at.y, at.z), scale, turn: math.Quat.from_rotation_z(std.f32.PI).mul(turn), data: below })
+}
+
+fn Prop.place(p: Prop, mut s: nullblood.r3d.Scene) { if !p.copies.is_empty() { let _ = s.group(p.mesh, p.copies, p.look, false) } }
+
+fn even(k: f32) -> math.Vec3 { v3(k, k, k) }

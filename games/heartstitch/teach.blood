@@ -1,0 +1,107 @@
+/// After a shrine a gold shadow of the hero does the new act again and again, until the player does it. It is a real `Runner` with
+/// the rules of the hero, so it shows what the act can do in this place, and an edited room needs no new script.
+namespace heartstitch
+
+@derive(Copy)
+struct Shade {
+    /// A shadow is here: the player has the skill and did not use it.
+    on: bool = false
+    dash: bool = false
+    /// Where each try starts.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    t: u32 = 0
+    room: u32 = 0
+    /// The shrine. Each second dash starts behind it, over the pit. The others start at once, so the act is in the picture.
+    shrine: f32 = 0.0
+    far: bool = false
+    /// The tick of the jump, and the place where the dash starts.
+    leapt: u32 = 0
+    streak: Option<math.Vec2> = .None
+    run: nullblood.feel.Runner = nullblood.feel.Runner { x: 0.0, y: 0.0 }
+    from_x: f32 = 0.0
+    from_y: f32 = 0.0
+}
+
+/// Ticks of one try, and the ticks from the jump to the dash.
+const TRY: u32 = 150
+const TRY_DASH: u32 = 17
+/// A dash on the ground, from the place of the hero.
+const NEAR_DASH: u32 = 10
+
+/// This shrine gave a skill. The shadow comes out of the hero.
+fn World.shade_starts(mut w: World, p: Prop) { w.shade = Shade { on: true, dash: p.kind == .Dash, room: p.room, shrine: p.x, x: w.hero.run.x, y: w.hero.run.y } }
+
+/// The hero did the act: the shadow goes for ever. A slide on a wall alone is not a climb.
+fn Shade.learned(mut s: Shade, out: nullblood.feel.RunnerStep) { if if s.dash { out.dashed } else { out.kicked } { s.on = false } }
+
+/// The shadow waits at its shrine while the hero is away.
+fn World.shade_here(w: World) -> bool { w.shade.on && w.shade.room == w.room && (w.shade.shrine - w.hero.run.x).abs() < AWAY && w.hero.dead == 0 }
+const AWAY: f32 = 18.0
+
+/// One step. The dash goes back over the pit, and the climb goes up the near wall.
+fn World.shade_steps(mut w: World) {
+    let s = w.shade
+    if !w.shade_here() || w.hero.rest.live() { w.shade.t = 0; return }
+    let side: f32 = if s.dash { -1.0 } else { 1.0 }
+    if s.t == 0 { s.run = nullblood.feel.Runner { x: s.x, y: s.y, facing: side, grounded: true }; s.leapt = 0; s.streak = .None }
+    s.from_x = s.run.x
+    s.from_y = s.run.y
+    let r = s.run
+    let jump = if s.dash { s.far && s.leapt == 0 && r.x < s.shrine - 1.0 } else { r.grounded && s.t > 12 && s.t % 8 == 0 || r.sliding && r.vy <= 0.0 }
+    if jump && s.leapt == 0 { s.leapt = s.t }
+    let dash = s.dash && if s.far { s.leapt > 0 && s.t == s.leapt + TRY_DASH } else { s.t == NEAR_DASH }
+    if dash { s.streak = .Some(math.Vec2.new(r.x, r.y)) }
+    let input = nullblood.feel.RunnerInput { move_x: if s.streak is .Some(_) && r.grounded { 0.0 } else { side }, jump_pressed: jump, jump_held: true, dash_pressed: dash }
+    let out = r.tick(w.hero.config(), input) { p => w.solid(p) }
+    s.run = r
+    if out.dashed || out.kicked { w.emit(.Shown { x: r.x, y: r.y }) }
+    s.t += 1
+    if s.t == TRY { s.t = 0; s.far = !s.far }
+    w.shade = s
+}
+
+/// It comes and goes softly, so a jump back to its start is not a cut.
+fn Shade.show(s: Shade) -> f32 { std.f32.smoothstep(0.0, 10.0, s.t.to_f32()) * (1.0 - std.f32.smoothstep((TRY - 24).to_f32(), TRY.to_f32(), s.t.to_f32())) }
+
+fn Shade.act(s: Shade) -> (Act, f32) {
+    let r = s.run
+    if r.dash.live() { return (.Dash, (RUN.dash_ticks - r.dash.left).to_f32() * nullblood.DT) }
+    if r.sliding { return (.Wall, 0.2) }
+    if !r.grounded { return (if r.vy > 0.0 { .Jump } else { .Fall }, 0.2) }
+    if r.vx.abs() > 1.0 { let k = r.x * r.facing / 3.1; return (.Run, k - k.floor()) }
+    (.Idle, s.t.to_f32() * nullblood.DT)
+}
+
+/// The shadow is only gold light: no needle, no cloak and no dark line, so nobody takes it for the hero.
+fn Picture.shade(mut p: Picture, w: World, part: f32) {
+    let s = w.shade
+    if !s.on || s.t == 0 || w.hero.rest.live() { return }
+    if p.motion < 0.5 { p.still_shade(s); return }
+    let (x, y, show) = (std.f32.lerp(s.from_x, s.run.x, part), std.f32.lerp(s.from_y, s.run.y, part), s.show())
+    let (act, t) = s.act()
+    p.c.on(7)
+    // The way of the dash stays as a line of light until the try ends.
+    if s.streak is .Some(from) {
+        let end = std.f32.max(x, from.x - DASH_SPEED * RUN.dash_ticks.to_f32() * nullblood.DT)
+        p.c.taper(end, from.y + 0.7, from.x, from.y + 0.7, 0.42, 0.06, nullblood.r2d.Style { fill: GOLD.alpha(0.4 * show), blend: .Add, soft: 0.1 })
+        // The bodies that it leaves behind, so one look at any moment shows a dash.
+        for i in 0u32..3 {
+            let at = from.x - i.to_f32() * 1.15
+            if at > end { p.art.shadow(mut p.c, .Dash, 0.08, at, from.y, -1.0, show * (0.30 + 0.14 * i.to_f32())) }
+        }
+    }
+    p.art.shadow(mut p.c, act, t, x, y, s.run.facing, show)
+    p.c.light(nullblood.r2d.Light { x, y: y + 0.7, radius: 3.5, color: GOLD.times(0.9 * show), size: 0.3, height: 1.3 })
+}
+
+/// For a player who wants less motion: the bodies of one act stand in a row, and nothing moves.
+priv fn Picture.still_shade(mut p: Picture, s: Shade) {
+    p.c.on(7)
+    for i in 0u32..4 {
+        let k = i.to_f32()
+        let show = 0.35 + 0.2 * k
+        if s.dash { p.art.shadow(mut p.c, .Dash, 0.08, s.x - 1.0 - k * 1.3, s.y, -1.0, show) }
+        else { p.art.shadow(mut p.c, if i % 2 == 0 { .Wall } else { .Jump }, 0.2, s.x + 0.6 - (k % 2.0) * 0.9, s.y + 1.2 + k * 1.7, 1.0, show) }
+    }
+}

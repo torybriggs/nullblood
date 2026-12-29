@@ -1,0 +1,274 @@
+/// A drop of gold swings around a drowned ring of piers. The line of travel is flat here: `x` is the
+/// way around the ring and `y` is the height above the ink. The picture bends it into a circle.
+namespace skein
+
+pub const PIERS: u32 = 30
+/// The way around the ring, in meters. The last ring is the first pier again.
+pub const AROUND: f32 = 324.0
+pub const TICK: f32 = nullblood.DT
+const FALL: f32 = 19.0
+/// A press this many ticks too early still takes the ring.
+const EARLY: u32 = 12
+const REACH: f32 = 9.2
+const FASTEST: f32 = 15.5
+/// A press after this many ticks starts a new run. The card is there by then.
+const AGAIN: u32 = 150
+/// How long the ink keeps the drop, in ticks.
+pub const SUNK: u32 = 45
+/// The most ticks for a gold and a silver medal.
+pub const GOLD: u32 = 1800
+pub const SILVER: u32 = 2280
+/// Two minutes of play. A longer run keeps its first two minutes in the air.
+const TRAIL: u64 = 2400
+
+@derive(Copy)
+pub struct Ring { pub x: f32, pub y: f32, pub lit: u32 = 0 }
+
+@derive(Copy, std.Json)
+pub struct Run {
+    pub seed: u32
+    pub t: u32 = 0
+    /// Ticks of play. It starts with the first press and stops at the last ring.
+    pub clock: u32 = 0
+    pub started: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    /// The ring that holds the thread, or -1 in the air.
+    pub hang: i32 = 0
+    pub long: f32 = 0.0
+    /// True while the drop hangs with no thumb: at the start and after a fall.
+    pub idle: bool = true
+    /// The ticks that a press still waits for a ring to come near.
+    pub wants: u32 = 0
+    pub last: u32 = 0
+    /// One bit for each pier that has gold.
+    pub lit: u32 = 1
+    pub gilded: u32 = 1
+    pub falls: u32 = 0
+    pub sunk: u32 = 0
+    pub ended: u32 = 0
+    /// The ticks of play, and one second more for each pier that has no gold.
+    pub score: u32 = 0
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    /// The ticks of the last events, for the sound and the picture.
+    pub caught_t: u32 = 0
+    pub flew_t: u32 = 0
+    pub fell_t: u32 = 0
+    /// The point that the camera follows.
+    pub cam_x: f32 = 0.0
+    pub cam_y: f32 = 6.0
+}
+
+pub struct World {
+    pub run: Run
+    pub rings: Vec<Ring>
+    /// The way of the drop: only the picture reads it.
+    pub trail: Vec<math.Vec2>
+}
+
+pub fn World.start(seed: u32, best: u32) -> World {
+    let w = World { run: Run { seed, best }, rings: Vec.with_capacity<Ring>(32), trail: Vec.with_capacity<math.Vec2>(TRAIL) }
+    w.lay()
+    w
+}
+
+/// Puts the rings on the line. The gaps grow, and the heights change more, toward the end.
+priv fn World.lay(mut w: World) {
+    let r = nullblood.feel.Rand.stream(w.run.seed, 1)
+    let gaps: [f32; 30] = [0.0; 30]
+    let sum: f32 = 0.0
+    for i in 0u32..PIERS {
+        let part = i.to_f32() / PIERS.to_f32()
+        gaps[i.to_u64()] = 9.6 + part * 1.6 + r.spread() * (2.4 + part * 1.6)
+        sum += gaps[i.to_u64()]
+    }
+    w.rings.clear()
+    let x: f32 = 0.0
+    for i in 0u32..=PIERS {
+        let part = i.to_f32() / PIERS.to_f32()
+        let high = if i == 0 || i == PIERS { 9.5 } else { 9.5 + r.spread() * (1.4 + part * 2.0) }
+        w.rings.push(Ring { x, y: high })
+        if i < PIERS { x += gaps[i.to_u64()] * AROUND / sum }
+    }
+    w.rings[0].lit = 1
+    w.trail.clear()
+    w.dangle(0)
+    w.run.cam_x = w.run.x
+}
+
+/// Hangs the drop behind a ring, so that it swings forward.
+priv fn World.dangle(mut w: World, ring: u32) {
+    let at = w.rings[ring.to_u64()]
+    w.run.hang = ring.to_i32()
+    w.run.long = at.y - 3.0
+    w.run.x = at.x - w.run.long * 0.78
+    w.run.y = at.y - w.run.long * 0.62
+    w.run.vx = 0.0
+    w.run.vy = 0.0
+    w.run.idle = true
+    w.run.wants = 0
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World.start(seed, 0) }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        let thumb = input.action("swing", .Space, nullblood.Region {})
+        w.run.t += 1
+        if w.run.ended > 0 {
+            w.run.ended += 1
+            if w.run.ended > AGAIN && thumb.pressed {
+                w.again()
+                return
+            }
+        } else {
+            if thumb.pressed { w.run.started = true }
+            if w.run.started { w.run.clock += 1 }
+        }
+        if w.run.sunk > 0 {
+            w.run.sunk -= 1
+            if w.run.sunk == 0 {
+                w.dangle(w.run.last)
+                // A thumb that waits on the screen holds the thread already.
+                w.run.idle = !thumb.held
+            }
+        } else {
+            w.steer(thumb)
+            w.glide()
+        }
+        w.follow()
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.run.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.run.started && w.run.ended == 0 { .Play } else { .Title } } }
+    fn again(mut w: World) { 
+        w.run = Run { seed: w.run.seed, best: w.run.best }
+        w.lay()
+     }
+
+    fn state(w: World) -> str { std.json.encode(w.run) }
+}
+
+/// A press takes the next ring ahead. A release lets the drop fly.
+priv fn World.steer(mut w: World, thumb: nullblood.Button) {
+    if w.run.ended > 0 { return }
+    if thumb.pressed {
+        if w.run.hang >= 0 { w.run.idle = false } else { w.run.wants = EARLY }
+    }
+    // A tap can come and go in one tick. It still takes a ring that is near.
+    if !thumb.held && !thumb.pressed {
+        w.run.wants = 0
+        if w.run.hang >= 0 && !w.run.idle {
+            w.run.hang = -1
+            w.run.flew_t = w.run.t
+            w.run.vy += 1.5
+        }
+    }
+    if w.run.wants == 0 { return }
+    w.run.wants -= 1
+    let next = w.ahead()
+    let far = w.away(next)
+    if far < REACH { w.catch_ring(next, far) }
+}
+
+priv fn World.away(w: World, ring: u32) -> f32 {
+    let at = w.rings[ring.to_u64()]
+    math.Vec2.new(w.run.x, w.run.y).distance(math.Vec2.new(at.x, at.y))
+}
+
+/// True if a press takes the next ring now.
+pub fn World.near(w: World) -> bool { w.run.hang < 0 && w.away(w.ahead()) < REACH }
+
+/// The ring that a press takes now: the first one in front of the drop.
+pub fn World.ahead(w: World) -> u32 {
+    for i in 0u32..PIERS {
+        if w.rings[i.to_u64()].x > w.run.x + 0.8 { return i }
+    }
+    PIERS
+}
+
+priv fn World.catch_ring(mut w: World, i: u32, far: f32) {
+    let ring = w.rings[i.to_u64()]
+    w.run.hang = i.to_i32()
+    w.run.long = far
+    w.run.wants = 0
+    w.run.caught_t = w.run.t
+    w.run.last = i
+    // The thread turns the speed along the arc and keeps most of it.
+    let out = math.Vec2.new(w.run.x - ring.x, w.run.y - ring.y).normalize_or_zero()
+    let along = math.Vec2.new(0.0 - out.y, out.x)
+    let speed = math.Vec2.new(w.run.vx, w.run.vy)
+    let turned = speed.dot(along)
+    let kept = std.f32.max(turned, speed.length() * 0.8)
+    w.run.vx = along.x * kept
+    w.run.vy = along.y * kept
+    if ring.lit == 0 {
+        w.rings[i.to_u64()].lit = w.run.t
+        if i < PIERS {
+            w.run.gilded += 1
+            w.run.lit |= 1u32 << i
+        }
+    }
+    if i == PIERS {
+        w.run.ended = 1
+        w.run.idle = true
+        w.run.score = w.run.clock + (PIERS - w.run.gilded) * 60
+        w.run.record = nullblood.keep_least(mut w.run.best, w.run.score)
+    }
+}
+
+priv fn World.glide(mut w: World) {
+    w.run.vy -= FALL * TICK
+    if w.run.hang >= 0 {
+        let ring = w.rings[w.run.hang.to_u64()]
+        // The thread gets shorter until it clears the ink. The swing gets a small push.
+        let goal = std.f32.clamp(w.run.long, 3.6, ring.y - 1.4)
+        w.run.long += std.f32.clamp(goal - w.run.long, -3.5 * TICK, 3.5 * TICK)
+        if !w.run.idle && w.run.vx > 0.0 { w.run.vx += 2.5 * TICK }
+        if w.run.ended > 0 {
+            w.run.vx *= 0.992
+            w.run.vy *= 0.992
+        }
+        w.run.x += w.run.vx * TICK
+        w.run.y += w.run.vy * TICK
+        let (dx, dy) = (w.run.x - ring.x, w.run.y - ring.y)
+        let far = std.f32.max((dx * dx + dy * dy).sqrt(), 0.01)
+        if far > w.run.long {
+            let (nx, ny) = (dx / far, dy / far)
+            w.run.x = ring.x + nx * w.run.long
+            w.run.y = ring.y + ny * w.run.long
+            let away = w.run.vx * nx + w.run.vy * ny
+            if away > 0.0 {
+                w.run.vx -= nx * away
+                w.run.vy -= ny * away
+            }
+        }
+    } else {
+        w.run.x += w.run.vx * TICK
+        w.run.y += w.run.vy * TICK
+    }
+    let speed = (w.run.vx * w.run.vx + w.run.vy * w.run.vy).sqrt()
+    if speed > FASTEST {
+        w.run.vx *= FASTEST / speed
+        w.run.vy *= FASTEST / speed
+    }
+    if w.run.y < 0.3 {
+        w.run.y = 0.3
+        w.run.hang = -1
+        w.run.wants = 0
+        w.run.sunk = SUNK
+        w.run.falls += 1
+        w.run.fell_t = w.run.t
+    }
+    if w.run.started && w.run.ended < 30 && w.run.t % 3 == 0 && w.trail.len() < TRAIL { w.trail.push(math.Vec2.new(w.run.x, w.run.y)) }
+}
+
+priv fn World.follow(mut w: World) {
+    let ahead = if w.run.sunk > 0 { w.rings[w.run.last.to_u64()].x } else { w.run.x + w.run.vx * 0.16 }
+    w.run.cam_x += (ahead - w.run.cam_x) * 0.085
+    w.run.cam_y += (w.run.y * 0.35 + 4.2 - w.run.cam_y) * 0.05
+}

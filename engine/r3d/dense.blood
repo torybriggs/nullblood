@@ -1,0 +1,819 @@
+/// Dense meshes: the GPU selects the clusters that the picture needs, so the cost follows the pixels and
+/// not the source triangles. `Scene.dense` makes one, and groups use it as each other mesh.
+/// `dense_build.blood` explains the tree. For each frame:
+///
+/// 1. `objects`: for each object and view, which levels of the tree can be necessary? They go to a queue in
+///    parts of 64 clusters. Thus a far object costs a few tests, and a walk through the tree is not necessary.
+/// 2. `clusters`: detail, field of view, normal cone, and the depth pyramid of the frame before.
+/// 3. The prepass draws the result and makes the new pyramid. `late` tests again what the old pyramid hid,
+///    and a second prepass draws it. So an object that comes into view is never missing.
+///
+/// One indirect draw for each view shows all clusters. The vertex shader reads the triangles from a buffer.
+/// Without a prepass (phone levels) there is no pyramid and the other tests remain.
+/// With `Caps.direct_draws` the processor gives each draw a safe largest count, and the vertex shader drops what the GPU did not select.
+namespace nullblood.r3d
+
+const QUEUE_ROOM: u32 = 262144
+/// The queue is a dispatch with this many groups in each row, because one row has a limit.
+const QUEUE_ROW: u32 = 128
+/// Clusters in one view.
+const VIEW_ROOM: u32 = 65536
+const RETRY_ROOM: u32 = 262144
+/// Three cascades, the camera, and what the camera finds late.
+const DENSE_VIEWS: u32 = 5
+const EARLY: u32 = 3
+const LATE: u32 = 4
+const DENSE_LEVELS: u64 = 24
+const DENSE_MESH_WORDS: u64 = 104
+const DENSE_CLUSTER_WORDS: u64 = 20
+const COUNT_BYTES: u64 = 144
+/// Groups with a dense mesh.
+const DENSE_BLOCKS: u64 = 16
+
+/// How the GPU selects the clusters.
+@derive(Copy, Eq)
+pub struct DenseSettings {
+    /// The largest error of the shape in pixels. 0 draws all source triangles.
+    pub limit: f32 = 1.0
+    /// A shadow can have this many times the error, in pixels and in texels of its map: the larger one counts.
+    pub shadow: f32 = 2.0
+    /// Skip what is behind other things, at quality 2 or 3.
+    pub occlusion: bool = true
+}
+
+/// What the GPU selected some frames before.
+@derive(Copy, Default)
+pub struct DenseCount {
+    /// Clusters and triangles for the camera.
+    pub clusters: u32 = 0
+    pub triangles: u32 = 0
+    /// Triangles in all shadow maps.
+    pub shadow: u32 = 0
+    /// Clusters that the depth pyramid of the frame before hid, and how many of them came back.
+    pub hidden: u32 = 0
+    pub late: u32 = 0
+    /// Clusters or parts with no room. It must be 0.
+    pub lost: u32 = 0
+}
+
+struct Dense {
+    meshes: Vec<u32> = []
+    clusters: Vec<u32> = []
+    triangles: Vec<u32> = []
+    /// Four words for each group: first instance, count, mesh, 1 for a shadow.
+    blocks: Vec<u32> = []
+    kind: u32 = 0
+    /// The vertex entry for the shader of `kind`. Empty with no dense mesh.
+    code: str = ""
+    /// `LATE` has a draw in this frame.
+    late: bool = false
+    /// The GPU does not have the newest meshes.
+    stale: bool = false
+    /// `Caps.direct_draws`.
+    direct: bool = false
+    /// It has 0 or 1 entry.
+    parts: Vec<DenseGpu> = []
+    pending: Option<nullblood.gfx.Readback> = .None
+    counted: DenseCount = DenseCount {}
+}
+
+struct DenseGpu {
+    counts: nullblood.gfx.Buffer
+    /// A copy of `counts`: a shader cannot write a buffer that gives the arguments of a call.
+    calls: nullblood.gfx.Buffer
+    settings: nullblood.gfx.Buffer
+    clusters: nullblood.gfx.Buffer
+    triangles: nullblood.gfx.Buffer
+    meshes: nullblood.gfx.Buffer
+    queue: nullblood.gfx.Buffer
+    visible: nullblood.gfx.Buffer
+    retry: nullblood.gfx.Buffer
+    sizes: [u64; 3]
+    cull_layout: nullblood.gfx.BindLayout
+    /// One for each of the two instance buffers.
+    culls: Vec<nullblood.gfx.BindGroup> = []
+    objects_pass: nullblood.gfx.ComputePass
+    clusters_pass: nullblood.gfx.ComputePass
+    pyramid_pass: nullblood.gfx.ComputePass
+    late_pass: nullblood.gfx.ComputePass
+    objects: nullblood.gfx.ComputePipeline
+    select: nullblood.gfx.ComputePipeline
+    /// `prepare` makes it for the first depth image, as the pyramid.
+    late: nullblood.gfx.ComputePipeline = nullblood.gfx.ComputePipeline { id: 0 }
+    cull: nullblood.gfx.Shader
+    draw_layout: nullblood.gfx.BindLayout
+    empty_layout: nullblood.gfx.BindLayout
+    empty: nullblood.gfx.BindGroup
+    draws: Vec<nullblood.gfx.BindGroup>
+    /// Only with `direct`: a copy of the arguments of each view for the vertex shader, and the count of each draw.
+    drawn: Option<nullblood.gfx.Buffer>
+    most: [u32; 5] = [0; 5]
+    shadow: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    prepass: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    solid: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    pyramid: Pyramid
+    /// The pyramid has the depth of the frame before.
+    fresh: bool = false
+}
+
+// Content.
+
+fn Dense.is_empty(d: Dense) -> bool { d.blocks.is_empty() }
+
+/// Adds a tree. `base` is the first vertex of the mesh in the vertex buffer. The answer is its number from 1.
+fn Dense.add(mut d: Dense, tree: DenseTree, base: u32) -> u32 {
+    let first = d.clusters.len().to_u32() / DENSE_CLUSTER_WORDS.to_u32()
+    let triangle = d.triangles.len().to_u32() / 3
+    let start = d.meshes.len()
+    assert tree.levels.len() <= DENSE_LEVELS
+    push_ball(mut d.meshes, tree.ball)
+    for x in [tree.reach.to_bits(), tree.levels.len().to_u32(), 0, 0] { d.meshes.push(x) }
+    for l in tree.levels { for x in [first + l.first, l.count, l.least.to_bits(), l.most.to_bits()] { d.meshes.push(x) } }
+    while d.meshes.len() < start + DENSE_MESH_WORDS { d.meshes.push(0) }
+    for level in 0..tree.levels.len() {
+        let l = tree.levels[level]
+        for k in l.first..l.first + l.count {
+            let c = tree.clusters[k.to_u64()]
+            for b in [c.own, c.parent, c.bound] { push_ball(mut d.clusters, b) }
+            for x in [c.axis.x, c.axis.y, c.axis.z, c.cutoff, c.own_error, c.parent_error] { d.clusters.push(x.to_bits()) }
+            d.clusters.push(triangle + c.first)
+            d.clusters.push(c.count | (level.to_u32() << 16))
+        }
+    }
+    for v in tree.triangles { d.triangles.push(base + v) }
+    d.stale = true
+    (d.meshes.len() / DENSE_MESH_WORDS).to_u32()
+}
+
+priv fn push_ball(mut out: Vec<u32>, b: Ball) { for x in [b.at.x, b.at.y, b.at.z, b.radius] { out.push(x.to_bits()) } }
+
+/// A mesh with very many triangles, up to some millions. The GPU draws only the detail that a pixel can show,
+/// and not what is behind other things. Use it for a closed mesh whose triangles share their vertices.
+/// It makes the tree here, so call it at load. All dense groups use looks with the same `layout`.
+///
+///     let statue = s.dense(shape)
+///     s.group(statue, thousands)
+pub fn Scene.dense(mut s: Scene, shape: Shape) -> Mesh {
+    let tree = DenseTree.build(shape)
+    let base = s.vertices.len().to_u32() / VERTEX_WORDS
+    s.vertices.append_copy(shape.words)
+    let index = s.dense_parts.add(tree, base)
+    // A mesh with no indices is not in the usual draws.
+    s.meshes.push(MeshRange { first: 0, count: 0, base, radius: shape.radius(), dense: index })
+    s.stale = true
+    s.arranged = false
+    Mesh { index: s.meshes.len().to_u32() - 1 }
+}
+
+/// The tree of a dense mesh. `bytes` is the memory of its clusters and triangles, without the vertices.
+@derive(Copy)
+pub struct DenseSize { pub clusters: u32, pub levels: u32, pub triangles: u64, pub bytes: u64 }
+
+pub fn Scene.dense_size(s: Scene, mesh: Mesh) -> DenseSize {
+    let d = s.dense_parts
+    let k = (s.meshes[mesh.index.to_u64()].dense - 1).to_u64() * DENSE_MESH_WORDS
+    let levels = d.meshes[k + 5]
+    let clusters: u64 = 0
+    let triangles: u64 = 0
+    for i in 0..levels.to_u64() {
+        let first = d.meshes[k + 8 + i * 4].to_u64()
+        let count = d.meshes[k + 9 + i * 4].to_u64()
+        clusters += count
+        for c in first..first + count { triangles += (d.clusters[c * DENSE_CLUSTER_WORDS + DENSE_CLUSTER_WORDS - 1] & 0xffff).to_u64() }
+    }
+    DenseSize { clusters: clusters.to_u32(), levels, triangles, bytes: clusters * DENSE_CLUSTER_WORDS * 4 + triangles * 12 }
+}
+
+/// Name this in the draw call of a scene with a dense mesh.
+pub fn dense_part(mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment) {
+    match moment {
+        .Arrange => s.arrange_dense(gpu.caps.direct_draws)
+        .Compile(module, kind) => if s.dense_parts.kind.to_u64() == kind { s.compile_dense(mut gpu, module, kind) }
+        .Upload => {
+            s.dense_parts.late = false
+            s.prepare_dense(mut gpu)
+        }
+        .Select => s.select_dense(mut gpu)
+        // Dense meshes make no shadow of a lamp.
+        .Shadow(cascade) => if cascade < MAX_CASCADES { s.draw_dense(mut gpu, .Shadow, cascade) }
+        .Prepass => s.draw_dense(mut gpu, .Depth, EARLY)
+        .Late => s.dense_parts.late = s.select_late(mut gpu)
+        .PrepassLate => s.draw_dense(mut gpu, .Depth, LATE)
+        .Solid => {
+            s.draw_dense(mut gpu, .Solid, EARLY)
+            if s.dense_parts.late { s.draw_dense(mut gpu, .Solid, LATE) }
+        }
+        _ => {}
+    }
+}
+
+/// Finds the groups with a dense mesh.
+priv fn Scene.arrange_dense(mut s: Scene, direct: bool) {
+    if s.dense_parts.code.is_empty() && !s.dense_parts.meshes.is_empty() {
+        s.dense_parts.direct = direct
+        s.dense_parts.code = shader_text([DENSE_RECORDS, corner_code(direct), DENSE_SOLID])
+    }
+    s.dense_parts.blocks.clear()
+    let kind = s.dense_parts.kind
+    for b in s.batches {
+        let m = s.meshes[b.mesh.to_u64()]
+        if m.dense == 0 || b.count == 0 || b.views & 1 == 0 { continue }
+        let look = s.looks[b.look.to_u64()]
+        assert !look.glass
+        assert s.dense_parts.blocks.is_empty() || s.dense_parts.kind == look.kind
+        s.dense_parts.kind = look.kind
+        for x in [b.first, b.count, m.dense - 1, if b.shadow { 1 } else { 0 }] { s.dense_parts.blocks.push(x) }
+    }
+    assert s.dense_parts.blocks.len() / 4 <= DENSE_BLOCKS
+    // The shader of the new kind has no code for clusters yet.
+    if kind != s.dense_parts.kind { s.stale = true }
+}
+
+// The GPU part.
+
+fn DenseGpu.open(mut gpu: nullblood.gfx.Gpu, d: Dense) -> DenseGpu {
+    let storage = nullblood.gfx.BUFFER_STORAGE
+    let write = nullblood.gfx.BUFFER_COPY_DST
+    let compute = nullblood.gfx.STAGE_COMPUTE
+    let cull_layout = gpu.bind_layout("dense cull", [
+        nullblood.gfx.Slot.buffer(0, compute, "uniform"), nullblood.gfx.Slot.buffer(1, compute, "read-only-storage")
+        nullblood.gfx.Slot.buffer(2, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(3, compute, "read-only-storage")
+        nullblood.gfx.Slot.buffer(4, compute, "storage"), nullblood.gfx.Slot.buffer(5, compute, "storage")
+        nullblood.gfx.Slot.buffer(6, compute, "storage"), nullblood.gfx.Slot.buffer(7, compute, "storage")
+        nullblood.gfx.Slot.buffer(8, compute, "uniform", true), nullblood.gfx.Slot.texture(9, compute, "unfilterable-float")
+    ])
+    let module = gpu.shader("dense cull", shader_text([WGSL_FRAME, DENSE_RECORDS, DENSE_CULL]))
+    let layout = gpu.pipeline_layout([cull_layout])
+    let vertex = nullblood.gfx.STAGE_VERTEX
+    let slots: Vec<nullblood.gfx.Slot> = [nullblood.gfx.Slot.buffer(0, vertex, "read-only-storage"), nullblood.gfx.Slot.buffer(1, vertex, "read-only-storage"), nullblood.gfx.Slot.buffer(2, vertex, "read-only-storage")]
+    if d.direct { slots.push(nullblood.gfx.Slot.buffer(3, vertex, "uniform")) }
+    let draw_layout = gpu.bind_layout("dense", slots)
+    let drawn: Option<nullblood.gfx.Buffer> = if d.direct {
+        .Some(gpu.buffer(nullblood.gfx.BufferDesc { label: "dense drawn", size: DENSE_VIEWS.to_u64() * 256, usage: nullblood.gfx.BUFFER_UNIFORM | write }))
+    } else { .None }
+    let empty_layout = gpu.bind_layout("empty", [])
+    let sizes: [u64; 3] = [d.clusters.len() * 4, d.triangles.len() * 4, d.meshes.len() * 4]
+    let clusters = gpu.buffer(nullblood.gfx.BufferDesc { label: "dense clusters", size: sizes[0], usage: storage | write })
+    let triangles = gpu.buffer(nullblood.gfx.BufferDesc { label: "dense triangles", size: sizes[1], usage: storage | write })
+    let meshes = gpu.buffer(nullblood.gfx.BufferDesc { label: "dense meshes", size: sizes[2], usage: storage | write })
+    gpu.write_u32(clusters, 0, d.clusters)
+    gpu.write_u32(triangles, 0, d.triangles)
+    gpu.write_u32(meshes, 0, d.meshes)
+    let one = VIEW_ROOM.to_u64() * 8
+    let visible = gpu.buffer(nullblood.gfx.BufferDesc { label: "dense visible", size: one * DENSE_VIEWS.to_u64(), usage: storage })
+    let draws: Vec<nullblood.gfx.BindGroup> = []
+    for v in 0..DENSE_VIEWS.to_u64() {
+        let binds: Vec<nullblood.gfx.Bind> = [nullblood.gfx.Bind.buffer(0, clusters, 0, sizes[0]), nullblood.gfx.Bind.buffer(1, triangles, 0, sizes[1]), nullblood.gfx.Bind.buffer(2, visible, one * v, one)]
+        if drawn is .Some(b) { binds.push(nullblood.gfx.Bind.buffer(3, b, v * 256, 16)) }
+        draws.push(gpu.bind_group("dense", draw_layout, binds))
+    }
+    DenseGpu {
+        counts: gpu.buffer(nullblood.gfx.BufferDesc { label: "dense counts", size: COUNT_BYTES, usage: storage | write | nullblood.gfx.BUFFER_COPY_SRC })
+        calls: gpu.buffer(nullblood.gfx.BufferDesc { label: "dense calls", size: COUNT_BYTES, usage: nullblood.gfx.BUFFER_INDIRECT | write })
+        settings: gpu.buffer(nullblood.gfx.BufferDesc { label: "dense settings", size: DENSE_BLOCKS * 256, usage: nullblood.gfx.BUFFER_UNIFORM | write })
+        clusters, triangles, meshes, visible, sizes, cull_layout, draw_layout, empty_layout, drawn
+        queue: gpu.buffer(nullblood.gfx.BufferDesc { label: "dense queue", size: QUEUE_ROOM.to_u64() * 16, usage: storage })
+        retry: gpu.buffer(nullblood.gfx.BufferDesc { label: "dense retry", size: RETRY_ROOM.to_u64() * 8, usage: storage })
+        objects_pass: gpu.compute_pass("dense objects")
+        clusters_pass: gpu.compute_pass("dense clusters")
+        pyramid_pass: gpu.compute_pass("dense pyramid")
+        late_pass: gpu.compute_pass("dense late")
+        objects: gpu.compute_pipeline("dense objects", layout, module, "objects")
+        select: gpu.compute_pipeline("dense clusters", layout, module, "clusters_of")
+        cull: module
+        empty: gpu.bind_group("empty", empty_layout, [])
+        draws: move draws
+        pyramid: Pyramid.open(mut gpu)
+    }
+}
+
+fn DenseGpu.close(d: DenseGpu, mut gpu: nullblood.gfx.Gpu) {
+    for b in [d.counts, d.calls, d.settings, d.clusters, d.triangles, d.meshes, d.queue, d.visible, d.retry] { gpu.destroy_buffer(b) }
+    if d.drawn is .Some(b) { gpu.destroy_buffer(b) }
+    d.pyramid.close(mut gpu)
+}
+
+/// Makes the buffers and pipelines after a change of the meshes, the looks or the passes.
+priv fn Scene.compile_dense(mut s: Scene, mut gpu: nullblood.gfx.Gpu, module: nullblood.gfx.Shader, kind: u64) {
+    if s.dense_parts.meshes.is_empty() { return }
+    if s.dense_parts.stale {
+        s.dense_parts.stale = false
+        if !s.dense_parts.parts.is_empty() { s.dense_parts.parts[0].close(mut gpu) }
+        s.dense_parts.parts.clear()
+        let made = DenseGpu.open(mut gpu, s.dense_parts)
+        s.dense_parts.parts.push(move made)
+    }
+    let layouts = DenseLayouts { world: s.world_layout, light: s.light_layout, cascade: s.shadow_pass.layout, own: s.kinds[kind].layout }
+    s.dense_parts.parts[0].compile(mut gpu, s.format(), layouts, module, corner_code(s.dense_parts.direct))
+}
+
+@derive(Copy)
+struct DenseLayouts { world: nullblood.gfx.BindLayout, light: nullblood.gfx.BindLayout, cascade: nullblood.gfx.BindLayout, own: Option<nullblood.gfx.BindLayout> }
+
+fn DenseGpu.compile(mut p: DenseGpu, mut gpu: nullblood.gfx.Gpu, format: SceneFormat, l: DenseLayouts, module: nullblood.gfx.Shader, corner: str) {
+    let dark = gpu.shader("dense shadow", shader_text([WGSL_FRAME, WGSL_WORLD, WGSL_CASCADE, DENSE_RECORDS, corner.clone(), DENSE_SHADOW]))
+    p.shadow = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "dense shadow"
+        layout: gpu.pipeline_layout([l.world, l.cascade, p.empty_layout, p.draw_layout])
+        vertex: nullblood.gfx.VertexState { module: dark, entry_point: "vs_dense" }
+        primitive: nullblood.gfx.Primitive { cull_mode: "back" }
+        depth_stencil: .Some(shadow_depth())
+    })
+    if format.equal_depth {
+        let first = gpu.shader("dense prepass", shader_text([WGSL_FRAME, WGSL_WORLD, PREPASS_SHADER, DENSE_RECORDS, corner.clone(), DENSE_PREPASS]))
+        p.prepass = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "dense prepass"
+            layout: gpu.pipeline_layout([l.world, p.empty_layout, p.empty_layout, p.draw_layout])
+            vertex: nullblood.gfx.VertexState { module: first, entry_point: "vs_dense" }
+            fragment: .Some(nullblood.gfx.FragmentState { module: first, targets: [nullblood.gfx.Target { format: "rg16float" }, nullblood.gfx.Target { format: "rg16float" }] })
+            primitive: nullblood.gfx.Primitive { cull_mode: "back" }
+            depth_stencil: .Some(nullblood.gfx.DepthState {})
+        })
+    }
+    let entry = if format.mirror { "fs_mirror" } else { "fs" }
+    p.solid = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "dense"
+        layout: gpu.pipeline_layout([l.world, l.light, l.own ?? p.empty_layout, p.draw_layout])
+        vertex: nullblood.gfx.VertexState { module, entry_point: "vs_dense" }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: entry.clone(), targets: targets_of(format, .None, true) })
+        primitive: nullblood.gfx.Primitive { cull_mode: "back" }
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: if format.equal_depth { "equal" } else { "greater" }, depth_write_enabled: !format.equal_depth })
+        multisample: nullblood.gfx.Multisample { count: format.samples }
+    })
+}
+
+/// What `DenseGpu.prepare` reads from the scene.
+@derive(Copy)
+struct DenseFrame {
+    frame: nullblood.gfx.Buffer
+    /// The two instance buffers and their size.
+    now: nullblood.gfx.Buffer
+    before: nullblood.gfx.Buffer
+    bytes: u64
+    /// `.None` without a prepass.
+    depth: Option<nullblood.gfx.TextureView>
+    width: u32
+    height: u32
+    cut: bool
+    shadow: bool
+    settings: DenseSettings
+}
+
+/// Uploads. Call it before the first pass.
+priv fn Scene.prepare_dense(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.dense_parts.is_empty() { return }
+    let f = DenseFrame {
+        frame: s.buffers.frame, now: s.buffers.now, before: s.buffers.before, bytes: s.buffers.instance_room * 4
+        depth: if s.screen is .Some(_) { .Some(s.targets.depth) } else { .None }
+        width: s.targets.width, height: s.targets.height, cut: s.cut, shadow: s.sun.power > 0.0 && s.sun.shadow, settings: s.dense
+    }
+    s.dense_parts.parts[0].prepare(mut gpu, f, s.dense_parts.blocks)
+    if s.dense_parts.direct { s.dense_parts.parts[0].most = s.dense_parts.most(s.instances, s.packed, s.dense, if f.shadow { s.sun_maps() } else { 0 }) }
+}
+
+/// The most clusters that each view can get: all clusters in the levels that `objects` takes. `frame` has the words of `WGSL_FRAME`.
+/// The limits have a little more room than on the GPU, because the two do not round in the same way.
+fn Dense.most(d: Dense, instances: [f32], frame: [f32], set: DenseSettings, cascades: u32) -> [u32; 5] {
+    let eye = math.Vec3.new(frame[96], frame[97], frame[98])
+    let near = frame[99]
+    let limit = set.limit * 2.0 * frame[107] * frame[115]
+    let sums: [u64; 4] = [0; 4]
+    for b in 0..d.blocks.len() / 4 {
+        let (first, count, casts) = (d.blocks[b * 4], d.blocks[b * 4 + 1], d.blocks[b * 4 + 3])
+        let k = d.blocks[b * 4 + 2].to_u64() * DENSE_MESH_WORDS
+        let ball = math.Vec3.new(std.f32.from_bits(d.meshes[k]), std.f32.from_bits(d.meshes[k + 1]), std.f32.from_bits(d.meshes[k + 2]))
+        for i in first..first + count {
+            let at = (i * INSTANCE_FLOATS).to_u64()
+            let m = instances[at..at + 12]
+            let center: [f32; 3] = [0.0; 3]
+            let scale: f32 = 0.0
+            for r in 0..3u64 { center[r] = m[r * 4] * ball.x + m[r * 4 + 1] * ball.y + m[r * 4 + 2] * ball.z + m[r * 4 + 3] }
+            for c in 0..3u64 { scale = std.f32.max(scale, math.Vec3.new(m[c], m[c + 4], m[c + 8]).length()) }
+            let middle = math.Vec3.new(center[0], center[1], center[2])
+            let away = middle.sub(eye).length()
+            // Far from the origin the difference of two large numbers is not exact.
+            let reach = std.f32.from_bits(d.meshes[k + 4]) * scale * 1.00001 + (middle.length() + eye.length()) * 0.00001
+            for view in 0..4u64 {
+                if view != EARLY.to_u64() && (casts == 0 || view >= cascades.to_u64()) { continue }
+                let least = limit * std.f32.max(away - reach, near)
+                let most = limit * std.f32.max(away + reach, near)
+                if view != EARLY.to_u64() {
+                    least = set.shadow * std.f32.max(least, frame[136 + view])
+                    most = set.shadow * std.f32.max(most, frame[136 + view])
+                }
+                for l in 0..d.meshes[k + 5].to_u64() {
+                    let level = k + 8 + l * 4
+                    if std.f32.from_bits(d.meshes[level + 2]) <= most / scale * 1.002 && std.f32.from_bits(d.meshes[level + 3]) > least / scale * 0.998 { sums[view] += d.meshes[level + 1].to_u64() }
+                }
+            }
+        }
+    }
+    let most: [u32; 5] = [0; 5]
+    for view in 0..5u64 { most[view] = std.num.min(sums[std.num.min(view, EARLY.to_u64())], VIEW_ROOM.to_u64()).to_u32() }
+    most
+}
+
+fn DenseGpu.prepare(mut p: DenseGpu, mut gpu: nullblood.gfx.Gpu, f: DenseFrame, blocks: [u32]) {
+    if p.pyramid.fit(mut gpu, f.depth, f.width, f.height) {
+        p.fresh = false
+        p.culls.clear()
+    }
+    if f.depth is .Some(_) && p.late.id == 0 { p.late = gpu.compute_pipeline("dense late", gpu.pipeline_layout([p.cull_layout]), p.cull, "late") }
+    if f.cut { p.fresh = false }
+    if p.culls.is_empty() {
+        for b in [f.now, f.before] {
+            p.culls.push(gpu.bind_group("dense cull", p.cull_layout, [
+                nullblood.gfx.Bind.buffer(0, f.frame, 0, FRAME_BYTES), nullblood.gfx.Bind.buffer(1, b, 0, f.bytes)
+                nullblood.gfx.Bind.buffer(2, p.clusters, 0, p.sizes[0]), nullblood.gfx.Bind.buffer(3, p.meshes, 0, p.sizes[2])
+                nullblood.gfx.Bind.buffer(4, p.queue, 0, QUEUE_ROOM.to_u64() * 16), nullblood.gfx.Bind.buffer(5, p.visible, 0, VIEW_ROOM.to_u64() * DENSE_VIEWS.to_u64() * 8)
+                nullblood.gfx.Bind.buffer(6, p.counts, 0, COUNT_BYTES), nullblood.gfx.Bind.buffer(7, p.retry, 0, RETRY_ROOM.to_u64() * 8)
+                nullblood.gfx.Bind.buffer(8, p.settings, 0, 32), nullblood.gfx.Bind.view(9, p.pyramid.all)
+            ]))
+        }
+    }
+    let hides: u32 = if !f.settings.occlusion || f.depth is .None { 0 } else if p.fresh { 2 } else { 1 }
+    let words: [u32; 36] = [0; 36]
+    words[0] = QUEUE_ROW
+    for k in [2u64, 5, 6] { words[k] = 1 }
+    for v in 0..DENSE_VIEWS.to_u64() { words[8 + v * 4] = CLUSTER_TRIANGLES.to_u32() * 3 }
+    gpu.write_u32(p.counts, 0, words)
+    for i in 0..blocks.len() / 4 {
+        let k = i * 4
+        gpu.write_u32(p.settings, i.to_u32() * 256, [
+            blocks[k], blocks[k + 1], blocks[k + 2], if f.shadow { blocks[k + 3] } else { 0 }
+            f.settings.limit.to_bits(), f.settings.shadow.to_bits(), hides, 0
+        ])
+    }
+}
+
+/// Selects the clusters of all views.
+priv fn Scene.select_dense(s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.dense_parts.is_empty() { return }
+    let shadow = s.sun.power > 0.0 && s.sun.shadow
+    s.dense_parts.parts[0].select(mut gpu, s.frame % 2, s.dense_parts.blocks, if shadow { s.sun_maps() } else { 0 })
+}
+
+fn DenseGpu.select(p: DenseGpu, mut gpu: nullblood.gfx.Gpu, turn: u32, blocks: [u32], cascades: u32) {
+    let group = p.culls[turn.to_u64()]
+    gpu.begin_compute(p.objects_pass)
+    gpu.use_compute(p.objects)
+    for i in 0..blocks.len() / 4 {
+        gpu.bind_at(0, group, i.to_u32() * 256)
+        gpu.dispatch((blocks[i * 4 + 1] + 63) / 64, 1 + blocks[i * 4 + 3] * cascades)
+    }
+    gpu.end()
+    gpu.copy_buffer(p.counts, 0, p.calls, 0, 16)
+    gpu.begin_compute(p.clusters_pass)
+    gpu.use_compute(p.select)
+    gpu.bind_at(0, group, 0)
+    gpu.dispatch_indirect(p.calls, 0)
+    gpu.end()
+    gpu.copy_buffer(p.counts, 16, p.calls, 16, 96)
+    for view in 0..LATE { p.tell(mut gpu, view) }
+}
+
+/// Gives the count of a view to the vertex shader.
+priv fn DenseGpu.tell(p: DenseGpu, mut gpu: nullblood.gfx.Gpu, view: u32) {
+    if p.drawn is .Some(b) { gpu.copy_buffer(p.counts, 32 + view * 16, b, view * 256, 16) }
+}
+
+/// Tests the hidden clusters again after the first part of the prepass. The answer is true if `LATE` has a draw.
+priv fn Scene.select_late(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> bool {
+    if s.dense_parts.is_empty() || !s.dense.occlusion { return false }
+    s.dense_parts.parts[0].select_late(mut gpu, s.frame % 2)
+}
+
+fn DenseGpu.select_late(mut p: DenseGpu, mut gpu: nullblood.gfx.Gpu, turn: u32) -> bool {
+    gpu.begin_compute(p.pyramid_pass)
+    p.pyramid.run(mut gpu)
+    gpu.end()
+    let again = p.fresh
+    p.fresh = true
+    if !again { return false }
+    gpu.begin_compute(p.late_pass)
+    gpu.use_compute(p.late)
+    gpu.bind_at(0, p.culls[turn.to_u64()], 0)
+    gpu.dispatch_indirect(p.calls, 16)
+    gpu.end()
+    gpu.copy_buffer(p.counts, 96, p.calls, 96, 16)
+    p.tell(mut gpu, LATE)
+    true
+}
+
+/// Draws one list. Groups 0 and 1 are bound; the depth stage has no group 1.
+priv fn Scene.draw_dense(s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u32) {
+    if s.dense_parts.is_empty() { return }
+    let own: Option<nullblood.gfx.BindGroup> = if stage == .Solid { s.kinds[s.dense_parts.kind.to_u64()].group } else { .None }
+    s.dense_parts.parts[0].draw(mut gpu, stage, view, own)
+}
+
+fn DenseGpu.draw(p: DenseGpu, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u32, own: Option<nullblood.gfx.BindGroup>) {
+    match stage {
+        .Shadow => gpu.use_render(p.shadow)
+        .Depth => {
+            gpu.use_render(p.prepass)
+            gpu.bind(1, p.empty)
+        }
+        _ => gpu.use_render(p.solid)
+    }
+    gpu.bind(2, own ?? p.empty)
+    gpu.bind(3, p.draws[view.to_u64()])
+    if p.drawn is .Some(_) { gpu.draw(CLUSTER_TRIANGLES.to_u32() * 3, p.most[view.to_u64()]) } else { gpu.draw_indirect(p.calls, 32 + view * 16) }
+}
+
+/// What the GPU selected. Call it in each `draw`: the numbers are some frames old, and 0 at the start.
+pub fn Scene.dense_count(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> DenseCount {
+    if s.dense_parts.parts.is_empty() || s.dense_parts.is_empty() { return DenseCount {} }
+    if s.dense_parts.pending is .Some(read) {
+        if gpu.result(read) is .Some(w) {
+            s.dense_parts.counted = DenseCount {
+                clusters: w[21] + w[25], triangles: w[31] + w[32], shadow: w[28] + w[29] + w[30], hidden: w[7], late: w[25], lost: w[33]
+            }
+            s.dense_parts.pending = .None
+        }
+    }
+    if s.dense_parts.pending is .None { s.dense_parts.pending = .Some(gpu.read(s.dense_parts.parts[0].counts, 0, COUNT_BYTES.to_u32())) }
+    s.dense_parts.counted
+}
+
+/// The records that the cull and the vertex shader read.
+const DENSE_RECORDS: str = r"
+struct DenseCluster {
+    own: vec4f, parent: vec4f, bound: vec4f,    // Balls: center and radius.
+    cone: vec4f,                                // Axis, sine of the half angle.
+    own_error: f32, parent_error: f32,
+    first: u32, size: u32,                      // Triangles; the level is in the high 16 bits of `size`.
+}
+"
+
+/// For the vertex shaders. Group 3 is free in all passes.
+const WGSL_DENSE: str = r"
+@group(3) @binding(0) var<storage, read> dense_clusters: array<DenseCluster>;
+@group(3) @binding(1) var<storage, read> dense_triangles: array<u32>;
+@group(3) @binding(2) var<storage, read> dense_visible: array<vec2u>;
+struct DenseCorner { id: u32, cluster: u32, level: u32, vertex: u32, some: bool }
+fn dense_corner(index: u32, item: u32) -> DenseCorner {
+    let v = dense_visible[item];
+    let c = dense_clusters[v.y];
+    // A cluster that is not full has corners with no triangle. They all go to one place.
+    let some = index < (c.size & 0xffff) * 3;
+    return DenseCorner(v.x, v.y, c.size >> 16, dense_triangles[c.first * 3 + select(0u, index, some)], some);
+}
+fn dense_normal(vertex: u32) -> vec4f {
+    let k = vertex * 7 + 3;
+    return vec4f(unpack2x16snorm(places[k]), unpack2x16snorm(places[k + 1]));
+}
+"
+
+/// `WGSL_DENSE`, and for a direct draw the test that drops the clusters after the count of the GPU: their corners all go to one place.
+priv fn corner_code(direct: bool) -> str {
+    if !direct { return WGSL_DENSE.clone() }
+    let limited = WGSL_DENSE.replace("let some = ", "let some = item < dense_drawn.y && ")
+    "@group(3) @binding(3) var<uniform> dense_drawn: vec4u;\n$limited"
+}
+
+const DENSE_SHADOW: str = r"
+@vertex fn vs_dense(@builtin(vertex_index) index: u32, @builtin(instance_index) item: u32) -> @builtin(position) vec4f {
+    let c = dense_corner(index, item);
+    return to_shadow(to_world(instances[c.id], place_of(c.vertex)));
+}
+"
+
+const DENSE_PREPASS: str = r"
+@vertex fn vs_dense(@builtin(vertex_index) index: u32, @builtin(instance_index) item: u32) -> Varying {
+    let c = dense_corner(index, item);
+    let i = instances[c.id];
+    let p = place_of(c.vertex);
+    let world = to_world(i, p);
+    let n = bend_normal(i, dense_normal(c.vertex).xyz);
+    let now = frame.clean * vec4f(world, 1);
+    let before = frame.previous * vec4f(to_world(befores[c.id], p), 1);
+    let view = vec3f(dot(n, frame.right.xyz), dot(n, frame.up.xyz), -dot(n, frame.ahead.xyz));
+    return Varying(frame.clip * vec4f(world, 1), view, now.xyw, before.xyw);
+}
+"
+
+/// `surface` code gets the number of the cluster and its level in `uv`.
+const DENSE_SOLID: str = r"
+@vertex fn vs_dense(@builtin(vertex_index) index: u32, @builtin(instance_index) item: u32) -> Varying {
+    let c = dense_corner(index, item);
+    let i = instances[c.id];
+    let p = place_of(c.vertex);
+    let world = to_world(i, p);
+    let n = dense_normal(c.vertex);
+    return Varying(frame.clip * vec4f(world, 1), world, p * object_scale(i), n.xyz, vec3f(f32(c.cluster), f32(c.level), n.w), c.id);
+}
+"
+
+const DENSE_CULL: str = r"
+struct Object { rows: array<vec4f, 3>, ids: vec4u, data: vec4f }
+struct Mesh { ball: vec4f, reach: f32, levels: u32, pad_a: u32, pad_b: u32, level: array<vec4u, 24> }
+struct Counts {
+    work: array<atomic<u32>, 4>,                // Groups of `clusters_of`, and the number of parts.
+    again: array<atomic<u32>, 4>,               // Groups of `late`, and the number of clusters.
+    draws: array<array<atomic<u32>, 4>, 5>,     // Vertices, clusters, 0, 0.
+    triangles: array<atomic<u32>, 5>,
+    lost: atomic<u32>, pad_a: u32, pad_b: u32,
+}
+struct Settings {
+    first: u32, count: u32, mesh: u32, casts: u32,
+    limit: f32, shadow: f32,                    // Largest error in pixels and in shadow texels.
+    test: u32,                                  // 0: no pyramid. 1: it is not ready. 2: test.
+    pad: u32,
+}
+@group(0) @binding(1) var<storage, read> objects_in: array<Object>;
+@group(0) @binding(2) var<storage, read> clusters: array<DenseCluster>;
+@group(0) @binding(3) var<storage, read> meshes: array<Mesh>;
+@group(0) @binding(4) var<storage, read_write> queue: array<vec4u>;
+@group(0) @binding(5) var<storage, read_write> visible: array<vec2u>;
+@group(0) @binding(6) var<storage, read_write> counts: Counts;
+@group(0) @binding(7) var<storage, read_write> retry: array<vec2u>;
+@group(0) @binding(8) var<uniform> settings: Settings;
+@group(0) @binding(9) var pyramid: texture_2d<f32>;
+
+const CAMERA = 3u;
+const QUEUE_ROOM = 262144u;
+const QUEUE_ROW = 128u;
+const VIEW_ROOM = 65536u;
+const RETRY_ROOM = 262144u;
+
+fn place(o: Object, p: vec3f) -> vec3f {
+    let q = vec4f(p, 1);
+    return vec3f(dot(o.rows[0], q), dot(o.rows[1], q), dot(o.rows[2], q));
+}
+fn columns(o: Object) -> mat3x3f { return transpose(mat3x3f(o.rows[0].xyz, o.rows[1].xyz, o.rows[2].xyz)); }
+fn largest_scale(m: mat3x3f) -> f32 { return sqrt(max(dot(m[0], m[0]), max(dot(m[1], m[1]), dot(m[2], m[2])))); }
+
+fn outside(plane: vec4f, p: vec3f, radius: f32) -> bool { return dot(plane, vec4f(p, 1)) < -radius * length(plane.xyz); }
+fn in_view(view: u32, p: vec3f, radius: f32) -> bool {
+    var m = frame.clean;
+    if (view != CAMERA) { m = frame.sun_clip[view]; }
+    let r = transpose(m);
+    // The far side of a cascade is the near side of the camera. The shadow shader keeps casters before the near side.
+    return !(outside(r[3] + r[0], p, radius) || outside(r[3] - r[0], p, radius) || outside(r[3] + r[1], p, radius)
+        || outside(r[3] - r[1], p, radius) || outside(r[3] - r[2], p, radius));
+}
+
+/// Meters that one pixel shows at a distance of 1 meter, times the limit.
+fn camera_limit() -> f32 { return settings.limit * 2 * frame.up.w * frame.size.w; }
+/// The largest error in meters that is permitted at a distance from the camera. A shadow does not need more
+/// detail than its map can hold or than the camera can see.
+fn permitted_at(view: u32, distance: f32) -> f32 {
+    let seen = camera_limit() * max(distance, frame.eye.w);
+    if (view == CAMERA) { return seen; }
+    return settings.shadow * max(seen, frame.texel[view]);
+}
+fn permitted(view: u32, p: vec3f, radius: f32) -> f32 { return permitted_at(view, distance(p, frame.eye.xyz) - radius); }
+
+@compute @workgroup_size(64) fn objects(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let n = group.x * 64 + lane;
+    if (n >= settings.count) { return; }
+    let view = (group.y + 3) % 4;   // The camera is first.
+    let id = settings.first + n;
+    let o = objects_in[id];
+    let scale = largest_scale(columns(o));
+    let ball = meshes[settings.mesh].ball;
+    let center = place(o, ball.xyz);
+    if (!in_view(view, center, ball.w * scale)) { return; }
+    // Between these two errors are all clusters that a part of the object can need.
+    let reach = meshes[settings.mesh].reach * scale;
+    let away = distance(center, frame.eye.xyz);
+    let least = permitted_at(view, away - reach) / scale;
+    let most = permitted_at(view, away + reach) / scale;
+    for (var l = 0u; l < meshes[settings.mesh].levels; l++) {
+        let level = meshes[settings.mesh].level[l];
+        if (bitcast<f32>(level.z) > most * 1.001 || bitcast<f32>(level.w) <= least * 0.999) { continue; }
+        for (var k = 0u; k < level.y; k += 64) {
+            let slot = atomicAdd(&counts.work[3], 1);
+            if (slot >= QUEUE_ROOM) {
+                atomicAdd(&counts.lost, 1);
+                break;
+            }
+            atomicMax(&counts.work[1], slot / QUEUE_ROW + 1);
+            queue[slot] = vec4u(id, level.x + k, min(level.y - k, 64), view);
+        }
+    }
+}
+
+/// True if a ball is behind the depth of the pyramid. The depth is near / distance.
+fn hidden(m: mat4x4f, p: vec3f, radius: f32) -> bool {
+    let c = m * vec4f(p, 1);
+    let r = radius;
+    if (c.w - r <= frame.eye.w) { return false; }
+    let nearest = frame.eye.w / (c.w - r);
+    // The two tangents from the eye in the planes x and y.
+    let v = c.xy * vec2f(frame.right.w, frame.up.w);
+    let t = sqrt(v * v + c.w * c.w - r * r);
+    let low = (v * t - c.w * r) / (c.w * t + v * r) / vec2f(frame.right.w, frame.up.w);
+    let high = (v * t + c.w * r) / (c.w * t - v * r) / vec2f(frame.right.w, frame.up.w);
+    let size = vec2f(textureDimensions(pyramid));
+    // One more texel on each side for the jitter.
+    let from_t = clamp(vec2f(low.x, -high.y) * 0.5 + 0.5, vec2f(0), vec2f(1)) * size - 1;
+    let to_t = clamp(vec2f(high.x, -low.y) * 0.5 + 0.5, vec2f(0), vec2f(1)) * size + 1;
+    let a = vec2u(clamp(from_t, vec2f(0), size - 1));
+    let b = vec2u(clamp(to_t, vec2f(0), size - 1));
+    // The level where the area has 2 by 2 texels or less.
+    let last = textureNumLevels(pyramid) - 1;
+    let wide = max(b.x - a.x, b.y - a.y);
+    var level = min(select(0u, 32 - countLeadingZeros(wide), wide > 0) - select(0u, 1u, wide > 0), last);
+    if (any((b >> vec2u(level)) - (a >> vec2u(level)) > vec2u(1)) && level < last) { level++; }
+    let limit = max(textureDimensions(pyramid, level), vec2u(1)) - 1;
+    let i = min(a >> vec2u(level), limit);
+    let j = min(b >> vec2u(level), limit);
+    let far = min(min(textureLoad(pyramid, i, level).r, textureLoad(pyramid, j, level).r),
+        min(textureLoad(pyramid, vec2u(i.x, j.y), level).r, textureLoad(pyramid, vec2u(j.x, i.y), level).r));
+    return far > nearest;
+}
+
+var<workgroup> found: atomic<u32>;
+var<workgroup> found_triangles: atomic<u32>;
+var<workgroup> back: atomic<u32>;
+var<workgroup> found_at: u32;
+var<workgroup> back_at: u32;
+
+/// Reserves room in a list for all lanes. The answer is the first place.
+fn reserve(list: u32) {
+    let n = atomicLoad(&found);
+    found_at = 0;
+    if (n == 0) { return; }
+    let start = atomicAdd(&counts.draws[list][1], n);
+    found_at = start;
+    if (start + n > VIEW_ROOM) {
+        let over = start + n - max(start, VIEW_ROOM);
+        atomicSub(&counts.draws[list][1], over);
+        atomicAdd(&counts.lost, over);
+    }
+    atomicAdd(&counts.triangles[list], atomicLoad(&found_triangles));
+}
+
+@compute @workgroup_size(64) fn clusters_of(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let part = group.x + group.y * QUEUE_ROW;
+    var job = vec4u(0);
+    if (part < min(atomicLoad(&counts.work[3]), QUEUE_ROOM)) { job = queue[part]; }
+    let k = job.y + lane;
+    let view = job.w;
+    var state = 0u;     // 1: draw it. 2: test it again later.
+    if (lane < job.z) {
+        let o = objects_in[job.x];
+        let m = columns(o);
+        let scale = largest_scale(m);
+        let c = clusters[k];
+        if (c.own_error * scale <= permitted(view, place(o, c.own.xyz), c.own.w * scale)
+            && c.parent_error * scale > permitted(view, place(o, c.parent.xyz), c.parent.w * scale)) {
+            let center = place(o, c.bound.xyz);
+            let radius = c.bound.w * scale;
+            // The cone test is in the space of the mesh, so it is correct for each scale.
+            let lengths = vec3f(dot(m[0], m[0]), dot(m[1], m[1]), dot(m[2], m[2]));
+            var away = -normalize((frame.sun.xyz * m) / lengths);
+            var margin = 0.0;
+            if (view == CAMERA) {
+                let eye = ((frame.eye.xyz - vec3f(o.rows[0].w, o.rows[1].w, o.rows[2].w)) * m) / lengths;
+                away = c.bound.xyz - eye;
+                margin = c.bound.w;
+            }
+            // A mirror turns the fronts of the triangles.
+            away *= sign(determinant(m));
+            if (dot(away, c.cone.xyz) < c.cone.w * length(away) + margin && in_view(view, center, radius)) {
+                state = 1;
+                if (view == CAMERA && settings.test == 2 && hidden(frame.previous, center, radius)) { state = 2; }
+            }
+            if (state == 1) { atomicAdd(&found_triangles, c.size & 0xffff); }
+        }
+    }
+    var rank = 0u;
+    if (state == 1) { rank = atomicAdd(&found, 1); }
+    if (state == 2) { rank = atomicAdd(&back, 1); }
+    workgroupBarrier();
+    if (lane == 0) {
+        reserve(view);
+        let n = atomicLoad(&back);
+        if (n > 0) {
+            back_at = atomicAdd(&counts.again[3], n);
+            atomicMax(&counts.again[0], (min(back_at + n, RETRY_ROOM) + 63) / 64);
+            if (back_at + n > RETRY_ROOM) { atomicAdd(&counts.lost, n); }
+        }
+    }
+    workgroupBarrier();
+    if (state == 1 && found_at + rank < VIEW_ROOM) { visible[view * VIEW_ROOM + found_at + rank] = vec2u(job.x, k); }
+    if (state == 2 && back_at + rank < RETRY_ROOM) { retry[back_at + rank] = vec2u(job.x, k); }
+}
+
+@compute @workgroup_size(64) fn late(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let n = group.x * 64 + lane;
+    var keep = false;
+    var item = vec2u(0);
+    if (n < min(atomicLoad(&counts.again[3]), RETRY_ROOM)) {
+        item = retry[n];
+        let o = objects_in[item.x];
+        let c = clusters[item.y];
+        keep = !hidden(frame.clean, place(o, c.bound.xyz), c.bound.w * largest_scale(columns(o)));
+        if (keep) { atomicAdd(&found_triangles, c.size & 0xffff); }
+    }
+    var rank = 0u;
+    if (keep) { rank = atomicAdd(&found, 1); }
+    workgroupBarrier();
+    if (lane == 0) { reserve(4); }
+    workgroupBarrier();
+    if (keep && found_at + rank < VIEW_ROOM) { visible[4 * VIEW_ROOM + found_at + rank] = item; }
+}
+"

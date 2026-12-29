@@ -1,0 +1,116 @@
+namespace nullblood.duel
+
+/// Two dots that chase. Each pad depends on the world, so a wrong guess changes all that follows.
+struct Chase { t: u32 = 0, x: [i32; 2] = [0, 1000], v: [i32; 2] = [0, 0], trail: Vec<i32> = [] }
+
+impl nullblood.Sim for Chase {
+    fn open(_seed: u32) -> Chase { Chase {} }
+    fn tick(mut _c: Chase, _input: nullblood.Input) {}
+    fn state(c: Chase) -> str { "${c.t} ${c.x[0]} ${c.x[1]} ${c.v[0]} ${c.v[1]} ${c.trail}" }
+}
+
+impl Duel for Chase {
+    fn meet(_seed: u32) -> Chase { Chase {} }
+    fn pad(_c: Chase, input: nullblood.Input, seat: u32) -> u32 { if input.held(.Space) { seat + 1 } else { 0 } }
+    fn step(mut c: Chase, pads: [u32; 2]) {
+        c.t += 1
+        for i in 0..2 {
+            c.v[i] = (c.v[i] * 7 / 8) + pads[i].to_i32() - 3
+            c.x[i] += c.v[i]
+        }
+        if (c.x[0] - c.x[1]).abs() < 40 { c.v[0] = -c.v[0]; c.v[1] = -c.v[1] }
+        if c.t % 16 == 0 {
+            if c.trail.len() == 32 { c.trail.clear() }
+            c.trail.push(c.x[0] ^ c.x[1])
+        }
+    }
+}
+
+struct Letter { due: u32, words: Vec<u32> }
+
+/// A false network: 6 ticks (100 ms) of delay, up to 3 more of jitter, and 5% lost. The letters can pass each other.
+struct Wire { letters: Vec<Letter> = [], lost: u32 = 0 }
+
+priv fn Wire.put(mut w: Wire, mut luck: std.rand.Rng, now: u32, move words: Vec<u32>) {
+    if luck.below(100) < 5 { w.lost += 1; return }
+    w.letters.push(Letter { due: now + 6 + luck.below(4).to_u32(), words: move words })
+}
+
+priv fn Wire.give(mut w: Wire, now: u32, mut l: Link<Chase>) {
+    for m in w.letters { if m.due <= now { l.take(m.words) } }
+    w.letters.retain { m => m.due > now }
+}
+
+priv fn player(now: u32, seat: u32) -> u32 { (now / (7 + seat * 4) * 2654437 % 7) }
+
+test "two sides with a bad network have the same world, and the catch-up is short" (seed: u64) {
+    let luck = std.rand.seeded(seed)
+    let a = Link.new<Chase>(0, Chase {})
+    let b = Link.new<Chase>(1, Chase {})
+    let sa = Chase {}
+    let sb = Chase {}
+    let to_a = Wire {}
+    let to_b = Wire {}
+    // The second device starts 9 ticks late.
+    for now in 0..4200u32 {
+        to_a.give(now, mut a)
+        to_b.give(now, mut b)
+        a.settle(mut sa)
+        b.settle(mut sb)
+        if a.tick < 3600 { let _ = a.step(mut sa, player(now, 0)) }
+        if now >= 9 && b.tick < 3600 { let _ = b.step(mut sb, player(now, 1)) }
+        to_b.put(mut luck, now, a.message())
+        to_a.put(mut luck, now, b.message())
+    }
+    assert a.settled == 3600 && b.settled == 3600
+    let text = nullblood.Sim.state<Chase>(a.firm)
+    assert text == nullblood.Sim.state<Chase>(b.firm)
+    assert text == nullblood.Sim.state<Chase>(sa) && text == nullblood.Sim.state<Chase>(sb)
+    assert a.stats.fixes > 50 && a.stats.longest <= MOST_AHEAD && b.stats.longest <= MOST_AHEAD
+    assert a.stats.broken == 0 && a.stats.proofs == 60 && b.stats.proofs == 60
+    // Both clocks came together.
+    assert (a.lead - b.lead).abs() <= 6
+    assert to_a.lost > 100
+}
+
+test "a silent side makes the other one wait, and a bad message changes nothing" {
+    let a = Link.new<Chase>(0, Chase {})
+    let shown = Chase {}
+    for _ in 0..100 { let _ = a.step(mut shown, 1) }
+    assert a.tick == MOST_AHEAD && a.stats.waits == 85
+    let bad: Vec<Vec<u32>> = [[1], [99, 0, 0, 0, 0, 0], [0, 4, 5, 0, 0, 0, 1], [0, 0, 9, 0, 0, 0, 1]]
+    for words in bad { a.take(words) }
+    assert a.theirs.is_empty() && a.acked == 0
+}
+
+test "a side that is behind knows the pads, so it corrects nothing" {
+    let a = Link.new<Chase>(0, Chase {})
+    let b = Link.new<Chase>(1, Chase {})
+    let sa = Chase {}
+    let sb = Chase {}
+    for now in 0..200u32 {
+        a.settle(mut sa)
+        if now >= 5 { b.settle(mut sb) }
+        let _ = a.step(mut sa, now % 7)
+        b.take(a.message())
+        if now >= 5 { let _ = b.step(mut sb, 1) }
+        a.take(b.message())
+    }
+    assert b.settled > 150 && b.stats.fixes == 0
+}
+
+test "a world that is different on the other side is found" {
+    let a = Link.new<Chase>(0, Chase {})
+    let b = Link.new<Chase>(1, Chase { x: [1, 1000] })
+    let sa = Chase {}
+    let sb = Chase { x: [1, 1000] }
+    for _ in 0..200 {
+        let _ = a.step(mut sa, 2)
+        let _ = b.step(mut sb, 3)
+        a.take(b.message())
+        b.take(a.message())
+        a.settle(mut sa)
+        b.settle(mut sb)
+    }
+    assert a.stats.broken == PROOF || b.stats.broken == PROOF
+}

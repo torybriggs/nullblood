@@ -1,0 +1,75 @@
+/// A figure from a file that changes softly between two of its clips, a walk and a run.
+///
+///     p.stride = nullblood.asset.Stride.new("Walking", 1.5, "Running", 2.3)     // In `View.open`. The speeds of the ground below the feet.
+///     p.models.stride(mut p.scene, p.robot, place, mut p.stride, speed, dt) // In each `draw`, in place of `show`.
+///
+/// Each clip must have one round: a step with the left foot and one with the right. The feet of both go through the round together:
+/// the engine turns the second clip until its bones are the nearest to those of the first one. So a walk fits a run, but the walk of an animal does not fit a gallop.
+/// At a speed of 0 the figure stops in its step: show a clip in which it stands.
+namespace nullblood.asset
+
+pub struct Stride {
+    slow: str
+    fast: str
+    slow_speed: f32
+    fast_speed: f32
+    /// The place in the round of two steps, 0 to 1.
+    pub round: f32 = 0.0
+    /// 0: the slow clip. 1: the fast one.
+    pub share: f32 = 0.0
+    /// How far the fast clip is ahead of the slow one. The first picture finds it.
+    shift: Option<f32> = .None
+}
+
+/// A change takes this time at least, also when the speed changes at once.
+const CHANGE_SECONDS: f32 = 0.25
+/// So many looks at one round to compare two clips.
+const LOOKS: u32 = 24
+
+/// `slow_speed` and `fast_speed`: how fast the figure goes in the world when its feet do not slide in that clip, in meters each second.
+pub fn Stride.new(slow: str, slow_speed: f32, fast: str, fast_speed: f32) -> Stride {
+    assert slow_speed > 0.0 && fast_speed > slow_speed
+    Stride { slow: slow.clone(), fast: fast.clone(), slow_speed, fast_speed }
+}
+
+/// The matrix of each node, `dt` seconds after the last picture. Without one of the clips the figure is at rest.
+pub fn Glb.stride(g: Glb, mut s: Stride, speed: f32, dt: f32) -> Vec<math.Mat4> {
+    let (.Some(slow), .Some(fast)) = (g.clip(s.slow), g.clip(s.fast)) else { return g.pose(.None, 0.0) }
+    let (a, b) = (g.clips[slow.to_u64()].seconds, g.clips[fast.to_u64()].seconds)
+    let shift = s.shift ?? g.shift_of(slow, fast)
+    s.shift = .Some(shift)
+    let goal = std.f32.clamp((speed - s.slow_speed) / (s.fast_speed - s.slow_speed), 0.0, 1.0)
+    s.share += std.f32.clamp(goal - s.share, dt / -CHANGE_SECONDS, dt / CHANGE_SECONDS)
+    // The way of one round. The feet stay on their places when the round goes with the way of the body.
+    let long = std.f32.lerp(s.slow_speed * a, s.fast_speed * b, s.share)
+    let turns = s.round + speed * dt / std.f32.max(long, 0.001)
+    s.round = turns - turns.floor()
+    let poses = g.poses(.Some(slow), s.round * a)
+    if s.share > 0.0 {
+        let other = g.poses(.Some(fast), (s.round + shift) * b)
+        for i in 0..poses.len() { poses[i] = poses[i].mix(other[i], s.share) }
+    }
+    g.places(poses)
+}
+
+/// The part of a round that the clip `b` must be ahead, so that its bones are the nearest to those of `a`. The feet go the farthest, so they count most.
+fn Glb.shift_of(g: Glb, a: u32, b: u32) -> f32 {
+    let (one, two): (Vec<Vec<math.Mat4>>, Vec<Vec<math.Mat4>>) = ([], [])
+    for i in 0..LOOKS {
+        let t = i.to_f32() / LOOKS.to_f32()
+        one.push(g.pose(.Some(a), t * g.clips[a.to_u64()].seconds))
+        two.push(g.pose(.Some(b), t * g.clips[b.to_u64()].seconds))
+    }
+    let (best, least): (u32, f32) = (0, 1.0e9)
+    for shift in 0..LOOKS {
+        let sum: f32 = 0.0
+        for i in 0..LOOKS {
+            let (p, q) = (i.to_u64(), ((i + shift) % LOOKS).to_u64())
+            for k in 0..one[p].len() { sum += one[p][k].w_axis.distance_sq(two[q][k].w_axis) }
+        }
+        if sum < least { best = shift; least = sum }
+    }
+    best.to_f32() / LOOKS.to_f32()
+}
+
+priv fn Pose.mix(a: Pose, b: Pose, k: f32) -> Pose { Pose { at: a.at.lerp(b.at, k), turn: a.turn.slerp(b.turn, k), size: a.size.lerp(b.size, k) } }

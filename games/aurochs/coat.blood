@@ -1,0 +1,186 @@
+/// The look of the herd and of its dust. `flock.blood` draws them.
+namespace aurochs
+
+/// The pose, the color and the light of an animal. `HERD_NEAR` or `HERD_FAR` comes after it.
+const HERD: str = r"
+struct Posed { world: vec3f, normal: vec3f, high: f32 }
+/// `still`: the legs do not move. For an animal of a few pixels.
+fn posed(p: vec3f, n: vec3f, part: vec2f, a: Animal, still: bool) -> Posed {
+    let speed = length(a.v);
+    // An animal that stands has its own direction.
+    let own = fract(a.pace * 6173.3) * 6.2831853;
+    let d = normalize(a.v + vec2f(sin(own), cos(own)) * 1.2 / (1 + speed * speed));
+    var run = clamp(speed / 25, 0.0, 1.0);
+    if (a.wake < 0) { run = 0.24; }
+    let phase = select(a.stride * 6.2831853, land.motion.w * (0.7 + fract(a.pace * 913.7)), speed < 0.5);
+    let size = select(0.86 + 0.22 * fract(a.pace * 2711.9), 1.28, a.hero);
+    var g = array<vec3f, 2>(p + vec3f(0, run * 0.12 * cos(phase), 0), n);
+    if (!still) { g = gait(p, n, part.x, part.y, phase, run, size * select(0.16, 0.13, a.hero)); }
+    let q = g[0] * size;
+    let right = vec3f(-d.y, 0, d.x);
+    let ahead = vec3f(d.x, 0, d.y);
+    let at = a.at + d * -q.z + right.xz * q.x;
+    // The feet follow the ground below the middle and its slope.
+    let s = ground(a.at);
+    let lean = dot(s.xy, d) * -q.z + dot(s.xy, right.xz) * q.x * 0.5;
+    var y = s.z + lean + q.y;
+    let far = distance(a.at, frame.eye.xz);
+    y -= far * far * 1.2e-6;
+    let m = g[1];
+    return Posed(vec3f(at.x, y, at.y), right * m.x + vec3f(0, m.y, 0) - ahead * m.z, q.y);
+}
+@vertex fn vs_shadow(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) part: vec2f, @location(3) id: u32) -> @builtin(position) vec4f {
+    return to_shadow(posed(p, n, part, animal_of(id), false).world);
+}
+fn coat_color(wake: f32, pace: f32) -> vec3f {
+    // The coat: five colors from almost black to cream, a pale line on the back and a light belly.
+    let own = fract(pace * 4391.7);
+    let other = fract(pace * 1733.9);
+    var color = array<vec3f, 5>(vec3f(0.022, 0.016, 0.014), vec3f(0.075, 0.034, 0.017), vec3f(0.150, 0.062, 0.026), vec3f(0.215, 0.120, 0.055), vec3f(0.36, 0.27, 0.17))[min(u32(own * own * 5), 4u)];
+    color *= 0.75 + 0.5 * other;
+    // Gold is alive: an animal turns to gold when it wakes. It keeps a part of its own color.
+    let gold = mix(vec3f(0.30, 0.135, 0.030), vec3f(0.54, 0.31, 0.090), other);
+    return mix(color, gold, max(wake, 0.0) * mix(0.45, 0.92, fract(pace * 277.3)));
+}
+/// `up`: 0 at the feet, 1 at the back. `hair`: how much light the tips of the hair hold.
+fn coat_light(color: vec3f, n: vec3f, view: vec3f, up: f32, sunlight: vec3f, hair: f32) -> vec3f {
+    let l = frame.sun.xyz;
+    let rim = 1 - abs(dot(n, view));
+    let against = saturate(dot(view, l));
+    // Hair is soft: light goes a little around the body. The grass sends warm light up to the belly.
+    let direct = saturate((dot(n, l) + 0.25) / 1.25);
+    let bounce = vec3f(0.34, 0.235, 0.080) * (frame.sunlight.rgb * 0.10 + 0.1 * shade_light(vec3f(0, 1, 0))) * saturate(0.35 - n.y);
+    let body = color * (sunlight * direct * mix(0.55, 1.0, up) / PI + shade_light(n) * mix(0.35, 1.0, up) + bounce);
+    // The tips of the hair hold the sun: a wide soft light, and a thin line at the outline.
+    let halo = pow(rim, 3.0) * 0.16 + smoothstep(0.62, 0.95, rim) * 0.42;
+    return body + sunlight * mix(color * 1.6, vec3f(0.50, 0.33, 0.16), 0.55) * halo * hair * against * against;
+}
+"
+
+/// The light of each pixel, with fur and the gold of the bull.
+const HERD_NEAR: str = r"
+struct Out {
+    @builtin(position) clip: vec4f, @location(2) part: vec2f,
+    // The center of a pixel can be out of the triangle. There, the normal is wrong and the edge light is a dot.
+    @location(0) @interpolate(perspective, centroid) world: vec3f, @location(1) @interpolate(perspective, centroid) normal: vec3f,
+    @location(3) @interpolate(flat) kind: vec4f,    // wake, pace, 1 for the bull, height of the animal
+    @location(4) high: f32, @location(5) @interpolate(perspective, centroid) rest: vec3f,
+}
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) part: vec2f, @location(3) id: u32) -> Out {
+    let a = animal_of(id);
+    let g = posed(p, n, part, a, false);
+    return Out(frame.clip * vec4f(g.world, 1), part, g.world, g.normal, vec4f(a.wake, a.pace, select(0.0, 1.0, a.hero), 0), g.high, p);
+}
+@fragment fn fs(v: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    var n = normalize(v.normal);
+    let away = v.world - frame.eye.xyz;
+    let far = length(away);
+    let view = away / far;
+    var fur = vec4f(1, 0, 0, 0);
+    if (far < 40) { fur = coat(v.rest, v.part.x, v.part.y, 1 - smoothstep(6.0, 16.0, far)); }
+    n = normalize(n + fur.yzw);
+    if (dot(n, view) > 0.2) { n = -n; }
+    let near = 1 - smoothstep(30.0, 60.0, far);
+    let up = saturate(v.high / 1.5);
+    let hero = v.kind.z > 0.5;
+    let horn = v.part.x > 5.5 && v.part.x < 6.5;
+    let lost = v.kind.x < 0;
+
+    var color = coat_color(v.kind.x, v.kind.y);
+    if (v.part.x < 0.5) {
+        let back = smoothstep(0.10, 0.03, abs(v.rest.x)) * smoothstep(1.2, 1.5, v.rest.y);
+        color = mix(color, color * 1.7 + 0.03, back * 0.6 * near);
+        color *= 1 + 0.35 * smoothstep(0.95, 0.70, v.rest.y);
+    }
+    if (horn) { color = mix(vec3f(0.42, 0.34, 0.2), vec3f(0.04), v.part.y * v.part.y); }
+    color *= fur.x;
+    if (v.part.x > 4.5 && v.part.x < 5.5 && v.part.y > 0.9) { color = mix(color, vec3f(0.30, 0.24, 0.17), 0.7); }
+    if (lost) { color = vec3f(0.030, 0.036, 0.052) * fur.x; }
+
+    let l = frame.sun.xyz;
+    let sun = sun_shadow(v.world, n, dot(away, frame.ahead.xyz), v.clip.xy);
+    let sunlight = frame.sunlight.rgb * sun;
+    let rim = 1 - abs(dot(n, view));
+    let hair = (0.65 + 0.7 * saturate(fur.y + fur.z + 0.5)) * select(1.0, 0.5, horn);
+    var light = coat_light(color, n, view, up, sunlight, hair);
+    if (hero) {
+        // Liquid gold. Slow waves run over the metal. It shows a bright line where the sky meets the land, a dim
+        // sky above it and the dark grass below it. The strong steps between them make it metal.
+        let q = vec2f(v.rest.z * 2.2 + land.motion.w * 0.9, v.rest.y * 3.1 + v.rest.x * 1.7);
+        let wave = vec3f(value_noise(q + 7), value_noise(q * 1.3 + 31), value_noise(q + 53)) - 0.5;
+        let m = normalize(normalize(v.normal) * select(1.0, -1.0, dot(v.normal, view) > 0.2) + wave * 0.55 + fur.yzw * 0.25);
+        let r = reflect(view, m);
+        let toward = saturate(dot(r, l));
+        let line = exp(-pow((r.y - 0.16) / 0.17, 2.0));
+        let around = land_color_at(v.world.xz, v.world.y) * 0.15 * saturate(-r.y * 2)
+            + sky_mirror(normalize(vec3f(r.x, max(r.y, 0.05), r.z)), 0.2) * (1.7 * line + 0.12 * smoothstep(0.0, 0.5, r.y));
+        let gold_f = mix(vec3f(1.0, 0.52, 0.10), vec3f(1.0, 0.84, 0.48), pow(rim, 4.0));
+        light = gold_f * (around * mix(0.7, 1.0, up) + sunlight * (pow(toward, 90.0) * 6 + pow(toward, 10.0) * 0.4));
+        light += vec3f(1.0, 0.36, 0.03) * (0.02 + 0.13 * smoothstep(0.35, 1.0, up) * smoothstep(-0.3, 0.7, m.y) + 0.5 * pow(rim, 3.0)) * select(1.0, 2.2, horn || v.part.x > 6.5);
+        return veil(light, v.world);
+    }
+    if (lost) { light += vec3f(0.10, 0.15, 0.24) * pow(rim, 4.0); }
+    return finish(light, v.world);
+}
+"
+
+/// The light of each vertex, for the far animals of a phone: a pixel only writes its color.
+const HERD_FAR: str = r"
+struct Out { @builtin(position) clip: vec4f, @location(0) @interpolate(perspective, centroid) color: vec3f }
+@vertex fn vs(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) part: vec2f, @location(3) id: u32) -> Out {
+    let a = animal_of(id);
+    let far = distance(a.at, frame.eye.xz);
+    let g = posed(p, n, part, a, far > 140);
+    let away = g.world - frame.eye.xyz;
+    let view = normalize(away);
+    var m = normalize(g.normal);
+    if (dot(m, view) > 0.2) { m = -m; }
+    let sunlight = frame.sunlight.rgb * sun_point(g.world, dot(away, frame.ahead.xyz));
+    var color = coat_color(a.wake, a.pace);
+    if (part.x > 5.5 && part.x < 6.5) { color = vec3f(0.12, 0.10, 0.07); }
+    if (a.wake < 0) { color = vec3f(0.030, 0.036, 0.052); }
+    var light = coat_light(color, m, view, saturate(g.high / 1.5), sunlight, mix(1.0, 0.1, smoothstep(50.0, 140.0, far)));
+    if (a.wake < 0) { light += vec3f(0.10, 0.15, 0.24) * pow(1 - abs(dot(m, view)), 4.0); }
+    return Out(frame.clip * vec4f(g.world, 1), finish(light, g.world).rgb);
+}
+@fragment fn fs(@location(0) @interpolate(perspective, centroid) color: vec3f) -> @location(0) vec4f { return vec4f(color, 1); }
+"
+
+/// A soft cloud behind a running animal. It grows and goes up, and the low sun lights it from behind.
+const DUST_SHADER: str = r"
+struct Out { @builtin(position) clip: vec4f, @location(0) world: vec3f, @location(1) uv: vec2f, @location(2) @interpolate(flat) fade: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(3) id: u32) -> Out {
+    let a = animal_of(id);
+    let own = fract(a.pace * 5179.1);
+    let age = fract(land.motion.w * 0.6 + own * 7);
+    let corner = vec2f(f32((0x1au >> i) & 1), f32((0x2cu >> i) & 1)) * 2 - 1;
+    let at = a.at - a.v * (0.1 + age * 0.9);
+    let size = 1.6 + age * 4.6;
+    let y = ground(at).z + size * 0.42 + age * 1.2;
+    let far = distance(at, frame.eye.xz);
+    let world = vec3f(at.x, y - far * far * 1.2e-6, at.y) + frame.right.xyz * corner.x * size + vec3f(0, 1, 0) * corner.y * size * 0.7;
+    let near = smoothstep(9.0, 26.0, far) * (1 - smoothstep(420.0, 690.0, far));
+    return Out(frame.clip * vec4f(world, 1), world, corner, vec2f((1 - age) * smoothstep(0.0, 0.15, age) * near * smoothstep(8.0, 20.0, length(a.v)), own));
+}
+@vertex fn vs_shadow(@location(3) id: u32) -> @builtin(position) vec4f { return vec4f(0); }
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let round = saturate(1 - dot(v.uv, v.uv));
+    // Two layers of noise that move apart, so the cloud rolls.
+    let q = v.uv * 1.3 + v.fade.y * 90;
+    let slow = land.motion.w * 0.5;
+    let puff = value_noise(q + vec2f(slow, -slow)) * 0.6 + value_noise(q * 2.7 - slow) * 0.4;
+    // It gets thin at the ground, so the ground cuts no line in it.
+    let above = v.world.y - ground(v.world.xz).z;
+    let alpha = round * smoothstep(0.25, 0.75, puff * (0.55 + 0.6 * round)) * smoothstep(-0.2, 1.4, above) * v.fade.x * 0.42;
+    if (alpha < 0.003) { discard; }
+    let away = v.world - frame.eye.xyz;
+    let view = normalize(away);
+    // The animals cut their shadows out of the light in the dust.
+    let sun = mix(sun_shadow(v.world, vec3f(0, 1, 0), dot(away, frame.ahead.xyz), v.clip.xy), 0.8, 0.45 + 0.55 * smoothstep(20.0, 60.0, length(away)));
+    let toward = saturate(dot(view, frame.sun.xyz));
+    let through = 0.07 + 0.22 * pow(toward, 3) + 0.55 * pow(toward, 14);
+    let thin = mix(1.25, 0.7, puff * round);
+    let light = vec3f(0.60, 0.42, 0.25) * (frame.sunlight.rgb * sun * through * thin + shade_light(vec3f(0, 1, 0)) * 0.6);
+    return vec4f(finish(light, v.world).rgb * alpha, alpha);
+}
+"

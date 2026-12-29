@@ -1,0 +1,220 @@
+namespace nullblood.phys
+
+// Each cache entry refers to one point on one pair. A collision in the
+// table loses only the initial guess. Never reuse another pair's impulse.
+@derive(Copy)
+priv struct Warm {
+    a: u64 = 0
+    b: u64 = 0
+    lane: u64 = 0
+    tick: u64 = 0
+    arm: math.Vec3 = math.Vec3.ZERO
+    impulse: math.Vec3 = math.Vec3.ZERO
+}
+
+priv struct Contact {
+    event: u64
+    lane: u64
+    a: u64
+    b: u64
+    ra: math.Vec3
+    rb: math.Vec3
+    n: math.Vec3
+    t: math.Vec3
+    u: math.Vec3 = math.Vec3.ZERO
+    mass_u: f32 = 0.0
+    side: f32 = 0.0
+    pair: bool = false
+    cross_mass: f32 = 0.0
+    mass_n: f32
+    mass_t: f32
+    target: f32
+    mu: f32
+    normal: f32 = 0.0
+    tangent: f32 = 0.0
+    shift: f32
+    slot: u64
+}
+
+@overflow(wrap)
+priv fn cache_slot(a: u64, b: u64, lane: u64, size: u64) -> u64 {
+    ((b*16) + (a%4)*4 + lane) % size
+}
+
+@inline
+priv fn speed(b: Body, arm: math.Vec3) -> math.Vec3 {
+    b.velocity.add(b.angular_velocity.cross(arm))
+}
+
+@inline
+priv fn resistance(b: Body, arm: math.Vec3, n: math.Vec3) -> f32 {
+    let turn = arm.cross(n)
+    b.inv_mass + turn.dot(inertia(b,turn))
+}
+
+@inline
+priv fn kick(mut b: Body, arm: math.Vec3, impulse: math.Vec3) {
+    if b.inv_mass == 0.0 { return }
+    b.velocity = b.velocity.add(impulse.scale(b.inv_mass))
+    b.angular_velocity = b.angular_velocity.add(inertia(b, arm.cross(impulse)))
+}
+
+@inline
+priv fn apply_pair(mut bodies: [Body], c: Contact, impulse: math.Vec3) {
+    kick(mut bodies[c.a], c.ra, impulse.neg())
+    kick(mut bodies[c.b], c.rb, impulse)
+}
+
+priv fn add_pair(mut w: World, i: u64, j: u64, dt: f32) {
+    let a = w.bodies[i]
+    let b = w.bodies[j]
+    let sensor = a.sensor || b.sensor
+    if a.inv_mass+b.inv_mass == 0.0 && !sensor { return }
+    let origin = b.position.sub(a.position)
+    let delta = b.velocity.sub(a.velocity).scale(dt)
+    let .Some(gap) = cast(w.hulls[i],w.hulls[j],origin,delta,SKIN) else { return }
+    let n = gap.normal
+    let d = origin.add(delta.scale(gap.fraction))
+    let patch = manifold(w.hulls[i],w.hulls[j],d,n)
+    let event = w.events.len()
+    let centre = a.position.add(a.velocity.scale(dt*gap.fraction))
+    w.events.push(Event { a: i, b: j, normal: n, sensor, fraction: gap.fraction,
+        point: centre.add(patch.points[0]), points: patch.count.to_u32() })
+    if sensor { return }
+    let t = xy(-n.y,n.x)
+    let u = math.Vec3.ZERO
+    if w.hulls[i].spatial {
+        let basis = if n.z.abs() > 0.75 { math.Vec3.Y } else { math.Vec3.Z }
+        t = basis.cross(n).normalize_or_zero()
+        u = n.cross(t)
+    }
+    let mu = (a.friction*b.friction).sqrt()
+    let bounce = std.f32.max(a.bounce,b.bounce)
+    let correction = 0.25*std.f32.min(0.2,std.f32.max(0.0,-gap.distance-SKIN))
+    let shift = correction/((a.inv_mass+b.inv_mass)*patch.count.to_f32())
+    for lane in 0..patch.count {
+        let ra = patch.points[lane]
+        let rb = ra.sub(d)
+        let vn = speed(b,rb).sub(speed(a,ra)).dot(n)
+        let target: f32 = if vn < -0.5 { -bounce*vn } else { 0.0 }
+        let slot = cache_slot(i,j,lane,w.cache.len())
+        let c = Contact { event, lane, a: i, b: j, ra, rb, n, t, target, mu, shift, slot,
+            mass_n: reciprocal(resistance(a,ra,n)+resistance(b,rb,n)),
+            mass_t: reciprocal(resistance(a,ra,t)+resistance(b,rb,t)) }
+        if w.hulls[i].spatial {
+            c.u = u
+            c.mass_u = reciprocal(resistance(a,ra,u)+resistance(b,rb,u))
+        }
+        if lane%2 == 0 && lane+1 < patch.count {
+            let ra2 = patch.points[lane+1]
+            let rb2 = ra2.sub(d)
+            c.pair = true
+            c.cross_mass = a.inv_mass + b.inv_mass +
+                ra2.cross(n).dot(inertia(a,ra.cross(n))) + rb2.cross(n).dot(inertia(b,rb.cross(n)))
+        }
+        let old = w.cache[slot]
+        if old.tick != 0 && old.tick+1 == w.tick && old.a == i && old.b == j && old.lane == lane && old.arm.distance_sq(ra) < 0.01 {
+            c.normal = std.f32.max(0.0,old.impulse.dot(n))
+            c.tangent = old.impulse.dot(t)
+            c.side = old.impulse.dot(u)
+        }
+        w.contacts.push(move c)
+    }
+}
+
+@inline
+priv fn accumulated(c: Contact) -> math.Vec3 {
+    c.n.scale(c.normal).add(c.t.scale(c.tangent)).add(c.u.scale(c.side))
+}
+
+@inline
+priv fn relative(bodies: [Body], c: Contact) -> math.Vec3 {
+    speed(bodies[c.b],c.rb).sub(speed(bodies[c.a],c.ra))
+}
+
+// Solve two normal constraints together. The two endpoints of a level face
+// then share the load without an artificial turning moment.
+priv fn normal_pair(bodies: [Body], l: Contact, r: Contact) -> (f32,f32) {
+    let k = l.cross_mass
+    let ll = 1.0/l.mass_n
+    let rr = 1.0/r.mass_n
+    let a = l.target-relative(bodies,l).dot(l.n)+ll*l.normal+k*r.normal
+    let b = r.target-relative(bodies,r).dot(r.n)+rr*r.normal+k*l.normal
+    let det = ll*rr-k*k
+    if det > 0.000001*ll*rr {
+        let x = (rr*a-k*b)/det
+        let y = (ll*b-k*a)/det
+        if x >= 0.0 && y >= 0.0 { return (x,y) }
+    }
+    let x = std.f32.max(0.0,a*l.mass_n)
+    if k*x >= b { return (x,0.0) }
+    (0.0,std.f32.max(0.0,b*r.mass_n))
+}
+
+@inline
+priv fn apply_normal(mut bodies: [Body], mut c: Contact, value: f32) {
+    let increase = value-c.normal
+    c.normal = value
+    apply_pair(mut bodies,c,c.n.scale(increase))
+}
+
+@inline
+priv fn friction(mut bodies: [Body], mut c: Contact) {
+    let limit = c.mu*c.normal
+    let v = relative(bodies,c)
+    let value = c.tangent-v.dot(c.t)*c.mass_t
+    let side = c.side-v.dot(c.u)*c.mass_u
+    let size = value*value+side*side
+    if size > limit*limit {
+        let scale = limit/size.sqrt()
+        value *= scale
+        side *= scale
+    }
+    let impulse = c.t.scale(value-c.tangent).add(c.u.scale(side-c.side))
+    c.tangent = value
+    c.side = side
+    apply_pair(mut bodies,c,impulse)
+}
+
+priv fn solve(mut bodies: [Body], mut contacts: [Contact]) {
+    let i: u64 = 0
+    while i < contacts.len() {
+        if contacts[i].pair {
+            let (l,r) = normal_pair(bodies,contacts[i],contacts[i+1])
+            apply_normal(mut bodies,mut contacts[i],l)
+            apply_normal(mut bodies,mut contacts[i+1],r)
+            friction(mut bodies,mut contacts[i])
+            friction(mut bodies,mut contacts[i+1])
+            i += 2
+        } else {
+            let c = contacts[i]
+            let value = std.f32.max(0.0,c.normal+(c.target-relative(bodies,c).dot(c.n))*c.mass_n)
+            apply_normal(mut bodies,mut contacts[i],value)
+            friction(mut bodies,mut contacts[i])
+            i += 1
+        }
+    }
+}
+
+priv fn finish(mut w: World, dt: f32) {
+    for c in w.contacts {
+        let impulse = accumulated(c)
+        w.cache[c.slot] = Warm { a: c.a, b: c.b, lane: c.lane, tick: w.tick, arm: c.ra, impulse }
+        w.events[c.event].impulse += c.normal
+        // Apply the pre-impact velocity until impact. Correct small overlaps
+        // in position space so that the correction cannot add kinetic energy.
+        let shift = c.n.scale(c.shift).sub(impulse.scale(w.events[c.event].fraction*dt))
+        let pa = w.bodies[c.a].position.sub(shift.scale(w.bodies[c.a].inv_mass))
+        let pb = w.bodies[c.b].position.add(shift.scale(w.bodies[c.b].inv_mass))
+        w.bodies[c.a].position = pa
+        w.bodies[c.b].position = pb
+    }
+    for b in mut w.bodies {
+        if !b.enabled || b.inv_mass == 0.0 { continue }
+        b.position = b.position.add(b.velocity.scale(dt))
+        if !b.lock_rotation && b.angular_velocity.length_sq() > 0.0 {
+            b.rotation = b.rotation.integrate(b.angular_velocity,dt)
+        }
+    }
+    w.tick += 1
+}

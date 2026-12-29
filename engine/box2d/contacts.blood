@@ -1,0 +1,181 @@
+namespace nullblood.box2d
+
+/// A contact has two links in `World.contact_links`: `2 * contact` in the list of body A, and `2 * contact + 1` in that of B.
+pub fn World.contact_list(w: World, b: BodyId) -> ContactEdge { ContactEdge { index: w.bodies[b.index].contacts } }
+pub fn World.next_contact(w: World, e: ContactEdge) -> ContactEdge { ContactEdge { index: w.contact_links[e.index].next } }
+pub fn World.touch(w: World, e: ContactEdge) -> Touch {
+    let c = w.contacts[e.index >> 1]
+    let first = (e.index & 1) == 0
+    let a = FixtureId { index: c.fixture_a }
+    let b = FixtureId { index: c.fixture_b }
+    Touch {
+        contact: ContactId { index: e.index >> 1 },
+        mine: if first { a } else { b }, theirs: if first { b } else { a },
+        other: BodyId { index: if first { c.b } else { c.a } },
+        touching: c.touching, enabled: c.enabled, first,
+    }
+}
+pub fn World.world_manifold(w: World, c: ContactId) -> WorldManifold {
+    let o = w.contacts[c.index]
+    let ra = w.fixtures[o.fixture_a].shape.radius
+    let rb = w.fixtures[o.fixture_b].shape.radius
+    o.manifold.world(w.bodies[o.a].xf, ra, w.bodies[o.b].xf, rb)
+}
+/// The sum of `normalImpulse` of the points of `getManifold()`.
+pub fn World.manifold_impulse(w: World, c: ContactId) -> f64 {
+    let m = w.contacts[c.index].manifold
+    let sum = 0.0
+    for i in 0..m.count { sum += m.points[i].normal_impulse }
+    sum
+}
+
+/// Finds the pairs of the proxies that moved, and makes their contacts.
+fn World.find_contacts(mut w: World) {
+    while w.tree.moved.len() > 0 {
+        let moved = w.tree.moved.pop() ?? NONE
+        if moved == NONE { continue }
+        let box = w.tree.nodes[moved].box
+        let stack: [u32; 64] = [w.tree.root; 64]
+        let depth: u64 = if w.tree.root == NONE { 0 } else { 1 }
+        while depth > 0 {
+            depth -= 1
+            let i = stack[depth]
+            if !w.tree.nodes[i].box.overlaps(box) { continue }
+            if !w.tree.nodes[i].is_leaf() {
+                stack[depth] = w.tree.nodes[i].left
+                stack[depth + 1] = w.tree.nodes[i].right
+                depth += 2
+            } else if i != moved {
+                if w.tree.nodes[i].order < w.tree.nodes[moved].order { w.add_contact(i, moved) } else { w.add_contact(moved, i) }
+            }
+        }
+    }
+}
+
+/// Bodies of which none is dynamic, or with a joint that says so, have no contacts.
+fn World.bodies_collide(w: World, a: u32, b: u32) -> bool {
+    if w.bodies[a].kind != .Dynamic && w.bodies[b].kind != .Dynamic { return false }
+    let e = w.bodies[b].joints
+    while e != NONE {
+        if w.joint_links[e].other == a && !w.joints[e >> 1].collide { return false }
+        e = w.joint_links[e].next
+    }
+    true
+}
+
+fn World.add_contact(mut w: World, node_a: u32, node_b: u32) {
+    let na = w.tree.nodes[node_a]
+    let nb = w.tree.nodes[node_b]
+    let a = w.fixtures[na.fixture].body
+    let b = w.fixtures[nb.fixture].body
+    if a == b { return }
+    let e = w.bodies[b].contacts
+    while e != NONE {
+        if w.contact_links[e].other == a {
+            let c = w.contacts[e >> 1]
+            if c.fixture_a == na.fixture && c.fixture_b == nb.fixture && c.child_a == na.child && c.child_b == nb.child { return }
+            if c.fixture_a == nb.fixture && c.fixture_b == na.fixture && c.child_a == nb.child && c.child_b == na.child { return }
+        }
+        e = w.contact_links[e].next
+    }
+    if !w.bodies_collide(a, b) { return }
+    if !w.fixtures[nb.fixture].should_collide(w.fixtures[na.fixture]) { return }
+    let rank_a = w.fixtures[na.fixture].shape.rank()
+    let rank_b = w.fixtures[nb.fixture].shape.rank()
+    if rank_a == 0 && rank_b == 0 { return }
+    if rank_a <= rank_b { w.link_contact(na, a, nb, b) } else { w.link_contact(nb, b, na, a) }
+}
+fn World.link_contact(mut w: World, na: Node, a: u32, nb: Node, b: u32) {
+    let friction = (w.fixtures[na.fixture].friction * w.fixtures[nb.fixture].friction).sqrt()
+    let c = Contact {
+        fixture_a: na.fixture, fixture_b: nb.fixture, child_a: na.child, child_b: nb.child, a, b,
+        friction, restitution: more(w.fixtures[na.fixture].restitution, w.fixtures[nb.fixture].restitution),
+    }
+    let i = w.free_contacts.pop() ?? NONE
+    if i != NONE {
+        w.contacts[i] = c
+    } else {
+        i = w.contacts.len().to_u32()
+        w.contacts.push(c)
+        w.contact_order.push(Link {})
+        w.contact_links.push(Link {})
+        w.contact_links.push(Link {})
+    }
+    attach(mut w.contact_links, mut w.bodies[a].contacts, 2 * i, b)
+    attach(mut w.contact_links, mut w.bodies[b].contacts, 2 * i + 1, a)
+    attach(mut w.contact_order, mut w.first_contact, i, NONE)
+    if !w.fixtures[na.fixture].sensor && !w.fixtures[nb.fixture].sensor {
+        w.bodies[a].wake()
+        w.bodies[b].wake()
+    }
+}
+
+fn World.destroy_contact(mut w: World, i: u32) {
+    let c = w.contacts[i]
+    detach(mut w.contact_order, mut w.first_contact, i)
+    detach(mut w.contact_links, mut w.bodies[c.a].contacts, 2 * i)
+    detach(mut w.contact_links, mut w.bodies[c.b].contacts, 2 * i + 1)
+    if c.manifold.count > 0 && !w.is_sensor_contact(c) {
+        w.bodies[c.a].wake()
+        w.bodies[c.b].wake()
+    }
+    w.free_contacts.push(i)
+}
+fn World.destroy_contacts(mut w: World, body: u32) {
+    while w.bodies[body].contacts != NONE { w.destroy_contact(w.bodies[body].contacts >> 1) }
+}
+fn World.is_sensor_contact(w: World, c: Contact) -> bool {
+    w.fixtures[c.fixture_a].sensor || w.fixtures[c.fixture_b].sensor
+}
+
+/// Removes the contacts of boxes that went apart, and finds the points of the others.
+fn World.update_contacts(mut w: World) {
+    let next = w.first_contact
+    while next != NONE {
+        let i = next
+        next = w.contact_order[i].next
+        let c = w.contacts[i]
+        if c.filter {
+            if !w.bodies_collide(c.a, c.b) || !w.fixtures[c.fixture_b].should_collide(w.fixtures[c.fixture_a]) {
+                w.destroy_contact(i)
+                continue
+            }
+            w.contacts[i].filter = false
+        }
+        if !w.bodies[c.a].is_active() && !w.bodies[c.b].is_active() { continue }
+        let na = w.proxies[w.fixtures[c.fixture_a].first_proxy + c.child_a]
+        let nb = w.proxies[w.fixtures[c.fixture_b].first_proxy + c.child_b]
+        if w.tree.nodes[na].box.overlaps(w.tree.nodes[nb].box) { w.update_contact(i) } else { w.destroy_contact(i) }
+    }
+}
+
+fn World.update_contact(mut w: World, i: u32) {
+    let c = w.contacts[i]
+    let xa = w.bodies[c.a].xf
+    let xb = w.bodies[c.b].xf
+    let was_touching = c.touching
+    c.enabled = true
+    if w.is_sensor_contact(c) {
+        c.touching = overlap(w.fixtures[c.fixture_a].shape.core(c.child_a), xa, w.fixtures[c.fixture_b].shape.core(c.child_b), xb)
+        c.manifold.count = 0
+    } else {
+        let old = c.manifold
+        let m = collide(w.fixtures[c.fixture_a].shape, c.child_a, xa, w.fixtures[c.fixture_b].shape, xb)
+        for k in 0..m.count {
+            for j in 0..old.count {
+                if old.points[j].id == m.points[k].id {
+                    m.points[k].normal_impulse = old.points[j].normal_impulse
+                    m.points[k].tangent_impulse = old.points[j].tangent_impulse
+                    break
+                }
+            }
+        }
+        c.manifold = m
+        c.touching = m.count > 0
+        if c.touching != was_touching {
+            w.bodies[c.a].wake()
+            w.bodies[c.b].wake()
+        }
+    }
+    w.contacts[i] = c
+}

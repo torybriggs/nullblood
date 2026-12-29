@@ -1,0 +1,350 @@
+/// The picture. It reads the rules and cannot change them. Layers: 0 to 3 far back, 4 ground, 5 things, 6 foes, 7 hero, 8 sparks,
+/// 9 mist, 10 in front, 11 the closed dark.
+namespace heartstitch
+
+pub struct Picture {
+    c: nullblood.r2d.Canvas
+    time: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    seconds: f32 = 0.0
+    reader: nullblood.feel.Reader = nullblood.feel.Reader {}
+    /// The sound reads the same facts at its own time.
+    heard: nullblood.feel.Reader = nullblood.feel.Reader {}
+    shake: nullblood.feel.Shake = nullblood.feel.Shake {}
+    /// The push of a contact on the camera, in tiles. It has a direction, and the shake has none.
+    kick: nullblood.feel.Spring2 = nullblood.feel.Spring2 {}
+    /// The time of the last contact.
+    contact: f32 = -1.0
+    /// Tiles that the hero ran since the last dust of a step.
+    ran: f32 = 0.0
+    follow: nullblood.feel.Follow
+    /// The camera stays in the room. The box goes from room to room in a short time.
+    frame: [f32; 4] = [0.0; 4]
+    framed: bool = false
+    art: Art
+    /// The act that shows, and when it started.
+    act: Act = .Idle
+    act_from: f32 = 0.0
+    stroke: u32 = 0
+    vista: Vista
+    stage: Stage
+    chart: Chart
+    /// How much the map shows.
+    mapped: f32 = 0.0
+    sparks: Sparks
+    weather: Weather = Weather {}
+    gold: nullblood.feel.RollUp = nullblood.feel.RollUp {}
+    pop: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    title: f32 = 1.0
+    /// 1 in the fight with the heap.
+    wide: f32 = 0.0
+    voice: Voice = Voice {}
+    /// The left thumb did run in this session.
+    walked: bool = false
+    /// The words of the last page, made one time for each win.
+    sums: Vec<str> = []
+    /// When gold flew out of the number, and where it goes.
+    poured: f32 = -9.0
+    pour_x: f32 = 0.0
+    pour_y: f32 = 0.0
+    /// The gold that this gift took.
+    price: i64 = 0
+    /// How much motion the player wants: 0 to 1.
+    motion: f32 = 1.0
+    eye: Option<nullblood.r3d.Camera> = .None
+}
+
+const FOLLOW: nullblood.feel.FollowConfig = nullblood.feel.FollowConfig {
+    dead_x: 0.08, dead_y: 0.36, ahead: 0.12, speed_zoom: 1.04, full_speed: 19.0
+    spring_x: nullblood.feel.Spring { hz: 2.6 }, spring_y: nullblood.feel.Spring { hz: 1.7 }
+}
+
+/// The camera goes in the direction of a contact, and comes back with no swing.
+const KICK: nullblood.feel.Spring = nullblood.feel.Spring { hz: 5.0 }
+const STEP_LONG: f32 = 1.7
+
+/// The part of the lowest stone of a room that stays below the picture, in tiles.
+const LOW: f32 = 1.6
+
+/// The light of the air in the giant, without a lamp.
+const AMBIENT: nullblood.r2d.Color = nullblood.r2d.Color { r: 0.58, g: 0.68, b: 0.80 }
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(2048)
+        let art = Art.paint(mut atlas)
+        let c = nullblood.r2d.Canvas.open(mut g, atlas)
+        let stage = Stage.of(w.giant, art, mut c, mut g)
+        let vista = Vista.open(mut c, mut g, art)
+        Picture {
+            c: move c
+            art: move art
+            follow: nullblood.feel.Follow { config: FOLLOW }
+            stage: move stage
+            vista: move vista
+            chart: Chart.of(w.giant)
+            sparks: Sparks.new()
+        }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.c.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        // Sparks and shake have their own clock, so they go on in a hit stop.
+        let dt = p.time.advance(w.clock.fx.seconds(alpha))
+        p.seconds += dt
+        let part = std.f32.min(w.clock.world.alpha(alpha), 1.0)
+        let x = std.f32.lerp(w.hero.from_x, w.hero.run.x, part)
+        let y = std.f32.lerp(w.hero.from_y, w.hero.run.y, part)
+        while w.events.next(mut p.reader) is .Some(e) { p.react(w, e) }
+        p.shake.step(dt)
+        p.kick.step(KICK, dt)
+        p.sparks.step(dt) { a, b => w.giant.stone_at(a, b) }
+        p.steps(w, dt)
+        p.gold.step(w.hero.gold.to_i64(), dt)
+        p.pop.step(nullblood.feel.BOUNCY, dt)
+        p.title = std.f32.clamp(p.title + if w.started { -dt * 1.4 } else { dt * 1.4 }, 0.0, 1.0)
+
+        let camera = if p.eye is .Some(eye) { nullblood.level.flat_camera(eye) } else { p.camera(w, x, y, dt, g.width.to_f32(), g.height.to_f32(), g.motion) }
+        p.c.post = nullblood.post.Settings { agx: false, bloom: 0.18, vignette: 0.35 }
+        p.c.ambient = AMBIENT
+        p.c.air = 0.05
+        p.c.seep = 1.1
+        p.c.begin(g, camera)
+        p.motion = g.motion
+        let (hw, hh) = p.c.view_half()
+        let view = nullblood.feel.Box2 { x0: camera.x - hw - 1.0, y0: camera.y - hh - 1.0, x1: camera.x + hw + 1.0, y1: camera.y + hh + 1.0 }
+        p.vista.step(w, p.art, mut p.c, mut g, dt)
+        p.weather.step(w, view, dt, g.motion)
+        p.vista.draw(mut p.c, p.art, p.seconds)
+        p.sparks.shine(mut p.c)
+        p.stage.grow(mut p.c, mut g, w.giant, view)
+        // Behind the stone.
+        p.c.on(4)
+        p.stage.behind(mut p.c)
+        p.vista.halo(mut p.c, x, y, dt)
+        p.vista.shine(mut p.c, p.seconds)
+        p.weather.draw(mut p.c)
+        p.lamps(w, view)
+        p.stage.draw(mut p.c, p.art, w.giant, view, p.seconds)
+        p.c.on(5)
+        p.weather.gold(mut p.c)
+        p.things(w, view, part)
+        for f in w.foes { if (!f.gone || f.fall.live()) && f.x > view.x0 - 2.0 && f.x < view.x1 + 2.0 && f.y > view.y0 - 2.0 && f.y < view.y1 { p.foe(f, w.hero.run.x, part) } }
+        p.c.on(6)
+        p.art.cairn(mut p.c, w.cairn, part, p.seconds, w.knock(part))
+        p.shards(w, part)
+        p.c.on(5)
+        if w.hero.dead == 0 { p.stage.shadow(mut p.c, w.giant, x, y) }
+        p.shade(w, part)
+        p.hero(w, x, y, dt, part)
+        p.c.on(8)
+        p.sparks.draw(mut p.c, p.art.clouds)
+        p.vista.front(mut p.c, camera.x, camera.y, x, y, p.seconds, dt)
+        if p.eye is .None {
+            p.hud(w, x, y, dt)
+            g.pause.draw(mut p.c, MENU, how(w))
+        }
+        p.c.end(mut g)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.speak(w, mut audio) }
+}
+
+impl nullblood.level.Shown<World> for Picture {
+    fn place(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu) {
+        p.stage.free(mut g)
+        p.stage = Stage.of(w.giant, p.art, mut p.c, mut g)
+        p.chart = Chart.of(w.giant)
+        p.vista.clear(mut g)
+    }
+    fn eye(mut p: Picture, eye: Option<nullblood.r3d.Camera>) { p.eye = eye }
+}
+
+/// The view for this screen. A tall screen shows the hero above the thumbs.
+priv fn Picture.camera(mut p: Picture, w: World, x: f32, y: f32, dt: f32, width: f32, height: f32, motion: f32) -> nullblood.r2d.Camera {
+    // In the fight with the heap the view is wide, and it holds the hero and the heap.
+    let duel = w.cairn.fights() && w.room == w.cairn.room
+    p.wide += ((if duel { 1.0 } else { 0.0 }) - p.wide) * (1.0 - std.f32.exp(-2.5 * dt))
+    let camera = nullblood.r2d.Camera { see_w: 15.0 + 2.6 * p.wide, see_h: 12.6 + 1.4 * p.wide }
+    let (hw, hh) = camera.half(width, height)
+    let tall = std.f32.clamp((height / std.f32.max(width, 1.0) - 1.0) * 2.5, 0.0, 1.0)
+    let room = w.giant.rooms[w.room].box
+    let goal = [room.x0, room.y0 + LOW * (1.0 - tall) - tall * hh * 0.44, room.x1, room.y1]
+    let near = if p.framed { 1.0 - std.f32.exp(-7.0 * dt) } else { 1.0 }
+    p.framed = true
+    for i in 0..4 { p.frame[i] += (goal[i] - p.frame[i]) * near }
+    p.follow.bounds = .Some(nullblood.feel.Box2 { x0: p.frame[0], y0: p.frame[1], x1: p.frame[2], y1: p.frame[3] })
+    p.follow.config.lift = 0.2 - 0.1 * tall
+    // A tall picture is narrow, so it looks farther ahead.
+    p.follow.config.ahead = (0.12 + 0.08 * tall) * (1.0 - p.wide)
+    let r = w.hero.run
+    // In a long fall the camera looks down, so that the hero stays in the picture and the ground comes early.
+    let down = std.f32.min(r.vy + 9.0, 0.0) * 0.34
+    p.follow.step(nullblood.feel.Target { x: x + w.cairn.pull(x, hw) * p.wide, y: y + down, vx: r.vx, vy: r.vy, settled: r.grounded || r.sliding }, hw * 2.0, hh * 2.0, dt)
+    camera.x = p.follow.at.x.x + p.kick.x.x * motion
+    camera.y = p.follow.at.x.y + p.kick.x.y * motion
+    camera.zoom = 1.0 / p.follow.zoom.x
+    let s = p.shake.offset2(hw * 2.0, motion)
+    camera.shake_x = s.x
+    camera.shake_y = s.y
+    camera.shake_turn = s.roll
+    camera
+}
+
+/// A contact pushes the camera: `power` is a speed in tiles for each second.
+priv fn Picture.push(mut p: Picture, dx: f32, dy: f32, power: f32) {
+    p.kick.v = math.Vec2.new(p.kick.v.x + dx * power, p.kick.v.y + dy * power)
+}
+
+priv fn Picture.pours(mut p: Picture, w: World, x: f32, y: f32) {
+    let price = p.gold.to - w.hero.gold.to_i64()
+    if price > 0 { p.price = price; p.poured = p.seconds; p.pour_x = x; p.pour_y = y }
+}
+
+/// Dust below the feet in a run, one time for each step.
+priv fn Picture.steps(mut p: Picture, w: World, dt: f32) {
+    let r = w.hero.run
+    if !r.grounded || r.vx.abs() < 4.0 || w.hero.dead > 0 { p.ran = 0.9; return }
+    p.ran += (r.vx * dt).abs()
+    if p.ran < STEP_LONG { return }
+    p.ran = 0.0
+    let dice = nullblood.feel.Rand.at(w.seed, w.tick, 77)
+    p.sparks.dust(mut dice, 2, r.x - r.facing * 0.2, r.y, -r.facing, 1.6)
+}
+
+/// One fact starts all of its effects in the same frame.
+priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<Fact>) {
+    let r = nullblood.feel.Rand.at(w.seed, e.tick, e.index.to_u32())
+    match e.what {
+        .Jumped { x, y } => p.sparks.dust(mut r, 5, x, y, 0.0, 2.4)
+        .Kicked { x, y, side } => {
+            p.sparks.dust(mut r, 5, x - side * 0.3, y + 0.4, side, 3.0)
+            p.sparks.chips(mut r, 3, x - side * 0.35, y + 0.4, side, 0.2, 3.0)
+        }
+        .Dashed { x, y, side } => {
+            p.sparks.dust(mut r, 7, x, y + 0.1, -side, 6.0)
+            p.sparks.ring(x - side * 0.3, y + 0.7, 0.9, MIST)
+            p.push(side, 0.0, 2.0)
+        }
+        .Landed { x, y, speed } => {
+            // A step down is nothing. A long fall moves the stone.
+            let hard = std.f32.clamp((speed - 9.0) / 12.0, 0.0, 1.0)
+            p.sparks.dust(mut r, 3 + (hard * 11.0).to_u32(), x, y, 0.0, 1.6 + hard * 5.0)
+            p.push(0.0, -1.0, 0.6 + 4.0 * hard)
+            if hard > 0.5 { p.sparks.chips(mut r, (hard * 9.0).to_u32(), x, y + 0.1, 0.0, 0.7, 4.0); p.shake.add(0.3 * hard) }
+        }
+        .Bumped { x, y } => {
+            p.sparks.dust(mut r, 3, x, y, 0.0, 1.5)
+            p.sparks.chips(mut r, 3, x, y - 0.1, 0.0, -0.4, 1.5)
+        }
+        .Struck { x, y, dx, dy, last } => {
+            p.contact = p.seconds
+            p.shake.add(if last { 0.45 } else { 0.2 })
+            p.push(dx, dy, if last { 6.0 } else { 3.0 })
+            p.sparks.cut(x, y, dx, dy, if last { 1.9 } else { 1.15 })
+            p.sparks.burst(mut r, if last { 20 } else { 9 }, x, y, dx, dy, if last { 11.0 } else { 8.0 }, .Gold)
+            p.sparks.chips(mut r, 5, x, y, dx * 0.8, dy * 0.8 + 0.3, 5.0)
+            if last { p.sparks.ring(x, y, 2.2, WHITE_GOLD) }
+        }
+        .Fell { x, y } => {
+            p.shake.add(0.25)
+            p.sparks.dust(mut r, 8, x, y - 0.3, 0.0, 4.0)
+            p.sparks.chips(mut r, 18, x, y, 0.0, 0.5, 7.0)
+        }
+        .Clinked { x, y, dx, dy } => {
+            p.shake.add(0.1)
+            p.push(-dx, -dy, 1.6)
+            p.sparks.cut(x, y, -dy, dx, 0.5)
+            p.sparks.burst(mut r, 8, x, y, -dx, -dy + 0.3, 6.0, .Gold)
+            p.sparks.chips(mut r, 3, x, y, -dx * 0.6, 0.3, 3.0)
+        }
+        .Gold { x, y, n } => {
+            p.sparks.burst(mut r, std.num.min(n, 14) * 2, x, y, 0.0, 1.0, 6.0, .Gold)
+            p.pop.v += 9.0
+        }
+        .Hurt { x, y, side } => {
+            p.contact = p.seconds
+            p.shake.add(0.6)
+            p.push(side, 0.2, 7.0)
+            p.sparks.cut(x, y, if side == 0.0 { 1.0 } else { side }, 0.35, 1.7)
+            p.sparks.ring(x, y, 1.8, EMBER)
+            p.sparks.burst(mut r, 18, x, y, side, 0.3, 9.0, .Ember)
+        }
+        .Died { x, y } => {
+            p.sparks.ring(x, y, 3.0, WHITE_GOLD)
+            p.sparks.burst(mut r, 40, x, y, 0.0, 0.5, 9.0, .Gold)
+        }
+        .Returned => {
+            p.follow.cut()
+            p.framed = false
+        }
+        .Healed { x, y } => {
+            p.pours(w, x, y + 0.7)
+            p.sparks.ring(x, y + 0.7, 1.3, WHITE_GOLD)
+            p.sparks.burst(mut r, 18, x, y + 0.6, 0.0, 1.0, 5.0, .Gold)
+        }
+        .Rested { x, y } => {
+            p.pours(w, x, y + 0.9)
+            p.sparks.ring(x, y + 0.8, 2.6, GOLD)
+            p.sparks.burst(mut r, 30, x, y + 0.8, 0.0, 1.0, 6.0, .Gold)
+        }
+        .Ready { x, y } => {
+            p.sparks.burst(mut r, 5, x, y + 0.8, 0.0, 1.0, 2.5, .Ember)
+            p.sparks.dust(mut r, 2, x, y, 0.0, 1.5)
+        }
+        .Rushed { x, y } => p.sparks.dust(mut r, 9, x, y, 0.0, 4.5)
+        .Crashed { x, y } => {
+            p.shake.add(0.35)
+            p.push(if x > w.hero.run.x { 1.0 } else { -1.0 }, 0.0, 3.0)
+            p.sparks.dust(mut r, 9, x, y, 0.0, 4.0)
+            p.sparks.chips(mut r, 12, x, y, 0.0, 0.5, 6.0)
+        }
+        .Spat { x, y } => p.sparks.burst(mut r, 8, x, y, 0.0, 0.6, 4.0, .Ember)
+        .Broke { x, y } => {
+            p.sparks.burst(mut r, 4, x, y, 0.0, 0.2, 4.0, .Ember)
+            p.sparks.chips(mut r, 4, x, y, 0.0, 0.4, 3.0)
+        }
+        .Learned { x, y, .. } => {
+            p.shake.add(0.6)
+            p.sparks.ring(x, y, 4.0, WHITE_GOLD)
+            p.sparks.burst(mut r, 60, x, y, 0.0, 0.4, 11.0, .Gold)
+        }
+        .Shown { .. } => {}
+        .Shut { x, y } => p.sparks.ring(x, y, 1.6, TEAL)
+        .Opened { x, y } => {
+            p.shake.add(0.4)
+            p.sparks.dust(mut r, 14, x, y - 1.0, 0.0, 4.0)
+            p.sparks.chips(mut r, 14, x, y, 0.0, 0.6, 5.0)
+        }
+        .Grown { x, y } => {
+            p.sparks.ring(x, y, 2.6, WHITE_GOLD)
+            p.sparks.burst(mut r, 40, x, y, 0.0, 0.6, 9.0, .Gold)
+        }
+        .Sharper { x, y } => p.sparks.burst(mut r, 40, x, y + 1.0, 0.0, 0.8, 9.0, .Gold)
+        .Roared { x, y } => {
+            p.shake.add(0.9)
+            p.sparks.ring(x, y, 7.0, EMBER)
+            p.sparks.dust(mut r, 20, x, y - 1.8, 0.0, 7.0)
+            p.sparks.chips(mut r, 20, x, y, 0.0, 0.7, 8.0)
+            p.sparks.burst(mut r, 30, x, y, 0.0, 0.4, 8.0, .Ember)
+        }
+        .Slammed { x, y } => {
+            p.shake.add(0.5)
+            p.push(0.0, -1.0, 9.0)
+            p.sparks.dust(mut r, 16, x, y, 0.0, 8.0)
+            p.sparks.chips(mut r, 14, x, y + 0.2, 0.0, 0.9, 7.0)
+        }
+        .Gaped { x, y } => p.sparks.burst(mut r, 14, x, y, -1.0, 0.3, 6.0, .Ember)
+        .Woke { x, y } => {
+            p.shake.add(1.0)
+            p.sparks.ring(x, y, 9.0, WHITE_GOLD)
+            p.sparks.burst(mut r, 90, x, y, 0.0, 0.5, 14.0, .Gold)
+        }
+        .Sprung { x, y, .. } => {
+            p.push(0.0, 1.0, 2.5)
+            p.sparks.ring(x, y, 1.2, TEAL)
+            p.sparks.burst(mut r, 12, x, y, 0.0, 1.0, 6.0, .Gold)
+        }
+        .Swung => {}
+    }
+}

@@ -1,0 +1,263 @@
+namespace nullblood.ui
+
+const NONE: [f32; 4] = [0.0; 4]
+
+/// A menu on a phone, with the settings that it changes.
+priv struct Desk { m: Menu, i: nullblood.Input, s: nullblood.Settings = nullblood.Settings {}, w: f32 = 382.0, h: f32 = 580.0, can: Pause = .Play, easy: Option<bool> = .None, fresh: Fresh = .Never }
+
+priv fn Desk.new() -> Desk { Desk { m: Menu {}, i: nullblood.Input.new() } }
+
+priv fn Desk.tick(mut d: Desk) -> Turn {
+    let t = d.m.tick(d.i, d.can, d.w, d.h, NONE, mut d.s, d.easy, d.fresh)
+    d.i.end_tick()
+    t
+}
+
+priv fn Desk.wait(mut d: Desk, ticks: u32) { for _ in 0..ticks { let _ = d.tick() } }
+
+priv fn Desk.press(mut d: Desk, k: nullblood.Key) -> Turn {
+    d.i.key(k, true)
+    let t = d.tick()
+    d.i.key(k, false)
+    let _ = d.tick()
+    t
+}
+
+priv fn Desk.touch(mut d: Desk, x: f32, y: f32, down: bool) { d.i.pointer(5, x / d.w, y / d.h, d.w, d.h, down) }
+
+/// The finger goes down on the middle of a row and up again.
+priv fn Desk.tap(mut d: Desk, row: u64) -> Turn {
+    let a = d.m.page(d.w, d.h, NONE).row(row)
+    d.touch(a.x + 60.0, a.y + a.h * 0.5, true)
+    let _ = d.tick()
+    d.touch(a.x + 60.0, a.y + a.h * 0.5, false)
+    d.tick()
+}
+
+test "the rows are 44 points or more, in the screen, and not below the button, on each device" {
+    let sizes: [(f32, f32); 7] = [(382.0, 580.0), (669.0, 743.0), (594.0, 368.0), (951.0, 537.0), (1280.0, 720.0), (1920.0, 1080.0), (1280.0, 800.0)]
+    let safe: [f32; 4] = [0.0, 20.0, 21.0, 20.0]
+    for (w, h) in sizes {
+        for n in 1u64..7 {
+            for text in [0.0f32, std.f32.min(h * 0.5, 300.0)] {
+                if text > 0.0 && n > 1 { continue }
+                let p = Page.of(w, h, safe, n, text)
+                let (first, last) = (p.row(0), p.row(n - 1))
+                assert p.step >= 44.0 && p.wide >= 250.0
+                assert last.y + last.h <= h - safe[2]
+                assert p.left >= safe[3] + 20.0 && p.left + p.wide <= w - safe[1]
+                assert first.y > safe[0] && (p.low || p.head_y - 28.0 * p.k > safe[0])
+                assert p.low || first.y >= CORNER + safe[0]
+                if text > 0.0 { assert first.y - p.text >= 150.0 }
+                for i in 0..n { assert p.find(p.left + 5.0, p.first + p.step * i.to_f32(), n) == .Some(i) }
+            }
+        }
+    }
+}
+
+test "Escape opens the pause, and the game waits until the key is up again" {
+    let d = Desk.new()
+    assert d.tick() == .Go
+    d.i.key(.Escape, true)
+    assert d.tick() == .Hold && d.m.open
+    d.i.key(.Escape, false)
+    d.wait(20)
+    d.i.key(.Escape, true)
+    assert d.tick() == .Hold && !d.m.open
+    d.wait(15)
+    assert d.tick() == .Hold
+    d.i.key(.Escape, false)
+    assert d.tick() == .Hold
+    let _ = d.tick()
+    assert d.tick() == .Go
+}
+
+test "keys change the music, and the light goes round" {
+    let d = Desk.new()
+    let _ = d.press(.Escape)
+    let _ = d.press(.ArrowDown)
+    let _ = d.press(.ArrowDown)
+    let _ = d.press(.Enter)
+    assert d.m.sheet == .Settings && d.m.list.row == 0
+    let _ = d.press(.ArrowLeft)
+    let _ = d.press(.ArrowLeft)
+    assert d.s.music == 8 && d.s.sound == 10
+    let _ = d.press(.ArrowUp)
+    assert d.m.list.row == 3
+    let _ = d.press(.Enter)
+    assert d.m.sheet == .Main && d.m.list.row == 2
+    assert d.press(.ArrowUp) == .Hold && d.press(.Enter) == .Again && !d.m.open
+}
+
+test "a held key repeats and stops at the end" {
+    let d = Desk.new()
+    let _ = d.press(.Escape)
+    d.m.go(.Settings, d.i)
+    d.i.key(.ArrowLeft, true)
+    d.wait(20)
+    assert d.s.music == 9
+    d.wait(80)
+    assert d.s.music == 0
+}
+
+test "a finger opens the pause, drags a volume and resumes" {
+    let d = Desk.new()
+    d.touch(20.0, 20.0, true)
+    assert d.tick() == .Hold && d.m.open && d.m.list.touch
+    d.touch(20.0, 20.0, false)
+    d.wait(12)
+    let _ = d.tap(2)
+    assert d.m.sheet == .Settings
+    let c = d.m.page(d.w, d.h, NONE).control(1)
+    d.touch(c.x + c.w, c.y + 20.0, true)
+    let _ = d.tick()
+    // The finger can leave the row.
+    d.touch(c.x + c.w * 0.3, c.y + 120.0, true)
+    let _ = d.tick()
+    assert d.s.sound == 3 && d.s.music == 10
+    d.touch(c.x + c.w * 0.3, c.y + 120.0, false)
+    let _ = d.tick()
+    assert d.s.sound == 3
+    let _ = d.tap(2)
+    assert d.s.calm
+    let _ = d.tap(3)
+    let _ = d.tap(0)
+    assert !d.m.open
+    d.wait(9)
+    assert d.tick() == .Go
+}
+
+test "a finger that leaves its row does nothing" {
+    let d = Desk.new()
+    let _ = d.press(.Escape)
+    let a = d.m.page(d.w, d.h, NONE).row(1)
+    d.touch(a.x + 60.0, a.y + 20.0, true)
+    let _ = d.tick()
+    d.touch(a.x + 60.0, a.y + a.h * 2.0, true)
+    let _ = d.tick()
+    d.touch(a.x + 60.0, a.y + a.h * 2.0, false)
+    assert d.tick() == .Hold && d.m.open
+}
+
+test "a finger that the page takes away does nothing" {
+    let d = Desk.new()
+    let _ = d.press(.Escape)
+    let a = d.m.page(d.w, d.h, NONE).row(1)
+    d.touch(a.x + 60.0, a.y + 20.0, true)
+    let _ = d.tick()
+    d.i.set(":lost", true)
+    d.i.set(":lost", false)
+    d.touch(a.x + 60.0, a.y + 20.0, false)
+    assert d.tick() == .Hold && d.m.open
+}
+
+test "the game waits for a finger that stays on the cross" {
+    let d = Desk.new()
+    let _ = d.press(.Escape)
+    d.touch(20.0, 20.0, true)
+    d.wait(200)
+    assert !d.m.open && d.tick() == .Hold
+    d.touch(20.0, 20.0, false)
+    d.wait(2)
+    assert d.tick() == .Go
+}
+
+test "the title has the quality, and it counts only when the player leaves the settings" {
+    let d = Desk.new()
+    d.can = .Title
+    assert d.press(.KeyP) == .Go
+    let _ = d.press(.Escape)
+    let _ = d.press(.Enter)
+    for _ in 0..3 { let _ = d.press(.ArrowDown) }
+    let _ = d.press(.ArrowRight)
+    assert d.s.quality == 0 && d.m.quality == 1
+    let _ = d.press(.Escape)
+    assert d.s.quality == 1 && d.m.open
+}
+
+priv fn last_row(m: Menu) -> Row { let (rows, n) = m.rows(); rows[n - 2] }
+
+test "the keys can select ultra, and a finger cannot" {
+    let m = Menu { sheet: .Settings, title: true }
+    m.list.touch = false
+    assert last_row(m) == .Choice { at: 0, of: 5 }
+    m.list.touch = true
+    assert last_row(m) == .Choice { at: 0, of: 4 }
+    m.quality = 4
+    assert last_row(m) == .Choice { at: 4, of: 5 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn Desk.idle(mut d: Desk) { d.wait(60) }
+
+test "a menu allocates nothing" {
+    let d = Desk.new()
+    let _ = d.press(.Escape)
+    d.idle()
+    assert d.m.open
+}
+
+test "a gamepad opens the menu and gets the words for a gamepad" {
+    let d = Desk.new()
+    d.can = .Title
+    assert d.press(.PadStart) == .Go
+    let _ = d.press(.PadBack)
+    let _ = d.press(.PadDown)
+    let _ = d.press(.PadA)
+    assert d.m.sheet == .Help && d.m.list.pad
+    let _ = d.press(.Escape)
+    assert d.m.sheet == .Main && !d.m.list.pad
+}
+
+test "the row Easier is there only for a game with easier rules, and each change goes to the World" {
+    let d = Desk.new()
+    d.easy = .Some(false)
+    let _ = d.press(.Escape)
+    assert d.tap(2) == .Hold && d.m.sheet == .Settings
+    assert d.m.items().1 == 5 && d.m.items().0[3] == .Easier
+    d.wait(4)
+    assert d.tap(3) == .Ease { on: true }
+    d.wait(4)
+    assert d.tap(3) == .Ease { on: false }
+    assert Menu { sheet: .Settings }.items().1 == 4
+}
+
+test "a new walk asks one time, the safe answer is first, and Back goes to the row of the question" {
+    let d = Desk.new()
+    d.fresh = .Walk
+    let _ = d.press(.Escape)
+    assert d.m.items().1 == 6 && d.m.items().0[2] == .Fresh
+    assert d.tap(2) == .Hold && d.m.sheet == .Sure && d.m.list.row == 0
+    d.wait(4)
+    // Enter two times fast is "Back".
+    assert d.press(.Enter) == .Hold && d.m.sheet == .Main && d.m.list.row == 2
+    let _ = d.press(.Enter)
+    assert d.press(.Escape) == .Hold && d.m.sheet == .Main && d.m.open
+    let _ = d.press(.Enter)
+    let _ = d.press(.ArrowDown)
+    // Too fast: the player did not read the question.
+    assert d.press(.Enter) == .Hold && d.m.sheet == .Sure
+    d.wait(30)
+    // The page goes away in the same tick as a tap on "yes".
+    let a = d.m.page(d.w, d.h, NONE).row(1)
+    d.touch(a.x + 60.0, a.y + 20.0, true)
+    d.touch(a.x + 60.0, a.y + 20.0, false)
+    d.i.set(":lost", true)
+    assert d.tick() == .Hold && d.m.sheet == .Sure && d.m.list.row == 0
+    d.i.set(":lost", false)
+    d.wait(30)
+    let _ = d.press(.ArrowDown)
+    assert d.press(.Enter) == .Fresh && !d.m.open
+}
+
+test "the title has the row for a new walk only when there is a save" {
+    let d = Desk.new()
+    d.can = .Title
+    let _ = d.press(.Escape)
+    assert d.m.items().1 == 4
+    let _ = d.press(.Escape)
+    d.wait(12)
+    d.fresh = .Walk
+    let _ = d.press(.Escape)
+    assert d.m.items().1 == 5 && d.m.items().0[0] == .Fresh
+}

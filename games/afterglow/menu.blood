@@ -1,0 +1,217 @@
+/// The menus: what they offer, and what keys, buttons and fingers do in them.
+namespace afterglow
+
+@derive(Copy, Eq)
+pub enum Act { Ride, Next, Retry, Resume, Respawn, Restart, Levels, Settings, Title, Music, Sound, Ghost, Shake, Quality, Paint, Gallery, Back, Goal }
+
+/// Ticks from the start of the result until its medal is there.
+const MEDAL_LANDS: u32 = 75
+/// The most rows of a menu.
+const ROWS: u64 = 6
+
+pub struct Menu {
+    /// The row with the lamp. The map has no rows: there it counts the presses on a closed level.
+    pub row: u64 = 0
+    /// The settings are in place of the rows of the title or the pause.
+    pub settings: bool = false
+    /// The level with the lamp on the map.
+    pub level: u32 = 0
+    /// The quality in the settings. The save gets it when the player leaves them, because the page must load again for it.
+    pub quality: u32 = 0
+    /// The tick of the last press on a closed level.
+    pub refused: u32 = 0
+    cursor: [f32; 2] = [-1.0; 2]
+}
+
+/// The rows of a screen and how many there are.
+pub fn World.rows(w: World) -> ([Act; 6], u64) {
+    // A new quality loads the page again, and a pause has a ride to lose. So only the title has that row.
+    if w.menu.settings { return if w.screen == .Title { ([.Sound, .Music, .Ghost, .Shake, .Quality, .Back], 6) } else { ([.Sound, .Music, .Ghost, .Shake, .Back, .Back], 5) } }
+    match w.screen {
+        .Title => ([.Ride, .Levels, .Paint, .Settings, .Gallery, .Back], 5)
+        .Pause => ([.Resume, .Respawn, .Restart, .Settings, .Levels, .Title], 6)
+        .Result => if !w.last() { ([.Next, .Retry, .Levels, .Back, .Back, .Back], 3) } else if w.goal() is .Some(_) { ([.Goal, .Retry, .Levels, .Back, .Back, .Back], 3) } else { ([.Levels, .Retry, .Back, .Back, .Back, .Back], 2) }
+        _ => ([.Back; 6], 0)
+    }
+}
+
+pub fn World.sheet(w: World, wide: f32, high: f32) -> afterglow.ui.Sheet {
+    let head: afterglow.ui.Head = match w.screen { .Title => .Title, .Result => if w.last() { .Ending } else { .Result }, _ => .Pause }
+    let (_, n) = w.rows()
+    afterglow.ui.Sheet.of(head, n, wide, high)
+}
+
+@derive(Copy, Eq)
+priv enum Go { None, Up, Down, Left, Right, Ok, Back }
+
+priv fn any(input: nullblood.Input, a: nullblood.Key, b: nullblood.Key, c: nullblood.Key) -> bool { input.pressed(a) || input.pressed(b) || input.pressed(c) }
+
+priv fn go(input: nullblood.Input) -> Go {
+    if any(input, .Enter, .Space, .PadA) { return .Ok }
+    if any(input, .Escape, .Backspace, .PadB) { return .Back }
+    if any(input, .ArrowUp, .KeyW, .PadUp) { return .Up }
+    if any(input, .ArrowDown, .KeyS, .PadDown) { return .Down }
+    if any(input, .ArrowLeft, .KeyA, .PadLeft) { return .Left }
+    if any(input, .ArrowRight, .KeyD, .PadRight) { return .Right }
+    .None
+}
+
+/// The place of a mouse that moved, or of a new finger.
+priv fn World.point(mut w: World, input: nullblood.Input) -> (Option<[f32; 2]>, bool) {
+    for p in input.pointers { if p.pressed { return (.Some([p.at.px, p.at.py]), true) } }
+    if input.cursor is .Some(at) {
+        let moved = at.px != w.menu.cursor[0] || at.py != w.menu.cursor[1]
+        w.menu.cursor = [at.px, at.py]
+        if moved && w.grip.mouse { return (.Some([at.px, at.py]), false) }
+    }
+    (.None, false)
+}
+
+fn World.menu_tick(mut w: World, input: nullblood.Input) {
+    if w.screen == .Levels {
+        w.map_tick(input)
+        return
+    }
+    let (acts, n) = w.rows()
+    let (at, tap) = w.point(input)
+    if at is .Some(p) {
+        let s = w.sheet(input.width, input.height)
+        for i in 0..n {
+            if !s.row(i).has(p[0], p[1]) { continue }
+            w.menu.row = i
+            if !tap { continue }
+            let bars = s.bars(i)
+            if acts[i] == .Music || acts[i] == .Sound {
+                let level = std.f32.clamp((p[0] - bars.x + bars.w * 0.5) / bars.w * 10.0 + 0.5, 0.0, 10.0).to_u32()
+                if acts[i] == .Music { w.save.settings.music = level } else { w.save.settings.sound = level }
+            } else { w.act(acts[i], input) }
+            return
+        }
+        // A finger on the picture rides too.
+        if tap && w.screen == .Title && !w.menu.settings {
+            w.act(.Ride, input)
+            return
+        }
+    }
+    // The key that opened the pause closes it too.
+    if w.screen == .Pause && (input.pressed(.KeyP) || input.pressed(.PadStart)) {
+        w.act(.Resume, input)
+        return
+    }
+    if w.screen == .Result && (input.pressed(.KeyR) || input.pressed(.PadY)) {
+        w.act(.Retry, input)
+        return
+    }
+    // Surge is on these two. A late press must not skip the result: Space never does, and A only after the medal.
+    if w.screen == .Result && (input.pressed(.Space) || (input.pressed(.PadA) && w.tick - w.since < MEDAL_LANDS)) { return }
+    match go(input) {
+        .Up => w.menu.row = (w.menu.row + n - 1) % n
+        .Down => w.menu.row = (w.menu.row + 1) % n
+        .Left => w.change(acts[w.menu.row], -1)
+        .Right => w.change(acts[w.menu.row], 1)
+        .Ok => w.act(acts[w.menu.row], input)
+        .Back => {
+            if w.menu.settings { w.act(.Back, input) } else if w.screen == .Pause { w.act(.Resume, input) } else if w.screen == .Result { w.act(.Levels, input) }
+        }
+        // Any other key rides from the title.
+        .None => if w.screen == .Title && !w.menu.settings && input.any_pressed() { w.act(.Ride, input) }
+    }
+}
+
+priv fn volume(n: u32, by: i32) -> u32 { std.num.clamp(n.to_i32() + by, 0, 10).to_u32() }
+
+/// Left and right on a setting.
+priv fn World.change(mut w: World, a: Act, by: i32) {
+    match a {
+        .Music => w.save.settings.music = volume(w.save.settings.music, by)
+        .Sound => w.save.settings.sound = volume(w.save.settings.sound, by)
+        .Ghost => w.save.ghost = !w.save.ghost
+        .Shake => w.save.settings.calm = !w.save.settings.calm
+        .Quality => {
+            w.menu.quality = ((w.menu.quality.to_i32() + by + QUALITIES.to_i32()) % QUALITIES.to_i32()).to_u32()
+            return
+        }
+        .Paint => {
+            // Only the open ones, round and round.
+            let n = afterglow.art.open_paints(w.save.found()).to_i32()
+            w.save.paint = ((w.save.paint.to_i32() + by + n) % n).to_u32()
+        }
+        _ => return
+    }
+}
+
+priv fn World.act(mut w: World, a: Act, input: nullblood.Input) {
+    match a {
+        .Ride => w.play(w.index, input)
+        .Next => w.play(w.index + 1, input)
+        .Goal => if w.goal() is .Some(g) { w.play(g.level, input) }
+        .Retry | .Restart => w.play(w.index, input)
+        .Resume => w.resume(input)
+        .Respawn => {
+            w.respawn = true
+            w.resume(input)
+        }
+        .Levels => {
+            w.menu.level = w.index
+            w.show_screen(.Levels)
+        }
+        .Title => {
+            w.start(w.index)
+            w.show_screen(.Title)
+        }
+        .Settings => {
+            w.menu.settings = true
+            w.menu.quality = w.save.settings.quality
+            w.menu.row = 0
+        }
+        .Back => {
+            if w.screen == .Title && w.menu.quality != w.save.settings.quality {
+                w.save.settings.quality = w.menu.quality
+            }
+            w.menu.settings = false
+            w.menu.row = 3
+        }
+        .Gallery => w.leaves = true
+        .Music | .Sound => {}
+        .Ghost | .Shake | .Quality | .Paint => w.change(a, 1)
+    }
+}
+
+priv fn World.map_tick(mut w: World, input: nullblood.Input) {
+    let map = afterglow.ui.Map.of(input.width, input.height)
+    let (at, tap) = w.point(input)
+    let ride = false
+    if at is .Some(p) {
+        if map.back.has(p[0], p[1]) && tap {
+            w.leave_map()
+            return
+        }
+        if map.find(p[0], p[1]) is .Some(i) {
+            // A finger cannot hover, so its first tap only selects.
+            ride = tap && (i == w.menu.level || w.grip.mouse)
+            w.menu.level = i
+        } else if tap && map.ride.has(p[0], p[1]) { ride = true }
+    }
+    match go(input) {
+        .Up => w.menu.level = map.walk(w.menu.level, 0, -1)
+        .Down => w.menu.level = map.walk(w.menu.level, 0, 1)
+        .Left => w.menu.level = map.walk(w.menu.level, -1, 0)
+        .Right => w.menu.level = map.walk(w.menu.level, 1, 0)
+        .Ok => ride = true
+        .Back => {
+            w.leave_map()
+            return
+        }
+        .None => {}
+    }
+    if !ride { return }
+    if w.save.is_open(w.menu.level.to_u64()) { w.play(w.menu.level, input) } else {
+        w.menu.row += 1
+        w.menu.refused = w.tick
+    }
+}
+
+priv fn World.leave_map(mut w: World) {
+    w.start(w.index)
+    w.show_screen(.Title)
+}

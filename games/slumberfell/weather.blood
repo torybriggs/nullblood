@@ -1,0 +1,304 @@
+/// What flies in the air of the valley: rain, leaves, dust, sparks, spray and the gold of the wells.
+///
+///     let motes = p.weather.step(mut p.s, mut g, w, alpha)       // in each frame, after the camera has its place
+///     motes.part(mut g, moment)                                  // in the draw of the scene
+///
+/// Gold is only for a well, a gift, the Sleeper and a hit.
+namespace slumberfell
+
+const GILT: math.Vec3 = math.Vec3 { x: 1.0, y: 0.62, z: 0.16 }
+/// The leaves of the valley.
+const RED: math.Vec3 = math.Vec3 { x: 0.80, y: 0.13, z: 0.03 }
+const AMBER: math.Vec3 = math.Vec3 { x: 0.88, y: 0.46, z: 0.06 }
+/// Seconds that a well throws gold after it wakes, and the seconds of the dust from the lid of the eye.
+const GOLD_SECONDS: f32 = 9.0
+const LID_SECONDS: f32 = 7.0
+/// Farther than this, a source of small things does not show.
+const FAR: f32 = 90.0
+const NEVER: f32 = -1000.0
+/// Meters from which the column of a well that sleeps shows.
+const SIGN_FAR: f32 = 220.0
+
+@derive(Copy)
+priv struct Chips { at: math.Vec3, way: math.Vec3, stuff: Stuff, strong: f32 }
+
+pub struct Weather {
+    pub fx: nullblood.fx.Effects
+    reader: nullblood.feel.Reader = nullblood.feel.Reader {}
+    time: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    /// 0 in the open, and 1 below the trees.
+    woods: f32 = 0.0
+    /// The times when the wells woke, when the eye opened, and when the hero found a gift.
+    woke: [f32; 3] = [NEVER; 3]
+    eye: f32 = NEVER
+    gift: f32 = NEVER
+    /// The hook of the staff in this picture.
+    hook: math.Vec3 = math.Vec3.ZERO
+    /// Chips and dust that wait for the end of the stop, and a cairn that starts to fall then.
+    chips: Option<Chips> = .None
+    fell: Option<math.Vec3> = .None
+    /// The rings on the lake and the river.
+    pub ripples: nullblood.land.Ripples = nullblood.land.Ripples {}
+}
+
+pub fn Weather.open(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu) -> Weather {
+    let fx = nullblood.fx.Effects.open(mut g, mut s)
+    fx.expect_fall(mut g, mut s)
+    Weather { fx: move fx }
+}
+
+/// The hero is at another place at once: what flies there now does not come with the hero.
+pub fn Weather.begin(mut a: Weather) {
+    a.woke = [NEVER; 3]
+    a.eye = NEVER
+    a.gift = NEVER
+    a.chips = .None
+    a.fell = .None
+    a.ripples = nullblood.land.Ripples {}
+}
+
+pub fn Weather.step(mut a: Weather, mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, w: World, alpha: f32, mut blow: Impact, staff: [math.Vec3; 2], mut great: Great, flame: math.Vec3) -> nullblood.fx.Air {
+    let seconds = w.clock.fx.seconds(alpha)
+    let dt = a.time.advance(seconds)
+    let now = seconds.to_f32()
+    let day = w.air()
+    a.fx.begin(s, now, math.Vec3.new(day.wind.x, 0.0, day.wind.y))
+    // A measurement leaves the effects out (`Land.hide`).
+    a.hook = staff[1]
+    let none = w.hide.to_u32() & 64 != 0
+    while w.events.next(mut a.reader) is .Some(e) { if !none { a.see(w, e.what, day, now) } }
+    if none { return a.fx.ready(mut g, mut s) }
+    if !w.clock.world.stopped() {
+        if a.chips is .Some(c) { chips_at(mut a.fx, c.at, c.way, c.stuff, c.strong, w.hero.at().y) }
+        if a.fell is .Some(at) { dust_ring(mut a.fx, at, 1.2, dust_of(.Stone)) }
+        a.chips = .None
+        a.fell = .None
+    }
+    a.sky(mut g, w, s.camera.eye, day, if s.cut { 1.0 } else { 1.0 - (-dt * 0.8).exp() })
+    a.glow(w, s.camera.eye, now)
+    tear_spray(mut a.fx, s.camera.eye)
+    w.show_way(mut a.fx, flame, Lens.of(s.camera, g.width.to_f32() / g.height.to_f32()), now, g.motion < 0.5)
+    w.show_warm(mut a.fx, s.camera.eye, s.camera.axes().2, day.sun, now, g.motion < 0.5)
+    great.glow(mut a.fx, w.warden, blow.age)
+    blow.arc(mut a.fx, w.hero, staff, w.clock.world.seconds(alpha).to_f32())
+    blow.gold_way(mut a.fx, w.hero, w.hero.walk.shown(w.clock.world.shown(alpha)), w.clock.world.seconds(alpha).to_f32())
+    a.fx.ready(mut g, mut s)
+}
+
+/// Rain, and leaves below the trees.
+priv fn Weather.sky(mut a: Weather, mut g: nullblood.gfx.Gpu, w: World, eye: math.Vec3, day: Air, soon: f32) {
+    a.woods += (std.f32.clamp((w.woods.near(eye).to_f32() - 2.0) / 7.0, 0.0, 1.0) - a.woods) * soon
+    let red = below_maple(eye.x, eye.z)
+    // High over the trees there are no leaves.
+    let low = 1.0 - std.f32.smoothstep(12.0, 24.0, eye.y - std.f32.max(w.valley.height(eye.x, eye.z), 0.0))
+    let leaves = std.f32.max(a.woods, red) * low * (0.6 + 0.4 * day.rain)
+    if day.rain < 0.01 && leaves < 0.01 { return }
+    let v = w.valley
+    a.fx.shelter(mut g) { x, z => std.f32.max(v.height(x, z), 0.0) }
+    if day.rain >= 0.01 { a.fx.fall(nullblood.fx.Fall { kind: .Rain, amount: 1.25 * day.rain }) }
+    if leaves >= 0.01 { a.fx.fall(nullblood.fx.Fall { kind: .Leaves, amount: leaves, color: RED, other: AMBER.lerp(RED, red) }) }
+}
+
+/// A place for the glow of a thing: behind it for the camera, so that the glow does not cover the thing.
+fn behind(at: math.Vec3, eye: math.Vec3) -> math.Vec3 { at.add(math.Vec3.new(at.x - eye.x, 0.0, at.z - eye.z).normalize_or_zero().scale(1.2)) }
+
+/// What burns and shines.
+priv fn Weather.glow(mut a: Weather, w: World, eye: math.Vec3, now: f32) {
+    let fire = w.wild.fire.at
+    if fire.distance(eye) < FAR { a.fx.fire(fire.add(math.Vec3.Y.scale(0.05)), 1.1) }
+    // A few embers of gold over a place to rest, and the fire of a wick with the ways of its stones.
+    for at in w.wild.knots {
+        if at.distance(eye) >= FAR * 0.5 { continue }
+        a.fx.flow(gold(), nullblood.fx.Source { at: at.add(math.Vec3.Y.scale(0.7)), reach: math.Vec3.new(0.3, 0.3, 0.3), size: 0.55 }, 3.0)
+        // The glow calls from far. A hero at the knot needs no call, and it must not cover them.
+        let show = std.f32.smoothstep(2.5, 5.0, at.distance(w.hero.at()))
+        if show > 0.0 { a.fx.sprite(nullblood.fx.Sprite { at: behind(at.add(math.Vec3.Y.scale(0.8)), eye), size: 3.6, color: math.Vec4.new(1.0, 0.62, 0.2, 0.4 * show), shine: 1.0, floor: at.y }) }
+    }
+    for i in w.wicks {
+        if i.glow == .Sleep || i.glow == .Out || i.at.distance(eye) > FAR { continue }
+        a.fx.flow(nullblood.fx.embers(), nullblood.fx.Source { at: i.at.add(math.Vec3.Y.scale(i.high)), reach: math.Vec3.splat(0.25), size: 1.2 }, if i.glow == .Aim { 40.0 } else { 9.0 })
+    }
+    // A shard at rest is a heap of pale stones. The coal in it shows that it is not dead, also in a dark dale. When it wakes, the coal flares up.
+    for s in w.shards {
+        let wakes = s.mood == .Rise
+        if s.mood != .Heap && !wakes || s.at.distance(eye) > FAR { continue }
+        let hot = if wakes { 1.0 - std.f32.smoothstep(14.0, 40.0, s.since.to_f32()) } else { 0.6 * coal(now, s.home) }
+        // Before the stones and above the ground, so that they do not cut the light.
+        let at = s.at.add(math.Vec3.Y.scale(0.5))
+        let near = s.at.add(math.Vec3.Y.scale(1.05)).add(eye.sub(at).normalize_or_zero().scale(0.7))
+        a.fx.sprite(nullblood.fx.Sprite { at: near, size: 2.9, color: math.Vec4.new(1.0, 0.30, 0.07, 0.24 * hot), shine: 1.0, floor: s.at.y })
+        a.fx.flow(nullblood.fx.embers(), nullblood.fx.Source { at, reach: math.Vec3.splat(0.3), size: 0.9 }, if wakes { 26.0 } else { 4.0 })
+    }
+    // A cairn that a blow throws back slides, and its feet pull dust from the ground.
+    for s in w.shards {
+        let speed = s.velocity.length()
+        if s.mood == .Reel && speed > 1.5 && s.at.distance(eye) < FAR { a.fx.flow(nullblood.fx.Puff { cell: nullblood.fx.SOFT, size: [0.15, 0.45, 0.7], color: [rgba(math.Vec3.ONE, 1.0, 0.36), rgba(math.Vec3.ONE, 1.0, 0.18), rgba(math.Vec3.ONE, 1.0, 0.0)], soft: 0.3, ..nullblood.fx.dust_cloud() }, nullblood.fx.Source { at: s.at.add(math.Vec3.Y.scale(0.06)), way: s.blow, reach: math.Vec3.new(0.3, 0.03, 0.3), size: 0.8, tint: dust_of(w.valley.kind(s.at.x, s.at.z)), floor: s.at.y - 0.03 }, 11.0 * speed) }
+    }
+    for i in 0..w.shots.len() {
+        let q = w.shots[i]
+        if q.live { a.fx.trail(i.to_u32(), q.at, nullblood.fx.Ribbon { wide: 0.13, color: math.Vec4.new(3.0, 1.1, 0.1, 0.45), end: math.Vec4.new(1.4, 0.3, 0.02, 0.0), life: 0.16, shine: 0.6 }) }
+    }
+    // A well that sleeps shows its place from the road: a thin column of slow gold.
+    let day = std.f32.smoothstep(0.0, 0.25, w.air().sun.y)
+    for i in 0u64..3 {
+        // One call at a time: with the lamp in the hand, the near stand calls in place of the well.
+        let at = if i == 1 && w.lamp_wanted() { lamp_stand(stand_near(w.hero.at())) } else { w.wild.wells[i] }
+        let far = at.distance(eye)
+        if w.wells[i] || far > SIGN_FAR { continue }
+        a.fx.flow(sign(day, far), nullblood.fx.Source { at: at.add(math.Vec3.Y.scale(0.8)), reach: math.Vec3.new(0.35, 0.1, 0.35) }, (16.0 - (12.0 + 0.8 * std.f32.smoothstep(70.0, 150.0, far)) * day) * std.f32.smoothstep(12.0, 45.0, far))
+    }
+    for i in 0u64..3 {
+        let age = now - a.woke[i]
+        if age < 0.0 || age > GOLD_SECONDS { continue }
+        let k = 1.0 - std.f32.smoothstep(GOLD_SECONDS * 0.5, GOLD_SECONDS, age)
+        let at = w.wild.wells[i]
+        a.fx.flow(gold(), nullblood.fx.Source { at: at.add(math.Vec3.Y.scale(0.3)), reach: math.Vec3.new(1.1, 0.1, 1.1), floor: at.y }, 70.0 * k)
+        // The glow stays low in the bowl. A larger one covers the hero, who stands at its edge.
+        a.fx.sprite(nullblood.fx.Sprite { at: at.add(math.Vec3.Y.scale(0.4)), size: 2.4, color: math.Vec4.new(GILT.x, GILT.y, GILT.z, 0.4 * k * std.f32.min(age * 2.0, 1.0)), shine: 1.0, floor: at.y, near: 4.0 })
+    }
+    // The head of the gold that runs to the Sleeper: the camera of the film is 20 m behind it.
+    if w.film is .Some(f) {
+        if f.scene is .Vein { well } {
+            let p = on_vein(well.to_u64(), w.veins[well.to_u64()])
+            // It goes over the ring of the shrine, and not through it.
+            let far = std.f32.hypot(p.x - SHRINE.x, p.y - SHRINE.z)
+            let ring = RING_FLOOR * std.f32.smoothstep(RING_IN - 3.0, RING_IN - 0.4, far) * std.f32.smoothstep(RING_OUT + 3.0, RING_OUT + 0.4, far)
+            let ground = std.f32.max(w.valley.height(p.x, p.y), ring)
+            let at = math.Vec3.new(p.x, ground + 0.4, p.y)
+            a.fx.flow(gold(), nullblood.fx.Source { at, reach: math.Vec3.new(0.5, 0.2, 0.5), size: 2.6, floor: at.y - 0.4 }, 80.0)
+            a.fx.sprite(nullblood.fx.Sprite { at: at.add(math.Vec3.Y.scale(2.0)), size: 7.0, color: math.Vec4.new(GILT.x, GILT.y, GILT.z, 0.36), shine: 1.0, floor: at.y - 0.4 })
+        }
+    }
+    // The light that goes from the needle to the split bell. From far it is larger, so a person can follow it.
+    if w.film is .Some(f) && f.scene == (.Vein { well: 0 }) {
+        let part = call_flies(f.since.to_f32() / f.ticks().to_f32())
+        if part > 0.0 {
+            let (at, big) = (call_at(part), std.f32.lerp(3.0, 6.5, part))
+            let show = std.f32.min(part * 12.0, 1.0)
+            a.fx.trail(CALL_TRAIL, at, nullblood.fx.Ribbon { wide: 0.16 * big, color: rgba(GILT, 4.0, 0.8 * show), end: rgba(GILT, 2.0, 0.0), life: 0.9, shine: 1.0 })
+            a.fx.sprite(nullblood.fx.Sprite { at, size: big, color: rgba(GILT, 6.0, 0.9 * show), shine: 1.0, floor: at.y - 50.0 })
+        }
+    }
+    if now > a.gift && now - a.gift < 1.6 { a.fx.magic(w.hero.at().add(math.Vec3.Y.scale(1.1)), 1.2, GILT) }
+    if now > a.eye && now - a.eye < LID_SECONDS { a.fx.flow(crumbs(), nullblood.fx.Source { at: LID, way: math.Vec3.Y.scale(-1.0), reach: math.Vec3.new(8.0, 1.5, 8.0), size: 3.0 }, 16.0) }
+}
+
+const CALL_TRAIL: u32 = 60
+
+fn rgba(c: math.Vec3, light: f32, cover: f32) -> math.Vec4 { math.Vec4.new(c.x * light, c.y * light, c.z * light, cover) }
+
+/// Gold that goes up in turns.
+fn gold() -> nullblood.fx.Puff {
+    nullblood.fx.Puff {
+        cell: nullblood.fx.SOFT, life: 3.2, vary: 0.4, size: [0.02, 0.035, 0.0], color: [rgba(GILT, 9.0, 0.0), rgba(GILT, 9.0, 1.0), rgba(GILT, 6.0, 0.0)]
+        shine: 1.0, speed: 1.5, wide: 0.12, drag: 0.5, lift: 0.7, drift: 0.3, swirl: 0.4, soft: 0.02
+    }
+}
+
+/// The sparks over a well that sleeps. They rise 12 m.
+/// `day`: 0 at night. In the light of the day they must be brighter than the sky behind them, and deep in color.
+/// They are also fewer and slower by day: a column with no gaps reads as a torch. From far they are larger, with more space between them.
+priv fn sign(day: f32, far: f32) -> nullblood.fx.Puff {
+    let c = GILT.lerp(math.Vec3.new(1.0, 0.44, 0.03), day).scale(1.7 + 2.6 * day)
+    // About the same size in the picture from each distance: near, they are sparks and not a flame.
+    let off = day * std.f32.smoothstep(70.0, 150.0, far)
+    let big = (1.0 - 0.15 * day + 0.3 * off) * std.f32.clamp(far / 150.0, 0.16, 1.2)
+    nullblood.fx.Puff {
+        life: 5.0 + 2.5 * day, size: [0.35 * big, 0.85 * big, 0.0], color: [rgba(c, 1.0, 0.0), rgba(c, 1.0, 1.0), rgba(c, 0.8, 0.0)], shine: 0.1 * (1.0 - day)
+        speed: 1.8 - 0.4 * day + 0.8 * off, wide: 0.05, drag: 0.0, lift: 0.25 - 0.18 * day, drift: 0.05, swirl: 0.15 + 0.45 * day, ..gold()
+    }
+}
+
+/// Dust and small stones from the lid of the Sleeper.
+priv fn crumbs() -> nullblood.fx.Puff {
+    let stone = math.Vec3.new(0.52, 0.49, 0.44)
+    nullblood.fx.Puff { life: 3.4, size: [0.3, 0.8, 1.3], color: [rgba(stone, 1.0, 0.0), rgba(stone, 1.0, 0.42), rgba(stone, 1.0, 0.0)], lit: 1.0, speed: 1.0, wide: 0.4, drag: 0.8, lift: -1.4, drift: 0.5, spin: 0.2, soft: 0.8 }
+}
+
+/// The color of the dust of a ground.
+fn dust_of(ground: Ground) -> math.Vec3 {
+    match ground { .Grass => math.Vec3.new(0.30, 0.29, 0.16), .Path => math.Vec3.new(0.44, 0.34, 0.23), .Sand => math.Vec3.new(0.55, 0.46, 0.32), .Wood => math.Vec3.new(0.34, 0.27, 0.19), _ => math.Vec3.new(0.46, 0.44, 0.40) }
+}
+
+/// Spray on the lake, the river or the stream of the tear. Only the lake and the river have rings.
+priv fn Weather.splash(mut a: Weather, at: math.Vec3, size: f32, now: f32) {
+    let top = water_top(at)
+    a.fx.splash(top, size, math.Vec3.ONE, false)
+    if top.y == 0.0 { a.ripples.add(at, 0.45 + 0.45 * size, now) }
+}
+
+/// The ground jumps up at the feet: spray in the water, small drops on wet land, dust on dry land.
+priv fn Weather.kick(mut a: Weather, w: World, day: Air, now: f32, size: f32, step: Option<Ground> = .None) {
+    let at = w.hero.at()
+    let on = if step is .Some(ground) { ground } else if w.hero.walk.floor is .Some(_) { Ground.Stone } else { w.valley.kind(at.x, at.z) }
+    let forest = on == .Grass && a.woods > 0.35
+    if forest && size > 0.5 { a.fx.leaves(at, 0.55 + 0.3 * size, if w.tick % 2 == 0 { RED } else { AMBER }) }
+    if on == .Water { a.splash(at, size * 1.1, now) } else if day.wet > 0.35 { a.fx.splash(at.add(math.Vec3.Y.scale(0.01)), size * 0.45) } else if !forest { powder(mut a.fx, at, size, dust_of(on)) }
+}
+
+priv fn Weather.see(mut a: Weather, w: World, what: Fact, day: Air, now: f32) {
+    let stone = dust_of(.Stone)
+    match what {
+        // A walk is quiet. In the water each step shows.
+        .Foot { ground, speed } => if ground == .Water { a.kick(w, day, now, 0.45, .Some(ground)) } else if speed > 4.0 { a.kick(w, day, now, 0.35 + 0.05 * (speed - 4.0), .Some(ground)) }
+        // High grass hides the feet, so its blades show the contact.
+        .Landed { speed } => if speed > 3.5 {
+            let (at, v) = (w.hero.at(), w.hero.walk.velocity)
+            a.kick(w, day, now, std.f32.clamp(0.4 + speed * 0.05, 0.5, 1.6))
+            if w.hero.walk.floor is .None && w.valley.kind(at.x, at.z) == .Grass { cut_grass(mut a.fx, at, v.scale(0.12), std.f32.clamp(0.3 + speed * 0.08, 0.5, 1.6)) }
+        }
+        .Splash => a.splash(w.hero.at(), 1.5, now)
+        .Stepped => a.kick(w, day, now, 0.8)
+        .Rolled { feet } => {
+            a.kick(w, day, now, if feet { 0.9 } else { 1.3 })
+            if !feet && w.hero.walk.floor is .None && w.valley.kind(w.hero.at().x, w.hero.at().z) == .Grass { cut_grass(mut a.fx, w.hero.at(), w.hero.way, 0.9) }
+        }
+        // The light sits at the hook.
+        .Hit { at, way, heavy, end } => {
+            let at = if a.hook.distance(at) < 1.3 { a.hook.lerp(at, 0.25) } else { at }
+            let strong: f32 = if end { 1.6 } else if heavy { 1.35 } else { 1.0 }
+            // The sparks go to the side that the staff goes to.
+            let front = nullblood.phys.way_of(w.hero.walk.facing)
+            burst_at(mut a.fx, at, way.add(way.sub(front.scale(way.dot(front))).scale(1.8)).normalize_or_zero(), .Stone, strong, w.hero.at().y, true)
+            a.chips = .Some(Chips { at, way, stuff: .Stone, strong })
+        }
+        // A thing that stands sends the chips back.
+        .Knocked { at, way, stuff, heavy } => {
+            let (back, strong): (math.Vec3, f32) = (math.Vec3.Y.scale(0.4).sub(way), if heavy { 1.2 } else { 0.8 })
+            burst_at(mut a.fx, at, back, stuff, strong, w.hero.at().y, false)
+            a.chips = .Some(Chips { at, way: back, stuff, strong })
+        }
+        .Rang { at, way, first } => {
+            a.fx.sparks(at, math.Vec3.Y.scale(0.4).sub(way), if first { 1.8 } else { 1.0 }, w.hero.at().y)
+            // Dust comes off the bronze on all sides.
+            if first { for i in 0u32..4 { powder(mut a.fx, BELL.at().add(nullblood.phys.way_of(i.to_f32() * 1.5708 + BELL_YAW + 0.785).scale(9.0)), 2.6, stone) } }
+        }
+        .Swept { at, way, ground, heavy } => {
+            if ground == .Grass { cut_grass(mut a.fx, at, way, if heavy { 1.5 } else { 1.0 }) }
+            if heavy { if ground == .Water { a.splash(at, 1.3, now) } else { powder(mut a.fx, at, 1.3, dust_of(ground)) } }
+        }
+        .Broke { at } => { a.fell = .Some(at); a.fx.burst(gold(), nullblood.fx.Source { at: at.add(math.Vec3.Y.scale(0.9)), reach: math.Vec3.splat(0.4) }, 26) }
+        .Dodged { at } => a.fx.burst(gold(), nullblood.fx.Source { at: at.add(math.Vec3.Y.scale(1.0)), reach: math.Vec3.new(0.5, 0.7, 0.5) }, 22)
+        .Threw { at } => powder(mut a.fx, at, 0.5, stone)
+        .Shattered { at } => { powder(mut a.fx, at, 1.0, stone); a.fx.burst(nullblood.fx.embers(), nullblood.fx.Source { at, reach: math.Vec3.splat(0.15), size: 1.3 }, 12) }
+        .Slammed { at } => dust_ring(mut a.fx, at, 1.0, stone)
+        .GreatStep { at } => dust_ring(mut a.fx, at, 1.3, stone)
+        .GreatBlow { at, .. } => { powder(mut a.fx, at, 2.0, stone); dust_ring(mut a.fx, at, 2.6, stone); a.fx.sparks(at.add(math.Vec3.Y.scale(0.3)), math.Vec3.Y, 1.6, at.y) }
+        .GreatFell => {
+            for i in 0u32..5 { powder(mut a.fx, w.warden.at.add(nullblood.phys.way_of(i.to_f32() * 1.2566).scale(2.6)), 3.6, stone) }
+            a.fx.burst(gold(), nullblood.fx.Source { at: w.warden.at.add(math.Vec3.Y.scale(2.0)), reach: math.Vec3.new(1.6, 1.6, 1.6), size: 1.5 }, 90)
+        }
+        .Well { which } => a.woke[which.to_u64()] = now
+        .Charmed => a.gift = now
+        .Eye => a.eye = now
+        _ => {}
+    }
+}
+
+/// The knee of the Warden meets the ground.
+pub fn Weather.knee(mut a: Weather, w: World) {
+    let at = w.warden.at
+    at.y = w.valley.height(at.x, at.z)
+    dust_ring(mut a.fx, at, 4.2, dust_of(.Stone))
+    a.fx.sparks(at.add(math.Vec3.Y.scale(0.4)), math.Vec3.Y, 2.2, at.y)
+}

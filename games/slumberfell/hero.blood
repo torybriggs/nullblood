@@ -1,0 +1,430 @@
+/// The traveller: how they walk, run, climb, glide, strike and step aside. All numbers of the feel are in `Feel`.
+namespace slumberfell
+
+@derive(Copy)
+pub struct Feel {
+    pub walk: nullblood.phys.WalkerConfig = nullblood.phys.WalkerConfig {
+        radius: 0.3, height: 1.72, run_speed: 5.6, start_ticks: 9, stop_ticks: 8, turn_boost: 1.6, air_control: 0.35, turn_speed: 11.0
+        jump_height: 1.3, rise_ticks: 21, fall_gravity: 1.45, max_fall: 34.0, step_up: 0.45, snap_down: 0.5, steepest: 0.84, climb: 2.45, climb_ticks: 30, climb_wait: 7
+        glide_fall: 2.5, glide_speed: 10.5, glide_ticks: 40
+    }
+    pub sprint: f32 = 8.4
+    /// The part of the speed in water up to the chest.
+    pub wade: f32 = 0.64
+    pub glide_cost: f32 = 4.2
+    pub strike_cost: f32 = 13.0
+    pub step_cost: f32 = 17.0
+    /// Stamina for each second, after `breath` ticks with no effort.
+    pub recover: f32 = 42.0
+    pub breath: u32 = 36
+    pub roll: Dodge = Dodge { ticks: 44, speed: 6.8, slows: 0.5, safe: 21, touch: 14, feet: 26, carries: 28, runs: 36 }
+    pub hop: Dodge = Dodge { ticks: 32, speed: 7.2, slows: 0.8, safe: 17, touch: 0, feet: 18, carries: 21, runs: 25 }
+    /// A fall with this speed hurts (from about 6 m), and one with `deadly` ends the walk (about 17 m).
+    pub hard_fall: f32 = 19.5
+    pub deadly: f32 = 32.5
+    /// The fastest slide down a wall that the hero touches. A free fall that meets the wall gets to it in about a second.
+    pub slide: f32 = 13.0
+    /// A held jump opens the cloak at this speed of the fall. That is below the place of the take-off, so a jump on the flat is a jump.
+    /// A second press in the air opens it before that.
+    pub cloak_fall: f32 = 9.0
+    /// The wind at an open cloak in this tick, meters a second. It is no knob: the world gives it (`World.rides_up`).
+    pub air: math.Vec3 = math.Vec3.ZERO
+}
+
+/// A press that comes too early stays for these ticks, and each act takes it when it can.
+const PRESS: u32 = 9
+/// The cloak opens if the hand holds for these ticks. It is more than the wait of a jump, so a press just before the ground is a jump.
+const CLOAK_HOLD: u32 = 8
+
+/// One strike of the chain: ticks to the hit, ticks in which it hits, ticks after it. The next strike can start at `next`.
+/// The staff touches at the tick `wind`. `push` is the speed of the hero, `throw` the first speed of the enemy, and `stop` the ticks in which both stand.
+@derive(Copy)
+pub struct Swing { pub wind: u32, pub hit: u32, pub rest: u32, pub next: u32, pub push: f32, pub throw: f32, pub damage: f32, pub stop: u32 }
+pub const SWINGS: [Swing; 3] = [
+    Swing { wind: 8, hit: 4, rest: 18, next: 17, push: 4.6, throw: 7.0, damage: 20.0, stop: 6 }
+    Swing { wind: 8, hit: 4, rest: 18, next: 18, push: 4.2, throw: 7.0, damage: 20.0, stop: 6 }
+    Swing { wind: 16, hit: 5, rest: 26, next: 34, push: 6.4, throw: 11.0, damage: 36.0, stop: 11 }
+]
+/// An enemy that is nearer than this gets the strike from each side.
+const NEAR: f32 = 2.4
+/// A strike goes to an enemy up to `LUNGE` + `LUNGE_TO` meters away, and it stops `LUNGE_TO` in front of it.
+const LUNGE_TO: f32 = 1.7
+const LUNGE: f32 = 2.8
+const LUNGE_SPEED: f32 = 14.0
+/// Ticks in which the staff springs back from stone or wood.
+pub const KNOCK: u32 = 12
+/// The bit of `Hero.struck` for a thing that is not a cairn, and the bit of the Warden.
+pub const OTHER: u64 = 1u64 << 62
+pub const GREAT_ONE: u64 = 1u64 << 63
+pub fn Swing.all(s: Swing) -> u32 { s.wind + s.hit + s.rest }
+
+@derive(Copy, Eq)
+pub enum Act { Free, Strike, Step, Hurt, Sip, Down }
+
+/// The lamp hangs at the left side, or it stands on the ground.
+@derive(Copy)
+pub struct Lamp {
+    pub held: bool = true
+    pub at: math.Vec3 = math.Vec3.ZERO
+    /// It flies between two places. `left`: ticks to the end of the flight.
+    from: math.Vec3 = math.Vec3.ZERO
+    to: math.Vec3 = math.Vec3.ZERO
+    pub left: u32 = 0
+    long: u32 = 1
+}
+fn Lamp.sent(from: math.Vec3, to: math.Vec3, ticks: u32) -> Lamp { Lamp { held: false, at: from, from, to, left: ticks, long: ticks } }
+/// One tick of the flight. It gives true when the lamp lands.
+fn Lamp.fly(mut l: Lamp) -> bool {
+    if l.held || l.left == 0 { return false }
+    l.left -= 1
+    let part = std.f32.smoothstep(0.0, 1.0, 1.0 - l.left.to_f32() / l.long.to_f32())
+    l.at = l.from.lerp(l.to, part).add(math.Vec3.Y.scale(0.5 * l.from.distance(l.to) * part * (1.0 - part)))
+    l.left == 0
+}
+
+@derive(Copy)
+pub struct Hero {
+    pub walk: nullblood.phys.Walker
+    pub act: Act = .Free
+    /// Ticks in this act.
+    pub since: u32 = 0
+    /// The strike of the chain, 0 to 2.
+    pub swing: u32 = 0
+    /// The enemies that this strike did hit: one bit for each.
+    pub struck: u64 = 0
+    /// Ticks until the staff is quiet again after it hit stone or wood.
+    pub knock: u32 = 0
+    pub health: f32 = 100.0
+    pub most_health: f32 = 100.0
+    pub stamina: f32 = 100.0
+    pub most_stamina: f32 = 100.0
+    pub sips: u32 = 3
+    pub gold: u32 = 0
+    pub lamp: Lamp = Lamp {}
+    /// The direction of the step aside.
+    pub way: math.Vec3 = math.Vec3.ZERO
+    /// This step has no direction from the player: a hop back, and not a roll.
+    pub hops: bool = false
+    /// A roll away from the front: over the back, and the hero still looks to the front.
+    pub back: bool = false
+    /// Two steps of the feet are 1.
+    pub stride: f32 = 0.0
+    pub sprinting: bool = false
+    pub wet: bool = false
+    /// A new hero: in a long fall the cloak opens by itself, and stays open to the ground.
+    pub green: bool = true
+    pub caught: bool = false
+    /// The last good place: a fall into the deep of the shrine or out of the land goes back to it.
+    pub good: math.Vec3 = math.Vec3.ZERO
+    pub mercy: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// After a step at the last moment the staff hits harder.
+    pub keen: nullblood.feel.Timer = nullblood.feel.Timer {}
+    tired: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// The speed of the push of this strike, and true if it starts at once.
+    push: f32 = 0.0
+    leap: bool = false
+    strikes: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    steps: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    jumps: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    drinks: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    /// The press of the act button. The world takes it.
+    pub uses: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    /// Ticks since the jump button went down, and if that was in the air.
+    holds: u32 = 0
+    again: bool = false
+    /// It came down out of a glide, and the speed of the glide is not gone.
+    coasts: bool = false
+}
+
+/// What the hero did in a tick, for the events of the world.
+@derive(Copy)
+pub struct Deed { pub step: nullblood.phys.WalkerStep = nullblood.phys.WalkerStep {}, pub swung: bool = false, pub stepped: bool = false, pub foot: bool = false, pub sipped: bool = false, pub opened: bool = false }
+
+pub fn Hero.at(h: Hero) -> math.Vec3 { h.walk.at }
+pub fn Hero.speed(h: Hero) -> f32 { std.f32.hypot(h.walk.velocity.x, h.walk.velocity.z) }
+/// The nearest that the middle of the hero comes to the middle of a small enemy in a dodge.
+const CLEAR: f32 = 0.9
+
+/// The way `way` turned so far that it does not come nearer than `CLEAR` to a thing at `to` from the hero.
+fn round(way: math.Vec3, to: math.Vec3) -> math.Vec3 {
+    let far = std.f32.hypot(to.x, to.z)
+    let ahead = to.x * way.x + to.z * way.z
+    if ahead <= 0.0 || far > 3.6 { return way }
+    // The angle from the way to the thing, and the angle that the thing needs.
+    let off = std.f32.atan2(way.z * to.x - way.x * to.z, ahead)
+    let need = std.f32.min(CLEAR / std.f32.max(far, 0.01), 1.0).asin()
+    if off.abs() >= need { return way }
+    math.Quat.from_rotation_y(off - (if off < 0.0 { -need } else { need })).mul_vec3(way)
+}
+/// Nothing hits the hero now.
+pub fn Hero.safe(h: Hero, f: Feel) -> bool { h.mercy.live() || h.act == .Down || h.act == .Step && h.since < h.dodge_of(f).safe }
+/// The strike is in the ticks in which it hits.
+pub fn Hero.striking(h: Hero) -> bool {
+    let s = SWINGS[h.swing]
+    h.act == .Strike && h.since >= s.wind && h.since < s.wind + s.hit
+}
+/// The staff touches an enemy: the speed of the hero goes into the blow.
+fn Hero.lands(mut h: Hero, bit: u64) {
+    h.struck = h.struck | bit
+    h.walk.velocity = math.Vec3.new(h.walk.velocity.x * 0.15, h.walk.velocity.y, h.walk.velocity.z * 0.15)
+}
+/// The staff meets a thing that stands: the hero goes a little back.
+fn Hero.bounces(mut h: Hero) {
+    h.knock = KNOCK
+    let back = nullblood.phys.way_of(h.walk.facing).scale(-1.4)
+    h.walk.velocity = math.Vec3.new(back.x, h.walk.velocity.y, back.z)
+}
+/// The way of the blow: to the front, and with the first two strikes also across.
+pub fn Hero.blow(h: Hero) -> math.Vec3 {
+    nullblood.phys.way_of(h.walk.facing + [0.45f32, -0.45, 0.0][h.swing])
+}
+priv fn Hero.enter(mut h: Hero, act: Act) {
+    h.act = act
+    h.since = 0
+}
+priv fn Hero.pay(mut h: Hero, f: Feel, cost: f32) {
+    h.stamina = std.f32.max(h.stamina - cost, 0.0)
+    h.tired.start(f.breath)
+}
+
+/// One tick. `target` is the enemy that a strike turns to. The land below the feet comes from `land`.
+pub fn Hero.tick(mut h: Hero, mut room: nullblood.phys.World, f: Feel, w: Wish, aim: nullblood.phys.Aim, target: Option<math.Vec3>, land: (f32, f32) -> nullblood.land.Spot) -> Deed {
+    let deed = Deed {}
+    let c = f.walk
+    let way = aim.way(w.stick)
+    h.since += 1
+    h.mercy.tick()
+    h.keen.tick()
+    h.tired.tick()
+    if h.knock > 0 { h.knock -= 1 }
+    h.strikes.feed(w.strike, if h.act == .Step { DODGE_PRESS } else { PRESS })
+    h.steps.feed(w.step, PRESS)
+    h.jumps.feed(w.jump, PRESS)
+    h.drinks.feed(w.sip, PRESS)
+    h.uses.feed(w.act, PRESS)
+    let ground = h.walk.grounded
+    h.holds = if w.jump_held && !w.jump { h.holds + 1 } else { 0 }
+    if w.jump { h.again = !ground }
+
+    // Acts end, and the next one starts. A dodge or a jump can break the rest of a strike, and each act the rest of a dodge.
+    match h.act {
+        .Strike => {
+            let s = SWINGS[h.swing]
+            if h.since >= s.all() { h.enter(.Free); h.swing = 0 }
+            else if h.since >= s.next && h.swing < 2 && ground && h.stamina > 0.0 && h.strikes.take() {
+                h.swing += 1
+                h.start_swing(f, way, target)
+                deed.swung = true
+            }
+        }
+        .Step => {
+            let d = h.dodge_of(f)
+            // In a fall the player needs the cloak.
+            let falls = !ground && h.walk.velocity.y < -3.0
+            if h.since >= d.ticks || h.since >= d.carries && falls || h.since >= d.runs && way.length_sq() > 0.05 { h.enter(.Free) }
+        }
+        .Hurt => if h.since >= 24 { h.enter(.Free) }
+        .Sip => {
+            if h.since == 26 && h.sips > 0 {
+                h.sips -= 1
+                h.health = std.f32.min(h.health + h.most_health * 0.45, h.most_health)
+                deed.sipped = true
+            }
+            if h.since >= 44 { h.enter(.Free) }
+        }
+        _ => {}
+    }
+    let late = match h.act {
+        .Strike => h.since >= SWINGS[h.swing].wind + SWINGS[h.swing].hit + 3
+        .Step => h.since >= h.dodge_of(f).carries
+        _ => false
+    }
+    if (h.act == .Free || late) && ground && !h.wet && h.stamina > 0.0 && h.steps.take() {
+        // With no direction, it is a step back.
+        h.hops = way.length_sq() <= 0.05
+        // The hop goes away from the enemy, and the hero looks at it.
+        if h.hops && target is .Some(t) { h.walk.facing = std.f32.atan2(t.x - h.walk.at.x, t.z - h.walk.at.z) }
+        h.way = if !h.hops { way.normalize_or_zero() } else { nullblood.phys.way_of(h.walk.facing).neg() }
+        h.back = !h.hops && nullblood.phys.way_of(h.walk.facing).dot(h.way) < -0.3
+        h.enter(.Step)
+        h.pay(f, f.step_cost)
+        // No breath comes back in a dodge. Else a longer one would give more safe time for the same stamina.
+        h.tired.start(std.num.max(f.breath, h.dodge_of(f).ticks))
+        h.strikes.clear()
+        deed.stepped = true
+    }
+    // An act that starts in this tick is no longer late.
+    late = late && h.since > 0
+    if late && ground && h.jumps.window.live() { h.enter(.Free); h.swing = 0; h.strikes.clear(); h.drinks.clear() }
+    if (h.act == .Free || late && h.act == .Step) && ground && !h.wet && h.stamina > 0.0 && h.strikes.take() {
+        h.swing = 0
+        h.start_swing(f, way, target)
+        deed.swung = true
+    }
+    if h.act == .Free && ground && h.sips > 0 && h.health < h.most_health && h.drinks.take() { h.enter(.Sip) }
+
+    // The act decides how the walker moves.
+    let go = nullblood.phys.WalkerInput { way, jump_pressed: h.act == .Free && h.jumps.take(), jump_held: w.jump_held }
+    h.sprinting = false
+    match h.act {
+        .Free => {
+            // A sprint costs no breath, and the breath comes back in it.
+            if w.sprint && w.stick.length() > 0.5 && ground {
+                h.sprinting = true
+                c.run_speed = f.sprint
+                c.start_ticks = 26
+            }
+            // Down a hill the legs go a little faster, up a hill slower.
+            if ground && way.length_sq() > 0.01 { c.run_speed *= std.f32.clamp(1.0 + 0.35 * way.dot(h.walk.normal), 0.72, 1.12) }
+            if h.wet { c.run_speed *= f.wade; c.jump_height = 0.75 }
+            h.coasts = h.coasts && !h.wet && h.goes_on(room, way, c.run_speed, land)
+            if h.coasts { c.stop_ticks = (c.run_speed / COAST).round().to_u32() }
+            if ground { h.caught = false } else if h.green && h.walk.velocity.y < -f.hard_fall { h.caught = true }
+            go.glide = !ground && (h.walk.velocity.y < 0.0 || f.air.y > 0.0) && (w.jump_held && h.stamina > 0.0 && (h.walk.gliding || h.holds >= CLOAK_HOLD && (h.again || h.walk.velocity.y < -f.cloak_fall)) || h.caught)
+        }
+        .Strike => {
+            let s = SWINGS[h.swing]
+            // A push into the strike. When the staff touches, the feet stand.
+            let on = (h.leap || h.since + 3 >= s.wind) && h.since < s.wind + s.hit && h.struck == 0 && h.knock == 0 && h.ground_at(room, nullblood.phys.way_of(h.walk.facing), 0.9, land)
+            go = nullblood.phys.WalkerInput { way: if on { nullblood.phys.way_of(h.walk.facing) } else { way.scale(0.12) } }
+            c.run_speed = if on { h.push } else { f.walk.run_speed }
+            c.turn_speed = 0.0
+            c.start_ticks = 3
+        }
+        .Step => {
+            let d = h.dodge_of(f)
+            go = nullblood.phys.WalkerInput { way: h.way }
+            c.run_speed = d.speed_at(h.since.to_f32() / d.ticks.to_f32())
+            // From a stand the legs push the body for a moment.
+            c.start_ticks = if h.hops { 3 } else { 7 }
+            c.stop_ticks = 1
+            // A dodge stays on the ground: only a walk climbs an edge.
+            if h.walk.climbed == 0.0 { c.climb = 0.0 }
+            // A roll turns to its way at once.
+            c.turn_speed = if h.hops || h.back { 0.0 } else { 16.0 }
+            // It ends in front of the enemy, if the player does not go on.
+            if h.since >= d.carries && way.length_sq() <= 0.05 && target is .Some(t) {
+                c.turn_speed = 0.0
+                let to = nullblood.feel.wrap_angle(std.f32.atan2(t.x - h.walk.at.x, t.z - h.walk.at.z) - h.walk.facing)
+                // The same part in each tick, so it is there at the end from all directions.
+                h.walk.facing = nullblood.feel.wrap_angle(h.walk.facing + to / (std.num.max(d.ticks, h.since + 1) - h.since).to_f32())
+            }
+        }
+        .Sip => c.run_speed = 1.7
+        .Hurt => {
+            go = nullblood.phys.WalkerInput { way: h.way }
+            c.run_speed = 6.0 * std.f32.max(1.0 - h.since.to_f32() / 16.0, 0.0) + 0.01
+            c.turn_speed = 0.0
+            c.start_ticks = 1
+            c.stop_ticks = 1
+        }
+        .Down => go = nullblood.phys.WalkerInput {}
+    }
+    if h.act != .Free { h.coasts = false }
+    if f.air.y > 0.0 {
+        go.lift = f.air.y
+        if h.walk.gliding { go.way = go.way.add(math.Vec3.new(f.air.x, 0.0, f.air.z).scale(1.0 / c.glide_speed)) }
+    }
+    if h.walk.sliding { c.max_fall = std.f32.max(f.slide, -h.walk.velocity.y * 0.93) }
+    let was_gliding = h.walk.gliding
+    let old = h.walk.walked
+    deed.step = h.walk.tick_on(mut room, c, go, land)
+    if deed.step.jumped { h.again = false }
+    h.coasts = !deed.step.jumped && (h.coasts || was_gliding && h.walk.grounded)
+    if h.walk.gliding {
+        h.pay(f, f.glide_cost * nullblood.DT)
+        deed.opened = !was_gliding
+    }
+    if !h.tired.live() && h.act != .Strike { h.stamina = std.f32.min(h.stamina + f.recover * nullblood.DT, h.most_stamina) }
+
+    // A long step at speed, a short one when slow.
+    let far = h.walk.walked - old
+    if far > 0.0001 && h.act != .Step {
+        let before = h.stride
+        h.stride = (h.stride + far / stride_length(h.speed())).fract()
+        deed.foot = (before < 0.5) != (h.stride < 0.5)
+    }
+    deed
+}
+
+/// The speed that goes away in one tick after a glide, if the player goes on: 10.5 to 5.6 m/s in 22 ticks. With no push the hero stops as in a run.
+const COAST: f32 = 0.223
+/// It is faster than a run, the stick is held that way, and there is ground ahead for a full stop. On a small stone the hero brakes at once.
+priv fn Hero.goes_on(h: Hero, room: nullblood.phys.World, way: math.Vec3, run: f32, land: (f32, f32) -> nullblood.land.Spot) -> bool {
+    let speed = h.speed()
+    let go = math.Vec3.new(h.walk.velocity.x, 0.0, h.walk.velocity.z).scale(1.0 / std.f32.max(speed, 0.01))
+    if speed <= run || way.dot(go) < 0.5 { return false }
+    h.ground_at(room, go, 1.7, land) && h.ground_at(room, go, 3.4, land)
+}
+
+/// There is ground `far` meters along `go`, not lower than a steep hill goes down to there.
+priv fn Hero.ground_at(h: Hero, room: nullblood.phys.World, go: math.Vec3, far: f32, land: (f32, f32) -> nullblood.land.Spot) -> bool {
+    let (at, down) = (h.walk.at.add(go.scale(far)), 0.4 + 0.7 * far)
+    land(at.x, at.z).y >= at.y - down || room.ray(at.add(math.Vec3.Y), at.sub(math.Vec3.Y.scale(down))) is .Some(_)
+}
+
+/// Meters for two steps of the feet.
+pub fn stride_length(speed: f32) -> f32 { 1.05 + 0.33 * speed }
+
+/// The enemy is less than 75 degrees from the way of the strike, or it is near and the player gives no way.
+priv fn Hero.turns_to(h: Hero, way: math.Vec3, target: math.Vec3, steered: bool) -> bool {
+    let to = target.sub(h.walk.at)
+    let far = std.f32.max(std.f32.hypot(to.x, to.z), 0.01)
+    far < NEAR && !steered || (to.x * way.x + to.z * way.z) / far > 0.26 * std.f32.hypot(way.x, way.z)
+}
+
+priv fn Hero.start_swing(mut h: Hero, f: Feel, way: math.Vec3, target: Option<math.Vec3>) {
+    h.enter(.Strike)
+    h.struck = 0
+    h.pay(f, f.strike_cost)
+    let to = if way.length_sq() > 0.05 { way } else { nullblood.phys.way_of(h.walk.facing) }
+    let s = SWINGS[h.swing]
+    h.push = s.push
+    h.leap = false
+    // A strike to the side of an enemy is for something else: a stone, a tree or the grass.
+    if target is .Some(t) && h.turns_to(to, t, way.length_sq() > 0.05) {
+        to = t.sub(h.walk.at)
+        // The first step of the strike closes the gap, so a strike at an enemy that is a little too far does not hit the air.
+        let gap = std.f32.hypot(to.x, to.z) - LUNGE_TO
+        if gap > 0.0 && gap < LUNGE { h.leap = gap > 0.6; h.push = std.f32.clamp(gap * 60.0 / (s.wind - 1).to_f32(), s.push, LUNGE_SPEED) }
+    }
+    // Out of a run the hero does not brake before the blow, if no enemy is so near that the hero goes past it.
+    let speed = h.walk.velocity.dot(to.normalize_or_zero())
+    let far = if target is .Some(t) { std.f32.hypot(t.x - h.walk.at.x, t.z - h.walk.at.z) } else { 99.0 }
+    if !h.leap && speed > 3.0 && far > LUNGE_TO + speed * s.wind.to_f32() * nullblood.DT { h.leap = true; h.push = std.f32.max(h.push, speed) }
+    h.walk.facing = std.f32.atan2(to.x, to.z)
+}
+
+/// A hit from `from`. False if the hero is safe.
+pub fn Hero.hurt(mut h: Hero, f: Feel, from: math.Vec3, damage: f32) -> bool {
+    if h.safe(f) { return false }
+    h.health = std.f32.max(h.health - damage, 0.0)
+    let away = h.walk.at.sub(from)
+    h.way = math.Vec3.new(away.x, 0.0, away.z).normalize_or_zero()
+    h.enter(if h.health <= 0.0 { .Down } else { .Hurt })
+    h.mercy.start(52)
+    h.swing = 0
+    h.forget()
+    true
+}
+
+/// The presses that wait are gone. Call it when the hero loses the control for a time.
+pub fn Hero.forget(mut h: Hero) {
+    h.strikes.clear()
+    h.steps.clear()
+    h.jumps.clear()
+    h.drinks.clear()
+    h.uses.clear()
+}
+
+pub fn Feel.knobs(mut f: Feel, mut k: nullblood.feel.Knobs) {
+    f.walk.knobs(mut k)
+    k.number("sprint", mut f.sprint, 5.0, 14.0)
+    k.number("glide_cost", mut f.glide_cost, 0.0, 40.0)
+    k.number("strike_cost", mut f.strike_cost, 0.0, 60.0)
+    k.number("step_cost", mut f.step_cost, 0.0, 60.0)
+    k.number("recover", mut f.recover, 5.0, 200.0)
+    k.number("cloak_fall", mut f.cloak_fall, 0.0, 30.0)
+    f.roll.knobs(mut k, "roll")
+    f.hop.knobs(mut k, "hop")
+}

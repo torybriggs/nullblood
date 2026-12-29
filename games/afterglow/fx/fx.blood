@@ -1,0 +1,143 @@
+/// All that is light, dust or motion around the bike, and the camera. Continuous effects read the state, single ones
+/// answer facts. All of it is one group of cards with one look, so it is one draw call.
+namespace afterglow.fx
+
+/// Height of the water over `kill_y` in the city.
+const WATER: f32 = 0.6
+
+pub struct Fx {
+    rig: Rig = Rig {}
+    spray: Spray = Spray {}
+    wake: Wake = Wake {}
+    tracks: Tracks = Tracks {}
+    motes: Motes = Motes {}
+    show: Show = Show {}
+    air: AirLight = AirLight {}
+    surge: Ribbon = Ribbon { width: 0.3, cool: 3.0, color: math.Vec3 { x: 1.0, y: 0.38, z: 0.09 } }
+    tail: Ribbon = Ribbon { width: 0.045, cool: 2.2, color: math.Vec3 { x: 1.0, y: 0.1, z: 0.04 } }
+    /// Light from the parts of a trick that move the most. It draws the line of the jump.
+    flow: [Ribbon; 2] = [Ribbon { width: 0.05, cool: 1.5, z: BEHIND }, Ribbon { width: 0.05, cool: 1.5, z: BEHIND }]
+    look: nullblood.r3d.Look
+    group: nullblood.r3d.Group
+    wet: bool = false
+}
+
+/// One time: the looks of all chapters, because a new look makes the shader again.
+pub fn Fx.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Fx {
+    let look = s.look(mut gpu, AIR_CODE, true)
+    let p = Fx { look, group: s.group(s.mesh(card()), [], look, false) }
+    p.spray.pool.all.reserve(MOST)
+    p.tracks.marks.reserve(MARKS)
+    p.show.flares.reserve(FLARES)
+    p
+}
+
+/// A new level. The scene is empty before this call, so all groups, meshes and materials are new.
+pub fn Fx.load(mut p: Fx, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, level: afterglow.ride.Level, palette: afterglow.art.Palette) {
+    p.rig.load(level)
+    p.spray.load(level, palette)
+    let weak = gpu.graphics.level < 2
+    p.spray.pool.amount = if weak { 0.5 } else { 1.0 }
+    p.motes.load(level.theme, palette, if weak { 420 } else { 1100 })
+    let accent = nullblood.r3d.rgb(palette.accent)
+    p.flow[0].color = accent
+    p.flow[1].color = accent
+    p.clear()
+    p.group = s.group(s.mesh(card()), [], p.look, false)
+    // The largest number now, so that no frame allocates.
+    let most = MOST + MARKS + POINTS * 4 + p.motes.all.len()
+    s.fill(p.group, most.to_u32()) { mut out => for i in 0..out.len() { out[i] = 0.0 } }
+    s.fill(p.group, 0) { mut _out => {} }
+}
+
+priv fn Fx.clear(mut p: Fx) {
+    p.spray.pool.all.clear()
+    p.tracks.clear()
+    p.show.clear()
+    p.surge.cut()
+    p.tail.cut()
+    p.flow[0].cut()
+    p.flow[1].cut()
+    p.wet = false
+}
+
+/// `aspect` is width divided by height.
+pub fn Fx.camera(mut p: Fx, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, level: afterglow.ride.Level, ride: afterglow.ride.State, aspect: f32) {
+    s.camera = p.rig.step(f, ride, aspect.to_f64(), if f.shake { 1.0 } else { 0.0 })
+}
+
+/// Each frame, before the scene draws, after the other parts: it reads their lamps.
+pub fn Fx.step(mut p: Fx, mut s: nullblood.r3d.Scene, f: afterglow.art.Frame, level: afterglow.ride.Level, ride: afterglow.ride.State) {
+    let dt = f.dt
+    if f.cut { p.clear() }
+    p.spray.pool.flash = if f.shake { 1.0 } else { 0.35 }
+    let c = ride.chassis.at()
+    // Dust is brighter where the wave of light has been.
+    let lit = f.relight.lit(c.x)
+    p.air.sense(s.lights, ride, s.camera.target.x, c.y, math.Vec3.splat(0.8).add(nullblood.r3d.rgb(f.palette.lamp).scale(0.25 * lit)))
+    for fact in f.facts {
+        p.spray.fact(fact, ride)
+        p.show.fact(fact, p.spray)
+    }
+    if dt > 0.0 {
+        p.wake.step(mut p.spray, mut p.tracks, ride, dt)
+        p.lines(ride, dt)
+    }
+    p.water(level, ride)
+    p.show.front(mut p.spray, f.relight, dt)
+    p.show.step(mut p.spray, mut s, ride, dt)
+    p.show.grade(mut s, p.rig.trauma.to_f32(), p.spray.pool.flash)
+    p.spray.pool.step(p.spray.ground, c.add(math.Vec3.new(0.0, -0.05, 0.2)), math.Vec3.new(ride.vx.to_f32(), ride.vy.to_f32(), 0.0), dt)
+    p.tracks.cool(dt)
+    p.write(mut s, f.time)
+}
+
+/// Ribbons start at the motor, at the tail light and at the tips of a trick.
+priv fn Fx.lines(mut p: Fx, s: afterglow.ride.State, dt: f32) {
+    let (sn, c) = std.f32.sin_cos(s.chassis.a.to_f32())
+    let at = s.chassis.at()
+    p.surge.step(at.x - c * 0.75 + sn * 0.05, at.y - sn * 0.75 - c * 0.05, if s.surging { 1.0 } else { 0.0 }, dt)
+    let speed = s.speed.to_f32()
+    let red = if s.phase == .Crashed { 0.0 } else { std.f32.clamp((speed - 7.0) / 12.0, 0.0, 1.0) * 0.55 + s.hands.brake.to_f32() * std.f32.min(0.25, speed / 20.0) }
+    p.tail.step(at.x - c * 0.98 - sn * 0.36, at.y - sn * 0.98 + c * 0.36, red, dt)
+    let (shine, lines): (f32, u64) = if s.stunt is .Some(trick) {
+        let g = afterglow.art.stage(trick)
+        (if s.trick > 0.8 && s.phase == .Riding { g.shine } else { 0.0 }, g.lines.to_u64())
+    } else { (0.0, 0) }
+    let from = tips(s)
+    for i in 0u64..2 { p.flow[i].step(from[i].x, from[i].y, if i < lines { shine } else { 0.0 }, dt) }
+}
+
+/// The city stands in water: a fall ends in it, and a low ride throws spray.
+priv fn Fx.water(mut p: Fx, level: afterglow.ride.Level, s: afterglow.ride.State) {
+    if level.theme != .City { return }
+    let top = level.kill_y.to_f32() + WATER
+    let c = s.chassis.at()
+    if !p.wet && c.y < top + 0.3 {
+        p.wet = true
+        p.spray.splash(c.x, top, std.f32.min(1.6, 0.6 + s.vy.abs().to_f32() / 14.0))
+    }
+}
+
+priv fn Fx.write(p: Fx, mut s: nullblood.r3d.Scene, time: f32) {
+    let (right, up, _) = s.axes()
+    let eye = Eye { right, up }
+    let camera = s.camera
+    let motes = p.tracks.marks.len()
+    let grains = motes + p.motes.all.len()
+    let lines = grains + p.spray.pool.all.len()
+    let total = lines + POINTS * 4
+    s.fill(p.group, total.to_u32()) { mut out =>
+        let at: u64 = 0
+        p.tracks.write(mut out, mut at)
+        p.motes.write(mut out, motes, eye, p.air, p.spray.ground, camera, time)
+        p.spray.pool.write(mut out, grains, eye, p.air)
+        at = lines
+        p.surge.write(mut out, mut at)
+        p.tail.write(mut out, mut at)
+        p.flow[0].write(mut out, mut at)
+        p.flow[1].write(mut out, mut at)
+        // The rest of the room has no size, so nothing draws it.
+        for i in at * nullblood.r3d.INSTANCE_FLOATS.to_u64()..out.len() { out[i] = 0.0 }
+    }
+}

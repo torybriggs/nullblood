@@ -1,0 +1,34 @@
+#!/bin/sh
+# The gate: tools/check. It writes the generated web package of each game again, then checks the whole workspace.
+# Use it in place of `blood check .`. Old files in web/ (after a merge) give false errors.
+set -eu
+. "$(dirname "$0")/lib/help.sh"
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+# An older copy of `tools/merge` proves in the main checkout, and it does not run the plays.
+if [ -d .git/ichor-merge.lock ]; then echo 'your copy of tools/merge is old: merge main into your branch, then try again' >&2; exit 1; fi
+. tools/lib/os.sh
+. tools/lib/memory.sh
+polite 10
+mkdir -p .build
+for game in games/*/package.blood; do
+  game=$(basename "$(dirname "$game")")
+  tools/exports "$game" || [ $? -eq 3 ]
+done
+# A generated package without its game (after a refused merge) breaks the workspace.
+for made in web/*/; do
+  game=$(basename "$made")
+  [ -f "games/$game/package.blood" ] || { rm -f "web/$game/package.blood" "web/$game/exports.blood" "web/$game/duel.blood" "web/$game/level.blood"; rmdir "web/$game"; }
+done
+# A game that is not ready also builds, and its tests run. `hidden` in site/games.json keeps it out of the gallery.
+for dir in games/*/; do
+  [ -f "${dir}package.blood" ] || ! ls "$dir"*.blood > /dev/null 2>&1 || { echo "$dir has .blood files and no package.blood, so no tool builds or tests it. Restore package.blood. To hide a game, set \"hidden\" in site/games.json." >&2; exit 1; }
+done
+blood check .
+# A warning stops the gate. Advice does not: it is in .build/lint.txt.
+blood lint > .build/lint.txt 2>&1 || { grep -v ': advice lint' .build/lint.txt >&2; exit 1; }
+node tools/harness/docs.mjs --text
+# A file has 60 s, because a test that hangs stops all merges.
+node --test --test-force-exit --test-timeout=60000 host/tests/*.mjs > .build/host-tests.txt 2>&1 || { cat .build/host-tests.txt; exit 1; }
+# Only the proof of a merge compiles their examples. A fault there costs a full proof.
+git diff --quiet main -- skills 2>/dev/null || echo 'The pages in skills/ changed. Before tools/merge, run tools/native-tests --documents: it compiles their examples.'

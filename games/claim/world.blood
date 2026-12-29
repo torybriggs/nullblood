@@ -1,0 +1,427 @@
+/// The rules. Two drops flow over a plate of 48 × 48 cells, and each one claims the cells below it.
+/// All that can change the next tick is in `World`, because the netcode copies it and runs ticks again.
+namespace claim
+
+/// Cells on one side of the plate. A cell is one unit. The origin is a corner, and y points up.
+pub const SIDE: u32 = 48
+pub const CELLS: u32 = 2304
+/// The part of the plate that a drop claims, and the distance of two drops that touch.
+pub const REACH: f32 = 2.1
+pub const TOUCH: f32 = 3.7
+const WALL: f32 = 2.1
+
+/// Phases, in ticks.
+pub const READY: u32 = 90
+pub const ROUND: u32 = 2400
+pub const AGAIN: u32 = 60
+const OPENING: u32 = 500
+/// The netcode can correct the last 15 ticks. After this many ticks of the end, the winner is sure.
+pub const SURE: u32 = 16
+
+/// Cells for each tick. A drop on its own metal is 35% faster.
+const FLOW: f32 = 0.267
+const HOME: f32 = 0.36
+const THROWN: f32 = 0.11
+/// The largest turn in a tick. A full turn is 65536.
+const TURN: i32 = 1150
+const FULL_TURN: i32 = 65536
+
+/// The idol: the first wait, the wait after a flood, the warning, and the radius of the flood.
+const IDOL_FIRST: u32 = 120
+const IDOL_WAIT: u32 = 270
+pub const IDOL_WARN: u32 = 90
+const IDOL_REACH: f32 = 3.4
+pub const FLOOD: f32 = 7.2
+pub const FLOOD_TICKS: u32 = 16
+const SLOW: u32 = 36
+
+/// A pad has 6 bits of direction (64 steps, counterclockwise from the right), then these two. `pads.blood` keeps the thumb above them.
+pub const STEERS: u32 = 64
+pub const PRESS: u32 = 128
+
+@derive(Copy, Eq)
+pub enum Phase { Title, Ready, Play, End }
+
+@derive(Copy)
+pub struct Drop {
+    pub x: f32
+    pub y: f32
+    /// 0 to 65535, counterclockwise from the right.
+    pub heading: i32
+    pub speed: f32 = 0.0
+    /// The motion of a bump, in cells for each tick.
+    pub kx: f32 = 0.0
+    pub ky: f32 = 0.0
+    /// The ticks of a slow drop that remain.
+    pub slow: u32 = 0
+    /// 0 to 15. From 8, the drop is on its own metal.
+    pub home: u32 = 0
+}
+
+pub fn Drop.is_home(d: Drop) -> bool { d.home >= 8 }
+
+/// The direction as a vector of length 1.
+pub fn Drop.ahead(d: Drop) -> (f32, f32) {
+    let (s, c) = (d.heading.to_f32() * (std.f32.TAU / 65536.0)).sin_cos()
+    (c, s)
+}
+
+/// `age` 0 is no idol. The idol stands after `IDOL_WARN` ticks.
+@derive(Copy)
+pub struct Idol { pub x: f32 = 0.0, pub y: f32 = 0.0, pub age: u32 = 0, pub wait: u32 = IDOL_FIRST, pub count: u32 = 0 }
+
+/// `age` 0 is no flood.
+@derive(Copy)
+pub struct Flood { pub x: f32 = 0.0, pub y: f32 = 0.0, pub age: u32 = 0, pub seat: u32 = 0 }
+
+/// Facts for the picture and the sound.
+@derive(Copy)
+pub enum Fact {
+    Count { left: u32 }
+    Go
+    Rise { x: f32, y: f32 }
+    Stand { x: f32, y: f32 }
+    Burst { x: f32, y: f32, seat: u32 }
+    /// `loser` is 2 if both bounce.
+    Bump { x: f32, y: f32, loser: u32 }
+    /// The last seconds.
+    Late { left: u32 }
+    /// `winner` is 2 for an equal round.
+    Over { winner: u32 }
+}
+
+pub struct World {
+    pub seed: u32
+    /// It counts all ticks and never goes back, also in a new round.
+    pub t: u32 = 0
+    pub phase: Phase = .Title
+    /// Ticks in this phase.
+    pub age: u32 = 0
+    pub round: u32 = 0
+    /// Two people play. There is no bot and no title.
+    pub two: bool = false
+    pub drops: [Drop; 2] = [Drop { x: 12.0, y: 12.0, heading: 16384 }, Drop { x: 36.0, y: 36.0, heading: 49152 }]
+    /// The pads of the last tick: a press is new when the last pad does not have it.
+    pub last: [u32; 2] = [0, 0]
+    /// 0 is free, 1 is seat 0 and 2 is seat 1.
+    pub cells: Vec<u8>
+    pub score: [u32; 2] = [0, 0]
+    pub wins: [u32; 2] = [0, 0]
+    pub winner: u32 = 2
+    /// The largest part of the plate at a win against the bot, in tenths of a percent.
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub idol: Idol = Idol {}
+    pub flood: Flood = Flood {}
+    /// Ticks until a new bump is possible.
+    pub rest: u32 = 0
+    pub events: nullblood.feel.Events<Fact>
+}
+
+fn World.new(seed: u32, two: bool) -> World {
+    let w = World { seed, two, cells: Vec.filled<u8>(CELLS.to_u64(), 0), events: nullblood.feel.Events.new<Fact>() }
+    w.start(if two { .Ready } else { .Title })
+    if !two {
+        // The title opens in the middle of a round, so that the plate is not empty.
+        for _ in 0..OPENING { w.step([w.bot(0), w.bot(1)]) }
+        w.t = 0
+        w.events = nullblood.feel.Events.new<Fact>()
+    }
+    w
+}
+
+/// Starts a round in the same memory.
+fn World.start(mut w: World, phase: Phase) {
+    w.phase = phase
+    w.age = 0
+    w.round += 1
+    for c in mut w.cells { c = 0 }
+    w.score = [0, 0]
+    w.winner = 2
+    w.drops = [Drop { x: 12.0, y: 12.0, heading: 16384 }, Drop { x: 36.0, y: 36.0, heading: 49152 }]
+    w.idol = Idol {}
+    w.flood = Flood {}
+    w.rest = 0
+    for i in 0..2 {
+        let d = w.drops[i]
+        w.claim(i.to_u32(), d.x, d.y, 3.2)
+    }
+}
+
+fn World.tell(mut w: World, what: Fact) { w.events.emit(w.t.to_u64(), what) }
+
+/// The owner of a cell: 0 is free. A point outside the plate is free.
+pub fn World.owner(w: World, x: f32, y: f32) -> u8 {
+    let side = SIDE.to_f32()
+    if x < 0.0 || y < 0.0 || x >= side || y >= side { return 0 }
+    w.cells[(y.to_u32() * SIDE + x.to_u32()).to_u64()]
+}
+
+/// Gives the disc to `seat`.
+fn World.claim(mut w: World, seat: u32, x: f32, y: f32, r: f32) {
+    let last = SIDE.to_f32() - 1.0
+    let (x0, x1) = (std.num.clamp(x - r, 0.0, last).to_u32(), std.num.clamp(x + r, 0.0, last).to_u32())
+    let (y0, y1) = (std.num.clamp(y - r, 0.0, last).to_u32(), std.num.clamp(y + r, 0.0, last).to_u32())
+    let mark = (seat + 1).to_u8()
+    for cy in y0..y1 + 1 {
+        for cx in x0..x1 + 1 {
+            let (dx, dy) = (cx.to_f32() + 0.5 - x, cy.to_f32() + 0.5 - y)
+            if dx * dx + dy * dy > r * r { continue }
+            let at = (cy * SIDE + cx).to_u64()
+            let old = w.cells[at]
+            if old == mark { continue }
+            if old != 0 { w.score[(old - 1).to_u64()] -= 1 }
+            w.cells[at] = mark
+            w.score[seat.to_u64()] += 1
+        }
+    }
+}
+
+/// The part of the plate of a seat, in tenths of a percent.
+pub fn World.share(w: World, seat: u32) -> u32 { w.score[seat.to_u64()] * 1000 / CELLS }
+
+/// The shortest way from one heading to another, -32768 to 32767.
+fn turn_to(from: i32, to: i32) -> i32 { ((to - from + 98304) % FULL_TURN) - 32768 }
+
+/// The heading that a pad asks for. At a wall, the drop flows along it. A finger can hold it in a corner.
+fn aim(d: Drop, pad: u32) -> i32 {
+    let want = if pad & STEERS != 0 { ((pad & 63) * 1024).to_i32() } else { d.heading }
+    let (dx, dy) = Drop { heading: want, ..d }.ahead()
+    let far = SIDE.to_f32() - WALL - 0.05
+    let near = WALL + 0.05
+    let wx = (d.x <= near && dx < -0.01) || (d.x >= far && dx > 0.01)
+    let wy = (d.y <= near && dy < -0.01) || (d.y >= far && dy > 0.01)
+    if !wx && !wy { return want }
+    let (hx, hy) = d.ahead()
+    let right: i32 = 0
+    let up: i32 = 16384
+    let left: i32 = 32768
+    let down: i32 = 49152
+    if wx && wy {
+        if pad & STEERS != 0 { return want }
+        // A corner: leave along the wall that is nearer to the present direction.
+        let (out_x, out_y) = (if d.x < 24.0 { right } else { left }, if d.y < 24.0 { up } else { down })
+        return if hx.abs() < hy.abs() { out_x } else { out_y }
+    }
+    // One wall: slide the way that the pad leans, or go on. In a corner, turn back.
+    let side = if wx { if dy.abs() > 0.05 { dy } else { hy } } else { if dx.abs() > 0.05 { dx } else { hx } }
+    let at = if wx { d.y } else { d.x }
+    if pad & STEERS != 0 && side.abs() > 0.05 { return if wx { if side > 0.0 { up } else { down } } else { if side > 0.0 { right } else { left } } }
+    let onward = if side >= 0.0 { at < far } else { at <= near }
+    if wx { if onward { up } else { down } } else { if onward { right } else { left } }
+}
+
+fn World.flow(mut w: World, seat: u32, pad: u32) {
+    let i = seat.to_u64()
+    let d = w.drops[i]
+    let miss = turn_to(d.heading, aim(d, pad))
+    let turn = if miss.abs() < 6 { miss } else { std.num.clamp(miss / 5, -TURN, TURN) }
+    d.heading = (d.heading + turn + FULL_TURN) % FULL_TURN
+    let (dx, dy) = d.ahead()
+    // The drop claims the cells below it, so look at the metal in front of it.
+    let mine = w.owner(d.x + dx * 3.0, d.y + dy * 3.0) == (seat + 1).to_u8()
+    d.home = if mine { std.num.min(d.home + 3, 15) } else if d.home > 2 { d.home - 2 } else { 0 }
+    let goal = if d.slow > 0 { THROWN } else if d.is_home() { HOME } else { FLOW }
+    d.speed += (goal - d.speed) * 0.12
+    if d.slow > 0 { d.slow -= 1 }
+    let far = SIDE.to_f32() - WALL
+    d.x = std.num.clamp(d.x + dx * d.speed + d.kx, WALL, far)
+    d.y = std.num.clamp(d.y + dy * d.speed + d.ky, WALL, far)
+    d.kx *= 0.88
+    d.ky *= 0.88
+    if d.kx.abs() + d.ky.abs() < 0.002 {
+        d.kx = 0.0
+        d.ky = 0.0
+    }
+    w.drops[i] = d
+}
+
+/// The drop on its own metal wins. Else both bounce.
+fn World.bump(mut w: World) {
+    if w.rest > 0 { w.rest -= 1 }
+    let (a, b) = (w.drops[0], w.drops[1])
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let far = (dx * dx + dy * dy).sqrt()
+    if far >= TOUCH || w.rest > 0 { return }
+    let (nx, ny): (f32, f32) = if far > 0.01 { (dx / far, dy / far) } else { (1.0, 0.0) }
+    let loser: u32 = if a.is_home() == b.is_home() { 2 } else if a.is_home() { 1 } else { 0 }
+    w.rest = 18
+    for i in 0..2 {
+        if loser != 2 && loser.to_u64() != i { continue }
+        let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+        let push: f32 = if loser == 2 { 0.36 } else { 0.62 }
+        let d = w.drops[i]
+        d.kx = nx * side * push
+        d.ky = ny * side * push
+        d.slow = if loser == 2 { 12 } else { SLOW }
+        d.home = 0
+        // The drop turns away. This does not depend on the bits of an arc tangent.
+        let (hx, hy) = d.ahead()
+        if (hx * nx + hy * ny) * side < 0.0 { d.heading = (d.heading + 32768) % FULL_TURN }
+        w.drops[i] = d
+    }
+    w.tell(.Bump { x: a.x + dx * 0.5, y: a.y + dy * 0.5, loser })
+}
+
+/// A place with the same distance from both drops, and not near them.
+fn World.fair_place(w: World) -> (f32, f32) {
+    let r = nullblood.feel.Rand.at(w.seed, w.round.to_u64(), w.idol.count)
+    let (a, b) = (w.drops[0], w.drops[1])
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let far = std.num.max((dx * dx + dy * dy).sqrt(), 0.01)
+    let (px, py) = (-dy / far, dx / far)
+    let (mx, my) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+    let best = (24.0f32, 24.0f32)
+    let best_score: f32 = -1000.0
+    for _ in 0..8 {
+        let k = r.range(-26.0, 26.0)
+        let (x, y) = (mx + px * k, my + py * k)
+        let out = std.num.max(std.num.max(7.0 - x, x - 41.0), std.num.max(7.0 - y, y - 41.0))
+        // A place on the plate is most important. Then it needs some distance from the drops.
+        let away = std.num.min((k * k + far * far * 0.25).sqrt(), 14.0)
+        let score = away - std.num.max(out, 0.0) * 20.0
+        if score > best_score {
+            best_score = score
+            best = (std.num.clamp(x, 7.0, 41.0), std.num.clamp(y, 7.0, 41.0))
+        }
+    }
+    best
+}
+
+fn World.serve_idol(mut w: World) {
+    if w.idol.age == 0 {
+        if w.idol.wait > 0 {
+            w.idol.wait -= 1
+            return
+        }
+        let (x, y) = w.fair_place()
+        w.idol = Idol { x, y, age: 1, wait: IDOL_WAIT, count: w.idol.count + 1 }
+        w.tell(.Rise { x, y })
+        return
+    }
+    w.idol.age += 1
+    let g = w.idol
+    if g.age == IDOL_WARN { w.tell(.Stand { x: g.x, y: g.y }) }
+    if g.age < IDOL_WARN { return }
+    let far: [f32; 2] = [0.0; 2]
+    for i in 0..2 {
+        let (dx, dy) = (w.drops[i].x - g.x, w.drops[i].y - g.y)
+        far[i] = dx * dx + dy * dy
+    }
+    if std.num.min(far[0], far[1]) > IDOL_REACH * IDOL_REACH { return }
+    // Equal distances are rare: then the idols take turns.
+    let seat: u32 = if far[0] == far[1] { g.count % 2 } else if far[0] < far[1] { 0 } else { 1 }
+    w.idol.age = 0
+    w.flood = Flood { x: g.x, y: g.y, age: 1, seat }
+    w.tell(.Burst { x: g.x, y: g.y, seat })
+}
+
+fn World.spread(mut w: World) {
+    let f = w.flood
+    if f.age == 0 { return }
+    let k = 1.0 - f.age.to_f32() / FLOOD_TICKS.to_f32()
+    w.claim(f.seat, f.x, f.y, FLOOD * (1.0 - k * k))
+    w.flood.age = if f.age >= FLOOD_TICKS { 0 } else { f.age + 1 }
+}
+
+fn World.play(mut w: World, pads: [u32; 2]) {
+    w.flow(0, pads[0])
+    w.flow(1, pads[1])
+    w.bump()
+    w.serve_idol()
+    w.spread()
+    // The order changes in each tick, so that no seat has an advantage.
+    for i in 0..2 {
+        let seat = (i.to_u32() + w.t) % 2
+        let d = w.drops[seat.to_u64()]
+        w.claim(seat, d.x, d.y, REACH)
+    }
+}
+
+impl nullblood.duel.Duel for World {
+    fn meet(seed: u32) -> World { World.new(seed, true) }
+
+    fn pad(w: World, input: nullblood.Input, seat: u32) -> u32 { read_pad(w.last[seat.to_u64()], input) }
+
+    fn step(mut w: World, pads: [u32; 2]) {
+        w.t += 1
+        w.age += 1
+        let press = pads[0] & PRESS & (w.last[0] ^ PRESS) != 0 || pads[1] & PRESS & (w.last[1] ^ PRESS) != 0
+        w.last = pads
+        match w.phase {
+            .Title => {
+                w.play(pads)
+                if w.age >= ROUND { w.start(.Title) }
+            }
+            .Ready => {
+                // Nobody moves, but each drop can turn.
+                for i in 0..2 {
+                    let d = w.drops[i]
+                    d.heading = (d.heading + std.num.clamp(turn_to(d.heading, aim(d, pads[i])) / 5, -TURN, TURN) + FULL_TURN) % FULL_TURN
+                    w.drops[i] = d
+                }
+                if w.age % 30 == 1 && w.age < READY { w.tell(.Count { left: 3 - w.age / 30 }) }
+                if w.age >= READY {
+                    w.phase = .Play
+                    w.age = 0
+                    w.tell(.Go)
+                }
+            }
+            .Play => {
+                w.play(pads)
+                let left = ROUND - w.age
+                if left > 0 && left <= 300 && left % 60 == 0 { w.tell(.Late { left: left / 60 }) }
+                if left == 0 {
+                    w.phase = .End
+                    w.age = 0
+                    w.winner = if w.score[0] == w.score[1] { 2 } else if w.score[0] > w.score[1] { 0 } else { 1 }
+                    if w.winner < 2 { w.wins[w.winner.to_u64()] += 1 }
+                    if !w.two && w.winner == 0 { w.record = nullblood.keep_most(mut w.best, w.share(0)) }
+                    w.tell(.Over { winner: w.winner })
+                }
+            }
+            .End => { if w.age > AGAIN && press { w.start(.Ready) } }
+        }
+    }
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World.new(seed, false) }
+
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.two { .Never } else if w.phase == .Ready || w.phase == .Play { .Play } else { .Title } } }
+    fn again(mut w: World) { w.start(.Ready) }
+
+    /// Alone: the bot has seat 1. On the title, the bot plays against itself.
+    fn tick(mut w: World, input: nullblood.Input) {
+        if w.phase == .Title {
+            let mine = read_pad(0, input)
+            if mine & PRESS == 0 {
+                w.step([w.bot(0), w.bot(1)])
+                return
+            }
+            w.start(.Ready)
+            w.last = [mine, 0]
+        }
+        w.step([w.pad(input, 0), if w.two { 0 } else { w.bot(1) }])
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best, 0, 1000) }
+
+    fn state(w: World) -> str {
+        let phase = match w.phase { .Title => "title", .Ready => "ready", .Play => "play", .End => "end" }
+        let (a, b, g, f) = (w.drops[0], w.drops[1], w.idol, w.flood)
+        "{\"seed\":${w.seed},\"t\":${w.t},\"phase\":\"$phase\",\"age\":${w.age},\"round\":${w.round},\"two\":${w.two},\"a\":${a.text()},\"b\":${b.text()},\"pads\":[${w.last[0]},${w.last[1]}],\"score\":{\"a\":${w.score[0]},\"b\":${w.score[1]}},\"wins\":{\"a\":${w.wins[0]},\"b\":${w.wins[1]}},\"winner\":${w.winner},\"best\":${w.best},\"idol\":[${g.x},${g.y},${g.age},${g.wait},${g.count}],\"flood\":[${f.x},${f.y},${f.age},${f.seat}],\"rest\":${w.rest},\"cells\":${digest(w.cells)}}"
+    }
+}
+
+fn Drop.text(d: Drop) -> str {
+    "{\"x\":${d.x},\"y\":${d.y},\"heading\":${d.heading},\"speed\":${d.speed},\"kx\":${d.kx},\"ky\":${d.ky},\"slow\":${d.slow},\"home\":${d.home}}"
+}
+
+@overflow(wrap)
+fn digest(cells: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for c in cells { h = (h ^ c.to_u32()) * 16777619 }
+    h
+}

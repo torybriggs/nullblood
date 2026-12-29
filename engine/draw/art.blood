@@ -1,0 +1,100 @@
+/// A picture in the atlas that knows its size, its origin and its time.
+namespace nullblood.draw
+
+/// One frame in the atlas. `box` is the part of the picture that has color, so an empty border costs no place in the atlas.
+@derive(Copy)
+pub struct Frame { pub image: nullblood.r2d.Sprite, pub box: Box }
+
+/// One thing to show: a prop with one frame, or one movement of a character with some frames.
+pub struct Art {
+    pub frames: Vec<Frame>
+    /// Seconds for all frames.
+    pub seconds: f32 = 1.0
+    /// It stops at the last frame.
+    pub once: bool = false
+}
+
+/// Draws a picture into the atlas. `f` gets the pen and a time from 0 to 1. `scale` is texels for each unit: the size on the
+/// screen in pixels of the best device. The time of the last frame is just before 1, so a movement starts again with no stop.
+/// With `once` it is 1.
+pub fn paint(mut atlas: nullblood.r2d.Atlas, name: str, box: Box, scale: f32, f: (mut Pen, f32) -> (), frames: u32 = 1, seconds: f32 = 1.0, once: bool = false) -> Art
+    requires frames > 0 && seconds > 0.0 && scale > 0.0 && box.right > box.left && box.top > box.bottom
+{
+    let p = Pen.new(box, scale)
+    let list: Vec<Frame> = []
+    // The name, the size, the time, texels for each unit, the origin in texels from the top left, and for each frame its place in
+    // the atlas, its size and its place in the picture.
+    let note = "|${name},${p.w},${p.h},${seconds},${scale},${-box.left * scale},${box.top * scale}"
+    for i in 0..frames {
+        p.clear()
+        let last = if once && frames > 1 { frames - 1 } else { frames }
+        f(mut p, i.to_f32() / last.to_f32())
+        p.finish()
+        p.bleed()
+        let (x0, y0, x1, y1) = p.used()
+        let ink = Vec.with_capacity<f32>((x1 - x0) * (y1 - y0) * 4)
+        for y in y0..y1 { for k in (y * p.w + x0) * 4..(y * p.w + x1) * 4 { ink.push(p.ink[k]) } }
+        let image = atlas.store((x1 - x0).to_u32(), (y1 - y0).to_u32(), ink)
+        list.push(Frame { image, box: Box { left: box.left + x0.to_f32() / scale, right: box.left + x1.to_f32() / scale, top: box.top - y0.to_f32() / scale, bottom: box.top - y1.to_f32() / scale } })
+        note = "${note},${image.at & 0xffff},${image.at >> 16},${x1 - x0},${y1 - y0},${x0},${y0}"
+    }
+    atlas.notes = "${atlas.notes}${note}"
+    Art { frames: move list, seconds, once }
+}
+
+/// The texels with color and one more on each side: left, top, and the first ones after them. An empty picture keeps one texel.
+priv fn Pen.used(p: Pen) -> (u64, u64, u64, u64) {
+    let (x0, y0, x1, y1) = (p.w, p.h, 0u64, 0u64)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if p.ink[(y * p.w + x) * 4 + 3] <= 0.0 { continue }
+            x0 = std.num.min(x0, x)
+            y0 = std.num.min(y0, y)
+            x1 = std.num.max(x1, x + 1)
+            y1 = y + 1
+        }
+    }
+    if x1 == 0 { return (0, 0, 1, 1) }
+    (if x0 > 0 { x0 - 1 } else { 0 }, if y0 > 0 { y0 - 1 } else { 0 }, std.num.min(x1 + 1, p.w), std.num.min(y1 + 1, p.h))
+}
+
+/// Gives the clear texels at a border the color of the border. Then the filter of the GPU makes no dark line there.
+priv fn Pen.bleed(mut p: Pen) {
+    for y in 1..p.h - 1 {
+        for x in 1..p.w - 1 {
+            let at = (y * p.w + x) * 4
+            if p.ink[at + 3] > 0.0 { continue }
+            let sum = [0.0f32; 4]
+            for near in [at - 4, at + 4, at - p.w * 4, at + p.w * 4] {
+                // Not a clear texel that has a color since this pass.
+                if p.ink[near + 3] > CLEAR { for k in 0u64..4 { sum[k] += p.ink[near + k] } }
+            }
+            if sum[3] > 0.0 {
+                for k in 0u64..3 { p.ink[at + k] = sum[k] / sum[3] * CLEAR }
+                p.ink[at + 3] = CLEAR
+            }
+        }
+    }
+}
+
+/// An alpha that the atlas writes as 0.
+const CLEAR: f32 = 0.001
+
+/// The frame at a time in seconds.
+pub fn Art.at(a: Art, seconds: f32) -> Frame
+    requires a.frames.len() > 0 && a.seconds > 0.0
+{
+    let n = a.frames.len()
+    let t = std.f32.max(seconds, 0.0) / a.seconds
+    let part = if a.once { std.f32.min(t, 1.0) } else { t.fract() }
+    a.frames[std.num.min((part * n.to_f32()).to_u64(), n - 1)]
+}
+
+/// Shows a picture with its origin at (x, y). `side` is -1 for a figure that looks to the left, and a size.
+pub fn Art.show(a: Art, mut c: nullblood.r2d.Canvas, x: f32, y: f32, seconds: f32 = 0.0, side: f32 = 1.0, size: f32 = 1.0, turn: f32 = 0.0, look: nullblood.r2d.Style = nullblood.r2d.Style {}) {
+    let f = a.at(seconds)
+    let b = f.box
+    c.push(x, y, turn, side * size, size)
+    c.sprite(f.image, (b.left + b.right) * 0.5, (b.bottom + b.top) * 0.5, b.right - b.left, b.top - b.bottom, look)
+    c.pop()
+}

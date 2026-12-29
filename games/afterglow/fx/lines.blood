@@ -1,0 +1,122 @@
+/// Lines that stay behind the bike: ribbons of light, and the marks of the tires on the road.
+namespace afterglow.fx
+
+const POINTS: u64 = 64
+
+@derive(Copy)
+struct Knot { x: f32 = 0.0, y: f32 = 0.0, heat: f32 = 0.0 }
+
+/// Each point keeps the heat that it had when it was made, and cools down.
+pub struct Ribbon {
+    knots: [Knot; 64] = [Knot {}; 64]
+    width: f32 = 0.1
+    /// Heat that goes away in one second.
+    cool: f32 = 2.0
+    color: math.Vec3 = math.Vec3.ONE
+    z: f32 = 0.0
+    alive: bool = false
+    wait: f32 = 0.0
+}
+
+fn Ribbon.cut(mut r: Ribbon) { r.alive = false }
+
+/// Moves the head to (x, y). `heat` is 0 to 1.
+fn Ribbon.step(mut r: Ribbon, x: f32, y: f32, heat: f32, dt: f32) {
+    if !r.alive {
+        if heat < 0.01 { return }
+        for i in 0..POINTS { r.knots[i] = Knot { x, y } }
+        r.alive = true
+    }
+    r.wait += dt
+    let far = (r.knots[1].x - x).abs() + (r.knots[1].y - y).abs()
+    if r.wait > 1.0 / 90.0 || far > 0.4 {
+        r.wait = 0.0
+        let i = POINTS - 1
+        while i > 0 {
+            r.knots[i] = r.knots[i - 1]
+            i -= 1
+        }
+    }
+    let most = heat
+    for i in 1..POINTS {
+        let h = std.f32.max(0.0, r.knots[i].heat - dt * r.cool)
+        r.knots[i].heat = h
+        most = std.f32.max(most, h)
+    }
+    r.knots[0] = Knot { x, y, heat }
+    r.alive = most > 0.01
+}
+
+priv fn flame_width(run: f32, heat: f32) -> f32 { std.f32.min(1.0, 0.18 + run * 0.6) * (1.5 - 0.5 * heat) }
+
+fn Ribbon.write(r: Ribbon, mut out: [f32], mut at: u64) {
+    if !r.alive { return }
+    let color = packed(r.color)
+    let flame = r.width > 0.15
+    let run: f32 = 0.0
+    for i in 1..POINTS {
+        let (a, b) = (r.knots[i], r.knots[i - 1])
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let long = (dx * dx + dy * dy).sqrt()
+        if long < 0.001 || a.heat + b.heat < 0.01 { continue }
+        let before = run
+        run += long
+        let heat = (a.heat + b.heat) * 0.5
+        // A flame starts thin at the motor and gets wide while it cools down.
+        let (tail, head) = (flame_width(run, a.heat), flame_width(before, b.heat))
+        let wide = r.width / long * (if flame { tail } else { 0.35 + 0.65 * heat.sqrt() })
+        // The part after the point of the kind: how thin the head of this piece is against its tail.
+        let shape: f32 = if flame { 0.5 + 0.49 * std.f32.min(1.0, head / tail) } else { 0.0 }
+        put_card(mut out, at, math.Vec3.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, r.z), math.Vec3.new(dx * 0.5, dy * 0.5, 0.0), math.Vec3.new(0.0 - dy * wide, dx * wide, 0.0), math.Vec4.new(RIBBON + shape, a.heat, color, b.heat))
+        at += 1
+    }
+}
+
+const MARKS: u64 = 700
+
+@derive(Copy)
+struct Mark { x: f32 = 0.0, y: f32 = 0.0, dx: f32 = 0.1, dy: f32 = 0.0, dark: f32 = 0.0, hot: f32 = 0.0 }
+
+pub struct Tracks {
+    marks: Vec<Mark> = []
+    head: u64 = 0
+    last: [Knot; 2] = [Knot { x: 1.0e9 }; 2]
+}
+
+fn Tracks.clear(mut t: Tracks) {
+    t.marks.clear()
+    t.head = 0
+    t.lift(0)
+    t.lift(1)
+}
+
+fn Tracks.lift(mut t: Tracks, wheel: u64) { t.last[wheel].x = 1.0e9 }
+
+/// The wheel touches the ground here.
+fn Tracks.touch(mut t: Tracks, wheel: u64, x: f32, y: f32, dark: f32, hot: f32) {
+    let (dx, dy) = (x - t.last[wheel].x, y - t.last[wheel].y)
+    let far = (dx * dx + dy * dy).sqrt()
+    if far < 0.22 { return }
+    if far < 1.4 && dark > 0.01 {
+        let m = Mark { x: x - dx * 0.5, y: y - dy * 0.5, dx: dx * 0.52, dy: dy * 0.52, dark, hot }
+        if t.marks.len() < MARKS { t.marks.push(m) } else { t.marks[t.head] = m }
+        t.head = (t.head + 1) % MARKS
+    }
+    t.last[wheel] = Knot { x, y }
+}
+
+fn Tracks.cool(mut t: Tracks, dt: f32) {
+    let keep = std.f32.exp(-2.6 * dt)
+    for m in mut t.marks { m.hot = m.hot * keep }
+}
+
+fn Tracks.write(t: Tracks, mut out: [f32], mut at: u64) {
+    for m in t.marks {
+        // A bike that rolls back makes marks to the left: each card must turn the same way.
+        let side: f32 = if m.dx < 0.0 { -1.0 } else { 1.0 }
+        let long = (m.dx * m.dx + m.dy * m.dy).sqrt()
+        let (nx, ny) = (0.0 - m.dy * side / long, m.dx * side / long)
+        put_card(mut out, at, math.Vec3.new(m.x + nx * 0.025, m.y + ny * 0.025, 0.0), math.Vec3.new(m.dx * side, m.dy * side, 0.0), math.Vec3.new(0.0, 0.0, -0.085), math.Vec4.new(TRACK, m.dark, 0.0, m.hot))
+        at += 1
+    }
+}

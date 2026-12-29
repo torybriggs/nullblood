@@ -1,0 +1,170 @@
+#!/usr/bin/env node
+// Does Slumberfell stay in its budget on the Mac? tools/budget [--view NAME] [--dist DIR] [--beside DIR] [--times] [--json] | --saved COMMIT | --reference
+// 1. ms for one full picture of each view, in WebKit at 1902x1074, medium, the GPU alone. The build and a saved reference take turns.
+//    A view fails above 3.2 ms in two runs, one after the other. The percent beside the reference is for the share of a piece: the sky may take 4 %,
+//    each other piece 2 %.
+//    `NOT VALID`: the reference took more than 10 % above its saved time, so the Mac was slow. That is no pass and no failure. Do it again.
+// 2. The shimmer of `tools/clear` in Chrome. The same code gives the same number.
+// While you work, measure one view: `--view lake`. Run all one time, before you ask for a merge: tools/build slumberfell && tools/budget
+// A change of text, tests, sound or tools needs no budget. A full run of a clean checkout with a new build is saved for its commit, and `--saved` prints it.
+// `--times` leaves out the shimmer. `--dist` is the folder of another build. `--beside` compares with that build in place of the reference, and only the times. Exit code: 0 pass, 1 above a limit, 2 no result, 3 not valid.
+// A full run asks for a quiet window: up to 3 minutes in which no other job starts, and then none for 5 minutes (`tools/gpu --quiet`).
+// The reference is our own build and is not in the repository. Without it, compare with a build that you made: `--beside DIR`.
+// It is ~/.cache/ichor/budget/<commit>/slumberfell: a copy of `dist/slumberfell` of that commit. A commit from before 2026-12-29 has it as `wold`. This does not prove a phone.
+// A commit that changes `tools/clear` or this tool measures the reference again in the same commit: `--reference` prints the new CLEAR and SHIMMER.
+// This tool stops when `tools/clear` is not the one of the reference. The limits and the rules are in tools/lib/budget.mjs.
+import { execFile, execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir, loadavg } from 'node:os'
+import { basename, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+import { args } from './lib/args.mjs'
+import { again, CLEAR, judge, LIMIT_MS, LIMITS, REFERENCE, SHIMMER, TIMES } from './lib/budget.mjs'
+import { root } from './lib/files.mjs'
+import { folderOf } from './lib/old.mjs'
+import { mac } from './lib/os.mjs'
+import { servePages } from './lib/pages.mjs'
+import { withSafari } from './lib/safari.mjs'
+import { underGPU } from './harness/run.mjs'
+
+/**
+ * Each view starts a new game. It waits `wait` ticks, holds `keys` for `ticks` ticks, and lets them go for `after` ticks.
+ * `hand` and `lake` are saved games: beside the great hand in the afternoon, and at the lake at noon. `night` swims beside the shrine with the lamp.
+ */
+const VIEWS = {
+  title: { ticks: 120, title: true },
+  start: { ticks: 200 },
+  run: { ticks: 420, keys: ['ShiftLeft', 'KeyW'] },
+  camp: { ticks: 200, seed: 77 },
+  hand: { ticks: 300, saved: 'knot=4\nhour=15.3\n' },
+  lake: { ticks: 200, saved: 'knot=3\nhour=12\n' },
+  night: { wait: 200, ticks: 1140, after: 30, keys: ['KeyW'], saved: 'knot=3\nhour=23\n' },
+}
+/** Runs in the page. It goes to a view, and gives nothing. */
+const go = ({ wait = 0, ticks, after = 1, title, keys = [], seed = 1, saved }) => `
+  const press = (type, code) => dispatchEvent(new KeyboardEvent(type, { code, key: code, bubbles: true }))
+  const keys = ${JSON.stringify(keys)}
+  nullblood.reset(${seed}${saved ? `, { saved: ${JSON.stringify(saved)} }` : ''})
+  if (!${!!title}) { nullblood.step(10); press('keydown', 'Enter'); nullblood.step(4); press('keyup', 'Enter') }
+  nullblood.step(${wait})
+  for (const key of keys) press('keydown', key)
+  nullblood.step(${ticks})
+  for (const key of keys) press('keyup', key)
+  nullblood.step(${after})
+  // A new view can wait for a shader, and then the game draws no picture.
+  for (let i = 0; i < 6; i++) { nullblood.draw(); await nullblood.idle(); await nullblood.settled }`
+const ROUNDS = 4
+
+const { values: o } = args(import.meta.url, { options: { dist: { type: 'string', default: join(root, 'dist') }, beside: { type: 'string' }, times: { type: 'boolean' }, json: { type: 'boolean' }, inside: { type: 'boolean' }, reference: { type: 'boolean' }, view: { type: 'string' }, saved: { type: 'string' } } })
+const home = join(homedir(), '.cache/ichor/budget')
+const builds = { now: resolve(o.dist), reference: o.beside ? resolve(o.beside) : join(home, REFERENCE) }
+const other = o.beside ? basename(builds.reference) : REFERENCE
+if (o.beside) o.times = true
+const median = (list) => list.toSorted((a, b) => a - b)[list.length >> 1]
+
+/** ms for one picture, for each view and each build. */
+async function times(views) {
+  const pages = await servePages((path) => { const [, build, ...rest] = path.split('/'); return join(builds[build], ...rest) })
+  const open = async (page, build) => {
+    await page.size(951, 537)
+    await page.open(`${pages.base}/${build}/${folderOf(builds[build], 'slumberfell')}/?paused&pace=0&seed=1&quality=medium&scale=2`)
+    await page.run('while (!window.ready) await new Promise((r) => setTimeout(r, 20)); await ready; window.nullblood ??= window.ichor; await nullblood.settled')
+  }
+  // WebKit answers too early at first, and the next sample then has that work too. So the first three samples do not count.
+  const time = (page) => page.run(`
+    const list = []
+    for (let i = 0; i < 12; i++) { const from = performance.now(); for (let k = 0; k < 5; k++) nullblood.draw(); await nullblood.idle(); list.push((performance.now() - from) / 5) }
+    return list.slice(3)`)
+  const rows = {}
+  try {
+    await withSafari((now) => withSafari(async (reference) => {
+      const both = { now, reference }
+      for (const [build, page] of Object.entries(both)) await open(page, build)
+      for (const [view, state] of Object.entries(views)) {
+        const ms = { now: [], reference: [] }
+        for (const page of Object.values(both)) await page.run(go(state))
+        for (let i = 0; i < ROUNDS; i++) for (const [build, page] of Object.entries(both)) ms[build].push(...await time(page))
+        const size = await now.run('const p = nullblood.perf(); return `${p.sceneWidth}x${p.sceneHeight}`')
+        rows[view] = { now: median(ms.now), reference: median(ms.reference), size }
+      }
+      for (const [build, page] of Object.entries(both)) { const errors = await page.run('return [...nullblood.errors]'); if (errors.length) throw Error(`${build}: ${errors.join('\n')}`) }
+    }, 150), 150)
+  } finally { pages.close() }
+  return rows
+}
+
+if (o.inside) {
+  await underGPU([], o.view ? false : 'quiet') // A full run asks for a window with no other jobs.
+  const views = o.view ? { [o.view]: VIEWS[o.view] } : VIEWS, runs = [await times(views)]
+  if (again(runs[0])) runs.push(await times(views))
+  console.log(JSON.stringify({ runs, load: loadavg().map((x) => Math.round(x)) }))
+  process.exit()
+}
+/** One line for a saved result. */
+const about = (r) => `${r.pass ? 'pass' : 'ABOVE'}: ${r.commit}, main ${r.main} is ${r.current ? 'in it' : 'not in it'}, tools/clear ${r.clear}, ${r.time}`
+if (o.saved) {
+  const file = join(home, 'results', `${execFileSync('git', ['rev-parse', '--short=8', o.saved], { encoding: 'utf8' }).trim()}.json`)
+  if (!existsSync(file)) { console.error(`tools/budget: no saved result for ${o.saved}`); process.exit(2) }
+  const r = JSON.parse(readFileSync(file, 'utf8'))
+  console.log(about(r))
+  process.exit(r.pass ? 0 : 1)
+}
+if (o.view && !(o.view in VIEWS) && !(o.view in LIMITS)) { console.error(`tools/budget: no view ${o.view}. Views: ${Object.keys({ ...VIEWS, ...LIMITS }).join(', ')}`); process.exit(2) }
+for (const [build, folder] of Object.entries(builds)) if (!existsSync(join(folder, folderOf(folder, 'slumberfell'), 'index.html'))) { console.error(`tools/budget: no build (${build}) in ${folder}${build === 'reference' && !o.beside ? '. Compare with a copy of your own dist/: --beside DIR' : ''}`); process.exit(2) }
+
+const node = async (...list) => JSON.parse((await promisify(execFile)(process.execPath, list, { maxBuffer: 64 << 20 })).stdout.trim().split('\n').at(-1))
+// Sound outputs that a dead test left open can take some cores of the Mac (2026-12-29: four).
+const [sound, memory] = !mac ? [0, 0] : execFileSync('ps', ['-A', '-o', '%cpu=,rss=,comm='], { encoding: 'utf8' }).split('\n').find((l) => l.endsWith('/coreaudiod'))?.trim().split(/ +/).map(Number) ?? [0, 0]
+if (mac) console.error(`${sound > 50 ? 'WARNING: ' : ''}coreaudiod uses ${sound} % of a core and ${Math.round(memory / 1024)} MB.${sound > 50 ? ' So the times can be too high. `pmset -g assertions` shows who has an open sound output.' : ''}`)
+/** The shimmer of a build. `tools/gpu` decides how many views run together. */
+const shimmer = async (dist, views = Object.keys(LIMITS)) => Object.assign({}, ...await Promise.all(views.map((view) => node(join(root, 'tools/clear'), view, '--query', 'fine=2', '--json', '--dist', dist))))
+const clear = createHash('sha256').update(readFileSync(join(root, 'tools/clear'))).digest('hex').slice(0, 12)
+if (o.reference) {
+  const rows = Object.entries(await shimmer(builds.reference)).map(([view, r]) => `${view}: ${r.shimmer.toFixed(2)}`)
+  console.log(`export const CLEAR = '${clear}', SHIMMER = { ${rows.join(', ')} }`)
+  process.exit()
+}
+if (!o.times && clear !== CLEAR) { console.error('tools/budget: tools/clear is not the tool that measured the reference. Run tools/budget --reference and put its line into tools/lib/budget.mjs.'); process.exit(2) }
+
+// `lake` of the times is `valley` of the shimmer.
+const timed = !o.view || o.view in VIEWS, clears = Object.keys(LIMITS).filter((v) => !o.view || v === o.view || (v === 'valley' && o.view === 'lake'))
+const git = (...list) => execFileSync('git', list, { cwd: root, encoding: 'utf8' }).trim()
+const commit = git('rev-parse', '--short=8', 'HEAD'), before = git('status', '--porcelain')
+const print = o.json ? () => {} : console.log
+const result = {}
+let above = 0
+const line = (bad, name, value, limit, rest) => { above += bad; print(`${bad ? 'ABOVE' : 'ok   '} ${name.padEnd(7)} ${value.toFixed(2)}  limit ${limit}${rest}`) }
+const percent = (now, then) => `${((now / then - 1) * 100).toFixed(1)} %`
+if (timed) {
+  const { runs, load } = await node(import.meta.filename, '--inside', '--dist', builds.now, ...o.beside ? ['--beside', builds.reference] : [], ...o.view ? ['--view', o.view] : [])
+  const verdict = judge(runs)
+  Object.assign(result, { runs, load, ...verdict })
+  print('ms for one picture, WebKit, the GPU alone')
+  for (const [i, run] of runs.entries()) {
+    if (i) print('again, because a view was above the limit')
+    for (const [view, r] of Object.entries(run)) line(verdict.above.includes(view), view, r.now, LIMIT_MS, `  ${other}: ${r.reference.toFixed(2)}  ${percent(r.now, r.reference)}  ${r.size}`)
+  }
+  if (verdict.slow.length) {
+    const worst = (v) => Math.max(...runs.map((run) => run[v].reference)).toFixed(2)
+    print(`NOT VALID: the Mac was slow. The reference took ${verdict.slow.map((v) => `${worst(v)} ms in place of ${TIMES[v].toFixed(2)} (${v})`).join(', ')}. Load ${load.join(' ')}`)
+    if (o.json) console.log(JSON.stringify(result))
+    process.exit(3)
+  }
+}
+if (!o.times && clears.length) {
+  result.shimmer = await shimmer(builds.now, clears)
+  print('shimmer, Chrome')
+  for (const [view, r] of Object.entries(result.shimmer)) line(r.shimmer > LIMITS[view], view, r.shimmer, LIMITS[view], `  ${REFERENCE}: ${SHIMMER[view].toFixed(2)}  ${percent(r.shimmer, SHIMMER[view])}  error ${r.error.toFixed(2)}  fine ${r.fine.toFixed(2)}  ${r.drawn}`)
+}
+Object.assign(result, { pass: !above, commit, main: git('rev-parse', '--short=8', 'main'), clear, time: new Date().toISOString() })
+result.current = git('merge-base', 'main', 'HEAD') === git('rev-parse', 'main')
+// Only a full run says something about a commit: of a clean checkout, and of a build that is newer than the commit.
+const fresh = statSync(join(builds.now, 'slumberfell/game.wasm')).mtimeMs / 1000 >= Number(git('log', '-1', '--format=%ct'))
+if (!o.view && !o.times && builds.now === join(root, 'dist') && fresh && !before && !git('status', '--porcelain') && commit === git('rev-parse', '--short=8', 'HEAD')) {
+  mkdirSync(join(home, 'results'), { recursive: true })
+  writeFileSync(join(home, 'results', `${commit}.json`), JSON.stringify(result))
+  print(`saved: ${about(result)}`)
+} else print('not saved: only a full run counts for a merge, in a clean checkout, with a build that is newer than the commit')
+if (o.json) console.log(JSON.stringify(result))
+process.exitCode = above ? 1 : 0

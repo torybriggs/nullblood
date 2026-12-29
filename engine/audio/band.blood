@@ -1,0 +1,83 @@
+/// A small band of real players: strings, a flute, horns and low drums, for notes that a game writes itself with `Audio.note`.
+/// The recordings are in `band.m4a` (1.3 MB, from `tools/cuts --band`), and a page has the file only when its game uses the band. It loads after the first picture.
+/// Until it is here, each instrument is a synth voice. All notes are MIDI notes, and `force` is 0 to 1.
+namespace nullblood.audio
+
+@derive(Copy)
+pub struct Band { file: File }
+
+/// The band. Call it when you need it: the first call starts the download.
+pub fn Audio.band(mut a: Audio) -> Band { Band { file: a.file("band.m4a") } }
+
+/// The strings from low to high. Each one has its place in the room.
+@derive(Copy, Eq)
+pub enum Bow { Bass, Cello, Viola, Violin }
+
+/// One string section from `midi`, for `seconds` and its fall: 4 seconds at most. Bass 32 to 36, Cello 34 to 62, Viola 53 to 64, Violin 60 to 78.
+priv fn Band.bowed(b: Band, bow: Bow, midi: f32, seconds: f32, force: f32) -> Layer {
+    let (tone, pan) = match bow {
+        .Bass => (b.file.tone(CUT_BASS, midi), 0.3f32)
+        .Cello => (b.file.tone(CUT_CELLO, midi), 0.38f32)
+        .Viola => (b.file.tone(CUT_VIOLA, midi), 0.05f32)
+        .Violin => (b.file.tone(CUT_VIOLIN, midi), -0.42f32)
+    }
+    // A recording that is tuned up is shorter. The fall ends before the recording does.
+    let long = (tone.to - tone.from) * exp2(tone.detune / -1200.0)
+    let decay = limit((long - seconds) * 1.3, 0.3, 2.2)
+    // The soft bow has less of the high part, as a real one.
+    Layer { filter: .Low, cutoff: 1400.0 + 5200.0 * force, attack: 0.09 - 0.05 * force, hold: seconds, decay, pan, ..tone }
+}
+
+/// One line of the strings.
+pub fn Band.bow(b: Band, bow: Bow, midi: f32, seconds: f32, force: f32 = 0.5) -> Sound {
+    let real = Sound { layers: Layers.of([b.bowed(bow, midi, seconds, force)]), gain: 0.2 + 0.25 * force, vary_pitch: 0.0, vary_gain: 0.12, send: 0.5, tonal: true }
+    b.file.or(real, Sound { gain: 0.8, ..chord([midi], seconds) })
+}
+
+/// A chord of the full strings: the first note is the cello, the last one the violins. The players do not start at one time.
+pub fn Band.strings(b: Band, notes: [f32], seconds: f32, force: f32 = 0.5) -> Sound {
+    let layers = Layers.of([])
+    for i in 0..notes.len() {
+        let bow: Bow = if i == 0 { .Cello } else if i + 1 == notes.len() { .Violin } else { .Viola }
+        layers.push(Layer { delay: [0.0f32, 0.03, 0.012, 0.045][i % 4], ..b.bowed(bow, notes[i], seconds, force) })
+    }
+    b.file.or(Sound { layers, gain: 0.08 + 0.14 * force, vary_pitch: 0.0, vary_gain: 0.08, send: 0.5, tonal: true }, chord(notes, seconds))
+}
+
+/// A flute, 58 to 86. The low octave has more air.
+pub fn Band.flute(b: Band, midi: f32, seconds: f32, force: f32 = 0.5) -> Sound {
+    let air = Layer { filter: .Low, cutoff: 2600.0 + 6000.0 * force, attack: 0.03, hold: std.num.min(seconds, 3.2), decay: 0.5, pan: 0.08, ..b.file.tone(CUT_FLUTE, midi) }
+    b.file.or(Sound { layers: Layers.of([air]), gain: 0.2 + 0.2 * force, vary_pitch: 0.0, vary_gain: 0.12, send: 0.5, tonal: true }, glass(midi, force, 0.6))
+}
+
+/// The horns, 48 to 62, for `seconds`: 2 at most.
+pub fn Band.horns(b: Band, midi: f32, seconds: f32, force: f32 = 0.7) -> Sound {
+    let bell = Layer { filter: .Low, cutoff: 900.0 + 4500.0 * force, attack: 0.012, hold: std.num.min(seconds, 1.9), decay: 0.5, pan: -0.2, ..b.file.tone(CUT_HORN, midi) }
+    b.file.or(Sound { layers: Layers.of([bell]), gain: 0.3 + 0.3 * force, vary_pitch: 0.0, vary_gain: 0.08, send: 0.45, tonal: true }, horn(midi, seconds))
+}
+
+/// A short stroke of the cellos, 45 to 59: the run of a fight. `n` counts the strokes, and each second one is another recording.
+pub fn Band.short(b: Band, midi: f32, n: u32, force: f32 = 0.7) -> Sound {
+    let stroke = Layer { filter: .Low, cutoff: 900.0 + 6500.0 * force, hold: 0.18 + 0.14 * force, decay: 0.3, pan: 0.3, ..b.file.tone(CUT_SHORT, midi, n) }
+    b.file.or(Sound { layers: Layers.of([stroke]), gain: 0.3 + 0.35 * force, vary_pitch: 0.0, vary_gain: 0.15, send: 0.3, tonal: true }, guitar(midi, force))
+}
+
+/// A kettle drum that has a note, 33 to 42.
+pub fn Band.kettle(b: Band, midi: f32, n: u32, force: f32 = 0.7) -> Sound {
+    let skin = Layer { filter: .Low, cutoff: 500.0 + 5000.0 * force, ..b.file.tone(CUT_TIMPANI, midi, n) }
+    b.file.or(Sound { layers: Layers.of([skin]), gain: 0.35 + 0.45 * force, vary_pitch: 0.0, vary_gain: 0.1, send: 0.35, tonal: true }, pulse(midi + 12.0, force))
+}
+
+/// The low drum. Below a `force` of 0.5 it is a soft beater from far. Above it, a hand drum gives the front of the stroke, so a phone can play it.
+pub fn Band.low_drum(b: Band, n: u32, force: f32 = 0.7) -> Sound {
+    let soft = force < 0.5
+    let layers = Layers.of([if soft { b.file.take(CUT_SOFT, n) } else { b.file.take(CUT_HARD, n) }])
+    if !soft { layers.push(Layer { gain: 0.25 + 0.5 * force, pan: -0.12, ..b.file.take(CUT_SKIN, n) }) }
+    b.file.or(Sound { layers, gain: 0.35 + 0.55 * force, vary_pitch: 0.03, vary_gain: 0.12, send: 0.35 }, drum(force))
+}
+
+/// The hand drum alone: the small strokes between the large ones.
+pub fn Band.hand_drum(b: Band, n: u32, force: f32 = 0.5) -> Sound {
+    let skin = Layer { filter: .Low, cutoff: 1200.0 + 6000.0 * force, ..b.file.take(CUT_SKIN, n) }
+    b.file.or(Sound { layers: Layers.of([skin]), gain: 0.35 + 0.5 * force, vary_pitch: 0.05, vary_gain: 0.2, send: 0.3 }, drum(force * 0.7))
+}

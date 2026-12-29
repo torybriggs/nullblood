@@ -1,0 +1,68 @@
+namespace nullblood.data
+
+const ROOM: str = "size 2\n# stone solid\n= plank plank\no drop\n@ start\nlayer back\n..o\nlayer walls\n#..o\n#@=\n####\n"
+
+test "a map has row 0 at the bottom, and all layers have one size" {
+    let m = Map.read(ROOM)
+    assert m.faults.is_empty() && m.cols == 4 && m.rows == 3 && m.size == 2.0 && m.layers.len() == 2
+    let stone = m.tile("stone")
+    assert m.at(1, 0, 0) == stone && m.at(1, 3, 0) == stone && m.at(1, 3, 2) == m.tile("drop") && m.at(1, 3, 1) == 0
+    assert m.wall(0, 2) == .Solid && m.wall(2, 1) == .Plank && m.wall(1, 1) == .None
+    assert m.at(0, -1, 0) == 0 && m.wall(9, 9) == .None && m.tile("gold") == 0
+    let drops = m.places("drop")
+    assert drops.len() == 2 && drops[0] == math.Vec2.new(5.0, 5.0) && drops[1] == math.Vec2.new(7.0, 5.0)
+}
+
+test "a runner stands on stone, falls on a plank and jumps through it" {
+    let m = Map.read(ROOM)
+    let c = nullblood.feel.RunnerConfig {}
+    let r = nullblood.feel.Runner { x: 5.0, y: 5.5 }
+    for _ in 0..90 { let _ = r.tick(c, nullblood.feel.RunnerInput {}) { p => m.stops(p) } }
+    assert r.grounded && (r.y - 4.0).abs() < 0.01
+    // The wall at the left stops the run on the floor.
+    r = nullblood.feel.Runner { x: 3.0, y: 2.0, grounded: true }
+    for _ in 0..90 { let _ = r.tick(c, nullblood.feel.RunnerInput { move_x: -1.0 }) { p => m.stops(p) } }
+    assert r.at_wall && (r.x - 2.35).abs() < 0.02
+    // From the floor below the plank, up through it and on top of it.
+    r = nullblood.feel.Runner { x: 5.0, y: 2.0, grounded: true }
+    let high: f32 = 0.0
+    for i in 0..120 {
+        let _ = r.tick(c, nullblood.feel.RunnerInput { jump_pressed: i == 0, jump_held: true }) { p => m.stops(p) }
+        high = std.f32.max(high, r.y)
+    }
+    assert high > 4.5 && (r.y - 4.0).abs() < 0.01
+}
+
+test "a wall that breaks lets a body through" {
+    let m = Map.read(ROOM)
+    let box = nullblood.feel.Box2 { x0: 0.5, y0: 2.5, x1: 1.5, y1: 3.5 }
+    let p = nullblood.feel.Probe { to: box, from: box }
+    assert m.stops(p)
+    m.set(1, 0, 1, 0)
+    assert !m.stops(p)
+}
+
+test "a fault has a name and does not stop the map" {
+    let m = Map.read("# stone solid\n# again\nxx long\nlayer a\n#?\n")
+    assert m.faults.len() == 3 && m.at(0, 0, 0) == 1 && m.at(0, 1, 0) == 0
+    assert m.faults[2].contains("column 2")
+    let none = Map.read("")
+    assert none.cols == 0 && none.faults.is_empty() && none.wall(0, 0) == .None
+}
+
+test "the solid boxes cover each solid cell one time" {
+    let m = Map.read(ROOM)
+    let boxes = m.solids()
+    // The floor, the wall at the left and nothing for the plank.
+    assert boxes.len() == 2
+    assert boxes[0] == nullblood.feel.Box2 { x0: 0.0, y0: 0.0, x1: 8.0, y1: 2.0 }
+    assert boxes[1] == nullblood.feel.Box2 { x0: 0.0, y0: 2.0, x1: 2.0, y1: 6.0 }
+    let area: f32 = 0.0
+    for b in boxes { area += (b.x1 - b.x0) * (b.y1 - b.y0) }
+    assert area == 6.0 * m.size * m.size
+}
+
+test "a size with a wrong sign is a fault, not a different number" {
+    for bad in ["1,5", "1x2", "1e3", "-2", "0"] { assert Map.read(ROOM.replace("size 2", "size $bad")).faults.len() == 1 }
+    assert Map.read(ROOM.replace("size 2", "size 1.5")).size == 1.5
+}

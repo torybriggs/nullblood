@@ -1,0 +1,394 @@
+/// The rules. All times are ticks and all state is whole numbers, so the picture, the judge and
+/// each machine agree. The place of a star comes from `due - now`.
+namespace knell
+
+/// A press counts from `due - window` to `due + window`. The first verses forgive more.
+pub fn window(verse: u32) -> i32 { [9i32, 8, 7, 6, 6][verse] }
+pub const PERFECT: i32 = 2
+/// A star that nobody struck reaches the bell this number of ticks after its arrival.
+pub const IMPACT: i32 = 16
+const RECOVER_HIT: u32 = 10
+/// An empty strike is slow. The second press in that time starts it again. So a player who mashes
+/// never strikes, and a player who corrects one early press does not feel it.
+const RECOVER_EMPTY: u32 = 30
+/// A press this close to the end of the recovery is kept.
+const KEEP: u32 = 9
+pub const CRACKS: u32 = 3
+/// Hits in a row that mend a crack and raise the multiplier.
+pub const MEND: u32 = 8
+/// Stars that a new player must catch to know the game: most of the 12 in the first verse. Before that
+/// the bell gets one crack at most.
+pub const LEARN: u32 = 8
+/// Units: the line, and the speed of a lance in a tick.
+pub const LINE: f32 = 76.0
+const LANCE_SPEED: f32 = 12.0
+const LANCE_END: f32 = 420.0
+/// The rest after a verse, the end of a broken bell and the lock of the win card, in ticks.
+const VERSE_REST: u32 = 48
+const BROKEN_LOCK: u32 = 24
+pub const BROKEN_END: u32 = 54
+const WON_LOCK: u32 = 150
+
+@derive(Copy, Eq)
+pub enum Phase { Title, Play, Rest, Broken, Won }
+
+@derive(Copy)
+pub enum What {
+    /// The drop of the title card is struck and the run starts.
+    Begin
+    Verse { verse: u32 }
+    Beat { strong: bool }
+    /// `last` is the last star of the verse.
+    Hit { note: u32, perfect: bool, last: bool }
+    Bounce { note: u32 }
+    Burst { note: u32, last: bool }
+    /// A strike that hit nothing. `off` is the distance to the nearest star in ticks:
+    /// more than 0 is early, less than 0 is late, 0 is no star near.
+    Empty { off: i32 }
+    /// A press while the bell still swings.
+    Refused
+    Lost { note: u32 }
+    Crack { note: u32, cracks: u32 }
+    Mend { cracks: u32 }
+    VerseDone { clean: bool }
+    Break
+    Won
+}
+
+@derive(Copy)
+pub struct Lance { pub spoke: u32, pub r: f32 = LINE, pub note: u32 }
+
+/// What the sky keeps of a star.
+@derive(Copy, Eq)
+pub struct Mark { pub spoke: u32, pub fate: Fate, pub verse: u32 }
+
+pub struct World {
+    pub seed: u32
+    pub ticks: u64 = 0
+    pub phase: Phase = .Title
+    /// Ticks in this phase.
+    pub age: u32 = 0
+    pub verse: u32 = 0
+    /// The tick of the verse.
+    pub now: i32 = 0
+    pub notes: Vec<Note> = []
+    pub lances: Vec<Lance> = []
+    pub sky: Vec<Mark> = []
+    pub recover: u32 = 0
+    kept: bool = false
+    /// 1 after an empty strike, and 2 after a refused press in its recovery.
+    dull: u32 = 0
+    pub streak: u32 = 0
+    pub cracks: u32 = 0
+    pub score: u32 = 0
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub tally: Tally = Tally {}
+    /// The score and the tally at the start of the verse, for a retry.
+    saved_score: u32 = 0
+    saved: Tally = Tally {}
+    pub breaks: u32 = 0
+    pub strikes: u32 = 0
+    pub events: nullblood.feel.Events<What>
+}
+
+@derive(Copy, Eq)
+pub struct Tally {
+    pub perfect: u32 = 0
+    pub hit: u32 = 0
+    pub burst: u32 = 0
+    pub missed: u32 = 0
+    pub streak: u32 = 0
+}
+
+/// The lists have room for a full run, so a tick makes no heap allocation.
+pub fn World.new(seed: u32) -> World {
+    World {
+        seed
+        events: nullblood.feel.Events.new<What>()
+        notes: Vec.with_capacity<Note>(MOST_NOTES)
+        lances: Vec.with_capacity<Lance>(MOST_NOTES)
+        sky: Vec.with_capacity<Mark>(MOST_NOTES * VERSES.to_u64())
+    }
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World.new(seed) }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        let strike = input.action("strike", .Space, nullblood.Region {}).pressed || input.pressed(.Enter)
+        // For captures and for tests on the page: `auto=1` plays exactly, less plays like a person.
+        let auto = input.axis("auto", .Unbound, .Unbound, 0.0)
+        w.step(strike || (auto > 0.0 && Bot.skill(auto).press(w)))
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: match w.phase { .Title | .Won => .Title, _ => .Play } } }
+    fn again(mut w: World) { w.restart() }
+
+    fn state(w: World) -> str { w.json() }
+}
+
+/// One tick. `strike` is true in the tick of the press.
+pub fn World.step(mut w: World, strike: bool) {
+    w.ticks += 1
+    w.age += 1
+    match w.phase {
+        .Title => if strike { w.begin() }
+        .Play => w.play(strike)
+        .Rest => {
+            w.fly_lances()
+            if w.recover > 0 { w.recover -= 1 }
+            if w.age >= VERSE_REST { w.next_verse() }
+        }
+        .Broken => if w.age >= BROKEN_END || (strike && w.age >= BROKEN_LOCK) { w.retry() }
+        .Won => if strike && w.age >= WON_LOCK { w.restart() }
+    }
+}
+
+priv fn World.emit(mut w: World, what: What) { w.events.emit(w.ticks, what) }
+
+priv fn World.enter(mut w: World, phase: Phase) {
+    w.phase = phase
+    w.age = 0
+}
+
+priv fn World.begin(mut w: World) {
+    w.emit(.Begin)
+    w.start_verse(0)
+}
+
+priv fn World.start_verse(mut w: World, verse: u32) {
+    w.enter(.Play)
+    w.verse = verse
+    w.now = 0
+    compose_into(mut w.notes, w.seed, verse)
+    w.lances.clear()
+    w.recover = 0
+    w.kept = false
+    w.dull = 0
+    w.saved_score = w.score
+    w.saved = w.tally
+    w.emit(.Verse(verse))
+}
+
+priv fn World.retry(mut w: World) {
+    let verse = w.verse
+    w.sky.retain { m => m.verse != verse }
+    w.score = w.saved_score
+    w.tally = w.saved
+    w.cracks = 0
+    w.streak = 0
+    w.start_verse(verse)
+}
+
+/// A new run with the next seed, so the next picture in the sky is a different one.
+priv fn World.restart(mut w: World) {
+    w.seed = std.u32.wrapping_add(w.seed, 1)
+    w.sky.clear()
+    w.score = 0
+    w.streak = 0
+    w.cracks = 0
+    w.breaks = 0
+    w.strikes = 0
+    w.tally = Tally {}
+    w.start_verse(0)
+}
+
+priv fn World.next_verse(mut w: World) {
+    if w.verse + 1 < VERSES { return w.start_verse(w.verse + 1) }
+    w.enter(.Won)
+    w.record = nullblood.keep_most(mut w.best, w.score)
+    w.emit(.Won)
+}
+
+priv fn World.play(mut w: World, strike: bool) {
+    w.now += 1
+    let beat = half_beat(w.verse) * 2
+    if w.now % beat == 0 { w.emit(.Beat(w.now % (beat * 4) == 0)) }
+
+    if w.recover > 0 {
+        w.recover -= 1
+        if strike && w.dull > 0 {
+            // The first press is a correction by a person. The next ones are mashing.
+            if w.dull == 2 { w.recover = RECOVER_EMPTY }
+            w.dull = 2
+            w.emit(.Refused)
+        } else if strike {
+            if w.recover < KEEP { w.kept = true } else { w.emit(.Refused) }
+        }
+    } else if strike { w.kept = true }
+    if w.recover == 0 && w.kept {
+        w.kept = false
+        w.strike()
+    }
+    w.fly_lances()
+    w.let_fall()
+    if w.phase == .Play && w.left() == 0 {
+        // Without these stars the first verse starts again.
+        if w.learns() { return w.break_bell() }
+        w.enter(.Rest)
+        w.emit(.VerseDone(w.tally.missed == w.saved.missed))
+    }
+}
+
+/// True until a new player has caught the first stars.
+pub fn World.learns(w: World) -> bool { w.verse == 0 && w.tally.perfect + w.tally.hit + w.tally.burst < LEARN }
+
+/// Each star in the window is hit, on each spoke.
+priv fn World.strike(mut w: World) {
+    w.strikes += 1
+    let any = false
+    for i in 0..w.notes.len() {
+        let n = w.notes[i]
+        let off = w.now - n.due
+        if n.fate != .Falling || off.abs() > window(w.verse) { continue }
+        any = true
+        let perfect = off.abs() <= PERFECT
+        if perfect { w.tally.perfect += 1 } else { w.tally.hit += 1 }
+        w.add(if perfect { 300 } else { 100 })
+        if n.kind == .Giant && n.bounce < 0 && !perfect {
+            w.notes[i].bounce = w.now
+            w.notes[i].due = n.due + BOUNCE_STEPS * half_beat(w.verse)
+            w.emit(.Bounce(i.to_u32()))
+            continue
+        }
+        w.settle(i, if perfect { .Perfect } else { .Hit })
+        w.emit(.Hit { note: i.to_u32(), perfect, last: w.left() == 0 })
+        if perfect { w.lances.push(Lance { spoke: n.spoke, note: i.to_u32() }) }
+    }
+    w.dull = if any { 0 } else { 1 }
+    w.recover = if any { RECOVER_HIT } else { RECOVER_EMPTY }
+    if !any { w.emit(.Empty(w.nearest())) }
+}
+
+/// Points, the row of hits and what it gives.
+priv fn World.add(mut w: World, points: u32) {
+    w.score += points * w.multiplier()
+    w.streak += 1
+    w.tally.streak = std.num.max(w.tally.streak, w.streak)
+    if w.streak % MEND == 0 && w.cracks > 0 {
+        w.cracks -= 1
+        w.emit(.Mend(w.cracks))
+    }
+}
+
+priv fn World.settle(mut w: World, i: u64, fate: Fate) {
+    w.notes[i].fate = fate
+    w.sky.push(Mark { spoke: w.notes[i].spoke, fate, verse: w.verse })
+}
+
+/// A lance goes up its spoke and bursts each star that it meets.
+priv fn World.fly_lances(mut w: World) {
+    for k in 0..w.lances.len() {
+        w.lances[k].r += LANCE_SPEED
+        let l = w.lances[k]
+        for i in 0..w.notes.len() {
+            let n = w.notes[i]
+            if n.fate != .Falling || n.spoke != l.spoke || !n.seen(w.now) || n.radius(w) > l.r { continue }
+            w.tally.burst += 1
+            w.add(200)
+            w.settle(i, .Burst)
+            w.emit(.Burst { note: i.to_u32(), last: w.left() == 0 })
+        }
+    }
+    w.lances.retain { l => l.r < LANCE_END }
+}
+
+priv fn World.break_bell(mut w: World) {
+    w.breaks += 1
+    w.enter(.Broken)
+    w.emit(.Break)
+}
+
+/// Stars that nobody struck: first they are lost, and then they crack the bell.
+priv fn World.let_fall(mut w: World) {
+    for i in 0..w.notes.len() {
+        let n = w.notes[i]
+        if n.fate == .Falling && w.now > n.due + window(w.verse) {
+            w.notes[i].fate = .Lost
+            w.streak = 0
+            w.tally.missed += 1
+            w.emit(.Lost(i.to_u32()))
+        }
+        if n.fate == .Lost && w.now >= n.due + IMPACT {
+            w.settle(i, .Cracked)
+            if w.cracks == 0 || !w.learns() { w.cracks += 1 }
+            w.emit(.Crack { note: i.to_u32(), cracks: w.cracks })
+            if w.cracks == CRACKS {
+                return w.break_bell()
+            }
+        }
+    }
+}
+
+/// Stars that can still hit the bell.
+pub fn World.left(w: World) -> u32 {
+    let n: u32 = 0
+    for x in w.notes { if x.fate == .Falling || x.fate == .Lost { n += 1 } }
+    n
+}
+
+/// The part of the run that is done, 0 to 1.
+pub fn World.progress(w: World) -> f32 {
+    if w.phase == .Title { return 0.0 }
+    if w.phase == .Won { return 1.0 }
+    let all = std.num.max(w.notes.len(), 1).to_f32()
+    (w.verse.to_f32() + 1.0 - w.left().to_f32() / all) / VERSES.to_f32()
+}
+
+pub fn World.multiplier(w: World) -> u32 { std.num.min(1 + w.streak / MEND, 4) }
+
+/// Gold: no star reached the bell. Silver: three or fewer, and the bell never broke.
+pub fn World.medal(w: World) -> nullblood.r2d.Medal {
+    if w.breaks == 0 && w.tally.missed == 0 { .Gold } else if w.breaks == 0 && w.tally.missed <= 3 { .Silver } else { .Bronze }
+}
+
+/// Ticks to the nearest star that is near enough to be the reason for an empty strike.
+priv fn World.nearest(w: World) -> i32 {
+    let best: i32 = 0
+    for n in w.notes {
+        let off = n.due - w.now
+        if (n.fate == .Falling || n.fate == .Lost) && off.abs() < 24 && (best == 0 || off.abs() < best.abs()) { best = off }
+    }
+    best
+}
+
+pub fn Note.seen(n: Note, now: i32) -> bool { n.bounce >= 0 || n.due - now <= n.kind.travel() }
+
+/// The distance from the bell. `now` can be a part of a tick.
+pub fn Note.radius_at(n: Note, now: f32, half: i32) -> f32 {
+    let left = n.due.to_f32() - now
+    if n.bounce >= 0 && left > 0.0 {
+        // Up and down again. The speed at the line is that of a star.
+        let total = (BOUNCE_STEPS * half).to_f32()
+        let u = std.f32.clamp(left / total, 0.0, 1.0)
+        return LINE + 2.2 * total * u * (1.0 - u)
+    }
+    LINE + n.kind.speed() * left
+}
+
+pub fn Note.radius(n: Note, w: World) -> f32 { n.radius_at(w.now.to_f32(), half_beat(w.verse)) }
+
+fn World.json(w: World) -> str {
+    let phase = match w.phase { .Title => "title", .Play => "play", .Rest => "rest", .Broken => "broken", .Won => "won" }
+    let s = "{\"tick\":${w.ticks},\"seed\":${w.seed},\"phase\":\"$phase\",\"won\":${w.phase == .Won},\"verse\":${w.verse + 1},\"now\":${w.now}"
+    s.push(",\"score\":${w.score},\"best\":${w.best},\"streak\":${w.streak},\"cracks\":${w.cracks},\"breaks\":${w.breaks},\"recover\":${w.recover},\"strikes\":${w.strikes}")
+    s.push(",\"perfect\":${w.tally.perfect},\"hit\":${w.tally.hit},\"burst\":${w.tally.burst},\"missed\":${w.tally.missed},\"longest\":${w.tally.streak},\"stars\":[")
+    let first = true
+    for n in w.notes {
+        if (n.fate != .Falling && n.fate != .Lost) || !n.seen(w.now) || w.phase != .Play { continue }
+        if !first { s.push(",") }
+        first = false
+        let kind = match n.kind { .Star => "star", .Giant => "giant", .Comet => "comet" }
+        s.push("{\"kind\":\"$kind\",\"spoke\":${n.spoke},\"in\":${n.due - w.now},\"lost\":${n.fate == .Lost}}")
+    }
+    // The rest of what decides the future. `nullblood.hash()` covers it.
+    s.push("],\"age\":${w.age},\"kept\":${w.kept},\"dull\":${w.dull},\"saved\":[${w.saved_score},${w.saved.perfect},${w.saved.hit},${w.saved.burst},${w.saved.missed},${w.saved.streak}],\"lances\":[")
+    for i in 0..w.lances.len() { s.push("${if i > 0 { "," } else { "" }}[${w.lances[i].spoke},${w.lances[i].r}]") }
+    s.push("],\"notes\":\"")
+    for n in w.notes { s.push(match n.fate { .Falling => if n.bounce < 0 { "." } else { "o" }, .Hit => "h", .Perfect => "p", .Burst => "b", .Lost => "l", .Cracked => "x" }) }
+    s.push("\",\"sky\":${w.sky.len()}}")
+    s
+}

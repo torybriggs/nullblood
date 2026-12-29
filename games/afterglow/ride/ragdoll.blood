@@ -1,0 +1,83 @@
+/// The rider after a crash: six parts on hinges that start in the pose of the ride.
+namespace afterglow.ride
+
+/// Length, half width and mass. +y runs along the bone to the head.
+@derive(Copy)
+struct Bone { length: f64, half: f64, mass: f64 }
+/// In the order of `State.ragdoll`.
+fn bone(i: u64) -> Bone {
+    match i {
+        0 => Bone { length: TORSO, half: 0.12, mass: 26.0 }
+        1 => Bone { length: HEAD_RADIUS * 2.0, half: HEAD_RADIUS, mass: 6.0 }
+        2 => Bone { length: UPPER_ARM, half: 0.05, mass: 4.0 }
+        3 => Bone { length: FORE_ARM, half: 0.045, mass: 3.0 }
+        4 => Bone { length: THIGH, half: 0.075, mass: 10.0 }
+        _ => Bone { length: SHIN, half: 0.06, mass: 6.0 }
+    }
+}
+
+fn ragdoll(mut w: nullblood.box2d.World, bike: Pose, chest: nullblood.box2d.V2, velocity: nullblood.box2d.V2, spin: f64) -> [nullblood.box2d.BodyId; 6] {
+    let up = rot(p2(0.25, 0.97), bike.a)
+    let half = TORSO / 2.0
+    let neck = p2(chest.x + up.x * half, chest.y + up.y * half)
+    let hip = p2(chest.x - up.x * half, chest.y - up.y * half)
+    let shoulder = p2(chest.x + up.x * half * 0.8, chest.y + up.y * half * 0.8)
+    let (grip, peg) = (bike.world(GRIP), bike.world(PEG))
+    let elbow = bend(shoulder, grip, UPPER_ARM, FORE_ARM, -1.0)
+    let hand = toward(elbow, grip, FORE_ARM)
+    let knee = bend(hip, peg, THIGH, SHIN, 1.0)
+    let foot = toward(knee, peg, SHIN)
+    let crown = p2(neck.x + up.x * HEAD_RADIUS * 2.0, neck.y + up.y * HEAD_RADIUS * 2.0)
+    let ends: [(nullblood.box2d.V2, nullblood.box2d.V2); 6] = [(neck, hip), (crown, neck), (shoulder, elbow), (elbow, hand), (hip, knee), (knee, foot)]
+    let parts: [nullblood.box2d.BodyId; 6] = [nullblood.box2d.BodyId.none(); 6]
+    for i in 0u64..6 {
+        let (top, bottom) = ends[i]
+        let b = bone(i)
+        let body = w.create_body(nullblood.box2d.BodyDef {
+            kind: .Dynamic, position: p2((top.x + bottom.x) / 2.0, (top.y + bottom.y) / 2.0)
+            angle: std.f64.atan2(top.y - bottom.y, top.x - bottom.x) - std.f64.PI / 2.0, bullet: true, angular_damping: 1.2
+        })
+        let shape = if i == 1 { nullblood.box2d.Shape.circle(b.half) } else { nullblood.box2d.Shape.rect(b.half, b.length / 2.0 - 0.02) }
+        let _ = w.create_fixture(body, nullblood.box2d.FixtureDef { shape: move shape, density: 1.0, friction: 0.6, restitution: 0.15, category: RIDER, mask: WORLD | PROP })
+        w.set_mass_data(body, nullblood.box2d.MassData { mass: b.mass, inertia: (b.mass * (b.length * b.length + 4.0 * b.half * b.half)) / 12.0 })
+        w.set_linear_velocity(body, velocity)
+        w.set_angular_velocity(body, spin)
+        parts[i] = body
+    }
+    hinge(mut w, parts[0], parts[1], neck, -0.6, 0.6)
+    hinge(mut w, parts[0], parts[2], shoulder, -2.2, 1.6)
+    hinge(mut w, parts[2], parts[3], elbow, -0.6, 1.4)
+    hinge(mut w, parts[0], parts[4], hip, -1.6, 0.9)
+    hinge(mut w, parts[4], parts[5], knee, -0.9, 1.2)
+    parts
+}
+
+fn hinge(mut w: nullblood.box2d.World, a: nullblood.box2d.BodyId, b: nullblood.box2d.BodyId, at: nullblood.box2d.V2, lower: f64, upper: f64) {
+    let _ = w.create_revolute(nullblood.box2d.RevoluteDef {
+        a, b, anchor_a: w.local_point(a, at), anchor_b: w.local_point(b, at), reference_angle: w.angle(b) - w.angle(a)
+        limit: true, lower, upper, motor: true, max_motor_torque: 6.0
+    })
+}
+
+/// A point of the bike in the world.
+fn Pose.world(p: Pose, local: Vec2) -> nullblood.box2d.V2 {
+    let q = rot(local.p2(), p.a)
+    p2(p.x + q.x, p.y + q.y)
+}
+
+/// The middle joint of two bones between `a` and `b`. `side` picks the direction of the bend.
+fn bend(a: nullblood.box2d.V2, b: nullblood.box2d.V2, la: f64, lb: f64, side: f64) -> nullblood.box2d.V2 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let l = most(1.0e-3, std.f64.hypot(dx, dy))
+    let d = least(l, la + lb - 1.0e-3)
+    let along = (la * la - lb * lb + d * d) / (2.0 * d)
+    let h = most(0.0, la * la - along * along).sqrt() * side
+    let (ux, uy) = (dx / l, dy / l)
+    p2(a.x + ux * along - uy * h, a.y + uy * along + ux * h)
+}
+
+/// The point at the distance `length` from `a` to `b`.
+fn toward(a: nullblood.box2d.V2, b: nullblood.box2d.V2, length: f64) -> nullblood.box2d.V2 {
+    let l = most(1.0e-9, std.f64.hypot(b.x - a.x, b.y - a.y))
+    p2(a.x + ((b.x - a.x) / l) * length, a.y + ((b.y - a.y) / l) * length)
+}

@@ -1,0 +1,200 @@
+/// The land: its cells, and the order in which the kernel visits them.
+namespace smelt
+
+/// One chunk is `SEG` × `SEG` cells.
+const SEG: u64 = 64
+/// Free fall in cells for each step.
+const FALLS: u64 = 3
+/// The largest value in `FLOW`. An odd number keeps the direction of a drop from step to step.
+const FLOWS: u64 = 5
+const NOISE: u64 = 4096
+/// A chunk sleeps after this many steps in which no cell could change. Each direction and each cooling
+/// step comes back in fewer steps than this, so a chunk that sleeps cannot miss a change.
+const PATIENCE: u8 = 9
+
+pub struct Land {
+    pub w: u64
+    pub h: u64
+    /// Row 0 is at the bottom. The border is stone and never changes.
+    words: Vec<Word>
+    pub tick: u32 = 0
+    /// It changes when all cells are new, so that the picture loads all of them.
+    pub epoch: u32 = 0
+    /// Cells that went down in the last step, each one counted once.
+    pub moved: u32 = 0
+    /// Steps until each chunk sleeps.
+    pub wake: Vec<u8>
+    /// The same for a row of chunks: the largest value in it.
+    band: Vec<u8>
+    marked: Vec<u8>
+    /// A chunk with a gas in it.
+    gas: Vec<u8>
+    wet: Vec<Wet>
+    table: Vec<u8>
+    /// Off only in a test: then no chunk sleeps.
+    pub sleeps: bool = true
+}
+
+/// `w` is a multiple of 128, two times or more, and `h` of 64.
+@overflow(wrap)
+pub fn Land.new(w: u64, h: u64) -> Land {
+    assert w >= 2 * SPAN && w % SPAN == 0 && h % SEG == 0
+    let chunks = (w / SEG) * (h / SEG)
+    let noise = Vec.with_capacity<u8>(NOISE + SEG)
+    let s: u32 = 2463534242
+    for _ in 0..NOISE + SEG {
+        s ^= s << 13
+        s ^= s >> 17
+        s ^= s << 5
+        noise.push(((s >> 11) & 255).to_u8())
+    }
+    // The last row has one more row behind it, because a slope reads one cell past the end.
+    let zero = std.simd.u8x16.splat(0)
+    let dry = Wet { liquid: zero, water: zero, open: zero, floor: zero }
+    let l = Land {
+        w, h, words: Vec.filled<Word>((h + 1) * (w / SPAN) + 1, Word { p: [zero; 16], hot: zero })
+        wake: Vec.filled<u8>(chunks, PATIENCE), band: Vec.filled<u8>(h / SEG, PATIENCE)
+        marked: Vec.filled<u8>(chunks, 0), gas: Vec.filled<u8>(chunks, 1), 
+        wet: Vec.filled<Wet>(w / SPAN + 1, dry), table: answers(noise)
+    }
+    l.frame()
+    l
+}
+
+/// The stone border.
+fn Land.frame(mut l: Land) {
+    for x in 0..l.w {
+        l.set(x, 0, STONE)
+        l.set(x, l.h - 1, STONE)
+    }
+    for y in 0..l.h {
+        l.set(0, y, STONE)
+        l.set(l.w - 1, y, STONE)
+    }
+}
+
+/// Wakes the chunk and its neighbours. Call it after each change from outside the kernel.
+pub fn Land.stir(mut l: Land, x: u64, y: u64) {
+    let (cw, ch) = (l.w / SEG, l.h / SEG)
+    mark(mut l.wake, mut l.band, mut l.marked, mut l.gas, x / SEG, y / SEG, cw, ch, false)
+}
+
+priv fn mark(mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], cx: u64, cy: u64, cw: u64, ch: u64, light: bool) {
+    let c = cy * cw + cx
+    let level: u8 = if light { 2 } else { 1 }
+    if marked[c] >= level { return }
+    marked[c] = level
+    let (x0, x1) = (if cx == 0 { 0 } else { cx - 1 }, std.num.min(cx + 2, cw))
+    let (y0, y1) = (if cy == 0 { 0 } else { cy - 1 }, std.num.min(cy + 2, ch))
+    for y in y0..y1 {
+        band[y] = PATIENCE
+        for x in x0..x1 {
+            wake[y * cw + x] = PATIENCE
+            if light { gas[y * cw + x] = 2 }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn roll(tick: u32, y: u64, salt: u32) -> u64 {
+    let h = (tick * 0x9e3779b1) ^ (y.to_u32() * 0x85ebca77) ^ (salt * 0xc2b2ae3d)
+    h = (h ^ (h >> 15)) * 0x2c1b3c6d
+    ((h ^ (h >> 12)) & 4095).to_u64()
+}
+
+/// One step of all cells.
+pub fn Land.step(mut l: Land) {
+    l.tick += 1
+    if !l.sleeps {
+        for w in mut l.wake { w = PATIENCE }
+        for b in mut l.band { b = PATIENCE }
+        for g in mut l.gas { g = 2 }
+    }
+    for m in mut l.marked { m = 0 }
+    l.moved = sweep(mut l.words, mut l.wet, l.table, mut l.wake, mut l.band, mut l.marked, mut l.gas, l.w, l.h, l.tick)
+    for w in mut l.wake { if w > 0 { w -= 1 } }
+    for b in mut l.band { if b > 0 { b -= 1 } }
+    for g in mut l.gas { if g > 0 { g -= 1 } }
+}
+
+/// One number for the full state of the cells: first a byte for each kind and shade, then a byte for each heat.
+pub fn Land.digest(l: Land) -> u32 {
+    let bytes: [u8; 128] = [0; 128]
+    let d = Digest.new(l.tick)
+    let n = l.h * l.w / SPAN
+    for i in 0..n {
+        l.words[i].cells(mut bytes)
+        d.add(bytes)
+    }
+    d.add([0; 64])
+    d = Digest.new(d.end())
+    for i in 0..n {
+        l.words[i].heats(mut bytes)
+        d.add(bytes)
+    }
+    d.add([0; 64])
+    d.end()
+}
+
+/// New bytes for all cells: the kind in the low 4 bits, the shade in the high 4 bits, and the heat.
+fn Land.fill(mut l: Land, cell: [u8], heat: [u8]) {
+    for i in 0..l.h * l.w / SPAN { l.words[i] = Word.of(cell, heat, i * SPAN) }
+}
+
+/// The word of a cell.
+@inline(always)
+priv fn Land.at(l: Land, x: u64, y: u64) -> u64 { (y * l.w + x) / SPAN }
+
+pub fn Land.kind(l: Land, x: u64, y: u64) -> u8 { l.words[l.at(x, y)].kind(x) }
+pub fn Land.warmth(l: Land, x: u64, y: u64) -> u8 { l.words[l.at(x, y)].heat(x) }
+pub fn Land.heated(mut l: Land, x: u64, y: u64, heat: u8) {
+    let i = l.at(x, y)
+    l.words[i].set_heat(x, heat)
+}
+pub fn Land.set(mut l: Land, x: u64, y: u64, kind: u8, heat: u8 = 0) {
+    let i = l.at(x, y)
+    l.words[i].set_kind(x, kind)
+    l.words[i].set_heat(x, heat)
+}
+
+/// The number of cells of one kind in a box.
+pub fn Land.count(l: Land, kind: u8, x0: u64, y0: u64, x1: u64, y1: u64) -> u32 {
+    let n: u32 = 0
+    if x1 <= x0 { return n }
+    for y in y0..y1 {
+        for s in x0 / SPAN..(x1 + SPAN - 1) / SPAN {
+            let from = s * SPAN
+            n += l.words[y * l.w / SPAN + s].count(kind, std.num.max(x0, from) - from, std.num.min(x1 - from, SPAN))
+        }
+    }
+    n
+}
+
+/// How many chunks are awake.
+pub fn Land.awake(l: Land) -> u32 {
+    let n: u32 = 0
+    for w in l.wake { if w > 0 { n += 1 } }
+    n
+}
+
+/// The sum of the bytes. It has four lanes, so that a million cells take a small part of a frame.
+struct Digest { sum: simd<u32, 4> }
+
+@overflow(wrap)
+fn Digest.new(h: u32) -> Digest { Digest { sum: std.simd.u32x4.from_array([h, h ^ 0x9e3779b9, h ^ 0x7f4a7c15, h ^ 0x85ebca6b]) } }
+
+@overflow(wrap)
+fn Digest.add(mut d: Digest, xs: [u8]) {
+    let i: u64 = 0
+    while i + 16 <= xs.len() {
+        d.sum = (d.sum ^ std.simd.u32x4.load(xs, i)) * std.simd.u32x4.splat(16777619)
+        i += 16
+    }
+}
+
+@overflow(wrap)
+fn Digest.end(d: Digest) -> u32 {
+    let out: u32 = 2166136261
+    for x in std.simd.u32x4.to_array(d.sum) { out = (out ^ x ^ (x >> 15)) * 16777619 }
+    out
+}

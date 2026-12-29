@@ -1,0 +1,176 @@
+/// How a deer moves between the ticks of its rules. The head goes first, then the body: springs give each part its own time.
+/// Each hoof stays on the place where it landed, also in a turn and when the speed changes.
+namespace slumberfell
+
+@derive(Copy)
+struct Hoof { down: bool = true, spot: math.Vec3 = math.Vec3.ZERO, from: math.Vec3 = math.Vec3.ZERO, now: math.Vec3 = math.Vec3.ZERO, moves: f32 = 0.0 }
+
+@derive(Copy)
+pub struct DeerMove {
+    neck: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    nose: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    side: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    crouch: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    lean: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    alarm: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    flag: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    slope: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    ears: [nullblood.feel.Spring1; 2] = [nullblood.feel.Spring1 {}; 2]
+    hoofs: [Hoof; 4] = [Hoof {}; 4]
+    was_yaw: f32 = 0.0
+    /// The place in the last picture, for the first picture and after a jump of the deer to another place.
+    was: Option<math.Vec3> = .None
+}
+
+/// The part of the stride in which each foot lands: front left, front right, hind left, hind right.
+/// A walk: hind left, front left, hind right, front right. A gallop: both hind feet, the body flies, one front foot, the other one.
+const WALKS: [f32; 4] = [0.25, 0.75, 0.0, 0.5]
+const GALLOPS: [f32; 4] = [0.40, 0.55, 0.0, 0.07]
+// The way of a hoof in the air, from the last touch to the next one in six equal parts: meters ahead of the place below the shoulder or the hip,
+// and meters up. The first and the last number are the reach, which depends on the speed.
+const FRONT_X: [f32; 4] = [-0.32, -0.26, -0.10, 0.28]
+const FRONT_Y: [f32; 4] = [0.30, 0.36, 0.33, 0.22]
+const HIND_X: [f32; 4] = [-0.45, -0.30, -0.04, 0.22]
+const HIND_Y: [f32; 4] = [0.22, 0.30, 0.26, 0.15]
+
+/// A smooth line through six numbers, `u` 0 to 1.
+priv fn six(first: f32, k: [f32; 4], last: f32, u: f32) -> f32 {
+    let all = [first, k[0], k[1], k[2], k[3], last]
+    let x = std.f32.clamp(u, 0.0, 1.0) * 5.0
+    let i = std.num.min(x.to_u64(), 4)
+    let u = x - i.to_f32()
+    let (b, c) = (all[i], all[i + 1])
+    let (a, d) = (if i == 0 { b } else { all[i - 1] }, if i == 4 { c } else { all[i + 2] })
+    b + 0.5 * u * (c - a + u * (2.0 * a - 5.0 * b + 4.0 * c - d + u * (3.0 * (b - c) + d - a)))
+}
+
+/// One picture. `part` is the time after the last tick, 0 to 1. `look`: the place that it looks at. `own`: a number of this deer, so no two deer have one rhythm.
+pub fn DeerMove.step(mut m: DeerMove, d: Deer, look: Option<math.Vec3>, own: u32, part: f32, dt: f32, seconds: f32, floor: (f32, f32) -> f32) -> slumberfell.models.Step {
+    let at = d.at.add(d.velocity.scale(nullblood.DT * (part - 1.0)))
+    at.y = floor(at.x, at.z)
+    let speed = d.velocity.length()
+    let shift = own.to_f32() * 1.37
+    let time = seconds * (1.0 + 0.07 * (own % 5).to_f32()) + shift
+    let fresh = if m.was is .Some(w) { w.distance(at) > 4.0 } else { true }
+    if fresh { m = DeerMove { was_yaw: d.facing, neck: nullblood.feel.Spring1.at(d.graze), nose: nullblood.feel.Spring1.at(d.graze) } }
+    m.was = .Some(at)
+    let turns = if dt > 0.0 { nullblood.feel.wrap_angle(d.facing - m.was_yaw) / dt } else { 0.0 }
+    m.was_yaw = d.facing
+    let fright = d.start > 0
+    let loads = fright && d.start <= LOADS
+    let run = std.f32.smoothstep(2.0, 4.2, speed + (if speed > 0.0 && d.leap > 0.0 { 3.0f32 } else { 0.0f32 }))
+    m.neck.to = if fright || speed > 1.5 { 0.0 } else { d.graze }
+    m.neck.step(nullblood.feel.Spring { hz: if fright { 3.4 } else { 0.62 }, damping: 0.92 }, dt)
+    m.nose.to = m.neck.x
+    m.nose.step(nullblood.feel.Spring { hz: if fright { 3.4 } else { 1.0 }, damping: 0.9 }, dt)
+    m.crouch.to = if loads { 1.0 } else { 0.0 }
+    m.crouch.step(nullblood.feel.Spring { hz: if loads { 3.6 } else { 3.0 }, damping: 0.9 }, dt)
+    m.lean.to = std.f32.clamp(-turns * speed * 0.055, -0.26, 0.26)
+    m.lean.step(nullblood.feel.Spring { hz: 1.6, damping: 0.8 }, dt)
+    let watches = look is .Some(_) && speed < 3.0
+    m.alarm.to = if fright || watches { 1.0 - m.neck.x } else { 0.0 }
+    m.alarm.step(nullblood.feel.Spring { hz: if fright { 5.0 } else { 1.2 }, damping: 0.7 }, dt)
+    m.flag.to = if fright || speed > 3.0 { 1.0 } else { 0.0 }
+    m.flag.step(nullblood.feel.Spring { hz: if speed > 3.0 { 3.0 } else { 1.0 }, damping: 0.55 }, dt)
+    // It looks at a person. In a run it looks where it goes. In peace it looks around now and then.
+    m.side.to = match look {
+        .Some(p) if speed < 3.0 => std.f32.clamp(nullblood.feel.wrap_angle(std.f32.atan2(p.x - at.x, p.z - at.z) - d.facing), -1.45, 1.45) * (1.0 - m.neck.x)
+        _ => if speed > 1.0 { std.f32.clamp(turns * 0.14, -0.4, 0.4) } else { (0.75 * (time * 0.23).sin() * (time * 0.61).sin()) * (1.0 - m.neck.x) + 0.30 * (time * 0.31).sin() * m.neck.x }
+    }
+    m.side.step(nullblood.feel.Spring { hz: if fright { 3.0 } else { 1.1 }, damping: 0.88 }, dt)
+    for i in 0u64..2 {
+        // An ear turns to a sound now and then, each one at its own time.
+        let beat = (time * (0.37 + 0.09 * i.to_f32()) + 0.4 * i.to_f32()).fract()
+        m.ears[i].to = if beat < 0.045 { 0.75 } else if beat > 0.60 && beat < 0.78 { 0.40 } else { 0.0 }
+        m.ears[i].step(nullblood.feel.Spring { hz: 5.5, damping: 0.6 }, dt)
+    }
+    let ahead = nullblood.phys.way_of(d.facing)
+    let (front, back) = (floor(at.x + ahead.x * 0.42, at.z + ahead.z * 0.42) - at.y, floor(at.x - ahead.x * 0.6, at.z - ahead.z * 0.6) - at.y)
+    m.slope.to = 0.0 - (front - back).atan2(1.02)
+    if fresh { m.slope = nullblood.feel.Spring1.at(m.slope.to) }
+    m.slope.step(nullblood.feel.Spring { hz: 3.0, damping: 1.0 }, dt)
+
+    let stride = d.stride + d.pace * (part - 1.0)
+    stride -= stride.floor()
+    let flight = if d.leap > 0.0 { std.f32.clamp((stride - slumberfell.models.FLIES) / (slumberfell.models.LANDS - slumberfell.models.FLIES), 0.0, 1.0) } else { 0.0 }
+    let p = slumberfell.models.Step {
+        at, yaw: d.facing, stride, go: std.f32.clamp(speed / 0.7, 0.0, 1.0), run, leap: if d.leap > 0.0 { 0.5 + 0.7 * d.leap } else { 0.0 }, air: 4.0 * d.leap * flight * (1.0 - flight)
+        neck: m.neck.x, nose: m.nose.x, side: m.side.x, crouch: m.crouch.x, lean: m.lean.x, alarm: m.alarm.x, flag: m.flag.x, ears: [m.ears[0].x, m.ears[1].x], slope: m.slope.x
+        chew: std.f32.max((time * 0.9).sin() + 0.4, 0.0) * 0.06 * (time * 7.3).sin() * (1.0 - run), breath: (0.005 + 0.004 * m.alarm.x) * (time * (1.9 + 1.6 * m.alarm.x.round())).sin() * (1.0 - std.f32.min(speed, 1.0))
+    }
+    for i in 0u64..4 { m.hoof(i, mut p, speed, d.stops && speed < 1.6 && flight == 0.0, fresh, flight, dt, floor) }
+    p
+}
+
+/// One foot: on its place in the world while it carries, and on its way through the air.
+priv fn DeerMove.hoof(mut m: DeerMove, i: u64, mut p: slumberfell.models.Step, speed: f32, settles: bool, fresh: bool, flight: f32, dt: f32, floor: (f32, f32) -> f32) {
+    let h = m.hoofs[i]
+    let (front, run) = (i < 2, p.run)
+    let turn = math.Quat.from_rotation_y(p.yaw)
+    let home = slumberfell.models.stands(i)
+    // With the mouth in the grass one front foot is ahead of the other. The hind feet load below the body.
+    home.z += if front { (if i == 0 { 0.40f32 } else { -0.16f32 }) * p.neck } else { 0.12 * p.crouch }
+    home.x *= 1.0 + (if front { 0.5 } else { 0.0 }) * p.neck - 0.25 * run
+    let long = slumberfell.models.deer_stride(speed)
+    // The time on the ground is as long as the leg can reach.
+    let down = 0.64 + (std.f32.min(if front { 0.30f32 } else { 0.32f32 }, (if front { 0.98f32 } else { 1.10f32 }) / long) - 0.64) * run
+    if p.leap > 0.0 && !front { down = std.f32.min(down, 0.26) }
+    let reach = down * long * 0.5 * p.go
+    let middle = home.z + (if front { 0.04 * run } else { 0.09 - 0.11 * run }) * p.go
+    let gallop = if p.leap > 0.0 && i == 3 { 0.03 } else { GALLOPS[i] }
+    let lands = WALKS[i] + nullblood.feel.wrap_angle((gallop - WALKS[i]) * std.f32.TAU) / std.f32.TAU * run
+    let t = (p.stride - lands + 2.0).fract()
+    if fresh { h = Hoof { down: true, spot: p.at.add(turn.mul_vec3(home)) } }
+    if speed == 0.0 || settles {
+        // It stands, or it does so soon. A foot that is far from its place makes one small step, and only one foot at a time. A leg that
+        // is too long does not wait.
+        let to = p.at.add(turn.mul_vec3(home.add(math.Vec3.Z.scale(0.16 * speed))))
+        // `from` is a place in the world here. A foot that is in the air comes down from its height.
+        if !h.down { h.spot = p.at.add(turn.mul_vec3(h.now)); h.from = h.spot; h.down = true; h.moves = 0.001 }
+        let free = m.hoofs[0].moves + m.hoofs[1].moves + m.hoofs[2].moves + m.hoofs[3].moves == 0.0
+        let off = std.f32.hypot(h.spot.x - to.x, h.spot.z - to.z)
+        if h.moves == 0.0 && (free || off > 0.38) && p.crouch < 0.1 && off > 0.09 { h.moves = 0.001; h.from = h.spot; h.from.y = floor(h.spot.x, h.spot.z) }
+        let lift: f32 = 0.0
+        if h.moves > 0.0 {
+            h.moves += dt / (0.34 - 0.12 * std.f32.min(speed, 1.0))
+            let e = std.f32.smoothstep(0.0, 1.0, h.moves)
+            h.spot = h.from.lerp(to, e)
+            lift = 0.09 * (std.f32.min(h.moves, 1.0) * std.f32.PI).sin() + (h.from.y - floor(h.from.x, h.from.z)) * (1.0 - e)
+            if h.moves >= 1.0 { h.moves = 0.0 }
+        }
+        h.now = turn.conjugate().mul_vec3(h.spot.sub(p.at))
+        h.now.y = floor(h.spot.x, h.spot.z) - p.at.y + lift
+        p.fold[i] = lift * 5.0
+    } else if t < down {
+        // It carries.
+        if !h.down { h.spot = p.at.add(turn.mul_vec3(math.Vec3.new(home.x, 0.0, h.now.z))); h.down = true }
+        h.moves = 0.0
+        h.now = turn.conjugate().mul_vec3(h.spot.sub(p.at))
+        h.now.y = floor(h.spot.x, h.spot.z) - p.at.y
+        // At the end only the point of the hoof is on the ground.
+        p.fold[i] = 0.55 * std.f32.smoothstep(0.62, 1.0, t / down) * p.go
+    } else {
+        let q = (t - down) / (1.0 - down)
+        // In a leap the front legs stay folded in the push, and they are straight at the end of the flight.
+        if front && p.leap > 0.0 { q -= 0.34 * std.f32.smoothstep(0.12, slumberfell.models.FLIES, p.stride) * (1.0 - std.f32.smoothstep(0.25, 1.0, flight)) * (if p.stride < 0.42 { 1.0f32 } else { 0.0f32 }) }
+        q = std.f32.max(q, 0.0)
+        let (kx, ky) = if front { (FRONT_X, FRONT_Y) } else { (HIND_X, HIND_Y) }
+        let (gx, gy) = (six(-reach, kx, reach, q), six(0.0, ky, 0.0, q))
+        // In a walk the hoof folds up early, is straight before it lands, and stays low.
+        let wx = -reach + 2.0 * reach * std.f32.smoothstep(0.0, 0.94, q)
+        let wy = six(0.0, if front { [0.095f32, 0.115, 0.075, 0.03] } else { [0.05f32, 0.075, 0.055, 0.02] }, 0.0, q)
+        // The hind legs stay long behind the body in the air of a leap.
+        let trail = if front { 0.0 } else { p.leap * (if p.stride < 0.6 { 1.0f32 } else { 0.0f32 }) * (1.0 - std.f32.smoothstep(0.42, 0.60, p.stride)) * std.f32.smoothstep(0.26, 0.33, p.stride) }
+        let to = math.Vec3.new(home.x, 0.0, 0.0)
+        to.z = middle + wx + (gx - wx) * run - 0.20 * trail
+        let ground = p.at.add(turn.mul_vec3(math.Vec3.new(to.x, 0.0, to.z)))
+        to.y = floor(ground.x, ground.z) - p.at.y + (wy + (gy - wy) * run) * p.go + p.air + 0.13 * trail
+        // A foot that leaves the ground at another place than usual comes back to its path in a short time.
+        if h.down { h.down = false; h.from = h.now.sub(to) }
+        h.now = to.add(h.from)
+        h.from = h.from.scale((-dt * 11.0).exp())
+        p.fold[i] = std.f32.max((if front { 1.35f32 } else { 0.95f32 }) * six(0.45, [0.85, 0.95, 0.7, 0.1], -0.12, q) * (0.55 + 0.45 * run) * p.go, -0.2)
+    }
+    p.feet[i] = h.now
+    m.hoofs[i] = h
+}

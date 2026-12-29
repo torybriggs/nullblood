@@ -1,0 +1,217 @@
+namespace nullblood.box2d
+
+/// Bodies that touch or have a joint, directly or through others. A static body does not join two islands.
+struct Island {
+    stack: Vec<u32> = []
+    bodies: Vec<u32> = []
+    contacts: Vec<u32> = []
+    joints: Vec<u32> = []
+    constraints: Vec<Constraint> = []
+}
+fn Island.reserve(mut s: Island, n: u64) {
+    s.stack.reserve(n)
+    s.bodies.reserve(n)
+    s.contacts.reserve(n)
+    s.joints.reserve(n)
+    s.constraints.reserve(n)
+}
+fn Island.clear(mut s: Island) {
+    s.stack.clear()
+    s.bodies.clear()
+    s.contacts.clear()
+    s.joints.clear()
+}
+
+fn World.solve_islands(mut w: World) {
+    for b in mut w.bodies { b.island = false }
+    for c in mut w.contacts { c.island = false }
+    for j in mut w.joints { j.island = false }
+    let n = w.bodies.len()
+    for k in 0..n {
+        let seed = n - 1 - k
+        if w.bodies[seed].island || w.bodies[seed].dead || !w.bodies[seed].is_active() { continue }
+        w.island.clear()
+        w.island.stack.push(seed.to_u32())
+        w.bodies[seed].island = true
+        while w.island.stack.len() > 0 { w.grow_island(w.island.stack.pop() ?? NONE) }
+        w.solve_island()
+        for i in w.island.bodies { if w.bodies[i].kind == .Static { w.bodies[i].island = false } }
+    }
+}
+/// Adds a body, and puts its neighbours on the stack.
+fn World.grow_island(mut w: World, i: u32) {
+    w.island.bodies.push(i)
+    w.bodies[i].awake = true
+    if w.bodies[i].kind == .Static { return }
+    let e = w.bodies[i].contacts
+    while e != NONE {
+        let link = w.contact_links[e]
+        let c = e >> 1
+        e = link.next
+        if w.contacts[c].island || !w.contacts[c].enabled || !w.contacts[c].touching { continue }
+        if w.is_sensor_contact(w.contacts[c]) { continue }
+        w.contacts[c].island = true
+        w.island.contacts.push(c)
+        w.visit(link.other)
+    }
+    e = w.bodies[i].joints
+    while e != NONE {
+        let link = w.joint_links[e]
+        let j = e >> 1
+        e = link.next
+        if w.joints[j].island { continue }
+        w.joints[j].island = true
+        w.island.joints.push(j)
+        w.visit(link.other)
+    }
+}
+fn World.visit(mut w: World, i: u32) {
+    if w.bodies[i].island { return }
+    w.bodies[i].island = true
+    w.island.stack.push(i)
+}
+
+/// `ratio`: the part of the impulses of the last step to start with.
+fn World.load_constraints(mut w: World, ratio: f64) {
+    w.island.constraints.clear()
+    for i in w.island.contacts {
+        let c = w.contacts[i]
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        let k = Constraint {
+            contact: i, a: c.a, b: c.b, ma: a.inv_mass, mb: b.inv_mass, ia: a.inv_inertia, ib: b.inv_inertia,
+            center_a: a.sweep.local_center, center_b: b.sweep.local_center,
+            radius_a: w.fixtures[c.fixture_a].shape.radius, radius_b: w.fixtures[c.fixture_b].shape.radius,
+            friction: c.friction, restitution: c.restitution, manifold: c.manifold, count: c.manifold.count,
+        }
+        for p in 0..c.manifold.count {
+            k.points[p].normal_impulse = ratio * c.manifold.points[p].normal_impulse
+            k.points[p].tangent_impulse = ratio * c.manifold.points[p].tangent_impulse
+        }
+        w.island.constraints.push(k)
+    }
+}
+fn prepare_all(mut cs: [Constraint], states: [State]) { for c in mut cs { c.prepare(states) } }
+fn warm_start_all(cs: [Constraint], mut states: [State]) { for c in cs { c.warm_start(mut states) } }
+fn solve_velocity_all(mut cs: [Constraint], mut states: [State]) { for c in mut cs { c.solve_velocity(mut states) } }
+
+/// The bodies move with their velocity. The way and the turn of one step have a limit.
+fn State.move_on(mut s: State, h: f64) {
+    let way = s.v.scale(h).len2()
+    if way > 2.0 * 2.0 { s.v = s.v.scale(2.0 / way.sqrt()) }
+    let max_turn = 0.5 * std.f64.PI
+    let turn = h * s.w
+    if turn * turn > max_turn * max_turn { s.w *= max_turn / turn.abs() }
+    s.c = s.c.add(s.v.scale(h))
+    s.a += h * s.w
+}
+fn Body.take(mut b: Body, s: State) {
+    b.sweep.c = s.c
+    b.sweep.a = s.a
+    b.v = s.v
+    b.w = s.w
+    b.place_at_end()
+}
+
+fn World.solve_island(mut w: World) {
+    let step = w.last_step
+    let h = step.dt
+    for i in w.island.bodies {
+        w.bodies[i].sweep.c0 = w.bodies[i].sweep.c
+        w.bodies[i].sweep.a0 = w.bodies[i].sweep.a
+        let b = w.bodies[i]
+        let s = State { c: b.sweep.c, a: b.sweep.a, v: b.v, w: b.w }
+        if b.kind == .Dynamic {
+            s.v = s.v.add(w.gravity.scale(h * b.gravity_scale)).add(b.force.scale(h * b.inv_mass))
+            s.w += h * b.inv_inertia * b.torque
+            s.v = s.v.scale(1.0 / (1.0 + h * b.linear_damping))
+            s.w *= 1.0 / (1.0 + h * b.angular_damping)
+        }
+        w.states[i] = s
+    }
+    w.load_constraints(step.ratio)
+    prepare_all(mut w.island.constraints, w.states)
+    warm_start_all(w.island.constraints, mut w.states)
+    for i in w.island.joints {
+        let j = w.joints[i]
+        match j.kind {
+            .Revolute => {
+                w.revolutes[j.slot].pair.load(w.bodies)
+                w.revolutes[j.slot].prepare(mut w.states, step)
+            }
+            .Wheel => {
+                w.wheels[j.slot].pair.load(w.bodies)
+                w.wheels[j.slot].prepare(mut w.states, step)
+            }
+        }
+    }
+    for _ in 0..step.velocity {
+        for i in w.island.joints {
+            let j = w.joints[i]
+            match j.kind {
+                .Revolute => w.revolutes[j.slot].solve_velocity(mut w.states, h)
+                .Wheel => w.wheels[j.slot].solve_velocity(mut w.states, h)
+            }
+        }
+        solve_velocity_all(mut w.island.constraints, mut w.states)
+    }
+    for c in w.island.constraints {
+        for p in 0..c.count {
+            w.contacts[c.contact].manifold.points[p].normal_impulse = c.points[p].normal_impulse
+            w.contacts[c.contact].manifold.points[p].tangent_impulse = c.points[p].tangent_impulse
+        }
+    }
+    for i in w.island.bodies { w.states[i].move_on(h) }
+    let solved = false
+    for _ in 0..step.position {
+        let lowest = 0.0
+        for c in w.island.constraints { lowest = less(lowest, c.solve_position(mut w.states, 0.2, true, true)) }
+        let joints_ok = true
+        for i in w.island.joints {
+            let j = w.joints[i]
+            let ok = match j.kind {
+                .Revolute => w.revolutes[j.slot].solve_position(mut w.states)
+                .Wheel => w.wheels[j.slot].solve_position(mut w.states)
+            }
+            joints_ok = joints_ok && ok
+        }
+        if lowest >= -3.0 * LINEAR_SLOP && joints_ok {
+            solved = true
+            break
+        }
+    }
+    for i in w.island.bodies { w.bodies[i].take(w.states[i]) }
+    w.record_impulses()
+    if w.allow_sleep { w.rest_island(h, solved) }
+}
+
+/// An island that is slow for half a second goes to sleep.
+fn World.rest_island(mut w: World, h: f64, solved: bool) {
+    let max_spin = (2.0 / 180.0) * std.f64.PI
+    let shortest = std.f64.INFINITY
+    for i in w.island.bodies {
+        let b = w.bodies[i]
+        if b.kind == .Static { continue }
+        if !b.can_sleep || b.w * b.w > max_spin * max_spin || b.v.len2() > 0.01 * 0.01 {
+            w.bodies[i].sleep_time = 0.0
+        } else {
+            w.bodies[i].sleep_time += h
+        }
+        shortest = less(shortest, w.bodies[i].sleep_time)
+    }
+    if shortest >= 0.5 && solved { for i in w.island.bodies { w.bodies[i].sleep() } }
+}
+
+fn World.record_impulses(mut w: World) {
+    let angle = if w.watch.exists() { w.angle(w.watch) } else { 0.0 }
+    for k in w.island.constraints {
+        let c = w.contacts[k.contact]
+        let m = w.world_manifold(ContactId { index: k.contact })
+        w.post_solves.push(PostSolve {
+            contact: ContactId { index: k.contact },
+            fixture_a: FixtureId { index: c.fixture_a }, fixture_b: FixtureId { index: c.fixture_b },
+            body_a: BodyId { index: c.a }, body_b: BodyId { index: c.b },
+            normal_impulse: k.points[0].normal_impulse, count: m.count, normal: m.normal, point: m.points[0], watched_angle: angle,
+        })
+    }
+}

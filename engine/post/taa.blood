@@ -1,0 +1,110 @@
+namespace nullblood.post
+
+/// Eight Halton (2,3) points, in texture coordinates. Shift clip.xy by
+/// (2*x,-2*y)*clip.w. Write motion from the two projections without this shift.
+pub fn jitter(frame: u32, width: u32, height: u32) -> (f32, f32) {
+    let x: [f32; 8] = [0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875, 0.0625]
+    let y: [f32; 8] = [3.0, 6.0, 1.0, 4.0, 7.0, 2.0, 5.0, 8.0]
+    let i = (frame % 8).to_u64()
+    ((x[i]-0.5)/width.to_f32(), (y[i]/9.0-0.5)/height.to_f32())
+}
+
+@derive(Copy)
+struct History {
+    current: Image
+    previous: Image
+    resolve: Screen
+    over: nullblood.gfx.Pass
+    width: u32
+    height: u32
+}
+
+/// One history per camera. Resolve smaller inputs to the display size of `part`.
+/// Alpha stores the nearest reversed depth in a 3 by 3 region.
+@derive(Copy)
+pub struct Taa {
+    pub view: nullblood.gfx.TextureView
+    pub enabled: bool = true
+    valid: bool
+    /// `view` has a picture of this size.
+    pub drawn: bool = false
+    layout: nullblood.gfx.BindLayout
+    pipe: nullblood.gfx.RenderPipeline
+    data: nullblood.gfx.Buffer
+    linear: nullblood.gfx.Sampler
+    history: History
+}
+
+fn history(mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, depth: nullblood.gfx.TextureView, motion: nullblood.gfx.TextureView,
+           width: u32, height: u32, layout: nullblood.gfx.BindLayout, pipe: nullblood.gfx.RenderPipeline, data: nullblood.gfx.Buffer, linear: nullblood.gfx.Sampler, part: Part) -> History {
+    let (full, high) = part.size(g)
+    let upscale = width < full && height < high
+    let w = if upscale { full } else { width }
+    let h = if upscale { high } else { height }
+    let current = image(mut g, "taa result", HDR, w, h, nullblood.gfx.TEXTURE_COPY_SRC)
+    let previous = image(mut g, "taa history", HDR, w, h, nullblood.gfx.TEXTURE_COPY_DST)
+    let group = g.bind_group("taa", layout, [
+        nullblood.gfx.Bind.view(0, hdr), nullblood.gfx.Bind.view(1, depth)
+        nullblood.gfx.Bind.view(2, motion), nullblood.gfx.Bind.view(3, previous.view)
+        nullblood.gfx.Bind.sampler(4, linear), nullblood.gfx.Bind.buffer(5, data, 0, 16)
+    ])
+    let resolve = screen(mut g, if upscale { "taau" } else { "taa" }, current.view, pipe, group)
+    let over = g.pass(nullblood.gfx.PassDesc { label: "over", color_attachments: [nullblood.gfx.ColorAttachment { view: current.view, load_op: "load" }] })
+    History { current, previous, resolve, over, width: w, height: h }
+}
+
+pub fn Taa.create(mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, depth: nullblood.gfx.TextureView, motion: nullblood.gfx.TextureView, width: u32, height: u32, part: Part = Part {}) -> Taa {
+    let layout = g.bind_layout("taa", [
+        nullblood.gfx.Slot.texture(0, FRAG, "float")
+        nullblood.gfx.Slot.texture(1, FRAG, "depth")
+        nullblood.gfx.Slot.texture(2, FRAG, "float")
+        nullblood.gfx.Slot.texture(3, FRAG, "float")
+        nullblood.gfx.Slot.sampler(4, FRAG, "filtering")
+        nullblood.gfx.Slot.buffer(5, FRAG, "uniform")
+    ])
+    let module = g.shader("taa", "const STEADY: bool = ${g.graphics.level >= 2};\n$TRIANGLE$RESOLVE")
+    let pipe = fragment(mut g, layout, module, "resolve", HDR)
+    let data = uniform(mut g, "history control", 16)
+    let linear = linear_sampler(mut g)
+    let h = history(mut g, hdr, depth, motion, width, height, layout, pipe, data, linear, part)
+    Taa { view: h.current.view, valid: false, layout, pipe, data, linear, history: h }
+}
+
+pub fn Taa.resize(mut a: Taa, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView, depth: nullblood.gfx.TextureView, motion: nullblood.gfx.TextureView, width: u32, height: u32, part: Part = Part {}) {
+    g.destroy_texture(a.history.current.texture)
+    g.destroy_texture(a.history.previous.texture)
+    a.history = history(mut g, hdr, depth, motion, width, height, a.layout, a.pipe, a.data, a.linear, part)
+    a.view = a.history.current.view
+    a.drawn = false
+    a.reset()
+}
+
+pub fn Taa.reset(mut a: Taa) { a.valid = false }
+
+pub fn Taa.prepare(a: Taa, mut g: nullblood.gfx.Gpu, camera: Camera) {
+    let keep: f32 = if a.valid && a.enabled && !camera.cut { 1.0 } else { 0.0 }
+    g.write_f32(a.data, 0, [camera.jitter_x, camera.jitter_y, keep, 0.0])
+}
+
+pub fn Taa.draw(mut a: Taa, mut g: nullblood.gfx.Gpu) {
+    let h = a.history
+    h.resolve.draw(mut g)
+    if a.enabled {
+        g.copy_texture(h.current.texture, h.previous.texture, nullblood.gfx.Extent { width: h.width, height: h.height })
+    }
+    a.valid = a.enabled
+    a.drawn = true
+}
+
+/// Starts a pass on `view`, after `draw`: what draws there keeps its full strength in each frame. It has no depth.
+/// `part_x` and `part_y`: the used part of the image.
+pub fn Taa.begin_over(a: Taa, mut g: nullblood.gfx.Gpu, part_x: f32, part_y: f32) {
+    let h = a.history
+    g.begin(h.over)
+    if part_x < 1.0 || part_y < 1.0 { g.viewport(0, 0, (h.width.to_f32() * part_x).round().to_u32(), (h.height.to_f32() * part_y).round().to_u32()) }
+}
+
+pub fn Taa.run(mut a: Taa, mut g: nullblood.gfx.Gpu, camera: Camera) {
+    a.prepare(mut g, camera)
+    a.draw(mut g)
+}

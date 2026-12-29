@@ -1,0 +1,187 @@
+namespace slumberfell
+
+test "each place has its own height and is not in the water" {
+    let v = Valley.new()
+    for p in [BROW, CAMP, BRIDGE_WEST, BRIDGE_EAST, HAND, EYE, RING, RED_TREE, TOWER, SHRINE_SHORE] {
+        // The red tree stands on its own mound.
+        let y = v.height(p.x, p.z) - mound(p.x, p.z)
+        if (y - p.y).abs() > 1.0 { let _ = dbg("${p.x} ${p.z} wants ${p.y} has $y") }
+        assert (y - p.y).abs() < 1.0
+        assert v.dry(p.x, p.z) > 8.0
+    }
+    assert v.height(SHRINE.x, SHRINE.z) < -2.0
+}
+
+test "the river wears the sides of its gate, but no ground that a hero can reach" {
+    let v = Valley.new()
+    let most: f32 = 0.0
+    for row in 0..CELLS {
+        for column in 0..CELLS {
+            let (x, z) = (column.to_f32() - HALF, row.to_f32() - HALF)
+            let wear = v.wear(x, z)
+            // The slope at the edge reads the next cell too.
+            if std.f32.max(x.abs(), z.abs()) <= EDGE + 1.0 { assert wear == 0.0 }
+            most = std.f32.max(most, wear.abs())
+        }
+    }
+    assert most > 10.0
+    let (now, old) = (v.at(500.5, 330.5), v.unworn(500.5, 330.5))
+    assert (now.y - old.y).abs() > 3.0
+}
+
+test "the sand goes below the water with no step, and only the edge of the banks is lower" {
+    let v = Valley.new()
+    // From the bank at the gate into the river.
+    for k in 0..60 {
+        let far = k.to_f32() * 0.25 - 5.0
+        let (x, z) = (383.0 - far * 0.65, 250.0 + far * 0.76)
+        let (now, old, dry) = (v.at(x, z), v.unworn(x, z), v.dry(x, z))
+        assert now.y < old.y + 0.001 && now.y > old.y - 0.301
+        if dry.abs() > BEACH + 1.5 { assert (now.y - old.y).abs() < 0.001 }
+        if dry.abs() < 0.5 { assert now.y.abs() < 0.25 && std.f32.hypot(now.gx, now.gz) < 0.45 }
+    }
+}
+
+test "each road can be walked" {
+    let v = Valley.new()
+    let steep: f32 = 0.0
+    for i in 1..ROADS.len() {
+        let (a, b) = (ROADS[i - 1], ROADS[i])
+        if a[0] > 9000.0 || b[0] > 9000.0 { continue }
+        for k in 0..40 {
+            let t = k.to_f32() / 40.0
+            let (x, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)
+            let s = v.at(x, z)
+            let slope = (s.gx * s.gx + s.gz * s.gz).sqrt()
+            if slope > 0.85 { let _ = dbg("$x $z y ${s.y} slope $slope") }
+            steep = std.f32.max(steep, slope)
+        }
+    }
+    assert steep < 0.85
+}
+
+test "nothing hides the red tree from the road, and its trunk and roots are solid" {
+    let v = Valley.new()
+    for t in trees(v) {
+        assert std.f32.hypot(t.x - RED_TREE.x, t.z - RED_TREE.z) > 40.0
+        for from in [math.Vec2.new(-92.0, 226.0), math.Vec2.new(10.0, 200.0)] {
+            let (d, _) = beside(t.x, t.z, from.x, from.y, RED_TREE.x, RED_TREE.z)
+            assert d > t.radius
+        }
+    }
+    let w = start(RED_TREE.x - 12.0, RED_TREE.z, std.f32.PI * 0.5)
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    w.run(mut i, 300)
+    let past = w.hero.walk.at.x - RED_TREE.x
+    assert past > -9.0 && past < -1.0
+}
+
+test "a ball of leaves is a kind of tree without wood, and few of its cards cover all sides" {
+    let maple = growths()[6]
+    assert maple.wood.indices.len() == 0
+    assert maple.red == 1.0
+    assert maple.cards.len() == 320 * 8
+    // Far away, the engine draws only the first part of the list.
+    let sides = [false, false, false, false, false, false, false, false]
+    for i in 0u64..20 {
+        let c = i * 8
+        let side = (if maple.cards[c + 4] > 0.0 { 1u64 } else { 0 }) + (if maple.cards[c + 5] > 0.0 { 2u64 } else { 0 }) + (if maple.cards[c + 6] > 0.0 { 4u64 } else { 0 })
+        sides[side] = true
+    }
+    for s in sides { assert s }
+}
+
+test "the stones of the ledge stand in the ground, and the hero walks up its steps" {
+    let v = Valley.new()
+    for b in ledge(v) {
+        let low = b.at.y - b.size.y * 0.5 - v.height(b.at.x, b.at.z)
+        assert low < 0.0 || b.solid
+    }
+    let w = start(152.0, -167.3, 1.236)
+    let i = nullblood.Input.new()
+    i.signal("walkY", -1.0)
+    let near: f32 = 99.0
+    for _ in 0..60 {
+        w.run(mut i, 10)
+        near = std.f32.min(near, w.hero.at().distance(EYE.at()))
+    }
+    assert near < 3.0
+}
+
+test "from the bridge and from the road to the hand, a person sees the tall stone of the ring over the hill" {
+    let v = Valley.new()
+    let (at, _) = ring_stone(v, 3)
+    let top = at.add(math.Vec3.Y.scale(RING_STONES[3][0] * 0.45))
+    for l in RING_LANES {
+        let eye = math.Vec3.new(l[0], v.height(l[0], l[1]) + 1.7, l[1])
+        for i in 1..40 {
+            let p = eye.lerp(top, i.to_f32() / 40.0)
+            assert p.y > v.height(p.x, p.z)
+        }
+        for t in trees(v) {
+            let (d, _) = beside(t.x, t.z, l[0], l[1], RING.x, RING.z)
+            assert d > 4.0
+        }
+    }
+}
+
+test "from the place where the road divides, a person sees the well on the lonely pier" {
+    let v = Valley.new()
+    let well = math.Vec3.new(LONE.x, LONE.y + 3.0, LONE.z)
+    for l in LONE_LANES {
+        let eye = math.Vec3.new(l[0], v.height(l[0], l[1]) + 1.7, l[1])
+        for i in 1..40 {
+            let p = eye.lerp(well, i.to_f32() / 40.0)
+            assert p.y > v.height(p.x, p.z)
+        }
+        for t in trees(v) {
+            let (d, _) = beside(t.x, t.z, l[0], l[1], LONE.x, LONE.z)
+            assert d > 4.0
+        }
+    }
+}
+
+test "from the bridge a person sees the wind tower, and the hero walks in through its door to the charm" {
+    let v = Valley.new()
+    let head = math.Vec3.new(TOWER.x, TOWER.y + 12.0, TOWER.z)
+    for l in TOWER_LANES {
+        let eye = math.Vec3.new(l[0], v.height(l[0], l[1]) + 1.7, l[1])
+        for i in 1..40 {
+            let p = eye.lerp(head, i.to_f32() / 40.0)
+            assert p.y > v.height(p.x, p.z)
+        }
+        for t in trees(v) {
+            let (d, _) = beside(t.x, t.z, l[0], l[1], TOWER.x, TOWER.z)
+            assert d > 4.0
+        }
+    }
+    let charm = math.Vec3.new(-372.0, v.height(-372.0, -200.0), -200.0)
+    let near = [99.0f32, 99.0]
+    // From the south through the door, and from the west against the wall.
+    for (k, x, z, turn) in [(0u64, -372.0f32, -186.0f32, std.f32.PI), (1u64, -386.0, -202.0, std.f32.PI * 0.5)] {
+        let w = start(x, z, turn)
+        let i = nullblood.Input.new()
+        i.signal("walkY", -1.0)
+        for _ in 0..40 {
+            w.run(mut i, 10)
+            near[k] = std.f32.min(near[k], std.f32.hypot(w.hero.at().x - charm.x, w.hero.at().z - charm.z))
+        }
+    }
+    assert near[0] < 1.5
+    assert near[1] > 4.0
+}
+
+test "each branch of a tree starts at the trunk, and each vertex of the wood knows its branch" {
+    for g in growths() {
+        assert g.limbs.len() == 0 && g.limb_of.len() == 0 || g.limb_of.len() == g.wood.count().to_u64()
+        for of in g.limb_of { assert of.to_u64() <= g.limbs.len() }
+        for l in g.limbs {
+            let near: f32 = 9.0
+            for i in 0..g.wood.count() {
+                if g.limb_of[i.to_u64()] == 0 { near = std.f32.min(near, g.wood.position(i).distance(l.from)) }
+            }
+            assert near < 0.2
+        }
+    }
+}

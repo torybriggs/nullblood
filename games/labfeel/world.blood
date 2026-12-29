@@ -1,0 +1,231 @@
+namespace labfeel
+
+/// Facts for the picture and the sound.
+@derive(Copy)
+pub enum Fact {
+    Jumped { x: f32, y: f32 }
+    Landed { x: f32, y: f32, speed: f32 }
+    Bumped { x: f32, y: f32 }
+    Swung
+    Struck { bell: u32, side: f32, broken: bool }
+    Coin { x: f32, y: f32 }
+    Fell
+}
+
+@derive(Copy)
+pub struct Bell { pub hits: u32 = 0, pub away: nullblood.feel.Timer = nullblood.feel.Timer {} }
+
+/// The numbers of the picture. They are here so that `nullblood.tune` can change them.
+@derive(Copy)
+pub struct Look {
+    pub shake: nullblood.feel.ShakeConfig = nullblood.feel.ShakeConfig {}
+    pub squash: nullblood.feel.SquashConfig = nullblood.feel.SquashConfig {}
+    pub follow: nullblood.feel.FollowConfig = nullblood.feel.FollowConfig {}
+}
+
+pub struct World {
+    pub tick: u64 = 0
+    pub clock: nullblood.feel.Clock = nullblood.feel.Clock {}
+    pub hero: nullblood.feel.Runner
+    /// The place of the hero before the last step, for the picture between two ticks.
+    pub from: math.Vec2
+    pub config: nullblood.feel.RunnerConfig = nullblood.feel.RunnerConfig {}
+    pub look: Look = Look {}
+    pub hit_stop_ticks: u32 = 6
+    pub on: [bool; 10] = [true; 10]
+    /// The switch that changed last, for the text line.
+    pub last_switch: u64 = 10
+    pub swing: nullblood.feel.Timer = nullblood.feel.Timer {}
+    pub bells: [Bell; 4] = [Bell {}; 4]
+    pub coins: [bool; 20] = [true; 20]
+    pub score: i64 = 0
+    pub falls: u32 = 0
+    pub events: nullblood.feel.Events<Fact>
+    jump: nullblood.feel.Latch = nullblood.feel.Latch {}
+    strike: nullblood.feel.Latch = nullblood.feel.Latch {}
+    strike_buffer: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    cooldown: nullblood.feel.Timer = nullblood.feel.Timer {}
+}
+
+const SWING_TICKS: u32 = 9
+const SWING_REST: u32 = 15
+const REACH: f32 = 1.5
+const HITS_TO_BREAK: u32 = 3
+const BELL_AWAY: u32 = 150
+
+/// The controls of one tick.
+@derive(Copy)
+struct Controls { x: f32, jump: nullblood.Button, strike: nullblood.Button }
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World { hero: start(), from: math.Vec2.new(2.5, 0.0), events: nullblood.feel.Events.new<Fact>() } }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.clock.tick()
+        w.switch(input)
+        let c = controls(input)
+        w.jump.feed(c.jump.pressed)
+        w.strike.feed(c.strike.pressed)
+        if w.clock.world.steps { w.step(c) }
+    }
+
+    fn state(w: World) -> str {
+        let on = ""
+        for i in 0..SWITCHES { on.push(if w.on[i] { "1" } else { "0" }) }
+        let coins: u32 = 0
+        for c in w.coins { if c { coins += 1 } }
+        "{\"tick\":${w.tick},\"x\":${w.hero.x},\"y\":${w.hero.y},\"vx\":${w.hero.vx},\"vy\":${w.hero.vy},\"grounded\":${w.hero.grounded},\"stopped\":${w.clock.world.stopped()},\"rate\":${w.clock.world.rate()},\"score\":${w.score},\"coins\":$coins,\"falls\":${w.falls},\"events\":${w.events.total},\"on\":\"$on\"}"
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        w.config.knobs(mut k)
+        k.count("hit_stop_ticks", mut w.hit_stop_ticks, 0, 20)
+        w.look.shake.knobs(mut k)
+        w.look.squash.knobs(mut k)
+        w.look.follow.knobs(mut k)
+        for i in 0..SWITCHES { k.switch("on_${switch_name(i)}", mut w.on[i]) }
+    }
+}
+
+fn start() -> nullblood.feel.Runner { nullblood.feel.Runner { x: 2.5, y: 0.0, grounded: true } }
+
+fn controls(input: nullblood.Input) -> Controls {
+    // The touch zones start below the switches: move at the left, strike and jump at the right.
+    let top: f32 = if input.height > 0.0 { chips_bottom(input.width, input.height) / input.height } else { 0.2 }
+    let stick = input.stick(nullblood.Region { top, right: 0.5 }, 40.0).x
+    let analog = if stick.abs() < 0.2 { 0.0 } else if stick > 0.0 { 1.0 } else { -1.0 }
+    let x = input.axis("move", .ArrowLeft, .ArrowRight, analog)
+    let keys = input.axis("move", .KeyA, .KeyD, 0.0)
+    let jump = input.action("jump", .Space, nullblood.Region { left: 0.75, top })
+    for key in [nullblood.Key.ArrowUp, .KeyW] {
+        let b = input.action("jump", key, nullblood.NO_TOUCH)
+        jump = nullblood.Button { held: jump.held || b.held, pressed: jump.pressed || b.pressed, released: jump.released || b.released }
+    }
+    let strike = input.action("strike", .KeyX, nullblood.Region { left: 0.5, right: 0.75, top })
+    if input.pressed(.KeyJ) { strike.pressed = true }
+    Controls { x: std.f32.clamp(x + keys, -1.0, 1.0), jump, strike }
+}
+
+/// Keys 1 to 0 change one switch and Q changes all.
+priv fn World.switch(mut w: World, input: nullblood.Input) {
+    let digits = [nullblood.Key.Digit1, .Digit2, .Digit3, .Digit4, .Digit5, .Digit6, .Digit7, .Digit8, .Digit9, .Digit0, .KeyQ]
+    for i in 0..=SWITCHES { if input.pressed(digits[i]) { w.toggle(i) } }
+    for p in input.pointers {
+        if p.pressed && chip_at(p.at.px, p.at.py, input.width, input.height) is .Some(i) { w.toggle(i) }
+    }
+}
+
+priv fn World.toggle(mut w: World, i: u64) {
+    w.last_switch = i
+    if i < SWITCHES {
+        w.on[i] = !w.on[i]
+        return
+    }
+    let any = w.any_on()
+    for n in 0..SWITCHES { w.on[n] = !any }
+}
+
+pub fn World.any_on(w: World) -> bool {
+    for x in w.on { if x { return true } }
+    false
+}
+
+/// The movement numbers with the switches applied. "Off" is what a first version of a game does.
+pub fn World.movement(w: World) -> nullblood.feel.RunnerConfig {
+    let c = w.config
+    if !w.on[GRACE] {
+        c.coyote_ticks = 0
+        c.buffer_ticks = 0
+        c.corner = 0.0
+    }
+    if !w.on[JUMP] {
+        c.jump_cut = 1.0
+        c.fall_gravity = 1.0
+        c.hang_gravity = 1.0
+    }
+    if !w.on[RUN] {
+        // Slow to start, slow to stop.
+        c.start_ticks = 26
+        c.stop_ticks = 26
+        c.turn_boost = 1.0
+    }
+    c
+}
+
+/// One step of the world. In a hit stop it does not run.
+priv fn World.step(mut w: World, c: Controls) {
+    w.from = math.Vec2.new(w.hero.x, w.hero.y)
+    w.cooldown.tick()
+    w.swing.tick()
+    let config = w.movement()
+    let out = w.hero.tick(config, nullblood.feel.RunnerInput { move_x: c.x, jump_pressed: w.jump.take(), jump_held: c.jump.held }) { p => solid(p) }
+    let (x, y) = (w.hero.x, w.hero.y)
+    if out.jumped { w.emit(.Jumped { x, y }) }
+    if out.landed > 0.0 { w.emit(.Landed { x, y, speed: out.landed }) }
+    if out.bumped { w.emit(.Bumped { x, y: y + config.height }) }
+    w.fight()
+    w.collect()
+    if y < -7.0 {
+        w.falls += 1
+        w.hero = start()
+        w.from = math.Vec2.new(w.hero.x, w.hero.y)
+        w.emit(.Fell)
+    }
+}
+
+priv fn World.emit(mut w: World, what: Fact) { w.events.emit(w.tick, what) }
+
+priv fn World.fight(mut w: World) {
+    for b in mut w.bells {
+        if b.away.live() {
+            b.away.tick()
+            if !b.away.live() { b.hits = 0 }
+        }
+    }
+    w.strike_buffer.feed(w.strike.take(), if w.on[GRACE] { 9 } else { 0 })
+    if w.strike_buffer.window.live() && w.cooldown.fire(SWING_REST) {
+        w.strike_buffer.clear()
+        w.swing.start(SWING_TICKS)
+        w.emit(.Swung)
+        w.hit()
+    }
+}
+
+/// The swing hits in its first tick: the player waits for nothing.
+priv fn World.hit(mut w: World) {
+    let side = w.hero.facing
+    for i in 0..BELLS.len() {
+        let d = BELLS[i].x - w.hero.x
+        let near = d * side > -0.5 && d * side < REACH && (BELLS[i].y - w.hero.y).abs() < 1.5
+        if !near || w.bells[i].away.live() { continue }
+        w.bells[i].hits += 1
+        let broken = w.bells[i].hits >= HITS_TO_BREAK
+        if broken { w.bells[i].away.start(BELL_AWAY) }
+        w.score += if broken { 100 } else { 25 }
+        w.hero.vx = -side * 5.0
+        if w.on[STOP] {
+            w.clock.world.stop(if broken { w.hit_stop_ticks * 2 } else { w.hit_stop_ticks })
+            if broken { w.clock.world.slow_motion(80, 24, 14) }
+        }
+        w.emit(.Struck { bell: i.to_u32(), side, broken })
+        return
+    }
+}
+
+priv fn World.collect(mut w: World) {
+    let left = false
+    for i in 0..COINS.len() {
+        if !w.coins[i] { continue }
+        let c = COINS[i]
+        // The pickup area is larger than the picture of the coin.
+        if (c.x - w.hero.x).abs() < 0.75 && (c.y - w.hero.y - 0.5).abs() < 0.9 {
+            w.coins[i] = false
+            w.score += 10
+            w.emit(.Coin { x: c.x, y: c.y })
+        } else {
+            left = true
+        }
+    }
+    if !left { w.coins = [true; 20] }
+}

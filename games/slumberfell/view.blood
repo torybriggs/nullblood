@@ -1,0 +1,247 @@
+/// The picture. It reads the world and changes nothing in it.
+namespace slumberfell
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    c: nullblood.r2d.Canvas
+    hero: slumberfell.models.Hero
+    gait: Gait = Gait.new()
+    follow: Follow = Follow {}
+    clock: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
+    reader: nullblood.feel.Reader = nullblood.feel.Reader {}
+    shake: nullblood.feel.Shake = nullblood.feel.Shake {}
+    impact: Impact = Impact {}
+    /// The block and the post of the place to practice.
+    yard: Option<nullblood.model.Prop> = .None
+    cairns: Cairns
+    stones: Stones
+    great: Great
+    lilies: Lilies
+    camp: Camp
+    threads: Threads
+    list: Vec<nullblood.r3d.Instance> = []
+    gold: nullblood.r3d.MaterialId
+    marks: nullblood.r3d.Group
+    land: Land
+    birds: Birds
+    stag: slumberfell.models.Stag
+    leader: DeerMove = DeerMove {}
+    does: Does
+    weather: Weather
+    voice: Voice = Voice {}
+    /// The last frame had the camera of a film.
+    filmed: bool = false
+    /// How much of the title is there. It goes away in 0.4 s.
+    title: f32 = 0.0
+    /// The dark between a fall and the last fire: 1 hides all.
+    dark: f32 = 0.0
+    /// `World.moved` of the last picture. None: no picture yet.
+    moved: Option<u32> = .None
+    /// How much the ring of the left thumb shows. After the first steps it does not come back.
+    teach: f32 = 1.0
+    /// The camera of the level editor.
+    eye: Option<nullblood.r3d.Camera> = .None
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        // A phone draws one sample at the full size. The filter keeps the grass sharper than TAA does, and its cost is small.
+        let s = if g.graphics.screen { nullblood.r3d.Scene.open(mut g, false, true) } else { nullblood.r3d.Scene.open_plain(mut g, true, 1, false, true) }
+        s.grade.smooth = !g.graphics.screen
+        // A leaf eight meters up still has its form in the shadow.
+        s.sun.width = 0.0
+        // The fire of the camp. The land makes its pipelines with this.
+        if g.graphics.lamp_shadows { s.lamp_shadows(mut g) }
+        let cloth = s.look(mut g, slumberfell.models.CLOTH_LOOK)
+        let hero = slumberfell.models.Hero.open(mut s, .Traveller, cloth)
+        let opens = s.look(mut g, slumberfell.models.great_stone())
+        let cairns = Cairns.open(mut s, opens)
+        let stones = Stones.open(mut s, w.wild.knots)
+        let (great, lilies, camp) = (Great.open(mut s, opens), Lilies.open(mut s, w.blocks), Camp.open(mut s, w.wild, cloth))
+        let threads = Threads.open(mut s, w.wild)
+        let birds = Birds.open(mut s, w.valley)
+        let stag = slumberfell.models.Stag.open(mut s, cloth)
+        let does = Does.open(mut s, cloth)
+        let gold = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xffc45a), glow: math.Vec3.new(0.9, 0.5, 0.1) })
+        let none: [nullblood.r3d.Instance; 72] = [nullblood.r3d.Instance {}; 72]
+        let mote = s.mesh(nullblood.r3d.sphere(0.5, 16))
+        let marks = s.group(mote, none)
+        let land = Land.open(mut s, mut g, w.valley, w.crags)
+        let weather = Weather.open(mut s, mut g)
+        let yard: Option<nullblood.model.Prop> = .None
+        if w.yard { yard = .Some(open_yard(mut s, w)) }
+        Picture { yard: move yard, s: move s, c: nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64), true), hero: move hero, cairns: move cairns, stones: move stones, great: move great, lilies: move lilies, camp: move camp, threads: move threads, birds: move birds, stag: move stag, does: move does, weather: move weather, gold, marks, land: move land }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        p.s.resize(mut g)
+        p.c.resize(mut g)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        let (eye, target) = (p.s.camera.eye, p.s.camera.target)
+        p.voice.hear(w, eye, target.sub(eye).normalize_or_zero(), mut audio)
+        if p.birds.rose is .Some(at) { audio.play_at(wings(), at, 0.8); p.birds.rose = .None }
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let now = w.clock.fx.seconds(alpha)
+        let dt = p.clock.advance(now)
+        p.title = if w.phase == .Title { 1.0 } else { std.f32.max(p.title - dt / 0.4, 0.0) }
+        let part = w.clock.world.shown(alpha)
+        let blow_at: Option<(math.Vec3, math.Vec3, bool)> = .None
+        while w.events.next(mut p.reader) is .Some(e) {
+            p.see(e.what)
+            if e.what is .Hit { at, way, heavy, .. } && w.hero.struck & GREAT_ONE != 0 { blow_at = .Some((at, way, heavy)) }
+        }
+        p.dark = std.f32.max(p.dark - dt / 0.6, if w.phase == .Fallen { std.f32.smoothstep(0.5, 0.95, w.since.to_f32() / FALL_TICKS.to_f32()) } else { 0.0 })
+        if p.moved is .Some(n) && n != w.moved { p.begin_at() }
+        p.moved = .Some(w.moved)
+        // The World can stand while the debug menu is open. Then the dark and the title do not go away by themselves.
+        if g.pause.hidden {
+            p.dark = 0.0
+            if w.phase != .Title { p.title = 0.0 }
+        }
+        p.teach = std.f32.min(if w.phase == .Title { 1.0 } else { p.teach }, 1.0 - std.f32.smoothstep(0.2, 1.4, w.hero.at().distance(w.wild.start)))
+        let v = w.valley
+        let base = w.hero.walk.at.y
+        let solid = w.hero.walk.floor is .Some(_)
+        let stone = stone_below(w.room, w.hero.walk)
+        p.gait.feel = w.feel
+        p.gait.step(w.hero, w.target_at(), w.hearth(), part, dt, now.to_f32()) { x, z => if solid { base } else { std.f32.max(v.floor(x, z).y, stone) } }
+        let day = w.air()
+        p.hero.draw(mut p.s, p.gait.pose, math.Vec3.new(day.wind.x, 0.0, day.wind.y), w.clock.world.seconds(alpha).to_f32())
+        let flame = if w.hero.lamp.held { p.hero.lamp() } else { w.hero.lamp.at.add(math.Vec3.new(0.0, 0.2, 0.0)) }
+        // In a roll the lamp is on the ground. Its light stays above, so it does not flash on the grass.
+        flame.y = std.f32.max(flame.y, if w.hero.lamp.held { w.hero.at().y + 0.35 } else { flame.y })
+        // The crack is where the hook of this picture is.
+        if blow_at is .Some((at, way, heavy)) { p.great.hurt(w.warden, p.hero.staff()[1].lerp(at, 0.25), way, heavy) }
+        p.impact.step(w.hero, if w.target is .Some(.Warden) { .None } else { w.mark() }, dt)
+        // In the stop only the two fighters move, and only a little.
+        let blow = Shiver { white: if p.impact.age < 0.034 { 1.0 } else { 0.0 }, shake: if w.clock.world.stopped() { (p.impact.age * 150.0).sin() * (-p.impact.age * 9.0).exp() } else { 0.0 }, at: p.hero.staff()[1] }
+        let sight = Sight { eye: p.s.camera.eye, hero: w.hero.at().add(math.Vec3.Y) }
+        p.cairns.step(mut p.s, w.shards, w.wicks, w.shots, w.hero.at(), part, now.to_f32(), blow, sight)
+        p.stones.step(mut p.s, w.hero.lamp, ledge_lamp(w.valley))
+        if p.yard is .Some(yard) { shake_post(mut p.s, yard, w, p.impact) }
+        if w.hide.to_u32() & 128 == 0 { p.great.step(mut p.s, w.warden, part, now.to_f32(), dt, if w.hero.struck & GREAT_ONE != 0 { blow } else { Shiver {} }, sight) } else { p.great.hide(mut p.s) }
+        p.camp.step(mut p.s, w, now.to_f32())
+        p.threads.step(mut p.s, day.wind, now.to_f32())
+        p.finds(w)
+        p.camera(w, g, part, dt)
+        let eye = p.s.camera.eye
+        p.lead(w, part, dt, now.to_f32())
+        p.does.step(mut p.s, w, part, dt, now.to_f32())
+        p.birds.step(mut p.s, w.hero.at(), eye, dt, now.to_f32())
+        if p.eye is .Some(eye) { p.s.camera = eye }
+        // After the camera: a flower near it goes away in the same picture.
+        p.lilies.step(mut p.s, w.pool, if w.lamp_wanted() { .Some(stand_near(w.hero.at())) } else { .None }, w.wild.wells, w.wells, p.s.camera.eye, now.to_f32(), g.motion < 0.5)
+        let flicker = p.weather.fx.flicker(w.wild.fire.at.x)
+        w.lamps(mut p.s.lights, flame, std.f32.clamp(p.gait.warm.x, 0.0, 1.0), flicker, g.graphics.lamp_shadows)
+        p.land.vale.halo = w.halo(flame, eye, flicker)
+        for i in 0u64..2 { p.land.vale.soles[i] = p.gait.pose.feet[i].sub(math.Vec3.Y.scale(ANKLE)) }
+        if w.hide.to_u32() & 32 != 0 { p.s.lights.clear() }
+        if g.graphics.lamp_shadows { p.s.lamp_shadows(mut g) }
+        if p.great.lands(w.warden) {
+            p.shake.add(0.8)
+            p.weather.knee(w)
+        }
+        let motes = p.weather.step(mut p.s, mut g, w, alpha, mut p.impact, p.hero.staff(), mut p.great, flame)
+        p.land.vale.ripples = p.weather.ripples
+        p.land.hide = w.hide.to_u32()
+        if w.scale > 0.0 && p.s.scale != w.scale { p.s.scale = w.scale; p.s.resize(mut g) }
+        p.land.build(mut p.s, w.valley, g.graphics)
+        p.land.vale.call = w.rung_for()
+        p.land.bay.lamp = w.hero.lamp.held
+        if w.hour_after() is .Some(hour) { p.land.expect(hour) }
+        p.land.prepare(mut p.s, mut g, w.hour, w.storm(), now.to_f32(), p.impact.grass(w.hero), math.Vec4.new(w.veins[0], w.veins[1], w.veins[2], w.eye), w.valley)
+        p.land.draw(mut p.s, mut g, { mut _g => {} }, { mut s, mut g, m =>
+            nullblood.r3d.dense_part(mut s, mut g, m)
+            nullblood.r3d.skin_part(mut s, mut g, m)
+            motes.part(mut g, m)
+        })
+        p.c.begin(g, nullblood.r2d.Camera {})
+        if w.photo < 1.0 && w.stand == [0.0; 5] && p.eye is .None {
+            draw_words(mut p.c, w, std.f32.smoothstep(0.0, 1.0, p.title), p.teach)
+            // Below the pause menu, so a player can stop the game in the dark.
+            if p.dark > 0.0 { let (wide, high) = p.c.hud_size(); p.c.rect(wide * 0.5, high * 0.5, wide, high, nullblood.r2d.Style.of(nullblood.r2d.INK.alpha(std.f32.smoothstep(0.0, 1.0, p.dark)))) }
+            g.pause.draw(mut p.c, MENU, how())
+        }
+        p.c.end_over(mut g)
+    }
+}
+
+impl nullblood.level.Shown<World> for Picture {
+    fn place(mut p: Picture, w: World, mut _g: nullblood.gfx.Gpu) { p.stones.place(mut p.s, w.wild.knots); p.camp.place(mut p.s, w.wild); p.threads.place(mut p.s, w.wild) }
+    fn eye(mut p: Picture, eye: Option<nullblood.r3d.Camera>) {
+        p.eye = eye
+        p.s.cut = true
+    }
+}
+
+/// The hero is at another place at once. The body, the cloak and the camera start there, and the picture comes out of the dark.
+priv fn Picture.begin_at(mut p: Picture) {
+    p.dark = 1.0
+    // The body keeps what it did: after a fall it stands up from the ground.
+    p.gait.cut()
+    p.hero.begin()
+    p.weather.begin()
+    p.follow.boom = nullblood.phys.Boom {}
+    p.s.cut = true
+}
+
+priv fn Picture.see(mut p: Picture, what: Fact) {
+    p.impact.see(what)
+    match what {
+        .Landed { speed } => { p.gait.land(speed); if speed > 11.0 { p.shake.add(0.3) } }
+        // The push of `Impact` has the direction of the blow. The shake is only for the last blow of a chain.
+        .Hit { heavy, .. } => if heavy { p.shake.add(0.18) }
+        .Hurt { .. } => p.shake.add(0.6)
+        .Slammed { .. } => p.shake.add(0.2)
+        .Rang { at, first, .. } => { p.shake.add(if first { 0.4 } else { 0.15 }); p.birds.scare(at) }
+        .Shattered { at } => if at.distance(p.follow.boom.target) < 4.0 { p.shake.add(0.12) }
+        .GreatStep { .. } => p.shake.add(0.10)
+        .GreatWoke => p.shake.add(0.5)
+        .GreatBlow { blow, .. } => p.shake.add(if blow == 0 { 0.3 } else { 0.7 })
+        .GreatKneel => p.shake.add(0.2)
+        .GreatFell => p.shake.add(1.0)
+        .Eye => p.shake.add(0.8)
+        _ => {}
+    }
+}
+
+/// The camera of the walk, or of a film, the title and a photo.
+priv fn Picture.camera(mut p: Picture, w: World, g: nullblood.gfx.Gpu, part: f32, dt: f32) {
+    p.shake.step(dt)
+    let shake = p.shake.turn3(g.motion)
+    let c = p.follow.step(w, g.width.to_f32() / g.height.to_f32(), g.motion, part, dt)
+    let look = math.Quat.from_rotation_y(shake.x).mul_vec3(c.target.sub(c.eye)).add(math.Vec3.new(0.0, shake.y, 0.0))
+    p.s.camera = nullblood.r3d.Camera { eye: c.eye, target: c.eye.add(look), fov: c.fov, roll: c.roll + shake.z, near: c.near }
+    let film = w.film_view(part, g.motion < 0.5)
+    if (film is .Some(_)) != p.filmed { p.filmed = !p.filmed; p.s.cut = true }
+    p.s.camera = p.impact.camera(p.s.camera, g.motion)
+    if film is .Some(c) { p.s.camera = c }
+    if photo(w.valley, w.photo) is .Some(c) { p.s.camera = c }
+    if standing(w.valley, w.stand) is .Some(c) { p.s.camera = c }
+}
+
+/// The gold on the ground.
+priv fn Picture.finds(mut p: Picture, w: World) {
+    p.list.clear()
+    let time = w.tick.to_f32() * nullblood.DT
+    for i in 0..w.wild.finds.len() {
+        if w.found[i] { continue }
+        let at = w.wild.finds[i].at
+        p.list.push(nullblood.r3d.Instance { at: at.add(math.Vec3.new(0.0, 0.7 + 0.1 * (time * 2.0 + at.x).sin(), 0.0)), scale: math.Vec3.splat(0.26), material: p.gold })
+    }
+    if w.loss.gold > 0 { p.list.push(nullblood.r3d.Instance { at: w.loss.at.add(math.Vec3.new(0.0, 0.6, 0.0)), scale: math.Vec3.splat(0.36), material: p.gold }) }
+    p.s.set(p.marks, p.list)
+}
+
+
+/// The stag between two ticks. It looks at a hero who is near.
+priv fn Picture.lead(mut p: Picture, w: World, part: f32, dt: f32, seconds: f32) {
+    let (g, hero) = (w.stag, w.hero.at())
+    let far = g.body.at.distance(hero)
+    if !g.here || far > 170.0 { p.stag.hide(mut p.s); return }
+    p.stag.draw(mut p.s, p.leader.step(g.body, if far < 40.0 { .Some(hero) } else { .None }, 1, part, dt, seconds) { x, z => w.valley.height(x, z) })
+}

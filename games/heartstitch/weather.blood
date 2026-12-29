@@ -1,0 +1,195 @@
+/// The air of the giant: pale dust near the lamps of the ribs, drops and spores in the wells, warm dust at the heart. After the last stitch
+/// gold runs through the stone. It reads the rules and changes nothing in them.
+///
+/// Each small thing has its place from its number and the time, so nothing is stored and a hit stop needs no care.
+namespace heartstitch
+
+/// A place where water falls from the roof to the floor.
+@derive(Copy)
+priv struct Drip { x: f32, top: f32, floor: f32, wait: f32, shift: f32 }
+
+/// A piece of the gold in the stone, and how far it is from the heart along the line.
+@derive(Copy)
+priv struct Thread { x: f32, y: f32, to_x: f32, to_y: f32, from: f32, wide: f32 }
+
+struct Weather {
+    seconds: f32 = 0.0
+    drips: Vec<Drip> = []
+    /// The room of `drips`.
+    room: Option<u32> = .None
+    threads: Vec<Thread> = []
+    /// Seconds since the last stitch. Below 0: the Sleeper sleeps.
+    won: f32 = -1.0
+    /// 0 to 1: the heap fights.
+    fight: f32 = 0.0
+    /// Meters that the embers of the heart went up. They are faster in the fight.
+    risen: f32 = 0.0
+    mood: Air = .Ribs
+    view: nullblood.feel.Box2 = nullblood.feel.Box2 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    /// The part of the small things that shows: fewer for a player who wants less motion.
+    share: f32 = 1.0
+    lamps: Vec<Lamp> = []
+}
+
+/// Meters in a second that the gold runs, and seconds of the drop on the roof before it falls.
+const RUNS: f32 = 8.5
+const GROWS: f32 = 0.9
+const PULL: f32 = 17.0
+
+/// A number from 0 to 1 for a cell.
+priv fn cell_dice(x: i32, y: i32, k: u32) -> f32 {
+    let h = x.to_u32().wrapping_mul(374761393).wrapping_add(y.to_u32().wrapping_mul(668265263)).wrapping_add(k.wrapping_mul(1274126177))
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177)
+    ((h ^ (h >> 16)) & 0xffff).to_f32() / 65536.0
+}
+
+fn Weather.step(mut a: Weather, w: World, view: nullblood.feel.Box2, dt: f32, motion: f32) {
+    a.seconds += dt
+    a.view = view
+    a.share = 0.4 + 0.6 * motion
+    a.mood = w.giant.rooms[w.room].mood
+    let duel = w.cairn.fights() && w.room == w.cairn.room
+    a.fight += ((if duel { 1.0 } else { 0.0 }) - a.fight) * (1.0 - std.f32.exp(-1.5 * dt))
+    a.risen += dt * (0.7 + 1.5 * a.fight)
+    if a.room != .Some(w.room) { a.room = .Some(w.room); a.find_drips(w) }
+    a.lamps.clear()
+    for l in w.lamps { if l.x > view.x0 - l.reach && l.x < view.x1 + l.reach && l.y > view.y0 - l.reach && l.y < view.y1 + l.reach { a.lamps.push(l) } }
+    // A game from a save with the end in it has all its gold.
+    let won: f32 = if w.won > 0 { w.won.to_f32() * nullblood.DT } else if w.woke { 1000.0 } else { -1.0 }
+    if won >= 0.0 && a.won < 0.0 { a.threads = threads(w) }
+    a.won = won
+}
+
+/// Looks for a roof and a floor at some columns of the room.
+priv fn Weather.find_drips(mut a: Weather, w: World) {
+    a.drips.clear()
+    let r = w.giant.rooms[w.room]
+    if r.mood != .Wells { return }
+    let i: i32 = 0
+    while r.box.x0 + 1.5 + i.to_f32() * 3.1 < r.box.x1 {
+        let x = r.box.x0 + 1.5 + (i.to_f32() + 0.7 * cell_dice(i, w.room.to_i32(), 1)) * 3.1
+        let y = r.box.y0 + (r.box.y1 - r.box.y0) * (0.3 + 0.6 * cell_dice(i, w.room.to_i32(), 2))
+        i += 1
+        if w.giant.stone_at(x, y) { continue }
+        let (top, floor) = (y, y)
+        while top < r.box.y1 && !w.giant.stone_at(x, top) { top += 0.1 }
+        while floor > r.box.y0 && !w.giant.stone_at(x, floor) { floor -= 0.1 }
+        if top >= r.box.y1 || floor <= r.box.y0 || top - floor < 2.5 { continue }
+        a.drips.push(Drip { x, top: top - 0.05, floor: floor + 0.1, wait: 2.6 + 3.4 * cell_dice(i, 7, 3), shift: 9.0 * cell_dice(i, 7, 4) })
+    }
+}
+
+/// The ways of the gold from the heart through the stone.
+priv fn threads(w: World) -> Vec<Thread> {
+    let out: Vec<Thread> = []
+    let r = nullblood.feel.Rand.stream(29, 4)
+    let room = w.giant.rooms[w.room].box
+    let (cx, cy) = if w.props.find_index({ p => p.kind == .Heart }) is .Some(i) { (w.props[i].x, w.props[i].y) } else { ((room.x0 + room.x1) * 0.5, room.y0 + 2.0) }
+    for k in 0u32..22 {
+        let way = k.to_f32() / 22.0 * std.f32.TAU + r.range(-0.12, 0.12)
+        let (x, y, far) = (cx, cy, 0.0f32)
+        let wide = r.range(0.05, 0.11)
+        for _ in 0..26 {
+            let turn = way + r.range(-0.75, 0.75)
+            let long = r.range(0.7, 1.5)
+            let (nx, ny) = (x + turn.cos() * long, y + turn.sin() * long)
+            if w.giant.stone_at((x + nx) * 0.5, (y + ny) * 0.5) { out.push(Thread { x, y, to_x: nx, to_y: ny, from: far, wide }) }
+            // A small branch.
+            if r.unit() < 0.3 {
+                let side = turn + if r.unit() < 0.5 { 0.9 } else { -0.9 }
+                let (bx, by) = (nx + side.cos() * long * 0.9, ny + side.sin() * long * 0.9)
+                if w.giant.stone_at(bx, by) { out.push(Thread { x: nx, y: ny, to_x: bx, to_y: by, from: far + long, wide: wide * 0.55 }) }
+            }
+            x = nx
+            y = ny
+            far += long
+        }
+    }
+    out
+}
+
+/// Call it before the stone, in its layer: then nothing flies in the stone.
+fn Weather.draw(mut a: Weather, mut c: nullblood.r2d.Canvas) {
+    match a.mood {
+        .Ribs => a.dust(mut c)
+        .Wells => { a.water(mut c); a.rise(mut c, 2.6, 1.0, a.seconds * 0.22, 0.45, 0.028, PALE, 0.4) }
+        .Heart => a.rise(mut c, 1.3, 0.5 + 0.5 * a.fight, a.risen, 0.5, 0.028, rgb(0xffc9a0), 0.45 + 0.5 * a.fight)
+    }
+    if a.won >= 0.0 { a.rise(mut c, 1.5, 1.0, a.seconds * 1.5, 0.35, 0.04, rgb(0xffc65a), 1.4 * std.f32.min(a.won * 0.5, 1.0)) }
+}
+
+/// Small lights that go up, at most one for each square of the air. `many` is 0 to 1, and `risen` is the way that they went up, in meters. A light is small at its birth and at its end.
+priv fn Weather.rise(a: Weather, mut c: nullblood.r2d.Canvas, cell: f32, many: f32, risen: f32, sway: f32, size: f32, color: nullblood.r2d.Color, light: f32) {
+    let v = a.view
+    // The squares go up with the time. Each one has its own part of the speed.
+    for i in (v.x0 / cell).floor().to_i32()..(v.x1 / cell).ceil().to_i32() {
+        let up = risen * (0.7 + 0.6 * cell_dice(i, 3, 5))
+        for j in ((v.y0 - up) / cell).floor().to_i32()..((v.y1 - up) / cell).ceil().to_i32() {
+            if cell_dice(i, j, 6) > 0.62 * a.share * many { continue }
+            let (p, q) = (cell_dice(i, j, 7), cell_dice(i, j, 8))
+            let x = (i.to_f32() + p) * cell + sway * (a.seconds * (0.5 + q) + p * 6.28).sin()
+            let y = (j.to_f32() + q) * cell + up
+            let beat = 0.55 + 0.45 * (a.seconds * (0.9 + 1.4 * p) + q * 20.0).sin()
+            let s = size * (0.5 + 0.8 * q)
+            c.circle(x, y, s, nullblood.r2d.Style { fill: color.times(1.6 * light).alpha(beat), edge: color, glow: s * 6.0, glow_power: 0.35 * light * beat })
+        }
+    }
+}
+
+/// Dust that hangs in the light of a lamp.
+priv fn Weather.dust(a: Weather, mut c: nullblood.r2d.Canvas) {
+    for k in 0..a.lamps.len() {
+        let l = a.lamps[k]
+        let seed = (l.x * 10.0).to_i32() + (l.y * 370.0).to_i32()
+        for i in 0..(16.0 * a.share).to_i32() {
+            let (p, q, r) = (cell_dice(seed, i, 1), cell_dice(seed, i, 2), cell_dice(seed, i, 3))
+            let t = a.seconds * (0.05 + 0.06 * r)
+            let far = l.reach * 0.62 * p.sqrt()
+            let turn = q * 6.28 + t
+            let (x, y) = (l.x + turn.cos() * far, l.y + (turn * 1.3 + r * 6.0).sin() * far * 0.8)
+            let beat = 0.5 + 0.5 * (a.seconds * (0.5 + r) + p * 30.0).sin()
+            c.circle(x, y, 0.018 + 0.026 * r, nullblood.r2d.Style { fill: PALE.alpha(0.6 * beat * (1.0 - 0.6 * p)) })
+        }
+    }
+}
+
+/// A drop gets large on the roof, falls and makes a ring.
+priv fn Weather.water(a: Weather, mut c: nullblood.r2d.Canvas) {
+    let tone = rgb(0xaef2ee)
+    for i in 0..a.drips.len() {
+        let d = a.drips[i]
+        if i.to_f32() + 0.5 > a.drips.len().to_f32() * a.share || d.x < a.view.x0 || d.x > a.view.x1 { continue }
+        let t = (a.seconds + d.shift) % d.wait
+        if t < GROWS { c.circle(d.x, d.top - 0.04 * t, 0.055 * t / GROWS, nullblood.r2d.Style.of(tone.alpha(0.8))); continue }
+        let t = t - GROWS
+        let fall = (2.0 * (d.top - d.floor) / PULL).sqrt()
+        if t < fall {
+            let y = d.top - 0.5 * PULL * t * t
+            c.taper(d.x, std.f32.min(y + 0.03 * PULL * t, d.top), d.x, y, 0.0, 0.045, nullblood.r2d.Style.of(tone.alpha(0.85)))
+            continue
+        }
+        let k = (t - fall) / 0.55
+        if k > 1.0 { continue }
+        c.ellipse(d.x, d.floor, 0.08 + 0.5 * k, 0.03 + 0.11 * k, nullblood.r2d.Style { fill: tone.alpha(0.0), edge: tone.alpha(0.7 * (1.0 - k)), outline: 0.035 * (1.0 - 0.6 * k) })
+        for side in [-1.0f32, -0.35, 0.5, 1.0] {
+            let s = k * 0.55
+            c.circle(d.x + side * 0.9 * s, d.floor + 2.6 * s * (1.1 - 0.4 * side.abs()) - 8.5 * s * s, 0.03 * (1.0 - k), nullblood.r2d.Style.of(tone.alpha(0.9)))
+        }
+    }
+}
+
+/// Gold runs through the stone from the heart. Call it after the stone.
+fn Weather.gold(a: Weather, mut c: nullblood.r2d.Canvas) {
+    if a.won < 0.0 { return }
+    let head = a.won * RUNS
+    let color = rgb(0xffb43a)
+    for t in a.threads {
+        if std.f32.max(t.x, t.to_x) < a.view.x0 || std.f32.min(t.x, t.to_x) > a.view.x1 { continue }
+        let k = std.f32.clamp(head - t.from, 0.0, 1.0)
+        if k <= 0.0 { continue }
+        // The front is bright. Behind it a slow beat stays.
+        let hot = std.f32.exp((t.from - head) * 0.35)
+        let power = 0.9 + 0.25 * (a.seconds * 2.2 - t.from * 0.35).sin() + 1.6 * hot
+        c.taper(t.x, t.y, t.x + (t.to_x - t.x) * k, t.y + (t.to_y - t.y) * k, t.wide, t.wide * 0.9, nullblood.r2d.Style { fill: color.times(power), edge: color, glow: t.wide * 5.0, glow_power: 0.25 * power })
+    }
+}

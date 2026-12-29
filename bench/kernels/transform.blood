@@ -1,0 +1,131 @@
+namespace kernels;
+
+@repr(C) @derive(Copy)
+pub struct Instance { px: f32, py: f32, pz: f32, x: f32, y: f32, z: f32, w: f32, sx: f32, sy: f32, sz: f32 }
+
+@repr(C) @derive(Copy)
+pub struct Matrix { rows: [f32; 12] }
+
+priv fn matrix(px: f32, py: f32, pz: f32, x: f32, y: f32, z: f32, w: f32, sx: f32, sy: f32, sz: f32) -> Matrix {
+    let one: f32 = 1.0
+    let dx = x + x
+    let dy = y + y
+    let dz = z + z
+    let xx = x * dx
+    let yy = y * dy
+    let zz = z * dz
+    let xy = x * dy
+    let xz = x * dz
+    let yz = y * dz
+    let wx = w * dx
+    let wy = w * dy
+    let wz = w * dz
+    Matrix { rows: [
+        (one - (yy+zz))*sx, (xy-wz)*sy, (xz+wy)*sz, px,
+        (xy+wz)*sx, (one - (xx+zz))*sy, (yz-wx)*sz, py,
+        (xz-wy)*sx, (yz+wx)*sy, (one - (xx+yy))*sz, pz,
+     ] }
+}
+
+@export("k_transform_aos")
+pub fn transform_aos(a: [Instance], mut dst: [Matrix]) {
+    for i in 0..a.len() {
+        let s = a[i]
+        dst[i] = matrix(s.px, s.py, s.pz, s.x, s.y, s.z, s.w, s.sx, s.sy, s.sz)
+    }
+}
+
+priv fn compose(a: [f32], mut dst: [f32], n: u64, i: u64) {
+    let px = a[i]
+    let py = a[1*n+i]
+    let pz = a[2*n+i]
+    let x = a[3*n+i]
+    let y = a[4*n+i]
+    let z = a[5*n+i]
+    let w = a[6*n+i]
+    let sx = a[7*n+i]
+    let sy = a[8*n+i]
+    let sz = a[9*n+i]
+    let one: f32 = 1.0
+    let dx = x + x
+    let dy = y + y
+    let dz = z + z
+    let xx = x * dx
+    let yy = y * dy
+    let zz = z * dz
+    let xy = x * dy
+    let xz = x * dz
+    let yz = y * dz
+    let wx = w * dx
+    let wy = w * dy
+    let wz = w * dz
+    dst[i] = (one - (yy+zz))*sx
+    dst[1*n+i] = (xy-wz)*sy
+    dst[2*n+i] = (xz+wy)*sz
+    dst[3*n+i] = px
+    dst[4*n+i] = (xy+wz)*sx
+    dst[5*n+i] = (one - (xx+zz))*sy
+    dst[6*n+i] = (yz-wx)*sz
+    dst[7*n+i] = py
+    dst[8*n+i] = (xz-wy)*sx
+    dst[9*n+i] = (yz+wx)*sy
+    dst[10*n+i] = (one - (xx+yy))*sz
+    dst[11*n+i] = pz
+}
+
+@export("k_transform_soa")
+pub fn transform_soa(a: [f32], mut dst: [f32]) {
+    let n = a.len() / 10
+    for i in 0..n { compose(a, mut dst, n, i) }
+}
+
+/// Input has ten columns in Instance order. Supply unit quaternions.
+/// Output has twelve columns in row order. Each matrix maps p to T + R * S * p.
+@export("k_transform_simd")
+pub fn transform_simd(a: [f32], mut dst: [f32]) {
+    let n = a.len() / 10
+    assert a.len() % 10 == 0 && dst.len() >= 12*n
+    let i: u64 = 0
+    while i + 4 <= n {
+        let px = std.simd.f32x4.load_slice(a, i)
+        let py = std.simd.f32x4.load_slice(a, 1*n+i)
+        let pz = std.simd.f32x4.load_slice(a, 2*n+i)
+        let x = std.simd.f32x4.load_slice(a, 3*n+i)
+        let y = std.simd.f32x4.load_slice(a, 4*n+i)
+        let z = std.simd.f32x4.load_slice(a, 5*n+i)
+        let w = std.simd.f32x4.load_slice(a, 6*n+i)
+        let sx = std.simd.f32x4.load_slice(a, 7*n+i)
+        let sy = std.simd.f32x4.load_slice(a, 8*n+i)
+        let sz = std.simd.f32x4.load_slice(a, 9*n+i)
+        let one = std.simd.f32x4.splat(1.0)
+        let dx = x + x
+        let dy = y + y
+        let dz = z + z
+        let xx = x * dx
+        let yy = y * dy
+        let zz = z * dz
+        let xy = x * dy
+        let xz = x * dz
+        let yz = y * dz
+        let wx = w * dx
+        let wy = w * dy
+        let wz = w * dz
+        ((one - (yy+zz))*sx).store_slice(mut dst, i)
+        ((xy-wz)*sy).store_slice(mut dst, 1*n+i)
+        ((xz+wy)*sz).store_slice(mut dst, 2*n+i)
+        (px).store_slice(mut dst, 3*n+i)
+        ((xy+wz)*sx).store_slice(mut dst, 4*n+i)
+        ((one - (xx+zz))*sy).store_slice(mut dst, 5*n+i)
+        ((yz-wx)*sz).store_slice(mut dst, 6*n+i)
+        (py).store_slice(mut dst, 7*n+i)
+        ((xz-wy)*sx).store_slice(mut dst, 8*n+i)
+        ((yz+wx)*sy).store_slice(mut dst, 9*n+i)
+        ((one - (xx+yy))*sz).store_slice(mut dst, 10*n+i)
+        (pz).store_slice(mut dst, 11*n+i)
+        i += 4
+    }
+    while i < n {
+        compose(a, mut dst, n, i)
+        i += 1
+    }
+}

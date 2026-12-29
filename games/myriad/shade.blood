@@ -1,0 +1,151 @@
+/// The shades. Slow gold is food for them. Fast gold cuts them.
+namespace myriad
+
+pub const SHADE_LIFE: u32 = 3000
+pub const SHADE_RADIUS: f32 = 18.0
+/// Gold at this speed or more cuts a shade.
+pub const CUT_SPEED: f32 = 90.0
+const SIGHT: f32 = 135.0
+const PACE: f32 = 46.0
+const BITE: u32 = 56
+const CUT_MOST: u32 = 60
+const SHADE_GIFT: u64 = 1000
+
+@derive(Copy)
+pub struct Shade {
+    pub home: Spot
+    pub at: Spot
+    pub life: u32 = SHADE_LIFE
+    /// The gold that it ate. A burst gives it back.
+    pub held: u32 = 0
+    /// Ticks since the last cut and the last bite.
+    pub calm: u32 = 999
+    pub fed: u32 = 999
+}
+
+const HOMES: [Spot; 5] = [
+    Spot { x: 320.0, y: 306.0 }, Spot { x: 320.0, y: 408.0 }, Spot { x: 262.0, y: 446.0 }
+    Spot { x: 378.0, y: 446.0 }, Spot { x: 320.0, y: 602.0 }
+]
+
+pub fn Shade.all() -> [Shade; 5] {
+    let all: [Shade; 5] = [Shade { home: START, at: START }; 5]
+    for i in 0..5 {
+        all[i].home = HOMES[i]
+        all[i].at = HOMES[i]
+    }
+    all
+}
+
+/// After a loss a shade goes home, but its cuts stay.
+fn Shade.rest(mut s: Shade) {
+    s.at = s.home
+    s.calm = 0
+}
+
+/// The size that the rules and the picture use. A cut shade gets smaller.
+pub fn Shade.radius(s: Shade) -> f32 {
+    if s.life == 0 { 0.0 } else { SHADE_RADIUS * (0.55 + 0.45 * s.life.to_f32() / SHADE_LIFE.to_f32()) }
+}
+
+fn World.hunt(mut w: World) {
+    for i in 0..5 {
+        let s = w.shades[i]
+        if s.life == 0 { continue }
+        s.calm += 1
+        s.fed += 1
+        w.walk(mut s)
+        let reach = s.radius() + 3.0
+        if w.swarm.count_near(s.at, reach + CELL) > 0 {
+            let (fast, ate) = w.swarm.bite(s.at, reach)
+            let cut = std.num.min((fast + 15) / 16, CUT_MOST)
+            s.held += ate
+            if ate > 4 {
+                if s.fed > 10 { w.events.emit(w.tick.to_u64(), .ShadeAte { x: s.at.x, y: s.at.y }) }
+                s.fed = 0
+            }
+            if cut > 4 {
+                if s.calm > 8 { w.events.emit(w.tick.to_u64(), .ShadeHurt { x: s.at.x, y: s.at.y }) }
+                s.calm = 0
+                s.life = if s.life > cut { s.life - cut } else { 0 }
+            }
+            if s.life == 0 { w.burst(s) }
+        } else if s.calm > 180 && s.life < SHADE_LIFE { s.life += 2 }
+        w.shades[i] = s
+    }
+}
+
+/// The shades sleep until the first heart beats. Then each one goes to the gold that it sees, slowly while it is cut, and home when it sees none.
+priv fn World.walk(w: World, mut s: Shade) {
+    let (hx, hy) = (w.focus.x - s.at.x, w.focus.y - s.at.y)
+    let sees = w.phase == .Play && w.lit() > 0 && hx * hx + hy * hy < SIGHT * SIGHT
+    let (dx, dy) = if sees { (hx, hy) } else { (s.home.x - s.at.x, s.home.y - s.at.y) }
+    let l = (dx * dx + dy * dy).sqrt()
+    if l < 3.0 { return }
+    let v = (if s.calm < 12 { PACE * 0.2 } else { PACE }) * nullblood.DT / l
+    s.at.x += dx * v
+    s.at.y += dy * v
+    let c = cell_of(s.at.x, s.at.y) * 4
+    let gap = w.body.walls[c] - SHADE_RADIUS * 0.72
+    if gap < 0.0 {
+        s.at.x -= w.body.walls[c + 1] * gap * 0.25
+        s.at.y -= w.body.walls[c + 2] * gap * 0.25
+    }
+}
+
+priv fn World.burst(mut w: World, s: Shade) {
+    let left: u32 = 0
+    for o in w.shades { if o.life > 0 { left += 1 } }
+    // The list still has this one.
+    w.clock.world.stop(6)
+    if left == 1 { w.clock.world.slow_motion(77, 24, 12) }
+    w.pour(s.at.x, s.at.y, 7.0, 0.0, SHADE_GIFT + s.held.to_u64())
+    w.events.emit(w.tick.to_u64(), .ShadeBurst { x: s.at.x, y: s.at.y, last: left == 1 })
+}
+
+/// True if one of the four motes from `i` is nearer than the root of `far`.
+@inline(always)
+priv fn near4(x: [f32], y: [f32], i: u64, at: Spot, far: f32) -> bool {
+    let dx = std.simd.f32x4.load_slice(x, i) - all(at.x)
+    let dy = std.simd.f32x4.load_slice(y, i) - all(at.y)
+    (dx * dx + dy * dy < all(far)).any()
+}
+
+/// Touches each mote near `at`. Fast ones cut and lose some speed, and slow ones are eaten.
+/// It gives the number of fast motes and of eaten motes.
+priv fn Swarm.bite(mut s: Swarm, at: Spot, radius: f32) -> (u32, u32) {
+    let (fast, ate): (u32, u32) = (0, 0)
+    let i: u64 = 0
+    let far = radius * radius
+    // The motes below this number need a test one by one.
+    let single: u64 = 0
+    while i < s.alive {
+        if i >= single {
+            if i + 8 <= s.alive && !near4(s.x, s.y, i, at, far) && !near4(s.x, s.y, i + 4, at, far) {
+                i += 8
+                continue
+            }
+            single = i + 8
+        }
+        let (dx, dy) = (s.x[i] - at.x, s.y[i] - at.y)
+        let d2 = dx * dx + dy * dy
+        if d2 < far {
+            let v2 = s.vx[i] * s.vx[i] + s.vy[i] * s.vy[i]
+            if v2 >= CUT_SPEED * CUT_SPEED {
+                fast += 1
+                s.vx[i] *= 0.985
+                s.vy[i] *= 0.985
+            } else if ate < BITE {
+                ate += 1
+                s.remove(i)
+                continue
+            }
+            // The body of the shade parts the stream.
+            let out = 14.0 * (1.0 - d2 / far) / (d2.sqrt() + 1.0)
+            s.vx[i] += dx * out
+            s.vy[i] += dy * out
+        }
+        i += 1
+    }
+    (fast, ate)
+}

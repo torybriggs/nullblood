@@ -1,0 +1,74 @@
+namespace labland
+
+const WIDE: f32 = 240.0
+const LAKE: f32 = -1.1
+
+pub struct Picture { s: nullblood.r3d.Scene, c: nullblood.r2d.Canvas }
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The middle of the way at `z`: the same line as in `ground.mjs`.
+priv fn way(z: f32) -> f32 { 3.0 + 11.0 * (z * 0.034 + 0.6).sin() + 4.0 * (z * 0.081).sin() }
+
+/// The valley: a ledge at the left, a lake at the right, two mounds, and hills around.
+priv fn height(x: f32, z: f32) -> f32 {
+    let roll = 0.9 * (x * 0.051 + 0.4).sin() * (z * 0.043).cos() + 0.35 * (x * 0.13 + z * 0.09).sin() + 0.12 * (x * 0.41).sin() * (z * 0.37 + 1.0).cos()
+    let ledge = x + 30.0 - 9.0 * (z * 0.041).sin() - 3.0 * (z * 0.13).sin() - 1.2 * (z * 0.31 + 0.5).sin()
+    let wall = std.f32.smoothstep(3.0, -2.6, ledge) * (10.0 + 2.5 * (z * 0.06).sin()) + std.f32.smoothstep(-7.0, -12.0, ledge) * (6.0 + 2.0 * (z * 0.09).cos())
+    let lake = std.f32.hypot(x - 46.0, (z + 14.0) * 0.8)
+    let hole = -5.2 * std.f32.smoothstep(34.0, 12.0, lake)
+    let mound = 5.5 * std.f32.smoothstep(12.0, 1.0, std.f32.hypot(x - 30.0, z - 44.0)) + 2.6 * std.f32.smoothstep(7.0, 1.0, std.f32.hypot(x + 9.0, z + 16.0))
+    let far = std.f32.hypot(x * 0.8, z)
+    let hills = 30.0 * std.f32.smoothstep(68.0, 128.0, far + 8.0 * (x * 0.05).sin() + 7.0 * (z * 0.06).cos())
+    // The way is a little lower than the ground beside it.
+    let track = -0.16 * std.f32.smoothstep(2.6, 0.8, (x - way(z)).abs())
+    0.9 + roll * std.f32.smoothstep(0.0, 6.0, (x - way(z)).abs() + 2.0) + wall + hole + mound + hills + track
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        s.sun = nullblood.r3d.Sun { to: v(0.55, 0.46, 0.35), color: v(1.0, 0.90, 0.74), power: 7.0, reach: 110.0 }
+        s.sky = nullblood.r3d.Sky { clouds: 0.4, haze: 0.35, ground: nullblood.r3d.rgb(0x7a7a5a) }
+        s.grade = nullblood.post.Settings { saturation: 1.12, contrast: 1.08 }
+        s.fog = nullblood.r3d.Fog { density: 0.0013, falloff: 0.03 }
+        let half = WIDE * 0.5
+        let land = nullblood.r3d.Layers.open(mut g, mut s, nullblood.r3d.LandMap { file: "map.webp", from: math.Vec2.new(-half, -half), to: math.Vec2.new(half, half) }, [
+            nullblood.r3d.LandLayer { picture: "grass.webp", stain: v(1.30, 1.04, 0.78), deep: 0.022 }
+            nullblood.r3d.LandLayer { picture: "earth.webp", deep: 0.05, stain: v(0.80, 0.80, 0.82) }
+            nullblood.r3d.LandLayer { picture: "rock.webp", size: 4.0, deep: 0.11, rough: 0.88, steep: math.Vec2.new(0.13, 0.30), stain: v(0.86, 0.80, 0.70) }
+            nullblood.r3d.LandLayer { picture: "sand.webp", deep: 0.05, high: math.Vec2.new(-100.0, LAKE + 0.9), soft: 0.5, stain: v(0.90, 0.88, 0.86) }
+        ])
+        let _ = s.place(s.mesh(nullblood.r3d.heightfield(WIDE, WIDE, 360, 360, height)), nullblood.r3d.Instance { material: land.material }, land.look)
+        let pool = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x14343a), rough: 0.06 })
+        let _ = s.place(s.mesh(nullblood.r3d.plane(80.0, 90.0)), nullblood.r3d.Instance { at: v(46.0, LAKE, -14.0), material: pool }, nullblood.r3d.STANDARD, false)
+        Picture { s: move s, c: nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(16), true) }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        p.s.resize(mut g)
+        p.c.resize(mut g)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let seconds = std.f32.max(w.t.to_f32() - 1.0 + alpha, 0.0) * nullblood.DT
+        p.s.time = seconds
+        // It walks to the far end and back.
+        let z = w.tune.at + 62.0 * std.f32.cos(seconds * 0.022)
+        let x = way(z)
+        let (eye, turn, up) = match w.tune.view {
+            0 => (v(x, height(x, z) + 1.7, z), std.f32.atan2(way(z - 9.0) - x, -9.0), -0.10f32)
+            1 => (v(26.0, 34.0, 84.0), 3.35f32, -0.36f32)
+            _ => (v(x + 1.2, height(x + 1.2, z) + 1.5, z), 2.5f32, -0.85f32)
+        }
+        let (sin, cos) = (turn + w.turn).sin_cos()
+        let tilt = up + w.up
+        p.s.camera = nullblood.r3d.Camera { eye, target: eye.add(v(sin * tilt.cos(), tilt.sin(), cos * tilt.cos())), fov: 0.85, near: 0.1 }
+        p.s.draw(mut g)
+        p.c.begin(g, nullblood.r2d.Camera {})
+        p.c.hud()
+        let (width, height) = p.c.hud_size()
+        nullblood.ui.Switch.of(width, height).draw(mut p.c, VIEWS[w.tune.view.to_u64()], std.f32.min(seconds * 3.0, 1.0))
+        p.c.end_over(mut g)
+    }
+}

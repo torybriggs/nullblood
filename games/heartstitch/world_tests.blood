@@ -1,0 +1,692 @@
+namespace heartstitch
+
+/// Runs the rules with some controls held: names of actions and axes with their values.
+priv fn go(mut w: World, mut i: nullblood.Input, ticks: u32, held: [(str, f32)]) {
+    for (name, v) in held { i.signal(name, v) }
+    for _ in 0..ticks {
+        w.tick(i)
+        i.end_tick()
+    }
+    for (name, _) in held { i.signal(name, 0.0) }
+}
+
+/// The hero stands at this place in the room, and the world is still.
+priv fn at(room: str, x: f32, y: f32) -> World {
+    let w = World.enter(1, nullblood.level.load<World>(room))
+    let .Some(n) = w.giant.room_at(w.hero.run.x, w.hero.run.y + 0.7) else { return w }
+    let b = w.giant.rooms[n].box
+    w.place(b.x0 + x, b.y0 + y)
+    w.room = n.to_u32()
+    w
+}
+
+test "each room has no fault, and its stone stays in it" {
+    for (_, text) in ROOMS {
+        let level = nullblood.level.load<World>(text)
+        let _ = if level.report() != "" { dbg(level.report()) } else { "" }
+        assert level.report() == ""
+    }
+    let w = World.open(1)
+    for r in w.giant.rooms {
+        for i in r.rocks.from..r.rocks.to {
+            let b = w.giant.rocks[i].box
+            assert b.x0 >= r.box.x0 - 0.01 && b.x1 <= r.box.x1 + 0.01 && b.y0 >= r.box.y0 - 0.01 && b.y1 <= r.box.y1 + 0.01
+        }
+    }
+}
+
+test "the hero falls through the eye and stands on the floor" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 180, [])
+    assert w.hero.run.grounded && w.hero.run.y < 65.0 && w.hero.run.y > 63.0
+}
+
+test "three strikes break a cleft, each strike gives gold and pushes the hero back" {
+    let w = at(RIBS, 24.0, 4.0)
+    let i = nullblood.Input.new()
+    w.foes[0].x = w.hero.run.x + 1.6
+    w.foes[0].t = 0
+    w.hero.mercy.start(400)
+    let gold = 0u32
+    for n in 1u32..=3 {
+        w.foes[0].x = w.hero.run.x + 1.4
+        w.hero.run.facing = 1.0
+        go(mut w, mut i, 1, [("strike", 1.0)])
+        // It hits in the tick of the press.
+        assert w.foes[0].life == 6 - n * 2 && w.clock.world.stopped()
+        gold = w.hero.gold
+        assert gold >= n
+        go(mut w, mut i, 6, [])
+        assert w.hero.run.vx < 0.0 || n == 3
+        go(mut w, mut i, 20, [])
+    }
+    assert w.foes[0].gone && gold == 9
+}
+
+test "a stroke down bounces from a foe and gives the dash back" {
+    let w = at(RIBS, 24.0, 6.4)
+    let i = nullblood.Input.new()
+    w.foes[0].x = w.hero.run.x
+    w.hero.run.dash_ready = false
+    let top: f32 = 0.0
+    let hits = 0u32
+    for _ in 0..60 {
+        i.signal("look", -1.0)
+        if w.hero.run.y - w.foes[0].y < 1.7 && w.hero.run.vy < 0.0 { i.signal("strike", 1.0) } else { i.signal("strike", 0.0) }
+        w.tick(i)
+        i.end_tick()
+        if w.foes[0].life < 6 && hits == 0 { hits = 1; assert w.hero.run.vy > 0.0 && w.hero.run.dash_ready }
+        if hits == 1 { top = std.f32.max(top, w.hero.run.y - w.foes[0].y) }
+    }
+    assert hits == 1 && top > 2.5 && w.hero.beads == 5
+}
+
+test "a lily throws the hero higher than a foe, and it stays" {
+    let w = at(WELLS, 10.0, 9.0)
+    let i = nullblood.Input.new()
+    let (low, top) = (w.hero.run.y, 0.0f32)
+    for t in 0..70 {
+        i.signal("look", -1.0)
+        i.signal("strike", if t % 2 == 0 && w.lilies == 0 { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        if w.lilies > 0 { top = std.f32.max(top, w.hero.run.y) }
+    }
+    assert w.lilies == 1 && top - low > 3.6 && top - low < 4.8
+    for p in w.props { if p.kind == .Lily { assert !p.gone } }
+}
+
+/// One jump over the first pit, with one stroke down at tick `press`. Does it throw the hero up?
+priv fn springs_at(press: u32) -> bool {
+    let w = at(WELLS, 46.4, 4.0)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 4, [])
+    for t in 0u32..60 {
+        i.signal("move", if t < 26 { -1.0 } else { 0.0 })
+        i.signal("jump", if t < 24 { 1.0 } else { 0.0 })
+        i.signal("look", if t >= press { -1.0 } else { 0.0 })
+        i.signal("strike", if t == press { 1.0 } else { 0.0 })
+        w.tick(i)
+        i.end_tick()
+        if w.lilies > 0 { return true }
+    }
+    false
+}
+
+test "a stroke down from the top of the jump to the lily throws the hero up" {
+    // The jump is at its top at tick 18, and the hero is in the thorns after tick 41.
+    for press in 18u32..41 { assert springs_at(press) }
+}
+
+test "a foe shows its attack, then it takes one bead and throws the hero" {
+    let w = at(RIBS, 21.0, 4.0)
+    let i = nullblood.Input.new()
+    let ready = 0u32
+    for _ in 0..240 {
+        w.tick(i)
+        i.end_tick()
+        if w.foes[0].state == .Ready { ready += 1 }
+        if w.hero.beads < 5 { break }
+    }
+    assert w.hero.beads == 4 && ready >= CLEFT_READY - 1 && w.hero.mercy.live() && w.hero.run.vx != 0.0
+}
+
+test "loose gold waits at the place of the fall one time, and a knot keeps the rest" {
+    let w = at(RIBS, 14.0, 5.2)
+    let i = nullblood.Input.new()
+    w.rest_x = 15.0
+    w.rest_y = 63.2
+    go(mut w, mut i, 5, [])
+    w.hero.gold = 7
+    w.hero.beads = 1
+    w.harm(-1.0)
+    assert w.hero.dead > 0 && w.heap.gold == 7 && w.hero.gold == 0
+    go(mut w, mut i, 400, [])
+    assert w.hero.dead == 0 && w.hero.beads == 5 && w.hero.run.x == 15.0
+    w.place(w.heap.x, w.heap.y)
+    go(mut w, mut i, 60, [])
+    assert w.hero.gold == 7 && w.heap.gold == 0
+    let s = at(STERNUM, 14.2, 8.8)
+    s.hero.gold = 7
+    s.hero.beads = 2
+    s.foes[2].gone = true
+    s.hero.run.facing = 1.0
+    go(mut s, mut i, 2, [("strike", 1.0)])
+    assert s.hero.sewn >= 7 && s.hero.gold == 0 && s.hero.beads == 5 && !s.foes[2].gone && s.rest_x == 95.0
+}
+
+test "gold heals on the knees" {
+    let w = at(STERNUM, 3.0, 10.0)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 5, [])
+    w.hero.gold = 12
+    w.hero.beads = 3
+    go(mut w, mut i, HEAL + 2, [("look", -1.0)])
+    assert w.hero.beads == 4 && w.hero.gold == 2
+}
+
+test "thorns take a bead and give the last safe ground" {
+    let w = at(RIBS, 27.0, 4.0)
+    let i = nullblood.Input.new()
+    w.foes[0].gone = true
+    w.foes[1].gone = true
+    go(mut w, mut i, 45, [("move", 1.0)])
+    go(mut w, mut i, 90, [])
+    assert w.hero.beads == 4 && w.hero.run.grounded && w.hero.run.x < 26.0 + 29.0 && w.hero.run.x > 26.0 + 26.0
+}
+
+test "thumbs run, jump and strike on both screens of the phone" {
+    for (width, height) in [(382.0f32, 580.0f32), (951.0, 537.0)] {
+        let w = at(STERNUM, 8.0, 8.0)
+        w.hero.can_dash = true
+        for f in mut w.foes { f.gone = true }
+        let i = nullblood.Input.new()
+        go(mut w, mut i, 5, [])
+        let x = w.hero.run.x
+        i.pointer(1, 80.0 / width, 1.0 - 90.0 / height, width, height, true)
+        w.tick(i)
+        i.end_tick()
+        i.pointer(1, 125.0 / width, 1.0 - 95.0 / height, width, height, true)
+        go(mut w, mut i, 20, [])
+        assert w.hero.run.x > x + 2.0
+        // The second thumb: jump at the edge, then strike beside it.
+        i.pointer(2, 1.0 - 54.0 / width, 1.0 - 98.0 / height, width, height, true)
+        go(mut w, mut i, 4, [])
+        assert !w.hero.run.grounded && w.hero.run.vy > 0.0
+        i.pointer(3, 1.0 - 144.0 / width, 1.0 - 84.0 / height, width, height, true)
+        go(mut w, mut i, 1, [])
+        assert w.hero.strike.live()
+        i.pointer(3, 1.0 - 144.0 / width, 1.0 - 84.0 / height, width, height, false)
+        go(mut w, mut i, 40, [])
+        i.pointer(4, 1.0 - 92.0 / width, 1.0 - 198.0 / height, width, height, true)
+        go(mut w, mut i, 1, [])
+        assert w.hero.run.dash.live()
+    }
+}
+
+/// One finger goes from one place to another, both in px from the right and the low edge.
+fn slide(mut w: World, mut i: nullblood.Input, from: (f32, f32), to: (f32, f32), ticks: u32) {
+    for n in 0..ticks + 1 {
+        let part = n.to_f32() / ticks.to_f32()
+        i.pointer(2, 1.0 - std.f32.lerp(from.0, to.0, part) / 382.0, 1.0 - std.f32.lerp(from.1, to.1, part) / 580.0, 382.0, 580.0, true)
+        go(mut w, mut i, 1, [])
+    }
+}
+
+test "one thumb slides from the jump to the dash and the strike, and the jump stays held" {
+    // The last one keeps the thumb on the jump.
+    let speeds = [0.0f32; 3]
+    for (k, goal) in [(0u64, (92.0f32, 198.0f32)), (1, (144.0, 84.0)), (2, (54.0, 98.0))] {
+        let w = at(STERNUM, 8.0, 8.0)
+        w.hero.can_dash = true
+        for f in mut w.foes { f.gone = true }
+        let i = nullblood.Input.new()
+        go(mut w, mut i, 5, [])
+        slide(mut w, mut i, (54.0, 98.0), (54.0, 98.0), 3)
+        slide(mut w, mut i, (54.0, 98.0), goal, 5)
+        assert w.hero.run.dash.live() == (k == 0) && w.hero.strike.live() == (k == 1)
+        speeds[k] = w.hero.run.vy
+    }
+    assert speeds[1] == speeds[2]
+}
+
+test "a thumb that trembles in the strike zone strikes one time, and a hit forgets a strike that waits" {
+    let w = at(STERNUM, 8.0, 8.0)
+    for f in mut w.foes { f.gone = true }
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 5, [])
+    let n = w.hero.stroke
+    slide(mut w, mut i, (54.0, 98.0), (117.0, 84.0), 5)
+    for _ in 0..12 { slide(mut w, mut i, (115.0, 84.0), (117.0, 84.0), 2) }
+    assert w.hero.stroke == n + 1
+    // It leaves the zone and comes back.
+    slide(mut w, mut i, (117.0, 84.0), (60.0, 84.0), 4)
+    slide(mut w, mut i, (60.0, 84.0), (130.0, 84.0), 4)
+    go(mut w, mut i, 20, [])
+    assert w.hero.stroke == n + 2
+    let b = at(STERNUM, 8.0, 8.0)
+    for f in mut b.foes { f.gone = true }
+    let j = nullblood.Input.new()
+    go(mut b, mut j, 5, [])
+    go(mut b, mut j, 1, [("strike", 1.0)])
+    go(mut b, mut j, 7, [])
+    go(mut b, mut j, 1, [("strike", 1.0)])
+    let m = b.hero.stroke
+    b.harm(1.0)
+    go(mut b, mut j, 60, [])
+    assert b.hero.stroke == m
+}
+
+test "a second finger on the left side does not take the centre of the first one" {
+    let w = at(STERNUM, 8.0, 8.0)
+    for f in mut w.foes { f.gone = true }
+    let i = nullblood.Input.new()
+    i.pointer(1, 80.0 / 382.0, 0.7, 382.0, 580.0, true)
+    go(mut w, mut i, 2, [])
+    i.pointer(3, 150.0 / 382.0, 0.7, 382.0, 580.0, true)
+    go(mut w, mut i, 2, [])
+    i.pointer(1, 80.0 / 382.0, 0.7, 382.0, 580.0, false)
+    go(mut w, mut i, 20, [])
+    assert w.hero.run.vx.abs() < 0.1
+}
+
+test "the drawn circles lie in their zones" {
+    for (width, height) in [(382.0f32, 580.0f32), (594.0, 368.0), (669.0, 743.0)] {
+        let zones = zones(width, height)
+        for (k, x, y, r) in [(0u64, 54.0f32, 98.0f32, 36.0f32), (1, 144.0, 84.0, 36.0), (2, 92.0, 198.0, 28.0)] {
+            for (dx, dy) in [(r, 0.0f32), (-r, 0.0), (0.0f32, r), (0.0, -r)] {
+                assert zones[k].contains(nullblood.Point { x: 1.0 - (x + dx) / width, y: 1.0 - (y + dy) / height, px: 0.0, py: 0.0 })
+            }
+        }
+    }
+}
+
+test "the centre of the stick follows the thumb, so a turn is short" {
+    let w = at(STERNUM, 8.0, 8.0)
+    for f in mut w.foes { f.gone = true }
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 5, [])
+    for x in [80.0f32, 170.0, 120.0] {
+        i.pointer(1, x / 382.0, 0.8, 382.0, 580.0, true)
+        go(mut w, mut i, 9, [])
+    }
+    assert w.hero.run.vx < -8.0
+}
+
+test "a thumb that rests low does not make the hero kneel, and one far down does" {
+    for (low, kneels) in [(26.0f32, false), (36.0, true)] {
+        let w = at(STERNUM, 8.0, 8.0)
+        for f in mut w.foes { f.gone = true }
+        let i = nullblood.Input.new()
+        go(mut w, mut i, 5, [])
+        for y in [400.0f32, 400.0 + low] {
+            i.pointer(1, 0.2, y / 580.0, 382.0, 580.0, true)
+            go(mut w, mut i, 1, [])
+        }
+        go(mut w, mut i, 5, [])
+        assert w.hero.kneel == 0
+        go(mut w, mut i, 5, [])
+        assert (w.hero.kneel > 0) == kneels
+    }
+}
+
+test "a strike in the tick of a dash comes after the dash" {
+    let w = at(STERNUM, 8.0, 8.0)
+    w.hero.can_dash = true
+    for f in mut w.foes { f.gone = true }
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 5, [])
+    let n = w.hero.stroke
+    go(mut w, mut i, 1, [("dash", 1.0), ("strike", 1.0)])
+    go(mut w, mut i, 13, [])
+    assert w.hero.stroke == n + 1
+}
+
+test "a tick makes no heap allocation" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    nullblood.no_alloc(mut w, mut i, 200)
+    let r = at(RIBS, 22.0, 4.0)
+    i.signal("strike", 1.0)
+    i.signal("move", 1.0)
+    nullblood.no_alloc(mut r, mut i, 200)
+    assert w.tick >= 200 && r.tick >= 200
+}
+
+test "a save brings back the skills, the open walls and the last knot" {
+    let w = World.open(1)
+    w.hero.can_dash = true
+    w.hero.sewn = 41
+    w.knot = 1
+    for p in mut w.props { if p.kind == .Weak || p.kind == .Seed { p.gone = true } }
+    let text = nullblood.saved(mut w)
+    let b = World.open(2)
+    nullblood.restore(mut b, text)
+    assert b.hero.can_dash && b.hero.sewn == 41 && b.hero.run.x == 95.0
+    for p in b.props { assert p.gone == (p.kind == .Weak || p.kind == .Seed || p.kind == .Heart || p.kind == .Gate) }
+}
+
+test "the heap sleeps, wakes behind a closed gate, and opens after each attack" {
+    let w = at(HEART, 2.0, 7.0)
+    let c = w.cairn
+    assert c.mood == .Sleep
+    w.place(138.0, 113.0)
+    let i = nullblood.Input.new()
+    let open = 0u32
+    for _ in 0..1400 {
+        w.hero.mercy.start(9)
+        w.tick(i)
+        if w.cairn.mood == .Open && w.cairn.t == 1 { open += 1 }
+    }
+    assert open >= 4
+    for p in w.props { if p.kind == .Gate { assert !p.gone } }
+}
+
+test "before the last stitch, again is the last knot, and after it a new giant" {
+    let w = World.open(111)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 30, [("move", 1.0)])
+    w.hero.gold = 7
+    w.best = 900
+    w.gentle = true
+    w.again()
+    assert w.hero.run.x == w.rest_x && w.hero.gold == 7 && w.hero.can_climb
+    w.woke = true
+    w.again()
+    assert !w.started && w.hero.gold == 0 && !w.hero.can_climb && w.best == 900 && w.gentle && w.hero.beads == 8
+}
+
+test "a save keeps the loose gold and the last hit on the heap" {
+    let w = World.open(1)
+    w.knot = 1
+    w.heap = Heap { gold: 7, x: 95.0, y: 63.0 }
+    w.freed = true
+    let text = nullblood.saved(mut w)
+    let b = World.open(1)
+    nullblood.restore(mut b, text)
+    assert b.heap.gold == 7 && b.heap.x == 95.0 && b.heap.y == 63.0 && b.cairn.mood == .Dead
+}
+
+test "a gentle save before the first knot gives a full life, and a start in one room is not saved" {
+    let w = World.open(1)
+    w.gentle = true
+    let text = nullblood.saved(mut w)
+    let b = World.open(1)
+    nullblood.restore(mut b, text)
+    assert b.gentle && b.hero.beads == 8
+    let c = World.open(112)
+    nullblood.restore(mut c, text)
+    assert !c.gentle && c.hero.beads == 5
+}
+
+test "the last hit on the heap counts before it falls" {
+    let w = at(HEART, 2.0, 7.0)
+    w.cairn.mood = .Open
+    w.cairn.life = 1
+    w.hero.stroke = 5
+    let g = w.cairn.gap()
+    let (_, last) = w.strike_cairn(g, 1.0, 0.0)
+    assert last && w.freed && w.hero.gold >= 30 && w.cairn.mood == .Fall
+}
+
+test "a dash goes through a foe, thorns hurt one time, and a new move ends the kneel" {
+    let w = at(RIBS, 24.0, 4.0)
+    assert w.hero.open()
+    w.hero.ghost.start(2)
+    assert !w.hero.open()
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 30, [])
+    go(mut w, mut i, 12, [("look", -1.0)])
+    assert w.hero.kneel > 0
+    let y = w.hero.run.y
+    go(mut w, mut i, 6, [("look", -1.0), ("jump", 1.0)])
+    assert w.hero.kneel == 0 && w.hero.run.y > y + 0.3
+}
+
+test "the giant is closed: stone stands at each edge with nothing behind it, or the hero comes back" {
+    let w = World.open(1)
+    for r in w.giant.rooms {
+        for side in [-1.0f32, 1.0] {
+            let x = if side < 0.0 { r.box.x0 } else { r.box.x1 }
+            for j in 0..((r.box.y1 - r.box.y0) * 2.0).to_u32() {
+                let y = r.box.y0 + 0.25 + j.to_f32() * 0.5
+                if w.giant.room_at(x + side * 0.2, y) is .None && !w.giant.stone_at(x - side * 0.1, y) { let _ = dbg("${r.name}: open at $x $y"); assert false }
+            }
+        }
+        for i in 0..((r.box.x1 - r.box.x0) * 2.0).to_u32() {
+            let x = r.box.x0 + 0.25 + i.to_f32() * 0.5
+            if w.giant.room_at(x, r.box.y0 - 0.2) is .None && !w.giant.stone_at(x, r.box.y0 + 0.1) { let _ = dbg("${r.name}: open below $x"); assert false }
+        }
+    }
+    let i = nullblood.Input.new()
+    w.place(-4.0, 80.0)
+    w.hero.safe_x = 10.0
+    w.hero.safe_y = 63.2
+    go(mut w, mut i, 200, [])
+    assert w.giant.room_at(w.hero.run.x, w.hero.run.y + 0.7) is .Some(_)
+}
+
+test "a tap that closes the map does not jump" {
+    let w = at(RIBS, 24.0, 4.0)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 30, [])
+    w.started = true
+    w.map = true
+    let y = w.hero.run.y
+    i.signal("jump", 1.0)
+    w.tick(i)
+    i.end_tick()
+    for _ in 0..8 { w.tick(i); i.end_tick() }
+    assert !w.map && w.hero.run.y - y < 0.01
+}
+
+test "a finger on the row of the title asks for a new giant, at each size of the screen, and each other tap starts" {
+    for (width, height) in [(669.0f32, 743.0f32), (594.0, 368.0), (951.0, 537.0), (382.0, 580.0)] {
+        let i = nullblood.Input.new()
+        i.width = width
+        i.height = height
+        for knot in 0u32..2 {
+            let w = World.open(1)
+            w.knot = knot
+            let at = spot(width * 0.5, title_row(height) + 24.0, width, height)
+            i.pointers = [nullblood.Pointer { id: 1, start: at, previous: at, at, pressed: true, held: true }]
+            w.tick(i)
+            assert w.sure == (knot == 1) && w.started == (knot == 0)
+        }
+    }
+}
+priv fn spot(px: f32, py: f32, width: f32, height: f32) -> nullblood.Point { nullblood.Point { x: px / width, y: py / height, px, py } }
+
+test "the pictures of the buttons follow the last device" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    i.key(.PadY, true)
+    w.tick(i)
+    assert w.thumb.pad && !w.started
+    i.end_tick()
+    i.key(.PadY, false)
+    i.key(.ArrowRight, true)
+    w.tick(i)
+    assert !w.thumb.pad && w.started
+}
+
+test "after the last bead the player has the control again in 75 ticks" {
+    let w = at(RIBS, 14.0, 5.2)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 30, [])
+    w.hero.beads = 1
+    w.harm(-1.0)
+    let ticks = 0u32
+    while !w.hero.free() && ticks < 300 { w.tick(i); i.end_tick(); ticks += 1 }
+    let _ = dbg("control after $ticks ticks")
+    assert ticks <= 75
+}
+
+test "the wells have drops between a roof and a floor, and only a giant that is awake has gold in its stone" {
+    let w = World.open(105)
+    let i = nullblood.Input.new()
+    // The first tick finds the room.
+    go(mut w, mut i, 1, [])
+    let a = Weather {}
+    let view = nullblood.feel.Box2 { x0: 0.0, y0: 0.0, x1: 20.0, y1: 12.0 }
+    a.step(w, view, 0.016, 1.0)
+    assert a.drips.len() > 3 && a.won < 0.0 && a.threads.is_empty()
+    for d in a.drips { assert d.top - d.floor > 2.0 && !w.giant.stone_at(d.x, (d.top + d.floor) * 0.5) }
+    // A save with the end in it has the gold at once.
+    w.woke = true
+    a.step(w, view, 0.016, 1.0)
+    assert a.won > 100.0 && a.threads.len() > 40
+}
+
+test "a sweep that comes back waits near the hero, in the smallest picture, and a dash through it moves no hand" {
+    let w = at(HEART, 2.0, 7.0)
+    w.place(w.cairn.x - 9.0, 113.0)
+    w.cairn.mood = .Sweep
+    w.cairn.again = true
+    w.cairn.life = 10
+    let i = nullblood.Input.new()
+    let waits = 0u32
+    for n in 0u32..160 {
+        w.hero.mercy.start(9)
+        // The hero goes to the other side of the hand in the run.
+        if n == 60 { w.place(w.cairn.x - 6.0, 113.0) }
+        let from = w.cairn.fists[w.cairn.hand].x
+        w.tick(i)
+        let c = w.cairn
+        if c.mood != .Sweep { break }
+        let f = c.fists[c.hand]
+        if c.t > SWEEP_READY { assert (f.x - from).abs() < 0.4 }
+        if c.down > 0 && !f.fast { waits += 1; assert (f.x - w.hero.run.x).abs() < 5.0 }
+    }
+    assert waits >= 30
+}
+
+test "an angry heap gives the slam to its other hand, and no hand jumps" {
+    let w = at(HEART, 2.0, 7.0)
+    w.place(w.cairn.x - 9.0, 113.0)
+    w.cairn.mood = .Slam
+    w.cairn.more = 2
+    w.cairn.life = 10
+    let i = nullblood.Input.new()
+    let changes = 0u32
+    for _ in 0..300 {
+        w.hero.mercy.start(9)
+        let from = w.cairn
+        w.tick(i)
+        let c = w.cairn
+        if c.mood != .Slam { break }
+        if c.hand == from.hand { continue }
+        changes += 1
+        for n in 0..2u64 { assert (c.fists[n].x - from.fists[n].x).abs() < 1.0 && (c.fists[n].y - from.fists[n].y).abs() < 1.0 }
+    }
+    assert changes == 2
+}
+
+test "a hit that makes the heap angry does not close its chest earlier" {
+    let w = at(HEART, 2.0, 7.0)
+    w.place(w.cairn.x - 9.0, 113.0)
+    w.cairn.mood = .Open
+    w.cairn.life = CAIRN_LIFE / 2
+    let i = nullblood.Input.new()
+    for _ in 0..OPEN_ANGRY + 4 { w.hero.mercy.start(9); w.tick(i) }
+    w.cairn.life -= 1
+    assert w.cairn.angry()
+    w.tick(i)
+    assert w.cairn.mood == .Open
+}
+
+test "again closes the map, and no press of the old life comes along" {
+    let w = at(RIBS, 24.0, 4.0)
+    let i = nullblood.Input.new()
+    go(mut w, mut i, 30, [])
+    w.started = true
+    w.hero.gold = 7
+    w.map = true
+    w.hero.wish.feed(true, STRIKE_WISH)
+    w.again()
+    let n = w.hero.stroke
+    go(mut w, mut i, 60, [])
+    assert !w.map && w.hero.free() && w.hero.stroke == n && w.hero.gold == 7
+}
+
+test "a strike does not wait until the end of a kneel" {
+    let w = at(RIBS, 24.0, 4.0)
+    let i = nullblood.Input.new()
+    for f in mut w.foes { f.gone = true }
+    go(mut w, mut i, 30, [])
+    w.started = true
+    w.hero.wish.feed(true, STRIKE_WISH)
+    let n = w.hero.stroke
+    go(mut w, mut i, 60, [("look", -1.0)])
+    assert w.hero.kneel > 0
+    go(mut w, mut i, 20, [])
+    assert w.hero.stroke == n
+}
+
+test "the tap that starts the game does nothing else, and a tap on each bead opens the map" {
+    for (width, height) in [(669.0f32, 743.0f32), (594.0, 368.0), (951.0, 537.0), (382.0, 580.0), (1280.0, 720.0)] {
+        let w = World.open(1)
+        w.hero.can_dash = true
+        let i = nullblood.Input.new()
+        i.width = width
+        i.height = height
+        let tap = spot(width * 0.86, height * 0.48, width, height)
+        i.pointers = [nullblood.Pointer { id: 1, start: tap, previous: tap, at: tap, pressed: true }]
+        w.tick(i)
+        i.pointers.clear()
+        for _ in 0..6 { w.tick(i) }
+        assert w.started && !w.hero.run.dash.live() && w.hero.run.vx.abs() < 0.1
+        for n in [0.0f32, 4.0, 7.0] { assert map_tap(width, height).contains(spot(62.0 + n * 21.0, 26.0, width, height)) }
+    }
+}
+
+test "in the fight the smallest picture holds the hero and a hand behind them" {
+    let c = Cairn.new(11, 156.0, 113.0)
+    for x in [131.0f32, 140.0, 150.0, 162.0] { assert c.pull(x, 8.3).abs() + SWEEP_PAST < 8.3 }
+}
+
+/// One more way to a skill: the needle meets the shrine.
+priv fn taught(seed: u32, kind: PropKind) -> World {
+    let w = World.open(seed)
+    w.started = true
+    for i in 0..w.props.len() { if w.props[i].kind == kind { w.place(w.props[i].x + if kind == .Dash { 2.6 } else { -1.4 }, w.props[i].y - w.props[i].half_h); w.strike_prop(i, 1.0, 0.0) } }
+    w
+}
+
+test "after a shrine a shadow shows what the new act can do here, and it goes when the player does it" {
+    let i = nullblood.Input.new()
+    let w = taught(106, .Dash)
+    let y0 = w.shade.y
+    let (dashed, high, left) = (false, y0, w.shade.x)
+    for _ in 0..LEARN + TRY * 2 - 2 { w.tick(i); i.end_tick(); let r = w.shade.run; dashed = dashed || r.dash.live(); if w.shade.t > 1 { high = std.f32.max(high, r.y); left = std.f32.min(left, r.x) } }
+    let _ = dbg("dash: from ${w.shade.x} $y0 to ${w.shade.run.x} ${w.shade.run.y} high $high")
+    assert w.shade.on && dashed && w.shade.run.grounded && w.shade.run.y > y0 + 1.0
+    i.key(.KeyC, true)
+    w.tick(i)
+    w.tick(i)
+    assert !w.shade.on
+    let c = taught(109, .Climb)
+    y0 = c.shade.y
+    high = y0
+    for _ in 0..LEARN + TRY - 2 { c.tick(nullblood.Input.new()); high = std.f32.max(high, c.shade.run.y) }
+    let _ = dbg("climb: from ${c.shade.x} $y0 to ${c.shade.run.x} ${c.shade.run.y} high $high")
+    assert c.shade.on && high > y0 + 7.0
+}
+
+test "a scar gives a sign to the needle, and stays shut" {
+    let w = World.open(103)
+    for i in 0..w.props.len() {
+        if w.props[i].kind != .Scar { continue }
+        w.strike_prop(i, 1.0, 0.0)
+        assert !w.props[i].gone && w.props[i].ring.live() && !w.hero.can_dash
+    }
+}
+
+test "the shadow waits at its shrine while the hero is away, and a slide on a wall is not a climb" {
+    let w = taught(109, .Climb)
+    let i = nullblood.Input.new()
+    for _ in 0..LEARN + 30 { w.tick(i) }
+    assert w.shade_here() && w.lesson == .Climb && w.asked > 0
+    w.shade.learned(nullblood.feel.RunnerStep { jumped: true })
+    assert w.shade.on
+    w.place(w.shade.shrine - AWAY - 2.0, w.hero.run.y)
+    w.tick(i)
+    assert w.shade.on && !w.shade_here() && w.lesson != .Climb && w.shade.t == 0
+    w.shade.learned(nullblood.feel.RunnerStep { jumped: true, kicked: true })
+    assert !w.shade.on
+}
+
+test "the easier setting of the menu gives three beads, and takes them back" {
+    let w = World.open(1)
+    w.ease(true)
+    assert w.gentle && w.hero.beads == 8
+    w.ease(false)
+    assert !w.gentle && w.hero.beads == 5
+    // It is not a way to heal.
+    w.hero.beads = 3
+    w.ease(true)
+    assert w.hero.beads == 6
+    w.ease(false)
+    assert w.hero.beads == 3
+}

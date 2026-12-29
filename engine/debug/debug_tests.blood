@@ -1,0 +1,285 @@
+namespace nullblood.debug
+
+/// A world that counts its ticks and the presses that it gets. It names a value, a switch and an act.
+struct Yard { ticks: u32 = 0, jumps: u32 = 0, speed: f32 = 9.0, safe: bool = false, best: u32 = 0 }
+
+impl nullblood.Sim for Yard {
+    fn open(_seed: u32) -> Self { Yard {} }
+    fn tick(mut y: Self, input: nullblood.Input) {
+        y.ticks += 1
+        if input.pressed(.Space) { y.jumps += 1 }
+        y.best = y.jumps
+    }
+    fn state(y: Self) -> str { "{\"ticks\":${y.ticks},\"jumps\":${y.jumps},\"speed\":${y.speed},\"safe\":${y.safe}}" }
+    fn knobs(mut y: Self, mut k: nullblood.feel.Knobs) { k.number("speed", mut y.speed, 0.0, 20.0) }
+    fn saves(mut y: Self, mut s: nullblood.Save) { s.count("best", mut y.best) }
+    fn fresh(mut y: Self) { y = Yard { ticks: y.ticks } }
+    fn spot(mut y: Self, mut s: nullblood.Save) { s.count("jumps", mut y.jumps) }
+    fn asks(y: Self) -> nullblood.Asks { nullblood.Asks { mouse: true, pause: .Play, fresh: .Walk } }
+    fn debug(mut y: Self, mut p: Panel) {
+        p.switch("No damage", mut y.safe)
+        if p.act("Jump ten times") { y.jumps += 10 }
+    }
+}
+
+struct Blank { draws: u32 = 0 }
+impl nullblood.View<Yard> for Blank {
+    fn open(_y: Yard, mut _g: nullblood.gfx.Gpu) -> Self { Blank {} }
+    fn resize(mut _b: Self, mut _g: nullblood.gfx.Gpu) {}
+    fn draw(mut b: Self, _y: Yard, mut _g: nullblood.gfx.Gpu, _alpha: f32) { b.draws += 1 }
+}
+
+priv fn start(text: str) -> nullblood.App<Yard, Blank> {
+    let g = nullblood.gfx.Gpu.new(382, 580, 1)
+    nullblood.App.open<Yard, Blank>(3, move g, text)
+}
+
+priv fn press(mut a: nullblood.App<Yard, Blank>, k: nullblood.Key) {
+    a.input.key(k, true)
+    a.step(1)
+    a.input.key(k, false)
+    a.step(1)
+}
+
+/// Goes to a page and to the row with this label, and gives the number of the row.
+priv fn find(mut a: nullblood.App<Yard, Blank>, label: str) {
+    for _ in 0..60 {
+        let here = if a.debug is .Some(d) { d.list.row < d.lines.len() && d.lines[d.list.row].label == label } else { false }
+        if here { return }
+        press(mut a, .ArrowDown)
+    }
+    assert false
+}
+
+priv fn touch(mut a: nullblood.App<Yard, Blank>, x: f32, y: f32, down: bool) {
+    a.input.pointer(4, x / 382.0, y / 580.0, 382.0, 580.0, down)
+    a.step(1)
+}
+
+priv fn rows(a: nullblood.App<Yard, Blank>) -> u64 { if a.debug is .Some(d) { d.lines.len() } else { 0 } }
+
+test "without a debug text the keys of the menu do nothing" {
+    let a = start("")
+    press(mut a, .F1)
+    press(mut a, .Backquote)
+    assert a.debug is .None && a.sim.ticks == 4
+}
+
+test "the world stands while the menu is open, gets none of its keys, and goes on after it" {
+    let a = start("on=1")
+    a.step(5)
+    press(mut a, .F1)
+    assert rows(a) > 0 && a.sim.ticks == 5
+    press(mut a, .Space)
+    a.step(30)
+    assert a.sim.ticks == 5 && a.sim.jumps == 0
+    press(mut a, .F1)
+    a.step(10)
+    assert a.sim.ticks > 10
+    press(mut a, .Space)
+    assert a.sim.jumps == 1
+}
+
+test "the page gives the mouse back while the menu is open, so that a click can reach a row" {
+    let a = start("on=1")
+    assert a.asks() & 1 == 1
+    press(mut a, .F1)
+    assert a.asks() & 1 == 0 && a.asks() & 4 == 4
+    press(mut a, .F1)
+    assert a.asks() & 1 == 1
+}
+
+test "the world runs in the open menu when the player wants it, and a slow clock gives fewer ticks" {
+    let a = start("on=1")
+    press(mut a, .F1)
+    for _ in 0..3 { press(mut a, .Tab) }
+    press(mut a, .ArrowRight)
+    let before = a.sim.ticks
+    a.step(40)
+    assert a.sim.ticks == before + 40 && a.sim.jumps == 0
+    find(mut a, "Time scale")
+    press(mut a, .ArrowLeft)
+    press(mut a, .ArrowLeft)
+    let slow = a.sim.ticks
+    a.step(40)
+    assert a.sim.ticks == slow + 10
+}
+
+test "a value of the game marks the run: the state says it, and nothing is saved" {
+    let a = start("on=1")
+    press(mut a, .Space)
+    assert a.keep() is .Some(_)
+    press(mut a, .F1)
+    for _ in 0..4 { press(mut a, .Tab) }
+    find(mut a, "No damage")
+    press(mut a, .ArrowRight)
+    assert a.sim.safe && a.state().contains("\"dirty\":true}")
+    find(mut a, "Jump ten times")
+    press(mut a, .Enter)
+    assert a.sim.jumps == 11
+    find(mut a, "speed")
+    press(mut a, .ArrowRight)
+    assert a.sim.speed > 9.0
+    press(mut a, .F1)
+    a.step(5)
+    press(mut a, .Space)
+    assert a.sim.jumps == 12 && a.keep() is .None
+}
+
+test "a value of the picture changes no world and no mark, stays in the text, and comes back with it" {
+    let a = start("on=1")
+    a.gpu.lens.uses = SCENE | BLOOM
+    press(mut a, .F1)
+    find(mut a, "Bloom")
+    press(mut a, .ArrowLeft)
+    assert a.gpu.graphics.live.bloom < 1.0 && !a.state().contains("\"dirty\":true")
+    let (bits, text) = a.debug_orders("")
+    assert bits == SAVE && text.contains("bloom=0.8")
+    let b = start(text)
+    assert b.gpu.graphics == a.gpu.graphics
+    assert b.debug_orders("").0 == 0
+}
+
+test "a new level needs a new start: the picture of now keeps its own" {
+    let a = start("on=1")
+    press(mut a, .F1)
+    // The levels are the first row.
+    press(mut a, .ArrowRight)
+    assert a.gpu.graphics.level == 1
+    let (_, text) = a.debug_orders("")
+    assert value_of(text, "level") == .Some("2")
+    let b = start(text)
+    assert b.gpu.graphics.level == 2 && b.gpu.graphics.screen
+}
+
+test "ultra on a phone shows the shadow size that its picture has" {
+    for (large, shown) in [(0u32, "2048"), (LARGE_SHADOWS, "4096")] {
+        let a = start("on=1;level=3")
+        a.gpu.lens.uses = SCENE | large
+        press(mut a, .F1)
+        a.step(1)
+        let .Some(d) = a.debug else { assert false; return }
+        let row = d.lines.find({ l => l.key == "shadow_size" })
+        assert row is .Some(l) && l.value == shown && !l.changed
+        assert d.mine.shadow_size == 4096
+    }
+}
+
+test "the player comes back to the same place, menu and mark after a new load, one time" {
+    let a = start("on=1")
+    a.gpu.lens.uses = SCENE
+    press(mut a, .Space)
+    press(mut a, .F1)
+    press(mut a, .ArrowRight)
+    find(mut a, RELOAD)
+    press(mut a, .Enter)
+    let (bits, text) = a.debug_orders("")
+    assert bits & RESTART != 0 && text.contains(";@jumps=1")
+    let b = start(text)
+    b.step(2)
+    assert b.sim.jumps == 1 && b.gpu.graphics.level == 2 && rows(b) > 0 && !b.state().contains("\"dirty\":true")
+    assert !b.debug_orders("").1.contains("@")
+}
+
+test "a new walk makes a new world, so the run is saved again" {
+    let a = start("on=1")
+    press(mut a, .F1)
+    for _ in 0..4 { press(mut a, .Tab) }
+    find(mut a, "Jump ten times")
+    press(mut a, .Enter)
+    press(mut a, .F1)
+    a.step(30)
+    assert a.sim.jumps == 10 && a.keep() is .None
+    press(mut a, .Escape)
+    while a.gpu.pause.items().0[a.gpu.pause.list.row] != .Fresh { press(mut a, .ArrowDown) }
+    press(mut a, .Enter)
+    a.step(30)
+    press(mut a, .ArrowDown)
+    press(mut a, .Enter)
+    assert a.sim.jumps == 0 && !a.state().contains("\"dirty\":true")
+    a.step(30)
+    press(mut a, .Space)
+    assert a.keep() is .Some(text) && text.contains("best=1")
+}
+
+test "reset gives the values of the level again, and the values of the game before the player moved them" {
+    let a = start("on=1")
+    a.gpu.lens.uses = SCENE | BLOOM
+    press(mut a, .F1)
+    find(mut a, "Bloom")
+    press(mut a, .ArrowLeft)
+    find(mut a, "Reset")
+    press(mut a, .Enter)
+    assert a.gpu.graphics == nullblood.gfx.Graphics.of(1)
+    for _ in 0..4 { press(mut a, .Tab) }
+    find(mut a, "speed")
+    for _ in 0..3 { press(mut a, .ArrowRight) }
+    assert a.sim.speed > 9.4
+    find(mut a, "Reset the tuning")
+    press(mut a, .Enter)
+    assert a.sim.speed == 9.0 && a.keep() is .None
+}
+
+test "the row of the pause opens the menu in the next tick, so the game gets no key between them" {
+    let a = start("on=1")
+    press(mut a, .Escape)
+    a.gpu.pause.open = false
+    a.gpu.pause.show = 0.0
+    a.gpu.pause.shut = 99
+    a.gpu.pause.probe = true
+    let jumps = a.sim.jumps
+    press(mut a, .Space)
+    assert a.sim.jumps == jumps && (if a.debug is .Some(d) { d.open } else { false })
+}
+
+test "a gamepad comes back from the free camera" {
+    let a = start("on=1")
+    a.gpu.lens.fly = true
+    press(mut a, .PadStart)
+    assert (if a.debug is .Some(d) { d.open } else { false })
+}
+
+test "a strange text gives no trap and no strange value" {
+    for text in ["on", "=", ";;;", "level=9", "bloom=", "bloom=nan;fog=-4", "shadow_size=3;samples=0;size=77", "grass=1e30", "bloom=1e-100000000;size=1e-100000000", "samples=99999999999999999999", "a=b=c;exposure=1"] {
+        let a = start(text)
+        let g = a.gpu.graphics
+        assert g.level == 1 && (g.samples == 1 || g.samples == 4) && g.shadow_size >= 512 && g.live.fog >= 0.0 && g.live.size <= 1.0 && g.live.grass <= 1.0
+        a.step(2)
+    }
+}
+
+test "a finger that goes up rolls the page and presses nothing, and one that goes sideways moves the value" {
+    let a = start("on=1")
+    a.gpu.lens.uses = 0xffff_ffff
+    press(mut a, .F1)
+    a.step(2)
+    let b = Board.of(382.0, 580.0, [0.0; 4])
+    let before = a.gpu.graphics.live
+    let row = b.page(rows(a), 0.0).control(2)
+    touch(mut a, row.x + row.w * 0.5, row.y + 20.0, true)
+    for i in 1..11 { touch(mut a, row.x + row.w * 0.5, row.y + 20.0 - i.to_f32() * 6.0, true) }
+    touch(mut a, row.x + row.w * 0.5, row.y - 40.0, false)
+    a.step(1)
+    assert a.gpu.graphics.live == before
+    let roll = if a.debug is .Some(d) { d.list.roll } else { 0.0 }
+    assert roll > 40.0
+}
+
+test "each row of each page is on the board, and the picture has its half of a phone" {
+    for (w, h) in [(382.0f32, 580.0f32), (669.0, 743.0), (594.0, 368.0), (951.0, 537.0), (1920.0, 1080.0)] {
+        let b = Board.of(w, h, [0.0, 20.0, 21.0, 20.0])
+        assert b.end - b.first() >= b.step * 3.0 && b.left + b.wide <= b.all.w
+        assert b.all.w * b.all.h <= w * h * 0.62
+        for i in 0u64..6 { assert b.tab(i).a.w >= 44.0 }
+    }
+}
+
+test "the parts of the frame times" {
+    let t = Times {}
+    for i in 0..300 { t.push(if i % 100 == 99 { 40.0 } else { 16.0 }) }
+    t.push(0.0)
+    t.push(5000.0)
+    t.sort()
+    assert t.ms.len() == FRAMES && t.late() == 3 && t.part(0.5) == 16.0 && t.part(0.995) == 40.0
+    assert short(0.054) == "0.05" && short(-1.5) == "-1.50" && short(16.66) == "16.7" && short(240.0) == "240"
+}

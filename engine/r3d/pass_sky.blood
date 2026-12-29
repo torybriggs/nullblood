@@ -1,0 +1,222 @@
+/// Light from the sky. Compute shaders write the sky to a cube, filter it for each roughness, and
+/// make nine coefficients for diffuse light. It runs only when the sun or the sky changes. During play each
+/// change takes 8 frames, because all of it in one frame is 1 to 2 ms on the phone.
+namespace nullblood.r3d
+
+const SKY_SIZE: u32 = 128
+const SKY_LEVELS: u32 = 6
+/// The first job of each part: the air, the clouds with their small levels, the two sharp images, and the rest.
+const SKY_PARTS: [u64; 5] = [0, 1, 7, 9, 14]
+
+struct SkyPass {
+    /// Clear air, for the background.
+    air: nullblood.gfx.TextureView
+    /// The sky with clouds and ground, filtered: level = roughness * 5.
+    light: nullblood.gfx.TextureView
+    sampler: nullblood.gfx.Sampler
+    /// Nine coefficients of diffuse light, each a `vec4f`.
+    diffuse: nullblood.gfx.Buffer
+    jobs: Vec<SkyJob>
+    pass: nullblood.gfx.ComputePass
+    pipeline: nullblood.gfx.ComputePipeline
+    /// The part that runs next. 0 is no work.
+    next: u64 = 0
+    /// The sky changed again after the first part.
+    again: bool = false
+    /// The parts run in each second frame.
+    skip: bool = false
+}
+
+@derive(Copy)
+struct SkyJob { group: nullblood.gfx.BindGroup, size: u32, sides: u32 }
+
+fn SkyPass.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer) -> SkyPass {
+    let air = sky_cube(mut gpu, "sky air", 1)
+    let source = sky_cube(mut gpu, "sky source", SKY_LEVELS)
+    let light = sky_cube(mut gpu, "sky light", SKY_LEVELS)
+    let stage = nullblood.gfx.STAGE_COMPUTE
+    let layout = gpu.bind_layout("sky", [
+        nullblood.gfx.Slot.buffer(0, stage, "uniform")
+        nullblood.gfx.Slot.texture(1, stage, "float", "cube")
+        nullblood.gfx.Slot.sampler(2, stage, "filtering")
+        nullblood.gfx.Slot.storage_texture(3, stage, "write-only", "rgba16float", "2d-array")
+        nullblood.gfx.Slot.buffer(4, stage, "uniform")
+        nullblood.gfx.Slot.buffer(5, stage, "storage")
+    ])
+    let sampler = gpu.sampler(nullblood.gfx.SamplerDesc { label: "sky" })
+    let module = gpu.shader("sky", shader_text([WGSL_FRAME, WGSL_NOISE, WGSL_SKY, WGSL_CUBE, SKY_SHADER]))
+    let diffuse = gpu.buffer(nullblood.gfx.BufferDesc { label: "sky diffuse", size: 144, usage: nullblood.gfx.BUFFER_STORAGE })
+    let all = sky_view(mut gpu, source, 0, SKY_LEVELS)
+    let air_view = sky_view(mut gpu, air, 0, 1)
+    // One pipeline does all steps: the number of the step is in a uniform.
+    let steps: Vec<(u32, nullblood.gfx.TextureView, nullblood.gfx.Texture, u32)> = [(0, all, air, 0), (1, air_view, source, 0)]
+    for level in 1..SKY_LEVELS { steps.push((2, sky_view(mut gpu, source, level - 1, 1), source, level)) }
+    for level in 0..SKY_LEVELS { steps.push((3, all, light, level)) }
+    steps.push((4, all, light, SKY_LEVELS - 1))
+    let numbers = gpu.buffer(nullblood.gfx.BufferDesc { label: "sky steps", size: 5 * 256, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    for k in 0..5 { gpu.write_u32(numbers, k.to_u32() * 256, [k.to_u32(), 0, 0, 0]) }
+    let jobs: Vec<SkyJob> = []
+    for s in steps {
+        let (step, from, to, level) = s
+        let target = gpu.view(nullblood.gfx.ViewDesc { texture: to, dimension: "2d-array", base_mip_level: level, mip_level_count: .Some(1) })
+        let group = gpu.bind_group("sky", layout, [
+            nullblood.gfx.Bind.buffer(0, frame, 0, FRAME_BYTES), nullblood.gfx.Bind.view(1, from)
+            nullblood.gfx.Bind.sampler(2, sampler), nullblood.gfx.Bind.view(3, target)
+            nullblood.gfx.Bind.buffer(4, numbers, step.to_u64() * 256, 16), nullblood.gfx.Bind.buffer(5, diffuse, 0, 144)
+        ])
+        jobs.push(SkyJob { group, size: SKY_SIZE >> level, sides: if step == 4 { 1 } else { 6 } })
+    }
+    SkyPass {
+        air: air_view, light: sky_view(mut gpu, light, 0, SKY_LEVELS), sampler, diffuse, jobs: move jobs
+        pass: gpu.compute_pass("sky")
+        pipeline: gpu.compute_pipeline("sky", gpu.pipeline_layout([layout]), module, "sky_step")
+    }
+}
+
+priv fn sky_cube(mut gpu: nullblood.gfx.Gpu, label: str, levels: u32) -> nullblood.gfx.Texture {
+    gpu.texture(nullblood.gfx.TextureDesc {
+        label: label.clone(), size: nullblood.gfx.Extent { width: SKY_SIZE, height: SKY_SIZE, depth_or_array_layers: 6 }
+        format: "rgba16float", mip_level_count: levels, usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_STORAGE
+    })
+}
+
+priv fn sky_view(mut gpu: nullblood.gfx.Gpu, texture: nullblood.gfx.Texture, level: u32, levels: u32) -> nullblood.gfx.TextureView {
+    gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "cube", base_mip_level: level, mip_level_count: .Some(levels) })
+}
+
+/// `whole`: all parts now.
+fn SkyPass.run(mut p: SkyPass, mut gpu: nullblood.gfx.Gpu, changed: bool, whole: bool) {
+    p.again = p.again || changed
+    if p.next == 0 && !p.again { return }
+    if whole {
+        p.next = 0
+        p.again = false
+        p.send(mut gpu, 0, p.jobs.len())
+        return
+    }
+    p.skip = !p.skip
+    if p.skip { return }
+    if p.next == 0 { p.again = false }
+    let part = p.next
+    p.send(mut gpu, SKY_PARTS[part], SKY_PARTS[part + 1])
+    p.next = (part + 1) % 4
+}
+
+priv fn SkyPass.send(p: SkyPass, mut gpu: nullblood.gfx.Gpu, from: u64, to: u64) {
+    gpu.begin_compute(p.pass)
+    gpu.use_compute(p.pipeline)
+    for i in from..to {
+        let job = p.jobs[i]
+        gpu.bind(0, job.group)
+        let groups = std.num.max((job.size + 7) / 8, 1)
+        gpu.dispatch(groups, groups, job.sides)
+    }
+    gpu.end()
+}
+
+const WGSL_CUBE: str = r"
+fn cube_direction(face: u32, uv: vec2f) -> vec3f {
+    let p = uv * 2 - 1;
+    switch face {
+        case 0u: { return normalize(vec3f(1, -p.y, -p.x)); }
+        case 1u: { return normalize(vec3f(-1, -p.y, p.x)); }
+        case 2u: { return normalize(vec3f(p.x, 1, p.y)); }
+        case 3u: { return normalize(vec3f(p.x, -1, -p.y)); }
+        case 4u: { return normalize(vec3f(p.x, -p.y, 1)); }
+        default: { return normalize(vec3f(-p.x, -p.y, -1)); }
+    }
+}
+"
+
+const SKY_SHADER: str = r"
+@group(0) @binding(1) var source: texture_cube<f32>;
+@group(0) @binding(2) var linear_sampler: sampler;
+@group(0) @binding(3) var image: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(4) var<uniform> number: vec4u;
+@group(0) @binding(5) var<storage, read_write> result: array<vec4f, 9>;
+
+@compute @workgroup_size(8, 8) fn sky_step(@builtin(global_invocation_id) id: vec3u) {
+    switch number.x {
+        case 0u: { bake_air(id); }
+        case 1u: { compose(id); }
+        case 2u: { shrink(id); }
+        case 3u: { blur(id); }
+        default: { if (all(id == vec3u(0))) { gather(); } }
+    }
+}
+
+fn direction(id: vec3u) -> vec3f { return cube_direction(id.z, (vec2f(id.xy) + 0.5) / f32(textureDimensions(image).x)); }
+fn outside(id: vec3u) -> bool { return any(id.xy >= textureDimensions(image).xy); }
+
+fn bake_air(id: vec3u) {
+    textureStore(image, id.xy, id.z, vec4f(air(direction(id)), 1));
+}
+/// Adds the clouds, and below the horizon the ground with the light that falls on it.
+fn compose(id: vec3u) {
+    let d = direction(id);
+    let up = textureSampleLevel(source, linear_sampler, vec3f(0, 1, 0), 0).rgb;
+    let low = textureSampleLevel(source, linear_sampler, normalize(vec3f(frame.sun.z, 0.5, -frame.sun.x)), 0).rgb;
+    let ground = frame.ground.rgb * (frame.sunlight.rgb * max(frame.sun.y, 0) / PI + (up + low) * 0.5);
+    let sky = textureSampleLevel(source, linear_sampler, normalize(vec3f(d.x, max(d.y, 0.0), d.z)), 0).rgb;
+    textureStore(image, id.xy, id.z, vec4f(mix(ground, clouds(d, sky), smoothstep(-0.06, 0.02, d.y)), 1));
+}
+fn shrink(id: vec3u) {
+    if (outside(id)) { return; }
+    textureStore(image, id.xy, id.z, textureSampleLevel(source, linear_sampler, direction(id), 0));
+}
+/// GGX filter. It reads small levels for samples with a low density, so there is no noise.
+fn blur(id: vec3u) {
+    if (outside(id)) { return; }
+    let n = direction(id);
+    let size = f32(textureDimensions(image).x);
+    let rough = log2(128 / size) / 5;
+    if (rough < 0.01) { textureStore(image, id.xy, id.z, textureSampleLevel(source, linear_sampler, n, 0)); return; }
+    let a2 = pow(rough, 4);
+    let tangent = normalize(cross(select(vec3f(1, 0, 0), vec3f(0, 1, 0), abs(n.y) < 0.9), n));
+    let side = cross(n, tangent);
+    var sum = vec4f(0);
+    for (var i = 0u; i < 48; i++) {
+        let x = (f32(i) + 0.5) / 48;
+        let turn = f32(i) * 2.3999632;
+        let c2 = (1 - x) / (1 + (a2 - 1) * x);
+        let c = sqrt(c2);
+        let s = sqrt(1 - c2);
+        let h = tangent * (cos(turn) * s) + side * (sin(turn) * s) + n * c;
+        let l = 2 * c * h - n;
+        let k = l.x * n.x + l.y * n.y + l.z * n.z;
+        if (k > 0) {
+            let d = (c2 * (a2 - 1) + 1);
+            let pdf = a2 / (PI * d * d) * 0.25;
+            let level = max(0.5 * log2(1 / (48 * pdf) / (4 * PI / (6 * 128 * 128))) + 1, 0);
+            sum += vec4f(textureSampleLevel(source, linear_sampler, l, level).rgb, 1) * k;
+        }
+    }
+    textureStore(image, id.xy, id.z, vec4f(sum.rgb / sum.a, 1));
+}
+/// Projects the sky to order 2 harmonics and applies the cosine lobe: `sky_diffuse` only adds.
+fn gather() {
+    var sum: array<vec3f, 9>;
+    var total = 0.0;
+    for (var face = 0u; face < 6; face++) { for (var y = 0; y < 16; y++) { for (var x = 0; x < 16; x++) {
+        let uv = (vec2f(f32(x), f32(y)) + 0.5) / 16;
+        let d = cube_direction(face, uv);
+        let p = uv * 2 - 1;
+        let weight = pow(1 + dot(p, p), -1.5);
+        let c = textureSampleLevel(source, linear_sampler, d, 3).rgb * weight;
+        total += weight;
+        sum[0] += c * 0.282095;
+        sum[1] += c * 0.488603 * d.y;
+        sum[2] += c * 0.488603 * d.z;
+        sum[3] += c * 0.488603 * d.x;
+        sum[4] += c * 1.092548 * d.x * d.y;
+        sum[5] += c * 1.092548 * d.y * d.z;
+        sum[6] += c * 0.315392 * (3 * d.z * d.z - 1);
+        sum[7] += c * 1.092548 * d.x * d.z;
+        sum[8] += c * 0.546274 * (d.x * d.x - d.y * d.y);
+    } } }
+    // Cosine lobe divided by PI: 1, 2/3, 1/4. The basis constants go in here too.
+    let k = 12.566371 / total;
+    let lobe = array<f32, 9>(0.282095, 0.325735, 0.325735, 0.325735, 0.273137, 0.273137, 0.078848, 0.273137, 0.136569);
+    for (var i = 0; i < 9; i++) { result[i] = vec4f(sum[i] * k * lobe[i], 0); }
+}
+"

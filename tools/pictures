@@ -1,0 +1,46 @@
+#!/usr/bin/env node
+// Make all pictures of the gallery and of the README again: tools/pictures [game...] [--built]
+// Default: all games of site/clips.json. For each game: the stills of its first picture, and a clip with a poster. Then the pictures for all:
+// the README, the preview for messages, and the gallery on a desktop and on a phone, in .build/pictures/.
+// The clips: site/clips.json has the play (`script`, or a file `play` and its first `ticks`), the device, and the second at which the 6 seconds start. `crop` takes a part of the picture, and `clean` leaves out the words of the game.
+// --built: no new build. It does not commit. Look at each picture before you do.
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { args } from './lib/args.mjs'
+import { clips, firstOf } from './lib/clips.mjs'
+import { root } from './lib/files.mjs'
+
+const { values: o, positionals } = args(import.meta.url, { allowPositionals: true, options: { built: { type: 'boolean', default: false } } })
+const games = positionals.length ? positionals : Object.keys(clips)
+const work = join(root, '.build/pictures')
+mkdirSync(work, { recursive: true })
+const run = (tool, ...rest) => execFileSync(tool.includes('/') ? join(root, tool) : tool, rest.map(String), { cwd: root, stdio: ['ignore', 'inherit', 'inherit'] })
+// The small pictures. All of them are one job, because each job waits for a processor slot.
+const small = []
+const picture = (from, to, filter) => small.push(`ffmpeg -v error -y -i '${from}' -vf '${filter}' -frames:v 1 -q:v 3 '${to}'`)
+
+for (const game of games) {
+  if (!o.built) run('tools/build', game)
+  run('tools/still', game)
+  const { script, device, from, eye, crop, clean } = firstOf(game) ?? {}
+  if (!script) { console.log(`${game}: site/clips.json has no clip for it`); continue }
+  const film = join(work, `${game}.mp4`)
+  run('tools/play', game, '--built', '--device', device, '--quality', 3, '--script', script, '--video', film, ...eye ? [`--eye=${eye}`] : [], ...crop ? [`--crop=${crop}`] : [], ...clean ? ['--clean'] : [])
+  run('tools/clip', game, film, from)
+}
+
+const { show, games: all } = JSON.parse(readFileSync(join(root, 'site/games.json')))
+// The README: the showcase games that are ready, then the first games of the list, six in all.
+const six = [...show.filter((g) => g.ready), ...all].slice(0, 6)
+six.forEach((g, i) => run('dwebp', '-quiet', join(root, 'site/media', `${g.id}.webp`), '-o', join(work, `${i}.png`)))
+picture(join(work, '%d.png'), join(root, 'docs/games.jpg'), 'scale=632:-1,tile=3x2:padding=8:color=0x1E0509')
+console.log(`README: ${six.map((g) => g.name).join(', ')}. Keep the text of the picture in README.md the same.`)
+run('tools/icons')
+
+// The gallery shows a game only if dist/ has it. tools/publish builds all of them.
+run('tools/gallery')
+run('tools/gallery-check', work)
+picture(join(work, 'desktop.png'), join(work, 'gallery-desktop.jpg'), 'scale=1100:-1')
+picture(join(work, 'phone.png'), join(work, 'gallery-cover.jpg'), 'scale=764:-1')
+run('tools/cpu', 'sh', '-ec', small.join('\n'))

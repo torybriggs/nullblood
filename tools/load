@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// The first visit and the second visit to a built game in Safari on this Mac: tools/load <game> [--quality medium] [--play] [--seconds N] [--chrome] [--each] [--sync] [--dist DIR]
+// The GPU must be alone (tools/gpu), and no build must run: the compiler of the browser needs the processor.
+// `--each` compiles the pipelines one after the other and prints the time of each one. `--sync` uses the calls without `Async`.
+// `--play` plays each visit for 20 s with real frames, at the size of a phone on its side, and prints the late frames: Space at 2 s, then KeyW.
+// `--seconds 1` plays for 1 s only: the first start is the same, and a comparison of two builds in turns is short.
+// `--dist` is the folder of another build.
+// A browser keeps compiled shaders. This changes each decimal number in the WGSL by less than 0.01%, so the first visit has
+// no shader cache. The second visit has the same text. The files come from this Mac each time, so no visit has a network time.
+import { join, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { openChrome } from './lib/browser.mjs'
+import { root } from './lib/files.mjs'
+import { servePages } from './lib/pages.mjs'
+import { withSafari } from './lib/safari.mjs'
+
+const { values: o, positionals: [game] } = args(import.meta.url, {
+  allowPositionals: true, options: { quality: { type: 'string', default: 'medium' }, each: { type: 'boolean' }, sync: { type: 'boolean' }, chrome: { type: 'boolean' }, play: { type: 'boolean' }, seconds: { type: 'string', default: '20' }, dist: { type: 'string', default: join(root, 'dist') } },
+})
+if (!game) { console.error('Usage: tools/load <game> [--quality medium] [--play] [--chrome] [--each] [--sync] [--dist DIR]'); process.exit(2) }
+
+/** Runs in the page before the game, and in the workers of `host/apart.js`: both must have the same shaders. */
+function renew(change) {
+  const shader = GPUDevice.prototype.createShaderModule
+  GPUDevice.prototype.createShaderModule = function (d) {
+    const code = d.code.replace(/\b\d+\.\d+\b(?!e)/g, (x) => (Number(x) ? (Number(x) * change).toFixed(9) : x))
+    return shader.call(this, { ...d, code })
+  }
+}
+
+/** Runs in the page before the game. */
+function prepare({ each, sync }) {
+  const device = GPUDevice.prototype
+  window.pipelines = []
+  let line = Promise.resolve()
+  for (const kind of ['Render', 'Compute']) {
+    const now = device[`create${kind}Pipeline`], later = device[`create${kind}PipelineAsync`]
+    device[`create${kind}PipelineAsync`] = function (d) {
+      if (sync) return Promise.resolve(now.call(this, d))
+      if (!each) { window.pipelines.push([]); return later.call(this, d) }
+      return line = line.then(async () => {
+        const from = performance.now()
+        const pipeline = await later.call(this, d)
+        window.pipelines.push([Math.round(performance.now() - from), d.label, (d.compute ?? d.fragment)?.entryPoint ?? ''])
+        return pipeline
+      })
+    }
+  }
+}
+
+/** The same as `withSafari`, in Chrome. */
+async function withChrome(use) {
+  const browser = await openChrome()
+  try {
+    const page = await browser.newPage()
+    await use({ open: (url) => page.goto(url), size: (width, height) => page.setViewportSize({ width, height }), run: (script) => page.evaluate(`(async () => { ${script} })()`) })
+  } finally { await browser.close() }
+}
+
+/** Real frames of the game for `--seconds`, from its first picture. Runs in the page. */
+const PLAY = `
+  while (!window.nullblood?.perf?.().loadMs?.frame) await new Promise((r) => setTimeout(r, 5))
+  const frames = [], press = (type, code) => dispatchEvent(new KeyboardEvent(type, { code, key: code, bubbles: true }))
+  setTimeout(() => press('keydown', 'Space'), 2000)
+  setTimeout(() => press('keyup', 'Space'), 2100)
+  setTimeout(() => press('keydown', 'KeyW'), 4000)
+  const from = performance.now()
+  for (let last = 0; performance.now() - from < ${1000 * o.seconds};) {
+    const now = await new Promise(requestAnimationFrame)
+    if (last) frames.push([Math.round(now - from), Math.round(now - last)])
+    last = now
+  }
+  const p = nullblood.perf(), sorted = frames.map((x) => x[1]).sort((a, b) => a - b)
+  return { p50: sorted[frames.length >> 1], p95: sorted[Math.floor(frames.length * 0.95)], n: frames.length, late: frames.filter((x) => x[1] > 25), size: p.sceneWidth + 'x' + p.sceneHeight, dropped: p.droppedTicks }`
+
+o.change = 1 + Math.random() * 1e-4
+const pages = await servePages((path) => join(resolve(o.dist), path), `(${renew})(${o.change});(${prepare})(${JSON.stringify(o)})`, `(${renew})(${o.change})`)
+
+try {
+  await (o.chrome ? withChrome : withSafari)(async ({ open, run, size }) => {
+    if (o.play) await size(951, 537)
+    for (const visit of ['first', 'second']) {
+      await open(`${pages.base}/${game}/index.html?${o.play ? 'seed=1&scale=2' : 'paused'}&quality=${o.quality}`)
+      const play = o.play && await run(PLAY)
+      const { loadMs, pipelines, errors } = await run(`
+        while (!window.ready) await new Promise((r) => setTimeout(r, 5))
+        await window.ready
+        return { loadMs: nullblood.perf().loadMs, pipelines, errors: nullblood.errors }`)
+      console.log(`${game} ${visit}: ${Object.entries(loadMs).sort((a, b) => a[1] - b[1]).map(([k, ms]) => `${k} ${Math.round(ms)}`).join(', ')} ms`)
+      if (play) {
+        console.log(`  ${o.seconds} s: ${play.n} frames, p50 ${play.p50} p95 ${play.p95} ms, ${play.late.length} later than 25 ms, ${play.dropped} ticks lost, 3D ${play.size}`)
+        if (play.late.length) console.log(`  late: ${play.late.map(([at, ms]) => `${ms} ms at ${(at / 1000).toFixed(1)} s`).join(', ')}`)
+      }
+      if (o.each) for (const p of pipelines) console.log(`${`${p[0]}`.padStart(5)}  ${p[1]} ${p[2]}`)
+      if (errors.length) throw Error(errors.join('\n'))
+    }
+  }, o.play ? 90 : 50, { sound: o.play })
+} catch (e) { console.error(e.message); process.exitCode = 1 }
+pages.close()

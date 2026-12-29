@@ -1,0 +1,111 @@
+#!/bin/sh
+# Run one heavy processor job: at most three at the same time on this Mac, for all threads together. A proof of a merge has its own five slots.
+# Only two run while the proof of a merge runs, less than 40 % of the memory is free, the swap is above 4 GB, or the processor is full: more than 85 % in use for 5 s,
+# until it is below 75 % (`jobs_now` in lib/memory.sh).
+# A job waits while less than 25 % of the memory is free. If no other heavy job runs it starts anyhow, so that the work never stops.
+# A build after a small change is a fast build: it has three slots of its own, and it runs on the fast cores with 4 workers. Slumberfell after one new
+# number: 2 s, and 5 s in a slot of the heavy jobs (M3 Max). `tools/build GAME` and `blood build` are fast when their store is not empty.
+# `ffmpeg` uses these slots too, with two threads in the lower class: a sheet from a clip needs a few seconds.
+# The first build of a game in a checkout is heavy: 16 s for Slumberfell, 22 s of the processor.
+# Three fast builds without a pause beside the proof of a merge (30 s, M3 Max with 16 cores, 2026-12-28): the use of the processor went from
+# 78 to 87 %. A process of the normal class that wakes each 5 ms, as a stand-in for the pointer and the sound, was late by 9.3 ms or less
+# in 99 % of the cases, and by 8.4 ms without the builds. The longest: 21 and 19 ms.
+# It warns when the graphics driver holds more than 20 GB: then a test leaves memory in another program.
+# The checkouts take turns: the job of the checkout with the fewest jobs in a slot or before it in the queue is next, and then the oldest.
+# The file `cpu.last` beside the slots (`lock_path` in lib/os.sh) names the checkouts whose jobs go behind all others, one folder in each line.
+# `tools/cpu --list` shows each job that runs or waits: seconds, process, worktree, command. Stop only a job of your own worktree.
+# Usage: tools/cpu <command> [args...]. Put it before builds, tests, bots, benchmarks and downloads of a rival.
+# In a quiet window for measurements (`tools/gpu --quiet`) no job starts, for 3 minutes or less.
+# A job inside a job does not wait. `tools/cpu tools/gpu ...` is wrong: a wait for the GPU must not hold a slot.
+set -eu
+. "$(dirname "$0")/lib/os.sh"
+main=$(lock_path cpu)
+[ "${1:-}" != --list ] || exec node "$(dirname "$0")/lib/jobs.mjs" cpu ${CPU_SLOTS:-"$main" "$main-fast" "$main-live" "$main-merge"}
+[ $# -gt 0 ] || { echo 'Usage: tools/cpu <command> [args...]' >&2; exit 2; }
+[ -z "${ICHOR_CPU:-}" ] || exec "$@"
+. "$(dirname "$0")/lib/official.sh"
+official cpu "$@"
+. "$(dirname "$0")/lib/memory.sh"
+. "$(dirname "$0")/lib/blood.sh"
+fast= store= film=
+case "$1 ${2:-}" in
+  "tools/build "?* | */"tools/build "?*) store="$(stores "$(dirname "$1")/..")/$2" ;;
+  "blood build") store=${BLOOD_DB:-} ;;
+  "ffmpeg "?* | */"ffmpeg "?*) film=1 ;;
+esac
+# A proof and the live page have slots of their own.
+if { [ -n "$film" ] || { [ -n "$store" ] && [ -n "$(ls -A "$store" 2>/dev/null)" ]; }; } && { [ -z "${CPU_SLOTS:-}" ] || [ -n "${CPU_FAST:-}" ]; } && ! tight; then fast=1; fi
+polite 10
+driver_warning
+slots=${CPU_SLOTS:-$main}
+[ -z "$fast" ] || slots=${CPU_FAST:-$main-fast} CPU_COUNT=3
+mkdir -p "$slots" "$slots.queue"
+mine=
+asked=$(now_ms)
+# The name of a ticket: how many jobs of this checkout run or wait before it, the time, the process. A job counts again while it waits.
+ticket="$slots.queue/new-$asked-$$"
+echo "$PWD" > "$ticket"
+place() {
+  before=$({ grep -lxF "$PWD" "$slots"/*/home; grep -lxF "$PWD" "$slots.queue"/* | sed 's|.*/[a-z0-9]*-\([0-9]*-[0-9]*\)$|\1|' | awk -v me="$asked-$$" '$0 < me'; } 2>/dev/null | wc -l)
+  ! grep -qxF "$PWD" "$slots.last" 2>/dev/null || before=$((before + 5000))
+  name="$slots.queue/$(printf '%04d' $before)-$asked-$$"
+  [ "$name" = "$ticket" ] || { mv "$ticket" "$name"; ticket=$name; }
+}
+busy() { for owner in $(cat "$slots"/[1-9]/pid "$main"/[1-9]/pid "$main-fast"/[1-9]/pid "$main-merge"/[1-9]/pid 2>/dev/null); do ! kill -0 "$owner" 2>/dev/null || return 0; done; return 1; }
+trap 'rm -rf "$ticket" "$slots.queue/.$$" ${mine:+"$mine"}' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+turn=0
+while [ -z "$mine" ]; do
+  if [ "$slots" != "$main-merge" ] && ! proof && quiet; then sleep 1; continue; fi
+  [ $((turn % 4)) -ne 0 ] || { place; count=${CPU_COUNT:-$(jobs_now "$slots.busy")}; count=${count:-1}; }
+  turn=$((turn + 1))
+  first=$(ls "$slots.queue" | head -n 1)
+  [ -z "$first" ] || kill -0 "${first##*-}" 2>/dev/null || { rm -f "$slots.queue/$first"; continue; }
+  [ "$slots.queue/$first" = "$ticket" ] || { sleep 0.5; continue; }
+  if [ "$(free_memory)" -lt 25 ] && busy; then sleep 1; continue; fi
+  running=0
+  for s in "$slots"/[1-9]; do
+    owner=$(cat "$s/pid" 2>/dev/null || true)
+    [ -n "$owner" ] || continue
+    if kill -0 "$owner" 2>/dev/null; then running=$((running + 1)); else rm -rf "$s"; fi
+  done
+  [ $running -lt $count ] || { sleep 0.5; continue; }
+  for n in $(seq $count); do
+    s="$slots/$n"
+    # One rename, so that a killed job leaves no slot without an owner.
+    if [ ! -e "$s/pid" ]; then
+      mkdir -p "$slots.queue/.$$"; echo "$PWD" > "$slots.queue/.$$/home"; echo $$ > "$slots.queue/.$$/pid"
+      if perl -e 'exit !rename $ARGV[0], $ARGV[1]' "$slots.queue/.$$" "$s"; then mine=$s; break; fi
+    fi
+  done
+  [ -n "$mine" ] || sleep 0.5
+done
+rm -f "$ticket"
+waited=$(( $(date +%s) - asked / 1000 ))
+[ $waited -lt 3 ] || echo "waited $waited s for a processor slot" >&2
+export ICHOR_CPU=$$
+if [ -n "$film" ]; then
+  # Two threads for the first input, for the filters, and for the output, which is the last word.
+  n=$# i=0
+  for word; do
+    i=$((i + 1))
+    [ $i -ne $n ] || set -- "$@" -threads 2
+    set -- "$@" "$word"
+    [ $i -ne 1 ] || set -- "$@" -threads 2 -filter_threads 2 -filter_complex_threads 2
+  done
+  shift $n
+  [ -z "$fast" ] || set -- low_class "$@"
+fi
+if [ -n "$fast" ]; then
+  export BLOOD_JOBS="${BLOOD_JOBS:-4}"
+  status=0
+  "$@" || status=$?
+  exit $status
+fi
+# The other jobs go behind a proof: they get a lower class of the system, and a compiler starts 4 workers in place of 16.
+if [ -z "${CPU_SLOTS:-}" ]; then
+  export BLOOD_JOBS="${BLOOD_JOBS:-4}"
+  set -- low_class "$@"
+fi
+"$@"

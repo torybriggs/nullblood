@@ -1,0 +1,149 @@
+/// All that goes on while the bike rolls: dirt and dust from the tires, sparks on metal, charge, surge and fast air.
+namespace afterglow.fx
+
+/// Rates per second become whole particles here.
+pub struct Wake { owed: [f32; 12] = [0.0; 12], breath: f32 = 1.0 }
+
+priv fn Wake.due(mut w: Wake, slot: u64, rate: f32, dt: f32) -> u32 {
+    let sum = w.owed[slot] + rate * dt
+    w.owed[slot] = sum - std.f32.floor(sum)
+    std.f32.min(sum, 40.0).to_u32()
+}
+
+fn Wake.step(mut w: Wake, mut p: Spray, mut tracks: Tracks, s: afterglow.ride.State, dt: f32) {
+    w.wheel(mut p, mut tracks, s, s.rear, 0, dt)
+    w.wheel(mut p, mut tracks, s, s.front, 1, dt)
+    w.charge(mut p, s, dt)
+    if s.surging { w.surge(mut p, s, dt) }
+    w.air(mut p, s, dt)
+}
+
+priv fn Wake.wheel(mut w: Wake, mut p: Spray, mut tracks: Tracks, s: afterglow.ride.State, wheel: afterglow.ride.Wheel, i: u64, dt: f32) {
+    if !wheel.grounded || s.phase == .Crashed {
+        tracks.lift(i)
+        return
+    }
+    let d = p.of(wheel.stuff)
+    let (x, y) = (wheel.contact.x.to_f32(), wheel.contact.y.to_f32())
+    let (nx, ny) = (wheel.normal.x.to_f32(), wheel.normal.y.to_f32())
+    let (tx, ty) = (ny, 0.0 - nx)
+    let speed = s.speed.to_f32()
+    let slip = wheel.slip.abs().to_f32()
+    let brake = s.hands.brake.to_f32() * std.f32.min(1.0, speed / 6.0)
+    let spin = std.f32.clamp((slip - 0.6) / 5.0, 0.0, 1.0)
+    let rolling = std.f32.min(1.0, speed / 20.0)
+    let glow = if wheel.stuff == .Mag { 0.0 } else { std.f32.max(spin, brake) * d.sparks }
+    tracks.touch(i, x, y, d.mark * std.f32.min(1.0, 0.35 + spin + brake * 0.5), glow)
+    // The tire throws to the back when it spins, and to the front when it locks.
+    let drive = if i == 0 { s.hands.throttle.to_f32() } else { 0.0 }
+    let locked = wheel.slip < 0.0 && brake > 0.0
+    let back: f32 = if locked { 1.0 } else { -1.0 }
+    let push = drive * (0.75 - 0.5 * std.f32.min(1.0, speed / 14.0)) * std.f32.min(1.0, 0.25 + speed * 0.3)
+    let power = std.f32.min(1.0, spin + push + (if s.surging && i == 0 { 0.4 } else { 0.0 }))
+    let v = 3.6 + slip * 0.55 + speed * 0.16
+    let vx = s.vx.to_f32()
+    for _ in 0..w.due(i, (power * 220.0 + brake * 34.0) * d.bits * (if locked { 0.45 } else { 1.0 }), dt) {
+        let up = 0.35 + p.unit() * 0.75
+        let k = v * (0.5 + p.unit() * 0.8)
+        let lift = p.unit() * 1.4
+        // Spray that flies to the front goes behind the bike.
+        let z = if locked { BEHIND } else { p.off(0.12) }
+        let vz = if locked { 0.0 - p.unit() * 0.6 } else { p.off(0.9) }
+        let u = p.unit()
+        let size = d.size * (0.4 + u * u * 2.2)
+        let life = 0.5 + p.unit() * 0.7
+        let tone = 0.7 + p.unit() * 0.6
+        let kind = if wheel.stuff == .Ice { DROP } else { CHUNK }
+        p.pool.add(Grain { kind, x: x + tx * back * 0.12, y: y + 0.05, z, vx: (tx * back + nx * up) * k + vx * 0.25, vy: (ty * back + ny * up) * k + lift, vz, life, size, color: d.bit.scale(tone), gravity: 12.0, drag: 0.4, bounce: 0.3 })
+    }
+    for _ in 0..w.due(2 + i, (power * 95.0 + brake * 50.0 + rolling * 26.0) * d.puffs, dt) {
+        let size = 0.12 + p.unit() * 0.17 + power * 0.1
+        let rise = 0.3 + p.unit() * 0.7 + power * 0.6
+        let life = 0.7 + p.unit() * 1.1
+        p.dust(x + tx * back * 0.15, y + 0.08, d.dust, size, tx * back * v * 0.3 * power + vx * 0.12, rise, life, 0.11 + 0.17 * power)
+    }
+    // Fine dust that hangs in the air behind the bike for some seconds.
+    for _ in 0..w.due(4 + i, (power * 9.0 + rolling * 7.0) * d.puffs, dt) {
+        let size = 0.35 + p.unit() * 0.4
+        let life = 2.2 + p.unit() * 1.8
+        let drift = p.off(0.3)
+        p.dust(x - 0.3, y + 0.3 + p.unit() * 0.4, d.dust, size, vx * 0.08 + drift, 0.12 + p.unit() * 0.2, life, 0.055)
+    }
+    // The city is wet: a tire throws a fan of water, and mist stays behind it.
+    if p.theme == .City && wheel.stuff != .Mag {
+        for _ in 0..w.due(10 + i, 170.0 * rolling * (0.4 + power), dt) {
+            let (k, up) = (v * (0.35 + p.unit() * 0.75), 0.25 + p.unit() * 0.6)
+            let (life, size, z) = (0.35 + p.unit() * 0.35, 0.008 + p.unit() * 0.014, p.off(0.25))
+            p.drop(x - 0.15 * tx, y + 0.05, vx * 0.45 - tx * k + nx * up * k, ny * up * k - ty * k, life, size, z)
+        }
+    }
+    let grind = (std.f32.max(0.0, power - 0.25) + brake * 0.8) * d.sparks
+    for _ in 0..w.due(6 + i, grind * 170.0, dt) {
+        let k = v * (0.7 + p.unit())
+        let rise = 0.5 + p.unit() * 2.6
+        let life = 0.25 + p.unit() * 0.45
+        p.spark(x, y + 0.04, tx * back * k, ty * back * v + rise, life, HOT, 0.012)
+    }
+}
+
+/// The brake fills the battery: motes stream from the wheels and the ground into it.
+priv fn Wake.charge(mut w: Wake, mut p: Spray, s: afterglow.ride.State, dt: f32) {
+    let regen = s.regen.to_f32()
+    if regen < 0.05 { return }
+    for _ in 0..w.due(8, 210.0 * regen, dt) {
+        let from = if p.unit() < 0.6 { s.rear.at } else { s.front.at }
+        let (b, a) = std.f32.sin_cos(p.unit() * std.f32.TAU)
+        let r = 0.5 + p.unit() * 0.9
+        let z = p.off(0.5) + 0.2
+        let vy = p.off(0.6)
+        let life = 0.28 + p.unit() * 0.24
+        p.pool.add(Grain { kind: HOME, x: from.x.to_f32() + a * r, y: from.y.to_f32() + b * r * 0.7, z, vy, life, size: 0.03, grow: 0.7, color: TEAL })
+    }
+}
+
+/// Lightning on the wheels and hot sparks from the motor.
+priv fn Wake.surge(mut w: Wake, mut p: Spray, s: afterglow.ride.State, dt: f32) {
+    let (sn, c) = std.f32.sin_cos(s.chassis.a.to_f32())
+    let (vx, vy) = (s.vx.to_f32(), s.vy.to_f32())
+    for _ in 0..w.due(9, 150.0, dt) {
+        if p.unit() < 0.25 {
+            let at = if p.unit() < 0.7 { s.rear.at } else { s.front.at }
+            let (b, a) = std.f32.sin_cos(p.unit() * std.f32.TAU)
+            let z = 0.12 + p.unit() * 0.15
+            let life = 0.05 + p.unit() * 0.07
+            let size = 0.16 + p.unit() * 0.16
+            p.pool.add(Grain { kind: BOLT, x: at.x.to_f32() + a * 0.35, y: at.y.to_f32() + b * 0.35, z, vx, vy, life, size, color: WHITE, power: 0.8 })
+        } else {
+            let k = 3.0 + p.unit() * 6.0
+            let (dy, off) = (p.off(1.6), p.off(0.12))
+            let life = 0.2 + p.unit() * 0.45
+            p.spark(s.chassis.x.to_f32() - c * 0.8, s.chassis.y.to_f32() - sn * 0.8 + off, vx * 0.35 - c * k, vy * 0.35 - sn * 4.0 + dy, life, HOT, 0.014)
+        }
+    }
+}
+
+priv fn Wake.air(mut w: Wake, mut p: Spray, s: afterglow.ride.State, dt: f32) {
+    let at = s.chassis.at()
+    let (vx, vy) = (s.vx.to_f32(), s.vy.to_f32())
+    let fast = std.f32.clamp((s.speed.to_f32() - 13.0) / 10.0, 0.0, 1.0)
+    if p.pool.rand.chance(fast * dt * 70.0) {
+        let (x, y, z) = (4.0 + p.unit() * 6.0, p.unit() * 4.5 - 0.6, p.unit() * 3.6 - 1.6)
+        p.pool.add(Grain { kind: STREAK, x: at.x + x, y: at.y + y, z, vx: vx * -0.35, vy: vy * -0.35, life: 0.28, size: 0.011, color: math.Vec3.new(0.8, 0.95, 1.1), power: 0.7 * fast })
+    }
+    // The kiss is paid by the battery: hot drops fall from the motor.
+    if s.stunt is .Some(.Kiss) && s.trick > 0.5 && s.phase == .Riding && p.pool.rand.chance(dt * 60.0) {
+        let (dx, dy) = (p.off(2.5), p.off(2.5))
+        p.spark(at.x, at.y, vx * 0.7 + dx, vy * 0.6 + dy, 0.4, HOT, 0.015)
+    }
+    // Cold air: the breath of the rider.
+    if p.theme != .Summit || s.phase == .Crashed { return }
+    w.breath -= dt
+    if w.breath > 0.0 { return }
+    if w.breath < -0.35 { w.breath = 1.5 + p.unit() * 0.8 }
+    if p.pool.rand.chance(dt * 26.0) {
+        let (sn, c) = std.f32.sin_cos(s.chassis.a.to_f32())
+        let life = 0.7 + p.unit() * 0.5
+        let rise = 0.25 + p.unit() * 0.3
+        p.dust(s.body.x.to_f32() + 0.26 * c - 0.34 * sn, s.body.y.to_f32() + 0.34 * c + 0.26 * sn, math.Vec3.new(0.55, 0.6, 0.75), 0.1, vx * 0.85 + 0.6, vy * 0.8 + rise, life, 0.11)
+    }
+}

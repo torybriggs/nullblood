@@ -1,0 +1,119 @@
+/// The picture of the hall: pale marble in low warm light, blue shade and light fog.
+namespace labhall
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    /// The view and the start of the flight in the last frame. A change is a cut.
+    last: (u32, u64)
+    dense: nullblood.r3d.Group
+    /// The usual mesh with four levels, when a comparison asks for it.
+    levels: Option<nullblood.r3d.Group> = .None
+    marble: nullblood.r3d.MaterialId
+    path: u32 = DENSE
+    count: u32 = 0
+    hud: nullblood.r2d.Canvas
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        build(mut s)
+        let marble = s.material(nullblood.r3d.Material {
+            color: nullblood.r3d.rgb(0xCDC6BA), second: nullblood.r3d.rgb(0x86817F), mottle: 0.45, rough: 0.46, finish: .Smooth, size: 0.15, relief: 0.30, grain: 0.4
+        })
+        let shape = statue(CELLS)
+        let source = shape.triangles()
+        let mesh = s.dense(shape)
+        let size = s.dense_size(mesh)
+        gpu.log("one statue: ${source} triangles. Its tree: ${size.clusters} clusters in ${size.levels} levels, ${size.triangles} triangles, ${size.bytes / 1024} KB. ${STATUES} copies: ${source * STATUES.to_u64()} triangles")
+        let colors = s.look(mut gpu, COLORS)
+        let dense = s.group(mesh, [], colors)
+        s.sun = nullblood.r3d.Sun { to: math.Vec3.new(-0.80, 0.40, 0.38), power: 18.0, width: 0.012, reach: 90.0 }
+        s.sky = nullblood.r3d.Sky { haze: 0.45, clouds: 0.25, ground: nullblood.r3d.rgb(0x8C7B68), bright: 0.60, ambient: 1.0 }
+        s.fog = nullblood.r3d.Fog { density: 0.0050, falloff: 0.05 }
+        s.exposure = 0.46
+        s.grade = nullblood.post.Settings { contrast: 1.12, saturation: 1.08, vignette: 0.2 }
+        s.reflections = 0.8
+        s.shafts = 0.3
+        Picture { scene: move s, last: (w.view, w.start), dense, marble, hud: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64)) }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) {
+        p.scene.resize(mut gpu)
+        p.hud.resize(mut gpu)
+    }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let (eye, target) = w.shot(alpha)
+        let far = eye.sub(foot(HERO).add(FACE)).length()
+        p.scene.camera = nullblood.r3d.Camera { eye, target, fov: 0.75, near: std.f32.clamp(far * 0.12, 0.012, 0.1) }
+        p.scene.cut = p.last.0 != w.view || p.last.1 != w.start
+        p.last = (w.view, w.start)
+        p.scene.time = w.tick.to_f32() / 60.0
+        p.show(w.tune)
+        p.scene.params[0].x = if w.shows_clusters() { 1.0 } else { 0.0 }
+        p.scene.sun.shadow = w.tune.sun
+        p.scene.smooth = w.tune.smooth
+        p.scene.dense = nullblood.r3d.DenseSettings { limit: w.tune.limit * if gpu.graphics.level >= 2 { 0.5 } else { 1.0 }, shadow: w.tune.shadow, occlusion: w.tune.occlusion && w.culling }
+        if w.tune.log {
+            let c = p.scene.dense_count(mut gpu)
+            let (_, usual) = p.scene.load()
+            gpu.log("clusters ${c.clusters} triangles ${c.triangles} shadow ${c.shadow} hidden ${c.hidden} late ${c.late} lost ${c.lost} usual ${usual}")
+        }
+        hint(mut p.hud, w, gpu)
+        p.hud.upload(mut gpu)
+        p.scene.draw_extra(mut gpu, nullblood.r3d.dense_part)
+        p.hud.draw_hud(mut gpu)
+    }
+}
+
+/// Tells what a tap does, until the first tap.
+priv fn hint(mut c: nullblood.r2d.Canvas, w: World, gpu: nullblood.gfx.Gpu) {
+    c.begin(gpu, nullblood.r2d.Camera {})
+    if w.tapped || w.shows_clusters() || w.view > 0 { return }
+    c.hud()
+    let (wide, high) = c.hud_size()
+    let u = c.unit()
+    let y = high - c.safe[2] - 30.0 * u
+    c.ink_band(wide * 0.5, y - 4.0 * u, 260.0 * u, 60.0 * u)
+    let _ = c.text("TAP TO SEE THE PIECES", wide * 0.5, y, nullblood.r2d.Type { size: 13.0 * u, weight: 0.1, track: 0.14, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD) })
+}
+
+/// The grid of the statue along its height.
+const CELLS: u32 = 440
+
+/// Puts the statues of the selected path in the scene.
+priv fn Picture.show(mut p: Picture, t: Tune) {
+    let count = std.num.min(t.count.to_u32(), STATUES)
+    let path = t.path.to_u32()
+    if p.path == path && p.count == count { return }
+    p.path = path
+    p.count = count
+    // The statue at the end of the flight is always there. The others start in its row.
+    let all = statues(p.marble)
+    let some: Vec<nullblood.r3d.Instance> = [all[HERO.to_u64()]]
+    for k in 0..STATUES {
+        let i = (HERO / SIDE * SIDE + k) % STATUES
+        if i != HERO && some.len() < count.to_u64() { some.push(all[i.to_u64()]) }
+    }
+    if path == LEVELS && p.levels is .None {
+        let mesh = p.scene.mesh_levels([statue(CELLS), statue(150), statue(64), statue(30)])
+        p.levels = .Some(p.scene.group(mesh, []))
+    }
+    p.scene.set(p.dense, some.view_of()[0..if path == DENSE { some.len() } else { 0 }])
+    if p.levels is .Some(g) { p.scene.set(g, some.view_of()[0..if path == LEVELS { some.len() } else { 0 }]) }
+}
+
+/// The path that draws the statues. `Dense` is the picture; the others are for a comparison.
+const DENSE: u32 = 0
+const LEVELS: u32 = 1
+
+/// Colors of the clusters. The engine gives the number of the cluster in `uv`.
+const COLORS: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    if (frame.params[0].x > 0) {
+        (*s).color = 0.12 + 0.7 * fract(round(in.uv.x) * vec3f(0.618, 0.2847, 0.4271));
+        (*s).rough = 0.7;
+    }
+}
+"

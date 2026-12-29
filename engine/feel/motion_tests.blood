@@ -1,0 +1,199 @@
+namespace nullblood.feel
+
+test "a spring settles at its goal and stays there" (seed: u64) {
+    let r = Rand.stream(seed.to_u32(), 0)
+    for _ in 0..40 {
+        let s = Spring { hz: r.range(0.5, 12.0), damping: r.range(0.3, 2.0) }
+        let a = Spring1 { x: r.range(-50.0, 50.0), v: r.range(-200.0, 200.0), to: r.range(-50.0, 50.0) }
+        // The slowest part of the motion decides the time.
+        let slowest = if s.damping > 1.0 { s.damping - (s.damping * s.damping - 1.0).sqrt() } else { s.damping }
+        let seconds = 16.0 / (slowest * s.hz * std.f32.TAU)
+        for _ in 0..(seconds * 60.0).to_u32() + 1 { a.step(s, nullblood.DT) }
+        assert (a.x - a.to).abs() < 0.01
+    }
+}
+
+test "one long spring step equals many short steps" {
+    for damping in [0.3f32, 0.999, 1.0, 1.002, 2.5] {
+        let s = Spring { hz: 3.0, damping }
+        let a = Spring1 { x: 1.0, v: 4.0 }
+        let b = a
+        a.step(s, 0.1)
+        for _ in 0..100 { b.step(s, 0.001) }
+        assert (a.x - b.x).abs() < 0.001 && (a.v - b.v).abs() < 0.02
+    }
+}
+
+test "a critically damped spring does not go past its goal" {
+    let a = Spring1 { to: 1.0 }
+    for _ in 0..200 {
+        a.step(SNAPPY, nullblood.DT)
+        assert a.x <= 1.0001
+    }
+}
+
+test "an angle spring takes the short way" {
+    let a = SpringAngle { x: 3.0, to: -3.0 }
+    for _ in 0..200 {
+        a.step(SNAPPY, nullblood.DT)
+        assert a.x.abs() > 2.9
+    }
+    assert wrap_angle(a.x + 3.0).abs() < 0.001
+}
+
+test "2D and 3D springs move like the 1D spring" {
+    let a = Spring1 { to: 2.0 }
+    let b = Spring2 { to: math.Vec2.new(2.0, 0.0) }
+    let c = Spring3 { to: math.Vec3.new(0.0, 0.0, 2.0) }
+    for _ in 0..30 {
+        a.step(BOUNCY, nullblood.DT)
+        b.step(BOUNCY, nullblood.DT)
+        c.step(BOUNCY, nullblood.DT)
+        assert a.x == b.x.x && a.x == c.x.z && b.x.y == 0.0
+    }
+}
+
+test "each curve starts at 0, ends at 1 and has no jump" {
+    for e in [Ease.Linear, .QuadIn, .QuadOut, .QuadInOut, .CubicIn, .CubicOut, .CubicInOut, .QuartIn, .QuartOut, .QuartInOut, .QuintIn, .QuintOut, .QuintInOut, .SineIn, .SineOut, .SineInOut, .ExpoIn, .ExpoOut, .ExpoInOut, .CircIn, .CircOut, .CircInOut, .BackIn, .BackOut, .BackInOut, .ElasticIn, .ElasticOut, .ElasticInOut, .BounceIn, .BounceOut, .BounceInOut] {
+        assert e.at(0.0) == 0.0 && e.at(1.0) == 1.0
+        let last: f32 = 0.0
+        for i in 0..=2000 {
+            let x = e.at(i.to_f32() / 2000.0)
+            assert (x - last).abs() < 0.04
+            last = x
+        }
+    }
+}
+
+test "a tween ends exactly at the goal and turns around without a jump" (seed: u64) {
+    let r = Rand.stream(seed.to_u32(), 0)
+    let t = Tween { from: r.range(-9.0, 9.0), to: r.range(-9.0, 9.0), seconds: r.range(0.05, 1.0), ease: .BackOut }
+    t.step(0.03)
+    let here = t.value()
+    let goal = r.range(-9.0, 9.0)
+    t.go(goal)
+    assert (t.value() - here).abs() < 0.00001
+    while !t.done() { t.step(r.range(0.001, 0.05)) }
+    assert t.value() == goal
+}
+
+test "a roll-up goes up and ends at the real value" {
+    let r = RollUp {}
+    let last: i64 = 0
+    for _ in 0..40 {
+        r.step(123_457, nullblood.DT)
+        assert r.value() >= last
+        last = r.value()
+    }
+    assert last == 123_457
+}
+
+test "squash keeps the volume and comes back in 12 ticks" {
+    let s = Squash {}
+    s.land(26.0)
+    assert s.scale2().y < 0.8
+    for i in 0..60 {
+        let a = s.scale2()
+        let b = s.scale3()
+        assert (a.x * a.y - 1.0).abs() < 0.001 && (b.x * b.y * b.z - 1.0).abs() < 0.001
+        if i >= 12 { assert (a.y - 1.0).abs() < 0.06 }
+        s.step(nullblood.DT)
+    }
+}
+
+test "the same seed gives the same shake, inside its limits, and it ends" (seed: u64) {
+    let a = Shake { seed: seed.to_u32() * 536_870_911 }
+    let b = a
+    a.add(1.0)
+    b.add(0.6)
+    b.add(0.7)
+    let most: f32 = 0.0
+    for _ in 0..60 {
+        let x = a.offset2(20.0, 1.0)
+        let y = b.offset2(20.0, 1.0)
+        assert x.x == y.x && x.y == y.y && x.roll == y.roll
+        assert x.x.abs() <= 0.4 && x.y.abs() <= 0.4 && x.roll.abs() <= 0.026
+        most = std.f32.max(most, x.x.abs())
+        a.step(nullblood.DT)
+        b.step(nullblood.DT)
+    }
+    assert most > 0.05
+    assert a.offset2(20.0, 1.0).x == 0.0 && a.turn3(1.0).x == 0.0
+    a.add(1.0)
+    a.step(0.1)
+    assert a.offset2(20.0, 1.0).x != 0.0 && a.turn3(1.0).x != 0.0
+    assert a.offset2(20.0, 0.0).x == 0.0 && a.turn3(0.0).x == 0.0 // Less motion.
+}
+
+test "a flash is full at first and then goes away" {
+    let f = Flash {}
+    assert f.level() == 0.0
+    f.hit(0.07)
+    assert f.level() == 1.0
+    for _ in 0..5 { f.step(nullblood.DT) }
+    assert f.level() == 0.0
+}
+
+test "a trail keeps the newest points and lets the old points go" {
+    let t = Trail {}
+    for i in 0..200 { t.step(math.Vec3.new(i.to_f32() * 0.5, 0.0, 0.0), nullblood.DT) }
+    assert t.len > 10 && t.len <= 16 && t.point(0).x == 99.5
+    for i in 1..t.len { assert t.life(i) <= t.life(i - 1) }
+    for _ in 0..20 { t.step(math.Vec3.new(99.5, 0.0, 0.0), nullblood.DT) }
+    assert t.len <= 1
+}
+
+test "the camera ignores small moves and jumps, and looks ahead in a run" {
+    let f = Follow {}
+    for _ in 0..60 { f.step(Target { x: 0.0, y: 0.0 }, 24.0, 13.5, nullblood.DT) }
+    let still = f.at.x
+    f.step(Target { x: 0.5, y: 0.0, vx: 1.0 }, 24.0, 13.5, nullblood.DT)
+    f.step(Target { x: 0.5, y: 2.0, settled: false }, 24.0, 13.5, nullblood.DT)
+    assert f.at.x.sub(still).length() < 0.01
+    let x: f32 = 0.0
+    for _ in 0..180 {
+        x += 8.0 * nullblood.DT
+        f.step(Target { x, y: 0.0, vx: 8.0 }, 24.0, 13.5, nullblood.DT)
+    }
+    assert f.at.x.x > x && (f.at.x.x - x) < 24.0 * 0.3
+    let before = f.at.x.x
+    for _ in 0..60 { f.step(Target { x, y: 0.0 }, 24.0, 13.5, nullblood.DT) }
+    let after = f.at.x.x
+    for _ in 0..60 { f.step(Target { x, y: 0.0 }, 24.0, 13.5, nullblood.DT) }
+    assert (f.at.x.x - after).abs() < 0.05 && after >= before
+}
+
+test "the view stays inside its bounds" (seed: u64) {
+    let r = Rand.stream(seed.to_u32(), 0)
+    let f = Follow { bounds: .Some(Box2 { x0: 0.0, y0: 0.0, x1: 60.0, y1: 10.0 }) }
+    for _ in 0..300 {
+        f.step(Target { x: r.range(-20.0, 80.0), y: r.range(-5.0, 20.0), vx: r.range(-15.0, 15.0) }, 24.0, 13.5, nullblood.DT)
+        let half = 12.0 * f.zoom.x
+        assert f.at.x.x >= half - 0.001 && f.at.x.x <= 60.001 - half && f.at.x.y == 5.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn one_second(mut s: Shake, mut f: Follow, mut t: Trail, mut q: Squash, mut e: Events<u32>, mut r: Runner) {
+    for i in 0..60 {
+        s.add(0.1)
+        s.step(nullblood.DT)
+        q.step(nullblood.DT)
+        e.emit(i, 1)
+        let out = r.tick(RunnerConfig {}, RunnerInput { move_x: 1.0, jump_pressed: i % 20 == 0, jump_held: true }) { p => p.to.y0 < 0.0 }
+        if out.jumped { q.set(0.2) }
+        f.step(Target { x: r.x, y: r.y, vx: r.vx }, 24.0, 13.5, nullblood.DT)
+        t.step(math.Vec3.new(r.x, r.y, 0.0), nullblood.DT)
+    }
+}
+
+test "a frame does not allocate" {
+    let s = Shake {}
+    let f = Follow {}
+    let t = Trail {}
+    let q = Squash {}
+    let e = Events.new<u32>()
+    let r = Runner { x: 0.0, y: 0.0 }
+    one_second(mut s, mut f, mut t, mut q, mut e, mut r)
+    assert r.x > 5.0 && e.total == 60
+}

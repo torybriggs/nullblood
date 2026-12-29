@@ -1,0 +1,309 @@
+/// The heap of stone on the heart. It has three attacks, and each one has a clear start. After an attack its chest is open.
+namespace heartstitch
+
+@derive(Copy, Eq)
+enum Mood { Absent, Sleep, Wake, Idle, Slam, Sweep, Rain, Open, Fall, Dead }
+
+/// A loose hand. Only a hand that moves fast hurts.
+@derive(Copy)
+struct Fist { x: f32 = 0.0, y: f32 = 0.0, from_x: f32 = 0.0, from_y: f32 = 0.0, fast: bool = false, struck: u32 = 0, flash: nullblood.feel.Timer = nullblood.feel.Timer {} }
+
+/// It runs on the ground away from a slam. Jump over it.
+@derive(Copy)
+struct Wave { x: f32 = 0.0, from_x: f32 = 0.0, y: f32 = 0.0, side: f32 = 0.0 }
+
+@derive(Copy)
+struct Cairn {
+    mood: Mood = .Absent
+    /// Ticks in this mood.
+    t: u32 = 0
+    room: u32 = 0
+    x: f32 = 0.0
+    y: f32 = 0.0
+    life: u32 = CAIRN_LIFE
+    struck: u32 = 0
+    flash: nullblood.feel.Timer = nullblood.feel.Timer {}
+    fists: [Fist; 2] = [Fist {}; 2]
+    waves: [Wave; 4] = [Wave {}; 4]
+    /// The hand of this attack, and the tick in which it hit the ground.
+    hand: u64 = 0
+    down: u32 = 0
+    again: bool = false
+    /// Slams that still come in this attack.
+    more: u32 = 0
+    /// The sweep of this time goes over the head of a hero who stands: do not jump.
+    high: bool = false
+    /// The chest is open for this many ticks. A hit that makes the heap angry does not close it earlier.
+    gapes: u32 = OPEN
+    /// Attacks so far. The order is always the same, so a player can learn it.
+    count: u32 = 0
+}
+
+const CAIRN_LIFE: u32 = 72
+const FIST: f32 = 1.4
+const SLAM_AIM: u32 = 30
+const SLAM_HOLD: u32 = 42
+const SLAM_SPEED: f32 = 34.0
+const WAVE_SPEED: f32 = 9.5
+const SWEEP_READY: u32 = 46
+const SWEEP_SPEED: f32 = 16.0
+/// A sweep stops this far behind the hero.
+const SWEEP_PAST: f32 = 3.6
+const RAIN_READY: u32 = 40
+const OPEN: u32 = 92
+const OPEN_ANGRY: u32 = 76
+/// A high sweep is this far over the ground.
+const HIGH: f32 = 1.75
+/// A slam aims at the place where the hero is after this time, in seconds.
+const SLAM_LEAD: f32 = 0.22
+const HEAP_GOLD: u32 = 30
+const COLLAPSE: u32 = 170
+
+fn Cairn.new(room: u32, x: f32, y: f32) -> Cairn {
+    let c = Cairn { mood: .Sleep, room, x, y }
+    for i in 0..2u64 { c.fists[i] = Fist { x: c.rest_x(i), y: y, from_x: c.rest_x(i), from_y: y } }
+    c
+}
+
+/// Where a hand waits.
+priv fn Cairn.rest_x(c: Cairn, i: u64) -> f32 { c.x + if i == 0 { -3.4 } else { 3.0 } }
+
+/// Below half of its life it is faster: three slams, and a sweep that comes back at the other height.
+fn Cairn.angry(c: Cairn) -> bool { c.life * 2 < CAIRN_LIFE }
+/// The view of a fight goes from the hero to the heap by this much. A hand that waits behind the hero stays in the picture.
+fn Cairn.pull(c: Cairn, x: f32, half: f32) -> f32 {
+    let most = std.f32.max(half - SWEEP_PAST - 1.0, 0.0)
+    std.f32.clamp((c.x - x) * 0.4, -most, most)
+}
+/// It fights now.
+fn Cairn.fights(c: Cairn) -> bool { c.mood != .Absent && c.mood != .Sleep && c.mood != .Fall && c.mood != .Dead }
+
+fn Cairn.body(c: Cairn) -> nullblood.feel.Box2 { nullblood.feel.Box2.at(c.x, c.y, 0.0, 0.0, 4.2, 3.6) }
+/// The gap in the chest looks to the left, to the hall.
+fn Cairn.gap(c: Cairn) -> nullblood.feel.Box2 { nullblood.feel.Box2 { x0: c.x - 2.4, y0: c.y + 0.2, x1: c.x + 0.6, y1: c.y + 2.8 } }
+fn Fist.box(f: Fist) -> nullblood.feel.Box2 { nullblood.feel.Box2.at(f.x, f.y, 0.0, 0.0, FIST, FIST) }
+fn Wave.box(v: Wave) -> nullblood.feel.Box2 { nullblood.feel.Box2.at(v.x, v.y, 0.0, 0.0, 0.7, 0.8) }
+
+priv fn Cairn.turn(mut c: Cairn, to: Mood) {
+    c.mood = to
+    c.t = 0
+    c.down = 0
+}
+
+/// A hand goes to a place. It is there in about `ticks`.
+priv fn Fist.to(mut f: Fist, x: f32, y: f32, ticks: f32) {
+    f.x += (x - f.x) * (2.5 / ticks)
+    f.y += (y - f.y) * (2.5 / ticks)
+}
+
+/// A new life of the hero: it sleeps again.
+fn World.calm_cairn(mut w: World) {
+    let c = w.cairn
+    if !c.fights() { return }
+    w.cairn = Cairn { struck: c.struck, ..Cairn.new(c.room, c.x, c.y) }
+    w.set_gate(false)
+}
+
+/// The gate of the room of the heap.
+priv fn World.set_gate(mut w: World, shut: bool) {
+    for p in mut w.props {
+        if p.kind != .Gate || p.room != w.cairn.room { continue }
+        p.gone = !shut
+        p.ring.start(30)
+    }
+}
+
+fn World.run_cairn(mut w: World) {
+    let c = w.cairn
+    if c.mood == .Absent || c.mood == .Dead || w.room != c.room { return }
+    c.t += 1
+    c.flash.tick()
+    let room = w.giant.rooms[c.room].box
+    let (hero, angry) = (w.hero.run.x, c.angry())
+    for f in mut c.fists {
+        f.from_x = f.x
+        f.from_y = f.y
+        f.fast = false
+        f.flash.tick()
+    }
+    match c.mood {
+        .Sleep => if hero > room.x0 + 6.0 && w.hero.dead == 0 {
+            c.turn(.Wake)
+            w.set_gate(true)
+            w.emit(.Roared { x: c.x, y: c.y + 2.0 })
+        }
+        .Wake => {
+            for i in 0..2u64 { c.fists[i].to(c.rest_x(i), c.y + 1.6, 40.0) }
+            if c.t >= 80 { c.turn(.Idle) }
+        }
+        .Idle => {
+            for i in 0..2u64 { c.fists[i].to(c.rest_x(i), c.y + 1.7 + 0.25 * (c.t.to_f32() * 0.08 + i.to_f32() * 2.0).sin(), 16.0) }
+            if c.t >= if angry { 24 } else { 46 } {
+                let next: Mood = match c.count % 4 { 1 => .Sweep, 3 => .Rain, _ => .Slam }
+                c.count += 1
+                c.again = angry
+                c.more = if angry { 2 } else { 0 }
+                // The first sweep is low, the next one is high, and so on.
+                if next == .Sweep { c.high = c.count % 8 >= 4 }
+                // The hand that is nearest to the hero.
+                c.hand = if (c.fists[1].x - hero).abs() < (c.fists[0].x - hero).abs() { 1 } else { 0 }
+                c.turn(next)
+                w.emit(.Ready { x: c.x, y: c.y + 2.6 })
+            }
+        }
+        .Slam => {
+            // An angry heap changes the hand below: this one keeps its own place.
+            let hand = c.hand
+            let f = c.fists[hand]
+            if c.down == 0 {
+                if c.t < SLAM_AIM { f.to(std.f32.clamp(hero + w.hero.run.vx * SLAM_LEAD, room.x0 + 3.4, room.x1 - 4.0), c.y + 6.0, 14.0) }
+                else if c.t < SLAM_HOLD { f.y += 0.03 }
+                else {
+                    f.fast = true
+                    f.y -= SLAM_SPEED * nullblood.DT
+                    if f.y <= c.y {
+                        f.y = c.y
+                        c.down = c.t
+                        for side in [-1.0f32, 1.0] {
+                            for v in mut c.waves { if v.side == 0.0 { v = Wave { x: f.x + side * 0.8, from_x: f.x + side * 0.8, y: c.y, side }; break } }
+                        }
+                        w.emit(.Slammed { x: f.x, y: c.y })
+                    }
+                }
+            } else if c.t > c.down + 22 {
+                if c.more > 0 {
+                    c.more -= 1
+                    c.hand = 1 - hand
+                    c.turn(.Slam)
+                    w.emit(.Ready { x: c.x, y: c.y + 2.6 })
+                } else { c.turn(.Open) }
+            }
+            c.fists[hand] = f
+        }
+        .Sweep => {
+            // The hand goes down beside the body, pulls back, and then runs through the hall.
+            let f = c.fists[c.hand]
+            // It stops a little behind the hero, so that it is in the smallest picture when it waits to come back.
+            let left = std.f32.clamp(hero - SWEEP_PAST, room.x0 + 3.6, c.x - 6.0)
+            if c.down == 0 {
+                if c.t < SWEEP_READY { f.to(c.x - 3.4 + c.t.to_f32() * 0.02, c.y + if c.high { HIGH } else { 0.0 }, 12.0) }
+                else {
+                    f.fast = true
+                    f.x -= SWEEP_SPEED * nullblood.DT * std.f32.min((c.t - SWEEP_READY).to_f32() / 8.0, 1.0)
+                    if f.x <= left {
+                        f.x = std.f32.max(f.x, room.x0 + 3.6)
+                        c.down = c.t
+                        w.emit(.Slammed { x: f.x, y: c.y })
+                    }
+                }
+            } else if c.again {
+                // Angry: it comes back at the other height. The eye and the ear get a warning again.
+                if c.t == c.down + 4 { w.emit(.Ready { x: f.x, y: c.y + 1.0 }) }
+                if c.t < c.down + 34 { f.to(f.x, c.y + if c.high { 0.0 } else { HIGH }, 14.0) }
+                if c.t > c.down + 40 {
+                    f.fast = true
+                    f.x += SWEEP_SPEED * nullblood.DT
+                    if f.x >= c.x - 3.4 { c.again = false; c.turn(.Open) }
+                }
+            } else if c.t > c.down + 14 { c.turn(.Open) }
+            c.fists[c.hand] = f
+        }
+        .Rain => {
+            let knock = if c.t > RAIN_READY - 16 && c.t < RAIN_READY + 10 { (c.t.to_f32() * 0.9).sin() * 0.5 } else { 0.0 }
+            for i in 0..2u64 { c.fists[i].to(c.rest_x(i) * 0.8 + c.x * 0.2, c.y + 6.4 + knock, 12.0) }
+            if c.t == RAIN_READY {
+                let count: u32 = if angry { 9 } else { 6 }
+                let r = nullblood.feel.Rand.at(w.seed, w.tick, 31)
+                let wide = (c.x - 3.0 - room.x0 - 3.4) / count.to_f32()
+                for i in 0..count {
+                    if w.shards.len() >= SHARDS { break }
+                    // One stone always comes where the hero is, so nobody can stand still.
+                    let x = if i == count / 2 { std.f32.clamp(hero, room.x0 + 3.4, c.x - 3.0) } else { room.x0 + 3.4 + (i.to_f32() + r.range(0.2, 0.8)) * wide }
+                    let y = room.y1 - 4.6
+                    w.shards.push(Shard { x, y, from_x: x, from_y: y, vx: 0.0, vy: -13.0, wait: 26 + r.below(44) })
+                }
+                w.emit(.Slammed { x: c.x, y: room.y1 - 4.0 })
+            }
+            if c.t > RAIN_READY + 84 { c.turn(.Open) }
+        }
+        .Open => {
+            for i in 0..2u64 { c.fists[i].to(c.rest_x(i), c.y, 18.0) }
+            if c.t == 1 { c.gapes = if c.angry() { OPEN_ANGRY } else { OPEN }; w.emit(.Gaped { x: c.x - 1.2, y: c.y + 1.6 }) }
+            if c.t >= c.gapes { c.turn(.Idle) }
+        }
+        .Fall => {
+            for f in mut c.fists { f.y = std.f32.max(f.y - 0.12, c.y) }
+            if c.t % 24 == 10 { w.emit(.Crashed { x: c.x + (c.t.to_f32() * 1.7).sin() * 1.8, y: c.y + 2.0 }) }
+            if c.t >= COLLAPSE {
+                c.turn(.Dead)
+                w.set_gate(false)
+                for p in mut w.props { if p.kind == .Heart { p.gone = false } }
+            }
+        }
+        .Absent | .Dead => {}
+    }
+    for v in mut c.waves {
+        if v.side == 0.0 { continue }
+        v.from_x = v.x
+        v.x += v.side * WAVE_SPEED * nullblood.DT
+        if w.giant.stone_at(v.x + v.side * 0.4, v.y + 0.3) || c.mood == .Fall { v = Wave {} }
+    }
+    w.cairn = c
+    w.cairn_hurts()
+}
+
+priv fn World.cairn_hurts(mut w: World) {
+    let (c, box, x) = (w.cairn, w.hero.box(), w.hero.run.x)
+    if !c.fights() || !w.hero.open() { return }
+    for f in c.fists { if f.fast && f.box().touches(box) { w.harm(if x < f.x { -1.0 } else { 1.0 }); return } }
+    for v in c.waves { if v.side != 0.0 && v.box().touches(box) { w.harm(v.side); return } }
+    if c.mood != .Open && c.body().touches(box) { w.harm(if x < c.x { -1.0 } else { 1.0 }) }
+}
+
+/// The needle meets the heap. Gives: did it touch, and was it the last hit.
+fn World.strike_cairn(mut w: World, reach: nullblood.feel.Box2, dx: f32, dy: f32) -> (bool, bool) {
+    let c = w.cairn
+    let n = w.hero.stroke
+    if !c.fights() || w.room != c.room { return (false, false) }
+    let (landed, hurt, hx, hy): (bool, u32, f32, f32) = (false, 0, 0.0, 0.0)
+    for f in mut c.fists {
+        if f.struck == n || !f.box().touches(reach) { continue }
+        f.struck = n
+        f.flash.start(FLASH)
+        landed = true
+        hurt = 1
+        hx = f.x
+        hy = f.y + FIST * 0.5
+    }
+    if c.struck != n && c.mood == .Open && c.gap().touches(reach) {
+        c.struck = n
+        c.flash.start(FLASH)
+        landed = true
+        hurt = w.needle()
+        hx = c.x - 1.6
+        hy = std.f32.clamp(w.hero.run.y + 0.8, c.y + 0.6, c.y + 2.6)
+    } else if c.struck != n && !landed && c.body().touches(reach) {
+        // Stone on stone: no harm, but the needle can bounce from it.
+        c.struck = n
+        landed = true
+        w.emit(.Clinked { x: w.hero.run.x + dx, y: w.hero.run.y + 0.7 + dy, dx, dy })
+    }
+    let last = false
+    if hurt > 0 {
+        let calm = !c.angry()
+        c.life -= std.num.min(c.life, hurt)
+        w.hero.gold += 1
+        last = c.life == 0
+        if last {
+            // It counts now, not at the end of the collapse.
+            w.freed = true
+            w.hero.gold += HEAP_GOLD
+            w.emit(.Gold { x: c.x, y: c.y + 1.4, n: HEAP_GOLD })
+            c.turn(.Fall)
+            w.clock.world.slow_motion(90, 40, 30)
+        } else if calm && c.angry() { w.emit(.Roared { x: c.x, y: c.y + 2.0 }) }
+        w.emit(.Struck { x: hx - dx * 0.4, y: hy - dy * 0.3, dx, dy, last })
+    }
+    w.cairn = c
+    (landed, last)
+}

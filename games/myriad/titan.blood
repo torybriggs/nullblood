@@ -1,0 +1,245 @@
+/// The start and the end: the body of the titan around the veins. It is dead in the moonlight at the start,
+/// and it wakes at dawn. Its own pass draws it over the scene, so the
+/// picture of the play does not pay for it.
+namespace myriad
+
+/// Ticks from the last heart to the first light of the eyes. Before it there is a second of silence.
+const EYES_OPEN: u32 = 250
+const EYES_TIME: u32 = 70
+const SILENCE: u32 = 190
+
+/// The seconds of `Frame.ending` in the moonlight, before all wins.
+const NIGHT: f32 = -1.0
+
+const TITAN_WGSL: str = "
+@group(0) @binding(1) var smooth_: sampler;
+@group(0) @binding(2) var stone: texture_2d<f32>;
+// What does not move, from `statue.blood`: the body, the light of the cracks, and the tops of the hills.
+@group(0) @binding(3) var statue: texture_2d<f32>;
+@group(0) @binding(4) var cracks: texture_2d<f32>;
+@group(0) @binding(5) var tops: texture_2d<f32>;
+
+const SKY_HIGH = vec3f(0.0050, 0.0042, 0.0170);
+const SKY_MID = vec3f(0.060, 0.018, 0.034);
+const WHITE_GOLD = vec3f(1.0, 0.880, 0.539);
+
+fn segment(p: vec2f, a: vec2f, b: vec2f) -> f32 {
+    let e = b - a;
+    return length(p - a - e * clamp(dot(p - a, e) / dot(e, e), 0.0, 1.0));
+}
+
+/// A cold sky. The moon is behind the head.
+fn night(p: vec2f) -> vec3f {
+    let high = (p.y - 40.0) / 900.0;
+    let r = length(p - vec2f(320.0, 585.0));
+    var sky = mix(vec3f(0.0105, 0.0120, 0.0330), vec3f(0.0022, 0.0022, 0.0085), smoothstep(0.0, 1.0, high));
+    let cloud = noise(p * vec2f(0.006, 0.020) + vec2f(frame.time * 0.05, 0.0)) * 0.6 + noise(p * vec2f(0.015, 0.050) + vec2f(frame.time * 0.09, 7.0)) * 0.4;
+    sky += vec3f(0.115, 0.140, 0.270) * exp(-r * r / 52000.0) * (0.45 + 1.1 * cloud) + vec3f(0.022, 0.027, 0.058) * exp(-r / 420.0);
+    return sky + vec3f(0.60, 0.68, 1.0) * stars(p) * smoothstep(0.7, 0.3, cloud);
+}
+
+/// Small stars, more of them near the top.
+fn stars(p: vec2f) -> f32 {
+    if (p.y < 344.0) { return 0.0; }
+    let cell = floor(p / 13.0);
+    let seed = fract(sin(dot(cell, vec2f(127.1, 311.7))) * 43758.5453);
+    let at = (cell + 0.2 + 0.6 * vec2f(fract(seed * 57.0), fract(seed * 113.0))) * 13.0;
+    return select(0.0, exp(-dot(p - at, p - at) * 1.6), seed > 0.88) * (0.15 + 0.5 * fract(seed * 331.0)) * smoothstep(0.40, 1.05, (p.y - 40.0) / 760.0);
+}
+
+fn dawn(p: vec2f) -> vec3f {
+    let rise = smoothstep(1.0, 6.5, frame.ending);
+    let high = (p.y - 40.0) / 760.0;
+    var sky = mix(SKY_MID, SKY_HIGH, smoothstep(0.0, 1.05, high));
+    // The sun comes up behind the head. The head is dark against it.
+    let v = p - vec2f(320.0, 330.0 + 235.0 * rise); let r = length(v); let d = v / max(r, 1.0);
+    let disc = smoothstep(1.2, -1.2, r - 205.0);
+    var ray = 0.0;
+    if (disc < 1.0 || rise < 1.0) { ray = noise(d * 6.0 + vec2f(40.0, frame.time * 0.10)) * 0.6 + noise(d * 15.0 + vec2f(90.0, -frame.time * 0.14)) * 0.4; }
+    sky += (vec3f(0.36, 0.060, 0.012) * exp(-max(r - 205.0, 0.0) / 150.0) + AMBER * 1.1 * exp(-max(r - 205.0, 0.0) / 26.0)) * (0.25 + 0.75 * rise);
+    sky += AMBER * pow(ray, 3.0) * exp(-r / 330.0) * 1.6 * rise;
+    sky += vec3f(0.30, 0.052, 0.016) * exp(-max(high, 0.0) * 4.2) * rise;
+    if (disc > 0.0) {
+        let haze = smoothstep(-205.0, 205.0, v.y);
+        let sun = mix(vec3f(0.62, 0.150, 0.020), vec3f(1.0, 0.53, 0.115), haze) * (0.90 + 0.14 * noise(p * vec2f(0.010, 0.07) + vec2f(frame.time * 0.04, 0.0)));
+        sky = mix(sky, sun, disc * (0.30 + 0.70 * rise));
+    }
+    if (disc < 1.0) { sky += WHITE_GOLD * stars(p) * (1.0 - disc); }
+    return sky;
+}
+
+/// The titan and the sky behind it, without the hills. `at` is the place in the stored pictures.
+fn colossus(p: vec2f, at: vec2f, px: f32) -> vec3f {
+    let s = select(-1.0, 1.0, p.x > 320.0);
+    let u = vec2f(abs(p.x - 320.0), p.y);
+    let face = face_at(u);
+    let body = textureSampleLevel(statue, smooth_, at, 0);
+    var light = vec3f(0);
+
+    // The light in the cracks beats. The beat runs from the hearts to the ends.
+    if (frame.ending >= 0.0 && frame.away > 0.5 && body.a > 0.0) {
+        let beat = 6.2831853 * 0.6 * frame.ending;
+        let c = textureSampleLevel(cracks, smooth_, at, 0).xyz;
+        var gold = 0.55 * c.x + 0.45 * (cos(beat) * c.y + sin(beat) * c.z);
+        for (var i = 0; i < 3; i++) {
+            let hr = length(p - frame.hearts[i].xy);
+            gold += (0.55 * exp(-hr * hr / 170.0) + 0.16 * exp(-hr / 30.0)) * (0.4 + 0.6 * frame.hearts[i].z);
+        }
+        light += (GOLD * gold * 1.15 + WHITE_GOLD * max(gold - 0.75, 0.0) * 0.7) * smoothstep(0.5, 1.0, frame.away);
+    }
+
+    // At the start there is one light: the last drop of gold.
+    if (frame.ending < 0.0) {
+        let drop_ = length(p - vec2f(66.0, 178.0));
+        let ember = (1.6 * exp(-drop_ * drop_ / 60.0) + 0.42 * exp(-drop_ / 15.0) + 0.10 * exp(-drop_ / 60.0)) * (0.8 + 0.2 * sin(frame.time * 4.0));
+        light += (GOLD + WHITE_GOLD * 0.3) * ember;
+    }
+
+    // Two slits of light. They open from a line.
+    let e = frame.eyes;
+    let line = face.y - (527.0 + (face.x - 42.0) * 0.20);
+    let along = smoothstep(16.0, 24.0, face.x) * smoothstep(70.0, 58.0, face.x);
+    let open = 0.35 + 3.6 * e * along;
+    let slit = smoothstep(open + px, open - px, abs(line)) * along * smoothstep(0.0, 0.12, e);
+    let far = length(vec2f(max(abs(face.x - 42.0) - 20.0, 0.0), line));
+    let shine = (0.50 * exp(-far / 7.0) + 0.16 * exp(-far / 34.0)) * e + 0.35 * exp(-abs(line) / 1.6) * exp(-max(face.x - 60.0, 0.0) / 46.0) * e * e;
+    light += WHITE_GOLD * slit * (1.2 + 2.4 * e) + (GOLD * 0.8 + WHITE_GOLD * 0.3) * shine;
+
+    var color = body.rgb + light * body.a;
+    if (body.a < 1.0) {
+        var sky = vec3f(0);
+        if (frame.ending < 0.0) { sky = night(p); } else { sky = dawn(p); }
+        color += (sky + (GOLD * 0.5) * shine * 0.5) * (1.0 - body.a);
+    }
+
+    // Dust falls from the shoulders while the head comes up.
+    let since = frame.ending - 4.6;
+    if (since > 0.0 && since < 5.5) {
+        let fall = 540.0 - 0.32 * max(u.x - 286.0, 0.0) - p.y;
+        for (var i = 0; i < 7; i++) {
+            // Each stream starts at its own place and time. It gets wider and thinner on its way down.
+            let f = f32(i);
+            let age = since - 0.9 * hash1(f + 31.0);
+            if (age <= 0.0) { continue; }
+            let from_x = 280.0 + 46.0 * f + 30.0 * hash1(f + 7.0 + s * 3.0);
+            let front = 50.0 * age + 62.0 * age * age;
+            let wide = 3.0 + 0.055 * max(fall, 0.0);
+            // Most pixels are not in this stream.
+            if (fall < -1.0 || fall > front || fall < front - 260.0 || abs(u.x - from_x) > 3.0 * wide + 3.0) { continue; }
+            let across = (u.x - from_x + 5.0 * (noise(vec2f(p.y * 0.03 + age * 3.0, f)) - 0.5)) / wide;
+            let puff = 0.35 + 0.9 * noise(vec2f(p.x * 0.12 + f * 9.0, (fall - front) * 0.035)) * (0.5 + noise(vec2f(p.x * 0.7, (fall - front) * 0.16)));
+            let mask = smoothstep(-1.0, 6.0, fall) * smoothstep(front, front * 0.6, fall) * smoothstep(front - 260.0, front - 90.0, fall);
+            color += vec3f(0.42, 0.20, 0.085) * exp(-across * across) * puff * mask * (4.0 / wide) * 0.8;
+        }
+    }
+
+    // Birds near the head show how large it is.
+    for (var i = 0; i < 9 && p.y > 592.0 && p.y < 674.0 && frame.ending > 1.5; i++) {
+        let f = f32(i);
+        let h = hash1(f + 3.0);
+        let go = frame.ending * (9.0 + 4.0 * h);
+        let at = vec2f(430.0 + 34.0 * f + go - 60.0 * h, 610.0 + 46.0 * hash1(f + 20.0) + 9.0 * sin(f * 1.7 + frame.time * 0.8));
+        let v = p - at;
+        if (dot(v, v) < 60.0) {
+            let flap = sin(frame.time * (7.0 + 2.0 * h) + f * 2.0) * 1.7;
+            let wing = segment(vec2f(abs(v.x), v.y), vec2f(0.0, 0.0), vec2f(3.4, 1.0 + flap));
+            color = mix(color, vec3f(0.006, 0.004, 0.008), smoothstep(0.62 + px, 0.62 - px, wing) * smoothstep(1.5, 3.0, frame.ending));
+        }
+    }
+    return color;
+}
+
+@fragment fn fs(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+    let p = frame.cam + (pixel.xy - 0.5 * frame.size) * vec2f(1, -1) / frame.scale;
+    let show = veil(p, textureSampleLevel(stone, smooth_, p / 640.0, 0).x);
+    if (show <= 0.0) { return vec4f(0); }
+    let px = 0.7 / frame.scale;
+    let at = 0.5 + (p - frame.stand.xy) * vec2f(1, -1) * frame.stand.z / frame.size;
+    let ridges = textureSampleLevel(tops, smooth_, vec2f(at.x, 0.5), 0).xyz - p.y;
+    let ridge_near = ridges.x;
+    // The near hills hide all that is behind them.
+    var color = vec3f(0);
+    if (ridge_near < px) { color = colossus(p, at, px); }
+
+    // Mist, a far ridge, mist, and a near ridge with trees.
+    let mist = mix(vec3f(0.0170, 0.0200, 0.0480), (AMBER * 0.62 + vec3f(0.10, 0.018, 0.020)) * (0.35 + 0.65 * smoothstep(1.0, 5.5, frame.ending)), day());
+    var cloud = 0.5;
+    if (p.y < 296.0) { cloud = noise(p * vec2f(0.006, 0.018) + vec2f(frame.time * 0.03, 0.0)) * 0.6 + noise(p * vec2f(0.017, 0.045) - vec2f(frame.time * 0.05, 0.0)) * 0.4; }
+    color = mix(color, mist, clamp(smoothstep(250.0, 70.0, p.y + 90.0 * (cloud - 0.5)) * 0.96, 0.0, 1.0));
+    let ridge_far = ridges.y;
+    color = mix(color, mist * 0.42, smoothstep(-px, px, ridge_far));
+    color = mix(color, mist * 0.8, smoothstep(75.0, 20.0, p.y + 40.0 * (cloud - 0.5)) * 0.75 * smoothstep(-px, px, ridge_far));
+    let dark = mix(vec3f(0.0022, 0.0022, 0.0050), vec3f(0.0085, 0.0050, 0.0075), day());
+    color = mix(color, dark, smoothstep(-px, px, ridge_near));
+    // A tall screen also shows the valley: more mist, and the nearest trees.
+    let valley = smoothstep(-20.0, -150.0, p.y + 70.0 * (cloud - 0.5)) * mix(0.55, 0.12, day());
+    color = mix(color, mist, valley * smoothstep(-px, px, ridge_near));
+    let ridge_here = ridges.z;
+    color = mix(color, dark * 0.7, smoothstep(-px, px, ridge_here));
+    return vec4f(color, show);
+}
+"
+
+/// The pass of the titan. It uses the frame data and the wall map of the picture.
+struct Titan {
+    pipeline: nullblood.gfx.RenderPipeline
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    statue: Statue
+}
+
+fn Titan.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, sampler: nullblood.gfx.Sampler, stone: nullblood.gfx.TextureView) -> Titan {
+    let layout = gpu.bind_layout("titan", [
+        nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_FRAGMENT, "uniform")
+        nullblood.gfx.Slot.sampler(1, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+        nullblood.gfx.Slot.texture(2, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.texture(3, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.texture(4, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.texture(5, nullblood.gfx.STAGE_FRAGMENT, "float")
+    ])
+    let module = gpu.shader("titan", "$FRAME_WGSL$GROUND_WGSL$TITAN_WGSL")
+    let over = nullblood.gfx.BlendPart { src_factor: "src-alpha", dst_factor: "one-minus-src-alpha" }
+    let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "titan", layout: gpu.pipeline_layout([layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: HDR.clone(), blend: .Some(nullblood.gfx.Blend { color: over.clone(), alpha: over }) }] })
+    })
+    let statue = Statue.open(mut gpu, frame)
+    let group = titan_group(mut gpu, layout, frame, sampler, stone, statue)
+    Titan { pipeline, layout, group, statue: move statue }
+}
+
+priv fn titan_group(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, frame: nullblood.gfx.Buffer, sampler: nullblood.gfx.Sampler, stone: nullblood.gfx.TextureView, statue: Statue) -> nullblood.gfx.BindGroup {
+    gpu.bind_group("titan", layout, [
+        nullblood.gfx.Bind.buffer(0, frame, 0, FRAME * 4), nullblood.gfx.Bind.sampler(1, sampler), nullblood.gfx.Bind.view(2, stone)
+        nullblood.gfx.Bind.view(3, statue.body.view), nullblood.gfx.Bind.view(4, statue.cracks.view), nullblood.gfx.Bind.view(5, statue.tops.view)
+    ])
+}
+
+fn Titan.resize(mut t: Titan, mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, sampler: nullblood.gfx.Sampler, stone: nullblood.gfx.TextureView) {
+    t.statue.resize(mut gpu)
+    t.group = titan_group(mut gpu, t.layout, frame, sampler, stone, t.statue)
+}
+
+fn Titan.draw(mut t: Titan, mut gpu: nullblood.gfx.Gpu, pass: nullblood.gfx.Pass, away: f32, stand: Stand, lift: f32, won: bool) {
+    let seen = away > SHOW
+    t.statue.carve(mut gpu, stand, lift, won, seen)
+    if !seen { return }
+    gpu.begin(pass)
+    gpu.use_render(t.pipeline)
+    gpu.bind(0, t.group)
+    gpu.draw(3)
+    gpu.end()
+}
+
+/// 0 when the eyes are closed, 1 when they are open. The light grows slowly.
+fn eyes_open(w: World) -> f32 { ease(w, EYES_OPEN, EYES_TIME) }
+
+/// The head comes up after the first light.
+fn head_up(w: World) -> f32 { ease(w, EYES_OPEN + 22, 130) }
+
+priv fn ease(w: World, from: u32, time: u32) -> f32 {
+    if w.phase != .Won || w.since < from { return 0.0 }
+    let t = std.f32.min((w.since - from).to_f32() / time.to_f32(), 1.0)
+    t * t * (3.0 - 2.0 * t)
+}

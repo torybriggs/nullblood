@@ -1,0 +1,232 @@
+/// The rules. They know nothing of the picture: they give facts, and `Picture` shows them.
+namespace heartstitch
+
+@derive(Copy)
+enum Fact {
+    Jumped { x: f32, y: f32 }
+    Kicked { x: f32, y: f32, side: f32 }
+    Dashed { x: f32, y: f32, side: f32 }
+    Landed { x: f32, y: f32, speed: f32 }
+    Bumped { x: f32, y: f32 }
+    Swung
+    /// A lily throws the hero up. `n`: how many since the ground.
+    Sprung { x: f32, y: f32, n: u32 }
+    /// The heap: it wakes or gets angry, a hand hits the ground, its chest opens.
+    Roared { x: f32, y: f32 }
+    Slammed { x: f32, y: f32 }
+    Gaped { x: f32, y: f32 }
+    /// The last stitch: the heart beats.
+    Woke { x: f32, y: f32 }
+    Struck { x: f32, y: f32, dx: f32, dy: f32, last: bool }
+    Clinked { x: f32, y: f32, dx: f32, dy: f32 }
+    /// The body of a foe breaks, some ticks after its last hit.
+    Fell { x: f32, y: f32 }
+    Gold { x: f32, y: f32, n: u32 }
+    Hurt { x: f32, y: f32, side: f32 }
+    Healed { x: f32, y: f32 }
+    Died { x: f32, y: f32 }
+    Returned
+    Rested { x: f32, y: f32 }
+    Ready { x: f32, y: f32 }
+    Rushed { x: f32, y: f32 }
+    Crashed { x: f32, y: f32 }
+    Spat { x: f32, y: f32 }
+    /// A shard is over.
+    Broke { x: f32, y: f32 }
+    Learned { x: f32, y: f32, dash: bool }
+    /// The shadow does the new act.
+    Shown { x: f32, y: f32 }
+    /// The needle met a scar, and the hero has no dash.
+    Shut { x: f32, y: f32 }
+    Opened { x: f32, y: f32 }
+    Grown { x: f32, y: f32 }
+    Sharper { x: f32, y: f32 }
+}
+
+pub struct World {
+    tick: u64 = 0
+    seed: u32
+    clock: nullblood.feel.Clock = nullblood.feel.Clock {}
+    giant: Giant
+    /// The room of the hero.
+    room: u32 = 0
+    hero: Hero
+    foes: Vec<Foe>
+    props: Vec<Prop>
+    shards: Vec<Shard>
+    cairn: Cairn = Cairn {}
+    /// Ticks since the last stitch. 0: the Sleeper sleeps.
+    won: u32 = 0
+    /// The number of the last knot. 0: none yet.
+    knot: u32 = 0
+    /// Ticks outside all rooms.
+    out: u32 = 0
+    /// A bit for each room that the hero saw.
+    seen: u32 = 0
+    /// Ticks in play and falls, for the last page.
+    spent: u32 = 0
+    falls: u32 = 0
+    /// The ticks of the best way from the fall to the last stitch. 0: none yet.
+    best: u32 = 0
+    /// Lilies that threw the hero up, for the words.
+    lilies: u32 = 0
+    freed: bool = false
+    woke: bool = false
+    /// The easier setting: three more beads, a cheap heal, more mercy, and a fall costs no gold.
+    gentle: bool = false
+    /// The debug menu: nothing takes a bead.
+    whole: bool = false
+    /// The player asked one time for a new giant. The second time it is real.
+    sure: bool = false
+    /// The map shows, and the world stands.
+    map: bool = false
+    shade: Shade = Shade {}
+    /// What the player can do now and did not do yet, and for how many ticks.
+    lesson: Lesson = .None
+    asked: u32 = 0
+    lamps: Vec<Lamp>
+    heap: Heap = Heap {}
+    /// The last knot. A new life starts here.
+    rest_x: f32 = 0.0
+    rest_y: f32 = 0.0
+    events: nullblood.feel.Events<Fact>
+    /// The player moved: the title goes away.
+    started: bool = false
+    jump: nullblood.feel.Latch = nullblood.feel.Latch {}
+    dash: nullblood.feel.Latch = nullblood.feel.Latch {}
+    strike: nullblood.feel.Latch = nullblood.feel.Latch {}
+    thumb: Thumb = Thumb {}
+    /// 0 leaves out the words of the play: the glance test asks if the world shows enough.
+    words: f32 = 1.0
+}
+
+fn World.blank(seed: u32) -> World {
+    World { seed, giant: Giant.empty(), hero: Hero.new(), foes: [], props: [], lamps: [], shards: Vec.with_capacity<Shard>(SHARDS), events: nullblood.feel.Events.new() }
+}
+
+impl nullblood.Sim for World {
+    /// Seed 101 to 112 starts in that room with the skills that it needs: for tests and pictures.
+    fn open(seed: u32) -> World {
+        let n: u64 = if seed > 100 && (seed - 101).to_u64() < ROOMS.len() { (seed - 101).to_u64() } else { 0 }
+        World.enter(seed, nullblood.level.load<World>(ROOMS[n].1))
+    }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.clock.tick()
+        w.thumb.watch(input)
+        let c = read(input, w.thumb)
+        let began = w.started
+        if w.offers(input) { c = Controls {} }
+        if c.x != 0.0 || c.jump.pressed || c.strike.pressed || c.dash.pressed { w.started = true }
+        // A tap that starts the game or closes the map does nothing else.
+        let stood = w.map
+        if began { w.charts(c, input) }
+        if w.map || stood { return }
+        // A press in a hit stop waits for the next step.
+        w.jump.feed(c.jump.pressed)
+        w.dash.feed(c.dash.pressed)
+        w.strike.feed(c.strike.pressed)
+        if w.clock.world.steps { w.step(c) }
+    }
+
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.started && (w.won == 0 || w.won > 1200) { .Play } else { .Title }, easy: .Some(w.gentle) } }
+
+    /// The lost beads stay lost.
+    fn ease(mut w: World, on: bool) { let lost = w.full() - w.hero.beads; w.gentle = on; w.hero.beads = if lost < w.full() { w.full() - lost } else { std.num.min(w.hero.beads, 1) } }
+
+    /// Before the last stitch the hero goes back to the last knot, and nothing is lost. After it a new giant sleeps.
+    fn again(mut w: World) { if w.woke { w.anew() } else { w.revive() } }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { w.keep(mut s) }
+
+    fn debug(mut w: World, mut p: nullblood.debug.Panel) { w.probe(mut p) }
+    fn spot(mut w: World, mut s: nullblood.Save) { w.stand_at(mut s) }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) { k.number("words", mut w.words, 0.0, 1.0) }
+
+    fn state(w: World) -> str {
+        let h = w.hero
+        let foes = ""
+        for f in w.foes { foes.push("${if foes == "" { "" } else { "," }}[${f.x},${f.y},${f.life},${f.t}]") }
+        "{\"tick\":${w.tick},\"room\":\"${w.giant.rooms[w.room].name}\",\"x\":${h.run.x},\"y\":${h.run.y},\"vx\":${h.run.vx},\"vy\":${h.run.vy},\"grounded\":${h.run.grounded},\"beads\":${h.beads},\"gold\":${h.gold},\"sewn\":${h.sewn},\"dead\":${h.dead},\"stroke\":${h.stroke},\"heap\":${w.cairn.life},\"won\":${w.won},\"foes\":[$foes]}"
+    }
+}
+
+priv fn World.step(mut w: World, c: Controls) {
+    w.hero.from_x = w.hero.run.x
+    w.hero.from_y = w.hero.run.y
+    if w.hero.dead > 0 {
+        w.hero.dead += 1
+        if w.hero.dead >= DEATH { w.revive() }
+    }
+    if w.started && !w.woke { w.spent = std.num.min(w.spent, 99999999) + 1 }
+    w.act(c)
+    if w.giant.room_at(w.hero.run.x, w.hero.run.y + 0.7) is .Some(n) {
+        w.room = n.to_u32()
+        w.seen = w.seen | 1u32 << w.room
+        w.out = 0
+    } else {
+        // Outside the giant there is nothing. The hero comes back to safe ground.
+        w.out += 1
+        if w.out == OUTSIDE { w.hero.back.start(BACK); w.out = 0 }
+    }
+    w.shade_steps()
+    let now = w.next_lesson()
+    if now != w.lesson { w.lesson = now; w.asked = 0 } else { w.asked += 1 }
+    w.live()
+    w.run_cairn()
+    if w.won > 0 && w.won < 100000 { w.won += 1 }
+    for p in mut w.props { p.ring.tick() }
+    w.collect()
+}
+
+/// A new life at the last knot.
+priv fn World.revive(mut w: World) {
+    w.hero.dead = 0
+    w.hero.beads = w.full()
+    w.hero.mercy.stop()
+    // No press and no open map of the old life comes along.
+    w.hero.wish.clear()
+    w.map = false
+    w.hero.back.start(BACK / 2)
+    w.place(w.rest_x, w.rest_y)
+    w.wake()
+    w.emit(.Returned)
+}
+
+const OUTSIDE: u32 = 30
+
+/// The beads of a full life.
+fn World.full(w: World) -> u32 { w.hero.most + if w.gentle { 3 } else { 0 } }
+
+/// Before the first step, the title offers a new giant. True while a finger is on it, and for the tap that starts the game.
+priv fn World.offers(mut w: World, i: nullblood.Input) -> bool {
+    if w.started { return false }
+    let zone = title_zone(i.width, i.height)
+    let (on, fresh) = (false, w.knot > 0 && (i.pressed(.KeyN) || i.pressed(.PadL)))
+    for p in i.pointers {
+        // Each other tap starts the game.
+        if w.knot > 0 && zone.contains(p.start) { on = true; fresh = fresh || p.pressed } else if p.pressed { w.started = true; on = true }
+    }
+    if fresh { if w.sure { w.anew() } else { w.sure = true } }
+    on
+}
+
+/// A new giant from the start. The setting and the best time stay.
+priv fn World.anew(mut w: World) { w.anew_in(0) }
+
+/// The same, but the hero starts in room `n`, with the skills that it needs.
+fn World.anew_in(mut w: World, n: u64) {
+    let next = World.enter(w.seed, nullblood.level.load<World>(ROOMS[n].1))
+    next.tick = w.tick
+    next.gentle = w.gentle
+    next.best = w.best
+    next.thumb = w.thumb
+    next.hero.beads = next.full()
+    next.events = std.mem.replace(mut w.events, nullblood.feel.Events.new())
+    w = next
+    w.emit(.Returned)
+}
+
+fn World.emit(mut w: World, what: Fact) { w.events.emit(w.tick, what) }

@@ -1,0 +1,295 @@
+namespace kite
+
+pub struct Picture {
+    c: nullblood.r2d.Canvas
+    things: Things
+    card: Option<nullblood.r2d.Result> = .None
+    wind: Option<nullblood.audio.Loop> = .None
+}
+
+fn rgb(hex: u32) -> nullblood.r2d.Color { nullblood.r2d.Color.hex(hex) }
+
+fn flat(hex: u32) -> nullblood.r2d.Style { nullblood.r2d.Style.of(rgb(hex)) }
+
+fn fade(top: u32, bottom: u32) -> nullblood.r2d.Style {
+    nullblood.r2d.Style { fill: rgb(top), to: rgb(bottom), gradient: .Vertical }
+}
+
+/// Light that adds to the picture, soft from the center out.
+fn halo(mut c: nullblood.r2d.Canvas, x: f32, y: f32, r: f32, hex: u32, a: f32) {
+    c.circle(x, y, r, nullblood.r2d.Style {
+        fill: rgb(hex).alpha(a), to: rgb(hex).alpha(0.0), gradient: .Radial, blend: .Add
+    })
+}
+
+fn sky(mut c: nullblood.r2d.Canvas, art: Things, w: World, hw: f32, hh: f32) {
+    c.on(0)
+    let mid: f32 = -20.0
+    c.rect(0.0, (hh + mid) * 0.5, hw * 2.0, hh - mid + 1.0, fade(0x131a42, 0x6a3d6e))
+    c.rect(0.0, (mid - hh) * 0.5, hw * 2.0, mid + hh + 1.0, fade(0x6a3d6e, 0xf0905a))
+    halo(mut c, hw * 0.35, -92.0, 230.0, 0xff9a50, 0.3)
+    halo(mut c, hw * 0.35, -92.0, 75.0, 0xffc880, 0.5)
+    c.circle(hw * 0.35, -92.0, 27.0, nullblood.r2d.Style { fill: rgb(0xffe2ae), soft: 9.0 })
+    // Banks of cloud, far away. The low ones are near the sun, and the high ones are already in the night.
+    for i in 0u32..8 {
+        let k = i.to_f32() / 7.0
+        let wrap = hw * 2.0 + 330.0
+        let x = std.f32.rem_euclid(chance(i, 33) * wrap - w.dist * (0.045 - 0.025 * k), wrap) - hw - 165.0
+        let tint = rgb(0xffd8c0).mix(rgb(0x54407c), std.f32.min(k * 1.5, 1.0)).alpha(0.92 - 0.5 * k)
+        art.clouds[(i % 3).to_u64()].show(mut c, x, -62.0 + k * 200.0 + chance(i, 8) * 16.0, 0.0, if chance(i, 9) > 0.5 { 1.0 } else { -1.0 }, 0.65 + chance(i, 21) * 0.6, 0.0, nullblood.r2d.Style.of(tint))
+    }
+    for i in 0..50 {
+        let n: u32 = i.to_u32()
+        let y = 30.0 + chance(n, 71) * (hh - 30.0)
+        let wrap = hw * 2.0
+        let x = std.f32.rem_euclid(chance(n, 13) * wrap - w.dist * 0.02, wrap) - hw
+        let twinkle = 0.6 + 0.4 * std.f32.sin(w.t.to_f32() * 0.05 + n.to_f32() * 2.0)
+        let shine = (y / hh) * twinkle
+        c.circle(x, y, 0.6 + chance(n, 5), nullblood.r2d.Style.of(rgb(0xfff2dd).alpha(shine)))
+    }
+}
+
+/// The height of a row of hills.
+fn ridge(u: f32, base: f32, tall: f32) -> f32 { base + tall * (0.6 * std.f32.sin(u * 0.011 + base) + 0.4 * std.f32.sin(u * 0.027)) }
+
+/// One row of hills, `scroll` along. `rim` is the light of the sun on its top.
+fn hills(mut c: nullblood.r2d.Canvas, hw: f32, hh: f32, scroll: f32, base: f32, tall: f32, look: nullblood.r2d.Style, rim: nullblood.r2d.Color) {
+    let points: [f32; 132] = [0.0; 132]
+    let step: f32 = hw * 2.0 / 62.0
+    let shift = std.f32.rem_euclid(scroll, step)
+    for i in 0..64 {
+        let x = -hw - shift + i.to_f32() * step
+        points[i * 2] = x
+        points[i * 2 + 1] = ridge(x + scroll, base, tall)
+    }
+    points[128] = hw + step
+    points[129] = -hh - 20.0
+    points[130] = -hw - step
+    points[131] = -hh - 20.0
+    c.polygon(points, look)
+    c.path(points[0..128], 1.4, nullblood.r2d.Style { fill: rim, soft: 1.2 })
+}
+
+/// Things that stand along a row that scrolls: `show` gets the number and the place of each one.
+fn along(mut c: nullblood.r2d.Canvas, hw: f32, scroll: f32, step: f32, wide: f32, show: (mut nullblood.r2d.Canvas, u32, f32) -> ()) {
+    let from = ((scroll - hw - wide) / step).floor()
+    let count = ((hw + wide) * 2.0 / step).to_u32() + 2
+    for i in 0..count {
+        let n = from + i.to_f32()
+        let id = (n + 1000.0).to_u32()
+        show(mut c, id, (n + chance(id, 41) * 0.45) * step - scroll)
+    }
+}
+
+/// Small far trees on the third row of hills.
+fn wood(mut c: nullblood.r2d.Canvas, art: Things, hw: f32, scroll: f32, base: f32, tall: f32) {
+    along(mut c, hw, scroll, 13.0, 20.0) { mut c, n, x =>
+        // They stand in groups.
+        if chance(n / 5, 61) < 0.45 { return }
+        art.pines[(n % 3).to_u64()].show(mut c, x, ridge(x + scroll, base, tall) - 1.5, 0.0, 1.0, 0.30 + chance(n, 62) * 0.24, 0.0, nullblood.r2d.Style.of(rgb(0xd8a0c8)))
+    }
+}
+
+/// Pines, houses and now and then a mill on the near land.
+fn village(mut c: nullblood.r2d.Canvas, art: Things, w: World, hw: f32, hh: f32, scroll: f32) {
+    let (base, tall): (f32, f32) = (-200.0, 5.0)
+    let t = w.t.to_f32() * nullblood.DT
+    along(mut c, hw, scroll, 34.0, 50.0) { mut c, n, x =>
+        let y = ridge(x + scroll, base, tall)
+        if n % 25 == 6 {
+            art.mill.show(mut c, x, y, 0.0, 1.0, 1.25)
+            art.sail.show(mut c, x, y + 52.5, 0.0, 1.0, 1.1, t * -0.5 + n.to_f32())
+            halo(mut c, x, y + 32.5, 13.0, 0xffa040, 0.4)
+        } else if n % 4 == 1 {
+            art.house.show(mut c, x, y, 0.0, if chance(n, 44) > 0.5 { 1.0 } else { -1.0 }, 0.95 + chance(n, 45) * 0.3)
+            halo(mut c, x, y + 6.0, 24.0, 0xffa040, 0.34)
+        } else {
+            let k = chance(n, 43)
+            art.pines[(n % 3).to_u64()].show(mut c, x, y - 1.0, 0.0, 1.0, 0.62 + k * 0.5)
+            if k > 0.5 { art.pines[((n + 1) % 3).to_u64()].show(mut c, x + 11.0, y - 2.0, 0.0, 1.0, 0.44 + k * 0.2) }
+        }
+    }
+    hills(mut c, hw, hh, scroll, base, tall, fade(0x1c1030, 0x0b0616), rgb(0xa85060).alpha(0.7))
+}
+
+/// Fireflies near the eye. They are large, soft and faster than the land, which gives depth.
+fn motes(mut c: nullblood.r2d.Canvas, w: World, hw: f32) {
+    for i in 0..14 {
+        let n: u32 = i.to_u32()
+        let wrap = hw * 2.0 + 80.0
+        let t = w.t.to_f32() * nullblood.DT
+        let x = std.f32.rem_euclid(chance(n, 51) * wrap - w.dist * (1.2 + chance(n, 52)) - t * 8.0, wrap) - hw - 40.0
+        let y = -240.0 + chance(n, 53) * 170.0 + std.f32.sin(t * 1.3 + n.to_f32()) * 9.0
+        halo(mut c, x, y, 3.0 + chance(n, 54) * 8.0, 0xffc870, 0.45)
+    }
+}
+
+/// `gone` is how far the kite is past it. A lit lantern then goes up to the stars, and a missed one sinks.
+fn lantern(mut c: nullblood.r2d.Canvas, art: Things, x: f32, y: f32, on: bool, age: f32, gone: f32, t: f32) {
+    let sway = std.f32.sin(t * 1.7 + x * 0.013) * 3.0
+    let y = y + sway + if on { gone * 0.3 } else { -gone * 0.2 }
+    let pop = if on && age < 0.5 { 1.0 + std.f32.sin(age * 18.0) * (0.5 - age) * 0.8 } else { 1.0 }
+    let flicker = 1.0 + 0.06 * std.f32.sin(t * 11.0 + x)
+    c.on(5)
+    if on {
+        halo(mut c, x, y, 85.0 * pop * flicker, 0xff8a30, 0.55)
+        halo(mut c, x, y, 34.0 * pop, 0xffc060, 0.6)
+    } else {
+        halo(mut c, x, y, 48.0, 0xff8a40, 0.34 * std.f32.max(1.0 - gone * 0.02, 0.0))
+    }
+    c.on(6)
+    let lean = std.f32.sin(t * 1.3 + x * 0.02) * 0.07
+    if on { art.warm.show(mut c, x, y, 0.0, 1.0, pop, lean, nullblood.r2d.Style.of(nullblood.r2d.WHITE.times(1.15 * flicker))) }
+    else { art.cold.show(mut c, x, y, 0.0, 1.0, 1.0, lean) }
+    if on && age < 0.7 {
+        c.on(8)
+        let out = 1.0 - (1.0 - age / 0.7) * (1.0 - age / 0.7)
+        let left = 1.0 - age / 0.7
+        c.ring(x, y, 18.0 + out * 55.0, 3.0 * left, nullblood.r2d.Style.neon(rgb(0xffd080).alpha(left), 6.0))
+        for i in 0..10 {
+            let a = i.to_f32() * 0.628 + x
+            let r = 16.0 + out * (38.0 + chance(i.to_u32(), 9) * 25.0)
+            c.circle(x + std.f32.cos(a) * r, y + std.f32.sin(a) * r - age * age * 40.0, 2.2 * left,
+                nullblood.r2d.Style.neon(rgb(0xffc870).alpha(left), 5.0))
+        }
+    }
+}
+
+fn kite_shape(mut c: nullblood.r2d.Canvas, art: Things, w: World, kx: f32, ky: f32, pop: f32) {
+    let t = w.t.to_f32() * nullblood.DT
+    let y = if w.started { ky } else { std.f32.sin(t * 2.0) * 5.0 }
+    c.on(7)
+    // The tail hangs from the lower tip and follows the past heights.
+    let px = kx - 4.0
+    let py = y - 22.0
+    for i in 1..TAIL {
+        let k = i.to_f32()
+        let x = kx - 4.0 - k * 4.6
+        let past = if w.started { w.trail[i] } else { y }
+        let wag = std.f32.sin(t * 9.0 - k * 0.55) * (1.0 + k * 0.28)
+        let ny = past - 22.0 - k * 0.9 + wag
+        c.line(px, py, x, ny, 1.4, flat(0xf6dcc0))
+        if i % 5 == 0 {
+            let flip = std.f32.sin(t * 7.0 + k) * 0.5
+            art.bow.show(mut c, x, ny, 0.0, 1.0, 1.0 - k * 0.012, flip, nullblood.r2d.Style.of(rgb(if i % 10 == 0 { 0xffcf6a } else { 0xff7a68 })))
+        }
+        px = x
+        py = ny
+    }
+    let pitch = std.num.clamp(w.vy * 0.0028, -0.45, 0.45) - 0.12 + std.f32.sin(t * 3.0) * 0.03
+    halo(mut c, kx, y, 46.0, 0xffb070, 0.12)
+    c.push(kx, y, pitch, 1.0 + pop * 0.22, 1.0 - pop * 0.1)
+    art.kite.show(mut c, 0.0, 0.0)
+    c.pop()
+}
+
+/// 1 at the tick of an event, then down to 0 in a third of a second.
+fn pulse(w: World, at: u32, happened: bool) -> f32 {
+    if !happened { return 0.0 }
+    std.num.max(1.0 - (w.t - at).to_f32() * nullblood.DT * 3.0, 0.0)
+}
+
+fn flat_a(hex: u32, a: f32) -> nullblood.r2d.Style { nullblood.r2d.Style.of(rgb(hex).alpha(a)) }
+
+const MENU: nullblood.ui.Look = nullblood.ui.Look { light: nullblood.r2d.Color.hex(0xffd080), paper: nullblood.r2d.Color.hex(0x2a1424), mark: .Line, weight: 0.09, track: 0.05 }
+
+fn how() -> nullblood.ui.Help {
+    nullblood.ui.Help {
+        goal: "Fly the kite through the lanterns. After three misses the night is over."
+        touch: "Hold to climb. Let go to sink."
+        keys: "Hold Space or the mouse button to climb.\nLet go to sink."
+    }
+}
+
+fn heads_up(mut c: nullblood.r2d.Canvas, w: World) {
+    c.hud()
+    let (width, height) = c.hud_size()
+    let k = std.num.clamp(height / 580.0, 1.0, 1.6)
+    let top = c.safe[0] + 42.0 * k
+    let cream = flat(0xffe9c8)
+    c.number(w.score.to_i64(), width * 0.5, top, nullblood.r2d.Type { size: 40.0 * k * (1.0 + 0.3 * pulse(w, w.lit_t, w.score > 0)), align: .Center, look: cream })
+    for i in 0..LIVES {
+        let x = width - 24.0 - c.safe[1] - i.to_f32() * 18.0 * k
+        let hex: u32 = if i < w.missed { 0x4a2c4c } else { 0xffb050 }
+        c.round_rect(x, top - 13.0, 11.0 * k, 15.0 * k, 5.0 * k, flat(hex))
+        if i + 1 == w.missed {
+            let p = pulse(w, w.miss_t, true)
+            c.ring(x, top - 13.0, 8.0 + (1.0 - p) * 14.0, 2.0, flat_a(0xff6a5a, p))
+        }
+    }
+}
+
+fn card(w: World) -> nullblood.r2d.Result {
+    let medal: nullblood.r2d.Medal = if w.score >= 25 { .Gold } else if w.score >= 15 { .Silver } else if w.score >= 8 { .Bronze } else { .None }
+    nullblood.r2d.Result {
+        name: "THE WIND FALLS", medal, value: nullblood.r2d.points(w.score), best: nullblood.r2d.points(w.best), record: w.record, note: "LANTERNS LIT"
+    }
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(1024)
+        let things = Things.paint(mut atlas)
+        let c = nullblood.r2d.Canvas.open(mut g, atlas)
+        c.post.bloom = 0.22
+        c.post.vignette = 0.3
+        Picture { c, things }
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.hear(w, mut audio) }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.c.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        p.c.begin(g, nullblood.r2d.Camera { see_w: 340.0, see_h: 420.0 })
+        let (hw, hh) = p.c.view_half()
+        // Move on by the part of a tick that the frame is late, so that 120 Hz screens are smooth.
+        let part: f32 = if w.started && !w.over { alpha * nullblood.DT } else { 0.0 }
+        let dist = w.dist + speed(w) * part
+        let ky = std.num.clamp(w.y + w.vy * part, -LIMIT, LIMIT)
+        let kx = -hw * 0.3
+        let t = w.t.to_f32() * nullblood.DT
+        sky(mut p.c, p.things, w, hw, hh)
+        p.c.on(1)
+        hills(mut p.c, hw, hh, dist * 0.12, -95.0, 30.0, fade(0x93507a, 0xc86a62), rgb(0xffb088).alpha(0.4))
+        p.c.on(2)
+        hills(mut p.c, hw, hh, dist * 0.3, -135.0, 30.0, fade(0x5a3064, 0x6a3458), rgb(0xd07878).alpha(0.4))
+        p.c.on(3)
+        wood(mut p.c, p.things, hw, dist * 0.6, -175.0, 24.0)
+        hills(mut p.c, hw, hh, dist * 0.6, -175.0, 24.0, fade(0x2c1a44, 0x140c24), rgb(0x9a5068).alpha(0.5))
+        p.c.on(4)
+        village(mut p.c, p.things, w, hw, hh, dist * 0.8)
+        p.c.on(9)
+        motes(mut p.c, w, hw)
+
+        let ahead: f32 = (w.dist + hw - kx - FIRST) / SPACING
+        let last: u32 = if ahead > 0.0 { ahead.to_u32() + 2 } else { 2 }
+        let first: u32 = if w.next > 4 { w.next - 4 } else { 0 }
+        for i in first..last {
+            let x = kx + lantern_x(i) - dist
+            if x < -hw - 90.0 || x > hw + 90.0 { continue }
+            let bit: u64 = 1
+            let on = i < w.next && w.lit & (bit << (i % 64).to_u64()) != 0
+            let age = if on && i == w.lit_index { (w.t - w.lit_t).to_f32() * nullblood.DT } else { 9.0 }
+            lantern(mut p.c, p.things, x, lantern_y(w.seed, i), on, age, std.f32.max(kx - x - REACH, 0.0), t)
+        }
+        kite_shape(mut p.c, p.things, w, kx, ky, pulse(w, w.lit_t, w.score > 0))
+        // The title and the end card have the screen to themselves.
+        if !w.started {
+            p.c.hud()
+            p.c.wordmark("KITE", 1.0)
+            p.c.hint("HOLD TO CLIMB", t, 1.0)
+        } else if w.over {
+            if p.card.is_none() { p.card = .Some(card(w)) }
+            p.c.hud()
+            if p.card is .Some(r) { p.c.result(r, (w.t - w.over_t).to_f32() * nullblood.DT) }
+        } else {
+            p.card = .None
+            heads_up(mut p.c, w)
+            let lesson = if w.learned { 0.0f32 } else { std.f32.smoothstep(15.0, 40.0, w.stuck.to_f32()) }
+            if lesson > 0.0 { p.c.hint(if w.y > 0.0 { "LET GO TO SINK" } else { "HOLD TO CLIMB" }, t, lesson) }
+        }
+        g.pause.draw(mut p.c, MENU, how())
+        p.c.end(mut g)
+    }
+}

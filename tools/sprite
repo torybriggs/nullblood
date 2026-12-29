@@ -1,0 +1,191 @@
+#!/usr/bin/env node
+// Look at the pictures that a game paints with `nullblood.draw`: tools/sprite <game> [name...] [--clip] [--built] [--out file.png]
+// It runs `View.open` in Node and reads the atlas, so it needs no GPU and no wait. A new build takes some seconds.
+// A name can be the start of a name: `tools/sprite heartstitch hero` shows hero.idle, hero.run and so on. Without a name: all.
+// The sheet .build/<game>/sprites.png has a band for each picture. At the left: all frames, large. At the right: the size on
+// the phone on a dark, a light and a checked ground, the silhouette at 40 pixels (does it read?) and gray (are there three values?).
+// `--clip` also writes .build/<game>/<name>.mp4 for each picture with more than one frame: 10 s or less, at its own speed.
+// It prints the size, the frames, the part of the atlas in use and the time of `open` in ms.
+// A picture from a file (`Atlas.load`) is not in the sheet: only the GPU copies it.
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { loadGame } from '../host/wasm.js'
+import { args } from './lib/args.mjs'
+import { DEVICES, root } from './lib/files.mjs'
+import { build } from './harness/run.mjs'
+
+const { values: o, positionals: [game, ...names] } = args(import.meta.url, {
+  allowPositionals: true, options: { clip: { type: 'boolean', default: false }, built: { type: 'boolean', default: false }, out: { type: 'string' } },
+})
+if (!game) { console.error('Usage: tools/sprite <game> [name...] [--clip]'); process.exit(2) }
+build(game, o.built)
+
+/** The first `r2d atlas` of the game: its side, its texels and the notes that `nullblood.draw.paint` wrote. */
+async function atlas() {
+  const text = new TextDecoder()
+  let id, found
+  const app = await loadGame(readFileSync(join(root, 'dist', game, 'game.wasm')), (memory, at, count, staging) => {
+    const u = new Uint32Array(memory, at, count)
+    for (let i = 0; i < count && u[i] >>> 8 && !found; i += u[i] >>> 8) {
+      const op = u[i] & 255
+      if (op === 1 && u[i + 2] === 1) {
+        const desc = JSON.parse(text.decode(new Uint8Array(memory, at + (i + 3) * 4 + 4, u[i + 3])))
+        if (desc.label?.startsWith('r2d atlas')) id = { id: u[i + 1], notes: desc.label.slice(9) }
+      } else if (op === 4 && id && u[i + 1] === id.id && u[i + 2] === 0) {
+        found = { side: u[i + 4], notes: id.notes, texels: new Uint8Array(memory, staging + u[i + 8] * 4, u[i + 10] * 4).slice() }
+      }
+    }
+  })
+  const [w, h, dpr] = DEVICES.phone
+  const start = performance.now()
+  app.open(1, 2, [w * dpr, h * dpr, dpr, 0, 0, 0, 0])
+  const ms = performance.now() - start
+  // The commands go to the host with the first picture.
+  if (!found) app.draw()
+  if (!found) throw Error(`${game} has no 2D canvas`)
+  return { ...found, ms }
+}
+
+const { side, texels, notes, ms } = await atlas()
+const all = notes.split('|').slice(1).map((note) => {
+  const [name, w, h, seconds, scale, ox, oy, ...at] = note.split(',')
+  const frames = []
+  for (let i = 0; i < at.length; i += 6) frames.push(at.slice(i, i + 6).map(Number))
+  return { name, w: +w, h: +h, seconds: +seconds, scale: +scale, ox: +ox, oy: +oy, frames }
+})
+const list = all.filter(({ name }) => !names.length || names.some((n) => name.startsWith(n)))
+if (!list.length) throw Error(all.length ? `no such picture. There are: ${all.map((a) => a.name).join(' ')}` : `${game} paints no picture with nullblood.draw`)
+
+/** An RGB picture in memory. */
+class Page {
+  constructor(w, h, color = [38, 38, 44]) {
+    this.w = w
+    this.h = h
+    this.rgb = Buffer.alloc(w * h * 3)
+    this.rect(0, 0, w, h, () => color)
+  }
+  rect(x0, y0, w, h, color) {
+    for (let y = Math.max(y0, 0); y < Math.min(y0 + h, this.h); y++) for (let x = Math.max(x0, 0); x < Math.min(x0 + w, this.w); x++) this.rgb.set(color(x - x0, y - y0), (y * this.w + x) * 3)
+  }
+  /** Draws a frame at `k` pixels for each texel. `look` changes [r, g, b, a] of a pixel. */
+  frame(art, i, x0, y0, k, look = (c) => c) {
+    const f = art.frames[i]
+    const w = Math.round(art.w * k), h = Math.round(art.h * k)
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (x + x0 < 0 || y + y0 < 0 || x + x0 >= this.w || y + y0 >= this.h) continue
+      const c = look(k < 1 ? mean(f, x / k, y / k, 1 / k) : between(f, (x + 0.5) / k - 0.5, (y + 0.5) / k - 0.5))
+      if (c[3] <= 0) continue
+      const at = ((y + y0) * this.w + x + x0) * 3
+      for (let n = 0; n < 3; n++) this.rgb[at + n] = encode(decode[this.rgb[at + n]] * (1 - c[3]) + c[n] * c[3])
+    }
+  }
+  save(file) {
+    mkdirSync(join(file, '..'), { recursive: true })
+    const r = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${this.w}x${this.h}`, '-i', '-', '-frames:v', '1', file], { input: this.rgb })
+    if (r.status) throw Error(`ffmpeg: ${r.stderr}`)
+  }
+}
+
+// The GPU mixes linear light, so this does too.
+const decode = Float32Array.from({ length: 256 }, (_, i) => i / 255 <= 0.04045 ? i / 255 / 12.92 : ((i / 255 + 0.055) / 1.055) ** 2.4)
+const encode = (x) => Math.round(255 * (x <= 0.0031308 ? x * 12.92 : 1.055 * Math.min(x, 1) ** (1 / 2.4) - 0.055))
+/** Adds the texel (x, y) of a picture. A frame has only the part with color: its place, its size, and its corner in the picture. */
+function add(sum, [ax, ay, w, h, left, top], x, y, k) {
+  sum[4] += k
+  if (x < left || y < top || x >= left + w || y >= top + h) return
+  const at = ((ay + y - top) * side + ax + x - left) * 4, a = texels[at + 3] / 255 * k
+  for (let n = 0; n < 3; n++) sum[n] += decode[texels[at + n]] * a
+  sum[3] += a
+}
+const done = ([r, g, b, a, n]) => a > 0 ? [r / a, g / a, b / a, a / n] : [0, 0, 0, 0]
+function mean(f, x, y, size) {
+  const sum = [0, 0, 0, 0, 0]
+  for (let j = Math.floor(y); j < y + size - 0.01; j++) for (let i = Math.floor(x); i < x + size - 0.01; i++) add(sum, f, i, j, 1)
+  return done(sum)
+}
+function between(f, x, y) {
+  const sum = [0, 0, 0, 0, 0], i = Math.floor(x), j = Math.floor(y)
+  for (const [u, v, k] of [[i, j, (1 - x + i) * (1 - y + j)], [i + 1, j, (x - i) * (1 - y + j)], [i, j + 1, (1 - x + i) * (y - j)], [i + 1, j + 1, (x - i) * (y - j)]]) add(sum, f, u, v, k)
+  return done(sum)
+}
+
+const DARK = () => [24, 24, 34], LIGHT = () => [226, 220, 206], CHECK = (x, y) => (x >> 3) + (y >> 3) & 1 ? [150, 150, 150] : [105, 105, 105]
+const gray = ([r, g, b, a]) => { const v = 0.2126 * r + 0.7152 * g + 0.0722 * b; return [v, v, v, a] }
+const black = ([, , , a]) => [0, 0, 0, a]
+const GAP = 10, WIDE = 1900, SIDE = 430
+
+/** One band: large frames at the left; at the right real size on three grounds, then 40 pixels and gray. */
+function sheet(art) {
+  const { w, h, frames } = art
+  const n = frames.length, room = WIDE - SIDE - GAP
+  const big = Math.max(1, Math.min(3, Math.floor(room / (w * Math.min(n, 4) + GAP)), Math.floor(900 / h)))
+  const columns = Math.max(1, Math.floor(room / (w * big + 4)))
+  const small = 40 / Math.max(h, 40), half = Math.min(1, (SIDE - 20) / 3 / w)
+  const shown = Math.min(n, Math.max(1, Math.floor((SIDE - 10) / (w + 2))))
+  const right = 3 * (h + 4) + 48 + Math.ceil(h * half) + 12
+  const page = new Page(WIDE, GAP + Math.max(Math.ceil(n / columns) * (h * big + 4), right))
+  for (let i = 0; i < n; i++) {
+    const x = GAP + i % columns * (w * big + 4), y = Math.floor(i / columns) * (h * big + 4)
+    page.rect(x, y, w * big, h * big, () => [92, 96, 116])
+    page.frame(art, i, x, y, big)
+  }
+  const x0 = WIDE - SIDE
+  let y = 0
+  for (const ground of [DARK, LIGHT, CHECK]) {
+    page.rect(x0, y, SIDE, h + 2, ground)
+    for (let i = 0; i < shown; i++) page.frame(art, Math.floor(i * n / shown), x0 + 5 + i * (w + 2), y, 1)
+    y += h + 4
+  }
+  page.rect(x0, y, SIDE, 48 + Math.ceil(h * half) + 8, LIGHT)
+  let x = x0 + 5
+  for (const look of [black, gray]) for (let i = 0; i < Math.min(n, 5); i++) { page.frame(art, i, Math.round(x), y + 4, small, look); x += Math.min(w * small + 2, 44) }
+  for (let i = 0; i < Math.min(n, 3); i++) page.frame(art, Math.floor(i * n / Math.min(n, 3)), x0 + 5 + Math.round(i * w * half), y + 48, half, gray)
+  return page
+}
+
+/** A small card for a picture with one frame: large, then the three grounds, the silhouette and gray. */
+function card(art) {
+  const { w, h } = art
+  const big = Math.min(3, 420 / h, 560 / w), k = Math.min(1, 200 / h, 150 / w)
+  const [bw, bh, sw, sh] = [w * big, h * big, w * k, h * k].map(Math.ceil)
+  const page = new Page(bw + 3 * (sw + 4) + 2 * GAP, Math.max(bh, 2 * sh + 4) + GAP)
+  page.rect(0, 0, bw, bh, () => [92, 96, 116])
+  page.frame(art, 0, 0, 0, big)
+  for (const [i, [ground, look]] of [[DARK], [LIGHT], [CHECK], [LIGHT, black], [LIGHT, gray]].entries()) {
+    const [x, y] = [bw + 4 + i % 3 * (sw + 4), Math.floor(i / 3) * (sh + 4)]
+    page.rect(x, y, sw, sh, ground)
+    page.frame(art, 0, x, y, k, look)
+  }
+  return page
+}
+
+const dir = join(root, '.build', game)
+const placed = []
+let [x, y, row] = [0, 0, 0]
+for (const art of list) {
+  const page = art.frames.length > 1 ? sheet(art) : card(art)
+  if (x && x + page.w > WIDE) { x = 0; y += row; row = 0 }
+  placed.push([page, x, y])
+  x += page.w
+  row = Math.max(row, page.h)
+}
+const whole = new Page(WIDE, y + row)
+for (const [page, x, y] of placed) for (let j = 0; j < page.h; j++) page.rgb.copy(whole.rgb, ((y + j) * WIDE + x) * 3, j * page.w * 3, (j * page.w + Math.min(page.w, WIDE - x)) * 3)
+const out = o.out ?? join(dir, 'sprites.png')
+whole.save(out)
+for (const a of list) console.log(`${a.name}: ${a.frames.length} × ${a.w}×${a.h} texels, ${a.scale} for each unit, ${a.seconds} s`)
+const used = all.reduce((sum, a) => sum + a.frames.length * a.w * a.h, 0)
+console.log(`${out}\natlas ${side}×${side}, ${Math.round(100 * used / side / side)}% in use; open ${ms.toFixed(0)} ms in Node`)
+
+if (o.clip) for (const a of list) {
+  if (a.frames.length < 2) continue
+  const k = Math.min(3, Math.max(1, Math.floor(700 / a.h)))
+  const [w, h] = [a.w * k + a.w * k % 2, a.h * k + a.h * k % 2]
+  const pages = a.frames.map((_, i) => { const p = new Page(w, h, [58, 60, 78]); p.frame(a, i, 0, 0, k); return p.rgb })
+  const total = Math.round(Math.min(10, Math.max(3, a.seconds * 4)) * 60)
+  const film = Buffer.concat(Array.from({ length: total }, (_, t) => pages[Math.floor(t / 60 / a.seconds % 1 * pages.length)]))
+  const file = join(dir, `${a.name}.mp4`)
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${w}x${h}`, '-r', '60', '-i', '-', '-c:v', 'libx264', '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file], { input: film })
+  console.log(file)
+}

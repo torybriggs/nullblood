@@ -1,0 +1,87 @@
+#!/bin/sh
+# Remove the build stores that no build used for 3 hours, or whose checkout does not exist any more: tools/clean [--list | --memory]
+# Below 40 GB of free disk the limit is 1 hour. KEEP_MINUTES is another limit.
+# There are three kinds in ~/.cache/ichor, and a build or a test makes each one again (a cold build takes about one minute):
+# - build/<checkout>/<game> of `tools/build`, and publish-<number>/<game> of an old `tools/publish`: the folders `k2-cache` and `k2-objects` and nothing else.
+# - tests/<checkout>/<number> of `tools/native-tests`: only the folders and files that Blood makes in a test.
+# It removes a folder only when it has exactly this form. --list only shows size, age and checkout.
+# It also ends our test workers and headless browsers that lost their parent: nobody waits for them, and each keeps its memory.
+# --memory shows the memory of the Mac and of our programs, and ends only the lost ones. It never ends a program of the user, and never Safari.
+# `tools/merge` starts it after each merge. STORES and DISK_FREE are another folder and a false number for a test.
+set -eu
+. "$(dirname "$0")/lib/help.sh"
+. "$(dirname "$0")/lib/os.sh"
+. "$(dirname "$0")/lib/memory.sh"
+self=$(cd "$(dirname "$0")" && pwd)/clean
+cd "${STORES:-$HOME/.cache/ichor}"
+free() { echo "${DISK_FREE:-$(disk_gb)}"; }
+minutes=${KEEP_MINUTES:-$(free | awk '{ print ($1 < 40 ? 60 : 180) }')}
+
+# A build writes in its store or in its lock.
+used() { [ -n "$(find "$1" "$1.lock" -mmin "-$minutes" -print -quit 2>/dev/null)" ]; }
+gone() { home=$(cat "$1.lock" 2>/dev/null || true); [ -n "$home" ] && [ ! -d "$home" ]; }
+# Also a tool without a lock can use a store.
+opened() { lsof -n -c blood -Fn 2>/dev/null | grep -qF "$PWD/$1/"; }
+
+# Is it a store of ours, with nothing else in it, and no link on the way?
+ours() {
+  [ ! -L "${1%/*}" ] && [ ! -L "$1" ] && [ -d "$1" ] || return 1
+  case $1 in
+  build/????????????/* | publish-[0-9]*/*) [ "$(ls -A "$1" | tr '\n' ' ')" = 'k2-cache k2-objects ' ] && folders "$1" ;;
+  tests/????????????/[0-9]) made "$1" || { [ "$(ls -A "$1" | tr '\n' ' ')" = 'check test ' ] && folders "$1" && made "$1/check" && made "$1/test"; } ;;
+  *) return 1 ;;
+  esac
+}
+folders() { for f in "$1"/*; do [ -d "$f" ] && [ ! -L "$f" ] || return 1; done; }
+made() { [ -d "$1/k2-cache" ] && ! ls -A "$1" | grep -qvxE 'k2|k2-(cache|objects|reach|tests|staged-checkout|staged-checkout\.lock|test\.lock)|k2\.init\.lock|ffi-symbols|test-runs' && [ -z "$(find "$1" -maxdepth 1 -type l)" ]; }
+
+# A new build or test can start at this moment. The store gets another name first, so that one starts with an empty store, and an old one takes it back.
+if [ "${1:-}" = --remove ]; then # For `build` this process has the lock of the store.
+  { gone "$2" || ! used "$2"; } && ours "$2" && ! opened "$2" || exit 0
+  mv "$2" "$2.old-$$"
+  if opened "$2.old-$$"; then mv -n "$2.old-$$" "$2"; else rm -rf "$2.old-$$"; echo removed; fi
+  exit
+fi
+
+# Parent 1, a start 5 minutes ago or more, and a folder of ours. A job that a person or a thread started in the background is none of these two kinds.
+folders="$HOME/\.cache/ichor/$(git -C "$(dirname "$self")" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree /|/p' | tr -d '\n')"
+home() { lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | grep -Eq "^(${OUR_FOLDERS:-$folders})"; }
+ps -axo pid=,ppid=,etime=,command= | awk '$2 == 1 && (split($3, t, /[-:]/) > 2 || t[1] >= '"${LOST_MINUTES:-5}"')' |
+  grep -E 'node --test-concurrency=0 .*\.test\.mjs|--headless.*playwright_|playwright_.*--headless' | while read -r pid parent age command; do
+  home "$pid" || continue
+  if [ "${1:-}" = --list ]; then echo "lost process $pid $age $command" | cut -c1-200; else kill "$pid" 2>/dev/null && echo "ended lost process $pid" || true; fi
+done
+
+if [ "${1:-}" = --memory ]; then
+  memory
+  # The commands of our programs. A kind of program has one line: how many, and their memory together.
+  ps -axo rss=,command= | awk '
+    $2 ~ /\/z?sh$/ { next }
+    /--headless/ && /playwright/ { add("headless browsers") } /\.cache\/ichor\/webkit\// { add("WebKit tests") }
+    /node .*tools\/serve/ { add("servers") } /\.blood\/|(^| )blood (build|test|check)/ { add("Blood") }
+    /node .*\.test\.mjs/ { add("host tests") }
+    function add(kind) { n[kind]++; mb[kind] += $1 / 1024 }
+    END { for (kind in n) printf "%s: %d, %.0f MB\n", kind, n[kind], mb[kind] }' | sort
+  driver_warning
+  exit
+fi
+
+before=$(free)
+count=0
+for store in build/*/*/ tests/*/[0-9]/ publish-[0-9]*/*/; do
+  store=${store%/}
+  [ -e "$store" ] || continue
+  ours "$store" || { echo "kept $store: it has $(ls -A "$store" | tr '\n' ' ')"; continue; }
+  if [ "${1:-}" = --list ]; then
+    state=old; ! used "$store" || state=used; ! gone "$store" || state=gone
+    echo "$(du -sm "$store" | cut -f1) MB $state $(changed_at "$store" 2>/dev/null) $store $(cat "$store.lock" 2>/dev/null || true)"
+    continue
+  fi
+  gone "$store" || ! used "$store" || continue
+  case $store in
+  build/*) done=$(try_lock "$store.lock" "$self" --remove "$store" || true) ;; # Only `tools/build` uses this lock.
+  *) done=$("$self" --remove "$store" || true) ;;
+  esac
+  [ -z "$done" ] || count=$((count + 1))
+done
+[ "${1:-}" = --list ] || echo "clean: $count stores removed, free disk $before GB before and $(free) GB after"

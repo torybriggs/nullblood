@@ -1,0 +1,128 @@
+namespace nullblood.post
+
+@budget(max_heap_allocs: 0)
+priv fn encode(post: Post, mut g: nullblood.gfx.Gpu, settings: Settings) -> u64 {
+    g.clear()
+    post.run(mut g, settings)
+    g.words.len()
+}
+
+test "bloom skips work and reuses the graph after resize" {
+    let g = nullblood.gfx.Gpu.new(1279, 721, 2)
+    let source = image(mut g, "test", HDR, 1279, 721)
+    let post = Post.create(mut g, source.view)
+    post.run(mut g)
+    let off = encode(post, mut g, Settings { bloom: 0.0 })
+    let full = encode(post, mut g, Settings {})
+    g.graphics = nullblood.gfx.Graphics.of(1)
+    g.width = 1
+    g.height = 1
+    post.resize(mut g, source.view)
+    assert off == encode(post, mut g, Settings {})
+    let quarter = encode(post, mut g, Settings { phone_bloom: true })
+    assert quarter > off && full - off == (quarter - off) * 7
+}
+
+test "jitter stays within half a pixel on an odd surface" {
+    for i in 0..8 {
+        let (x,y) = jitter(i.to_u32(), 773, 431)
+        let (next_x,next_y) = jitter(i.to_u32()+8, 773, 431)
+        assert x == next_x && y == next_y
+        assert (x*773.0).abs() < 0.5 && (y*431.0).abs() < 0.5
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn submit_batches(mut c: Culler, mut g: nullblood.gfx.Gpu, batches: [Batch]) {
+    g.clear()
+    c.prepare(mut g, batches)
+    c.run(mut g)
+    c.draw(mut g, 0, 0)
+    c.draw(mut g, 3, 1)
+}
+
+test "indirect commands use local counts and firstInstance zero in each view" {
+    let g = nullblood.gfx.Gpu.new(64, 64, 2)
+    let frame = uniform(mut g, "frame", 384)
+    let instances = g.buffer(nullblood.gfx.BufferDesc { label: "models", size: 300*80, usage: nullblood.gfx.BUFFER_STORAGE })
+    let c = Culler.create(mut g, 300, 3, 4)
+    c.rebind(mut g, frame, [instances])
+    let a = Batch { first_index: 0, index_count: 12, base_vertex: 4, first: 1, count: 128, radius: 1.0 }
+    let b = Batch { first_index: 12, index_count: 36, base_vertex: 16, first: 170, count: 129, radius: 2.0, shadow: false }
+    c.prepare(mut g, [a,b])
+    c.run(mut g)
+    c.draw(mut g, 0, 0)
+    c.draw(mut g, 3, 1)
+    submit_batches(mut c, mut g, [a,b])
+    assert c.args.len() == 10 && c.args[1] == 0 && c.args[4] == 0 && c.args[9] == 0
+    assert c.args[5] == 36 && c.args[7] == 12 && c.args[8] == 16
+    assert c.tasks.len() == 24 && c.tasks[5] == 1 && c.tasks[21] == 0
+    assert c.tasks[18] == 128 && c.tasks[19] == 1 && c.tasks[23] == 2
+    c.prepare(mut g, [])
+    assert c.tasks.is_empty() && c.args.is_empty() && c.starts.is_empty()
+}
+
+test "temporal upscale keeps display dimensions across changes of input scale" {
+    let g = nullblood.gfx.Gpu.new(1281, 723, 2)
+    let hdr = image(mut g, "color", HDR, 641, 362)
+    let depth = image(mut g, "depth", "depth32float", 641, 362)
+    let motion = image(mut g, "motion", "rg16float", 641, 362)
+    let taa = Taa.create(mut g, hdr.view, depth.view, motion.view, 641, 362)
+    assert taa.history.width == 1281 && taa.history.height == 723
+    taa.run(mut g, Camera {})
+    assert taa.valid
+    g.width = 961
+    g.height = 543
+    taa.resize(mut g, hdr.view, depth.view, motion.view, 641, 362)
+    assert !taa.valid && taa.history.width == 961 && taa.history.height == 543
+}
+
+@budget(max_heap_allocs: 0)
+priv fn camera_frame(mut g: nullblood.gfx.Gpu, lens: Lens, meter: Meter, post: Post, options: Optics) -> u64 {
+    g.clear()
+    post.prepare(mut g)
+    meter.prepare(mut g, 1.0/60.0)
+    lens.prepare(mut g, Camera {}, options)
+    lens.draw(mut g, options)
+    meter.draw(mut g)
+    post.draw(mut g)
+    g.words.len()
+}
+
+test "the meter and both lens passes reuse the graph" {
+    let g = nullblood.gfx.Gpu.new(641, 361, 2)
+    let color = image(mut g, "color", HDR, 321, 181)
+    let depth = image(mut g, "depth", "depth32float", 321, 181)
+    let velocity = image(mut g, "motion", "rg16float", 321, 181)
+    let taa = Taa.create(mut g, color.view, depth.view, velocity.view, 321, 181)
+    let lens = Lens.create(mut g, taa, depth.view, velocity.view)
+    let post = Post.create(mut g, taa.view)
+    let meter = Meter.create(mut g, taa.view, post)
+    let both = Optics { shutter: 0.5, radius: 3.0 }
+    post.prepare(mut g)
+    meter.prepare(mut g, 0.0, true)
+    lens.prepare(mut g, Camera { cut: true }, both)
+    lens.draw(mut g, both)
+    meter.draw(mut g)
+    post.draw(mut g)
+    let off = camera_frame(mut g, lens, meter, post, Optics {})
+    let one = camera_frame(mut g, lens, meter, post, Optics { shutter: 0.5 })
+    assert one > off && camera_frame(mut g, lens, meter, post, both) > one
+}
+
+test "the wide bloom works at each quality, and it keeps its form after resize" {
+    let g = nullblood.gfx.Gpu.new(1200, 900, 1)
+    let source = image(mut g, "test", HDR, 1200, 900)
+    let post = Post.create(mut g, source.view)
+    post.run(mut g)
+    let off = encode(post, mut g, Settings {})
+    post.widen(mut g, source.view)
+    post.run(mut g)
+    // Four images down, three up.
+    let medium = encode(post, mut g, Settings {})
+    assert (medium - off) % 7 == 0 && medium > off
+    g.graphics = nullblood.gfx.Graphics.of(2)
+    post.resize(mut g, source.view)
+    // Five down, four up.
+    assert (encode(post, mut g, Settings {}) - off) * 7 == (medium - off) * 9
+}

@@ -1,0 +1,264 @@
+namespace nullblood.box2d
+
+/// A pair of fixtures with fat boxes that overlap. It lives until the boxes separate.
+@derive(Copy)
+struct Contact {
+    fixture_a: u32 = 0
+    fixture_b: u32 = 0
+    child_a: u32 = 0
+    child_b: u32 = 0
+    a: u32 = 0
+    b: u32 = 0
+    manifold: Manifold = Manifold {}
+    friction: f64 = 0.0
+    restitution: f64 = 0.0
+    toi: f64 = 1.0
+    toi_count: u32 = 0
+    toi_known: bool = false
+    enabled: bool = true
+    touching: bool = false
+    island: bool = false
+    filter: bool = false
+}
+
+/// Center of mass and velocity of a body while an island is solved.
+@derive(Copy)
+struct State { c: V2 = V2 {}, a: f64 = 0.0, v: V2 = V2 {}, w: f64 = 0.0 }
+
+@derive(Copy)
+struct Step { dt: f64 = 0.0, inv_dt: f64 = 0.0, inv_dt0: f64 = 0.0, ratio: f64 = 1.0, velocity: u32 = 0, position: u32 = 0, warm: bool = true }
+fn Step.begin(mut s: Step, dt: f64) {
+    if s.dt > 0.0 { s.inv_dt0 = s.inv_dt }
+    s.dt = dt
+    s.inv_dt = if dt == 0.0 { 0.0 } else { 1.0 / dt }
+    s.ratio = dt * s.inv_dt0
+}
+
+@derive(Copy)
+struct ConstraintPoint {
+    ra: V2 = V2 {}
+    rb: V2 = V2 {}
+    normal_impulse: f64 = 0.0
+    tangent_impulse: f64 = 0.0
+    normal_mass: f64 = 0.0
+    tangent_mass: f64 = 0.0
+    bias: f64 = 0.0
+}
+
+/// What the solver needs from a contact. It exists for one island.
+@derive(Copy)
+struct Constraint {
+    contact: u32
+    a: u32
+    b: u32
+    ma: f64
+    mb: f64
+    ia: f64
+    ib: f64
+    center_a: V2
+    center_b: V2
+    radius_a: f64
+    radius_b: f64
+    friction: f64
+    restitution: f64
+    manifold: Manifold
+    /// The block solver can lower this below the count of the manifold.
+    count: u64
+    normal: V2 = V2 {}
+    points: [ConstraintPoint; 2] = [ConstraintPoint {}; 2]
+    k11: f64 = 0.0
+    k12: f64 = 0.0
+    k22: f64 = 0.0
+    /// The inverse of k.
+    n11: f64 = 0.0
+    n12: f64 = 0.0
+    n22: f64 = 0.0
+}
+
+/// Positions are known: find the arms, the masses and the bounce.
+fn Constraint.prepare(mut c: Constraint, states: [State]) {
+    let sa = states[c.a]
+    let sb = states[c.b]
+    let wm = c.manifold.world(Xf.at(sa.c, sa.a, c.center_a), c.radius_a, Xf.at(sb.c, sb.a, c.center_b), c.radius_b)
+    let n = wm.normal
+    let t = n.right()
+    c.normal = n
+    let mass = c.ma + c.mb
+    for i in 0..c.count {
+        let ra = wm.points[i].sub(sa.c)
+        let rb = wm.points[i].sub(sb.c)
+        c.points[i].ra = ra
+        c.points[i].rb = rb
+        let na = ra.cross(n)
+        let nb = rb.cross(n)
+        let kn = mass + c.ia * na * na + c.ib * nb * nb
+        c.points[i].normal_mass = if kn > 0.0 { 1.0 / kn } else { 0.0 }
+        let ta = ra.cross(t)
+        let tb = rb.cross(t)
+        let kt = mass + c.ia * ta * ta + c.ib * tb * tb
+        c.points[i].tangent_mass = if kt > 0.0 { 1.0 / kt } else { 0.0 }
+        let speed = n.dot(sb.v) + n.dot(spin(sb.w, rb)) - n.dot(sa.v) - n.dot(spin(sa.w, ra))
+        c.points[i].bias = if speed < -1.0 { -c.restitution * speed } else { 0.0 }
+    }
+    if c.count == 2 {
+        let a1 = c.points[0].ra.cross(n)
+        let b1 = c.points[0].rb.cross(n)
+        let a2 = c.points[1].ra.cross(n)
+        let b2 = c.points[1].rb.cross(n)
+        let k11 = mass + c.ia * a1 * a1 + c.ib * b1 * b1
+        let k22 = mass + c.ia * a2 * a2 + c.ib * b2 * b2
+        let k12 = mass + c.ia * a1 * a2 + c.ib * b1 * b2
+        let det = k11 * k22 - k12 * k12
+        if k11 * k11 < 1000.0 * det {
+            if det != 0.0 { det = 1.0 / det }
+            c.k11 = k11
+            c.k12 = k12
+            c.k22 = k22
+            c.n11 = det * k22
+            c.n12 = -det * k12
+            c.n22 = det * k11
+        } else {
+            // The two points are almost one point: use only the first.
+            c.count = 1
+        }
+    }
+}
+
+fn Constraint.warm_start(c: Constraint, mut states: [State]) {
+    let sa = states[c.a]
+    let sb = states[c.b]
+    let t = c.normal.right()
+    for i in 0..c.count {
+        let p = c.points[i]
+        let push = mix(p.normal_impulse, c.normal, p.tangent_impulse, t)
+        sa.w -= c.ia * p.ra.cross(push)
+        sa.v = sa.v.sub(push.scale(c.ma))
+        sb.w += c.ib * p.rb.cross(push)
+        sb.v = sb.v.add(push.scale(c.mb))
+    }
+    states[c.a] = sa
+    states[c.b] = sb
+}
+
+/// The speed of B at the point, as A sees it.
+@inline
+fn ConstraintPoint.slip(p: ConstraintPoint, sa: State, sb: State) -> V2 {
+    sb.v.add(spin(sb.w, p.rb)).sub(sa.v).sub(spin(sa.w, p.ra))
+}
+
+fn Constraint.solve_velocity(mut c: Constraint, mut states: [State]) {
+    let sa = states[c.a]
+    let sb = states[c.b]
+    let n = c.normal
+    let t = n.right()
+    for i in 0..c.count {
+        let p = c.points[i]
+        let limit = c.friction * p.normal_impulse
+        let sum = clamp(p.tangent_impulse + p.tangent_mass * -p.slip(sa, sb).dot(t), -limit, limit)
+        let push = t.scale(sum - p.tangent_impulse)
+        c.points[i].tangent_impulse = sum
+        sa.v = sa.v.sub(push.scale(c.ma))
+        sa.w -= c.ia * p.ra.cross(push)
+        sb.v = sb.v.add(push.scale(c.mb))
+        sb.w += c.ib * p.rb.cross(push)
+    }
+    if c.count == 1 {
+        let p = c.points[0]
+        let sum = more(p.normal_impulse + -p.normal_mass * (p.slip(sa, sb).dot(n) - p.bias), 0.0)
+        let push = n.scale(sum - p.normal_impulse)
+        c.points[0].normal_impulse = sum
+        sa.v = sa.v.sub(push.scale(c.ma))
+        sa.w -= c.ia * p.ra.cross(push)
+        sb.v = sb.v.add(push.scale(c.mb))
+        sb.w += c.ib * p.rb.cross(push)
+    } else if c.count == 2 {
+        c.solve_block(mut sa, mut sb)
+    }
+    states[c.a] = sa
+    states[c.b] = sb
+}
+
+/// Both points at once: tries the four cases of "the point pushes" and "the point separates".
+fn Constraint.solve_block(mut c: Constraint, mut sa: State, mut sb: State) {
+    let n = c.normal
+    let p = c.points[0]
+    let q = c.points[1]
+    let old = V2 { x: p.normal_impulse, y: q.normal_impulse }
+    let b = V2 { x: p.slip(sa, sb).dot(n) - p.bias, y: q.slip(sa, sb).dot(n) - q.bias }
+    b.x -= c.k11 * old.x + c.k12 * old.y
+    b.y -= c.k12 * old.x + c.k22 * old.y
+    let x = V2 { x: -(c.n11 * b.x + c.n12 * b.y), y: -(c.n12 * b.x + c.n22 * b.y) }
+    if !(x.x >= 0.0 && x.y >= 0.0) {
+        x = V2 { x: -p.normal_mass * b.x }
+        if !(x.x >= 0.0 && c.k12 * x.x + b.y >= 0.0) {
+            x = V2 { y: -q.normal_mass * b.y }
+            if !(x.y >= 0.0 && c.k12 * x.y + b.x >= 0.0) {
+                x = V2 {}
+                if !(b.x >= 0.0 && b.y >= 0.0) { return }
+            }
+        }
+    }
+    let p1 = n.scale(x.x - old.x)
+    let p2 = n.scale(x.y - old.y)
+    sa.v = p1.scale(-c.ma).add(p2.scale(-c.ma)).add(sa.v)
+    sa.w -= c.ia * (p.ra.cross(p1) + q.ra.cross(p2))
+    sb.v = p1.scale(c.mb).add(p2.scale(c.mb)).add(sb.v)
+    sb.w += c.ib * (p.rb.cross(p1) + q.rb.cross(p2))
+    c.points[0].normal_impulse = x.x
+    c.points[1].normal_impulse = x.y
+}
+
+/// Moves the bodies apart. Returns the lowest separation. `moves_a` and `moves_b`: the body can move.
+fn Constraint.solve_position(c: Constraint, mut states: [State], rate: f64, moves_a: bool, moves_b: bool) -> f64 {
+    let ma = if moves_a { c.ma } else { 0.0 }
+    let ia = if moves_a { c.ia } else { 0.0 }
+    let mb = if moves_b { c.mb } else { 0.0 }
+    let ib = if moves_b { c.ib } else { 0.0 }
+    let sa = states[c.a]
+    let sb = states[c.b]
+    let m = c.manifold
+    let lowest = 0.0
+    for i in 0..m.count {
+        let xa = Xf.at(sa.c, sa.a, c.center_a)
+        let xb = Xf.at(sb.c, sb.a, c.center_b)
+        let normal = V2 {}
+        let point = V2 {}
+        let gap = 0.0
+        match m.kind {
+            .Circles => {
+                let pa = xa.out(m.point)
+                let pb = xb.out(m.points[0].local)
+                normal = pb.sub(pa).unit()
+                point = mix(0.5, pa, 0.5, pb)
+                gap = pb.dot(normal) - pa.dot(normal) - c.radius_a - c.radius_b
+            }
+            .FaceA => {
+                normal = xa.q.turn(m.normal)
+                point = xb.out(m.points[i].local)
+                gap = point.dot(normal) - xa.out(m.point).dot(normal) - c.radius_a - c.radius_b
+            }
+            .FaceB => {
+                normal = xb.q.turn(m.normal)
+                point = xa.out(m.points[i].local)
+                gap = point.dot(normal) - xb.out(m.point).dot(normal) - c.radius_a - c.radius_b
+                normal = normal.neg()
+            }
+            .Unset => { return lowest }
+        }
+        let ra = point.sub(sa.c)
+        let rb = point.sub(sb.c)
+        lowest = less(lowest, gap)
+        let error = clamp(rate * (gap + LINEAR_SLOP), -0.2, 0.0)
+        let na = ra.cross(normal)
+        let nb = rb.cross(normal)
+        let k = ma + mb + ia * na * na + ib * nb * nb
+        let push = normal.scale(if k > 0.0 { -error / k } else { 0.0 })
+        sa.c = sa.c.sub(push.scale(ma))
+        sa.a -= ia * ra.cross(push)
+        sb.c = sb.c.add(push.scale(mb))
+        sb.a += ib * rb.cross(push)
+    }
+    states[c.a] = sa
+    states[c.b] = sb
+    lowest
+}

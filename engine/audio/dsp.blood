@@ -1,0 +1,138 @@
+/// Fast, allocation-free signal math. The polynomials, the state-variable filter and `poly_blep`
+/// come from Blood's `pkg/audio` (MIT, Anomaly). That package needs file access, so the engine
+/// cannot depend on it.
+namespace nullblood.audio
+
+/// Samples per second. The host opens its audio at this rate.
+pub const RATE: f32 = 48000.0
+/// Samples per control step. Filters, glides and pans change once for each block.
+priv const BLOCK: u64 = 32
+
+priv const LOG2_E: f32 = 1.44269504
+
+@inline
+priv fn limit(x: f32, lo: f32, hi: f32) -> f32 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
+
+@inline
+priv fn quiet(x: f32) -> f32 { if x.abs() < 1.0e-15 { 0.0 } else { x } }
+
+@inline
+priv fn exp2(x: f32) -> f32 {
+    let c = limit(x, -60.0, 60.0)
+    let whole = std.f32.floor(c + 0.5)
+    let f = c - whole
+    let power = std.f32.from_bits((whole.to_i32() + 127).to_u32() << 23)
+    power * (1.0 + f * (0.69314718 + f * (0.24022651 + f * (0.05550411 + f * (0.00961813 + f * 0.00133336)))))
+}
+
+/// The pitch factor of `x` cents.
+@inline
+priv fn cents(x: f32) -> f32 { if x == 0.0 { 1.0 } else { exp2(x / 1200.0) } }
+
+@inline
+priv fn exp(x: f32) -> f32 { exp2(x * LOG2_E) }
+
+/// Goes from `from` to `to` on a log scale. `part` is 0 to 1.
+@inline
+priv fn glide(from: f32, to: f32, part: f32) -> f32 {
+    if from == to { return from }
+    from * exp2(std.f32.log2(to / from) * part)
+}
+
+/// The factor for each step that makes a value fall by 60 dB in `seconds`.
+@inline
+priv fn fall(seconds: f32, steps_per_second: f32) -> f32 { exp(-6.9077553 / (limit(seconds, 0.0005, 1.0e6) * steps_per_second)) }
+
+@inline
+priv fn tanh(x: f32) -> f32 {
+    let c = limit(x, -4.97, 4.97)
+    let q = c * c
+    c * (135135.0 + q * (17325.0 + q * (378.0 + q))) / (135135.0 + q * (62370.0 + q * (3150.0 + q * 28.0)))
+}
+
+@inline
+priv fn wrap(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// `sin(2 pi phase)` for a phase of 0 to 1.
+@inline
+priv fn sine(phase: f32) -> f32 { std.simd.f32x4.lane(sine4(std.simd.f32x4.splat(wrap(phase))), 0) }
+
+@inline
+priv fn wrap4(u: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0)
+    std.simd.f32x4.select(u >= one, u - one, u)
+}
+
+/// Lanes must be 0 to 1.
+@inline
+priv fn sine4(t: simd<f32, 4>) -> simd<f32, 4> {
+    let quarter = std.simd.f32x4.splat(0.25)
+    let v = std.simd.f32x4.select(t >= quarter, t - quarter, t + std.simd.f32x4.splat(0.75))
+    let y = std.simd.f32x4.abs(v - std.simd.f32x4.splat(0.5)) * std.simd.f32x4.splat(4.0) - std.simd.f32x4.splat(1.0)
+    let q = y * y
+    let p = std.simd.f32x4.splat(0.0001515) * q - std.simd.f32x4.splat(0.0046738)
+    let r = (p * q + std.simd.f32x4.splat(0.0796897)) * q - std.simd.f32x4.splat(0.6459637)
+    y * (r * q + std.simd.f32x4.splat(1.5707963))
+}
+
+/// The correction that removes the aliasing of a step at phase 0.
+@inline
+priv fn poly_blep4(t: simd<f32, 4>, dt: simd<f32, 4>) -> simd<f32, 4> {
+    let one = std.simd.f32x4.splat(1.0)
+    let a = t / dt
+    let b = (t - one) / dt
+    let start = a + a - a * a - one
+    let end = b * b + b + b + one
+    std.simd.f32x4.select(t < dt, start, std.simd.f32x4.select(t > one - dt, end, std.simd.f32x4.splat(0.0)))
+}
+
+/// A random generator for sound variation only. The simulation has its own.
+@inline
+priv fn next_random(mut state: u32) -> u32 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    state = x
+    x
+}
+
+/// 0 to 1.
+@inline
+priv fn random01(mut state: u32) -> f32 { (next_random(mut state) >> 8).to_f32() * (1.0 / 16777216.0) }
+
+/// -1 to 1.
+@inline
+priv fn random11(mut state: u32) -> f32 { random01(mut state) * 2.0 - 1.0 }
+
+/// A state-variable filter (Andrew Simper). It stays stable while the cutoff moves.
+@derive(Copy)
+pub struct Svf {
+    s1: f32 = 0.0
+    s2: f32 = 0.0
+    k: f32 = 1.4142
+    a1: f32 = 0.0
+    a2: f32 = 0.0
+    a3: f32 = 0.0
+}
+
+pub fn Svf.tune(mut f: Svf, cutoff: f32, q: f32) {
+    let w = 3.14159265 * limit(cutoff, 12.0, RATE * 0.42) / RATE
+    let w2 = w * w
+    let g = w * (15.0 - w2) / (15.0 - 6.0 * w2)
+    f.k = 1.0 / limit(q, 0.4, 60.0)
+    f.a1 = 1.0 / (1.0 + g * (g + f.k))
+    f.a2 = g * f.a1
+    f.a3 = g * f.a2
+}
+
+/// Gives (low, band, high).
+@inline
+pub fn Svf.step(mut f: Svf, x: f32) -> (f32, f32, f32) {
+    let v3 = x - f.s2
+    let v1 = f.a1 * f.s1 + f.a2 * v3
+    let v2 = f.s2 + f.a2 * f.s1 + f.a3 * v3
+    f.s1 = 2.0 * v1 - f.s1
+    f.s2 = 2.0 * v2 - f.s2
+    (v2, v1, x - f.k * v1 - v2)
+}

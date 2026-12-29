@@ -1,0 +1,266 @@
+/// What is around each level: a sea of mist in the light of the moon, the lamps of a town below it, far islands and paper lanterns.
+/// It takes its colors from the look of the level and not from its fog, so that it is also right for a level that a visitor made.
+namespace lablevel
+
+/// The mist is this far below the lowest stone, in meters.
+const BELOW: f32 = 13.0
+const LANTERNS: u32 = 64
+
+/// `frame.params[0]`: the height of the mist, then the place of the moon in the sky.
+const AROUND: str = r"
+fn far_light(d: vec3f) -> vec3f {
+    let flat_d = normalize(vec3f(d.x, 0.004, d.z));
+    return fogged(textureSampleLevel(sky_cube, sky_sampler, flat_d, 0).rgb, flat_d, 20000.0);
+}
+/// The air in front of a far thing, and the mist at its foot.
+fn far_air(in: SurfaceIn, reach: f32) -> vec4f {
+    let foot = exp(-max(in.world.y - frame.params[0].x, 0.0) * 0.42);
+    let hidden = clamp(1.0 - exp(-in.distance / reach) * (1.0 - foot), 0.0001, 1.0);
+    return vec4f(far_light(-in.view) * hidden, hidden);
+}
+"
+const MIST: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.world.xz * 0.032 + frame.time.x * vec2f(0.006, 0.0035);
+    let bend = fbm(p * 0.7, 2) * 1.3;
+    let mass = fbm(p + bend, 4);
+    let moon = normalize(frame.params[0].yzw);
+    let toward = fbm(p + bend + normalize(moon.xz) * 0.12, 3);
+    let lit = saturate(0.42 + (mass - toward) * 2.6);
+    let far = far_light(-in.view);
+    let bright = max(dot(far, vec3f(0.3, 0.5, 0.2)), 0.004);
+    var light = far * mix(0.22, 1.25, lit * smoothstep(0.15, 0.75, mass));
+    // The way of the moon on the mist.
+    let lane = pow(saturate(dot(normalize(vec3f(-in.view.x, 0.0, -in.view.z)), normalize(vec3f(moon.x, 0.0, moon.z)))), 24.0);
+    light += frame.sunlight.rgb * lane * lit * lit * smoothstep(10.0, 120.0, in.distance) * 0.10;
+    // A town: some places have a lamp below the mist.
+    var town = 0.0;
+    for (var k = 0; k < 2; k++) {
+        let q = in.world.xz / (4.2 + 4.6 * f32(k)) + f32(k) * 17.3;
+        let cell = floor(q);
+        let r = hash21(cell);
+        let off = q - cell - 0.5 - 0.5 * (vec2f(hash21(cell + 7.1), hash21(cell + 3.7)) - 0.5);
+        town += step(0.62, r) * (max(exp(-dot(off, off) * 34.0) - 0.12, 0.0) * 0.7 + exp(-dot(off, off) * 220.0) * 1.6) * (0.75 + 0.25 * sin(frame.time.x * (0.6 + r) + r * 40.0));
+    }
+    let quarter = smoothstep(0.42, 0.62, value_noise(in.world.xz * 0.021 + 5.0));
+    light += vec3f(1.0, 0.52, 0.17) * town * quarter * (1.0 - smoothstep(0.35, 0.75, mass)) * sqrt(bright) * 1.7;
+    (*s).color = vec3f(0);
+    (*s).metal = 1.0;           // Black metal takes no light, so the level has no shadow on the mist.
+    (*s).rough = 1.0;
+    (*s).mirror = 0.0;
+    (*s).normal = vec3f(0, 1, 0);
+    (*s).glow = mix(far, light, exp(-in.distance / 130.0));
+    (*s).air = vec4f(0, 0, 0, 0.0001);
+}
+"
+const FAR: str = "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).mirror = 0.0; (*s).air = far_air(in, 120.0); }"
+/// `data` is the light. A paper lantern is brightest near its flame.
+const PAPER: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    (*s).color = vec3f(0);
+    (*s).mirror = 0.0;
+    (*s).rough = 1.0;
+    (*s).glow = in.data.xyz * mix(1.5, 0.45, saturate(in.uv.y * in.data.w)) * (0.6 + 0.4 * saturate(dot(in.normal, in.view)));
+    (*s).air = far_air(in, 220.0);
+}
+"
+const MOON: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.normal.xy * 2.6 + 4.0;
+    let sea = smoothstep(0.38, 0.62, fbm(p + fbm(p * 1.7, 2), 4));
+    (*s).color = vec3f(0);
+    (*s).mirror = 0.0;
+    (*s).glow = in.data.xyz * mix(1.0, 0.62, sea) * (0.7 + 0.3 * saturate(dot(in.normal, in.view)));
+    (*s).air = vec4f(0, 0, 0, 0.0001);
+}
+"
+
+/// A rock with trees that hangs in the air.
+@derive(Copy)
+priv struct Island { at: math.Vec3, size: f32, turn: f32, seed: u32 }
+
+struct Backdrop {
+    mist: nullblood.r3d.Group
+    moon: nullblood.r3d.Group
+    crags: nullblood.r3d.Group
+    rocks: nullblood.r3d.Group
+    tops: nullblood.r3d.Group
+    trees: nullblood.r3d.Group
+    lights: nullblood.r3d.Group
+    lanterns: nullblood.r3d.Group
+    rock: nullblood.r3d.MaterialId
+    grass: nullblood.r3d.MaterialId
+    leaf: nullblood.r3d.MaterialId
+    dark: nullblood.r3d.MaterialId
+    islands: Vec<Island>
+    list: Vec<nullblood.r3d.Instance>
+    level: f32 = 0.0
+    /// Just before the moon, for its halo.
+    moon_at: math.Vec3 = math.Vec3.ZERO
+}
+
+fn Backdrop.open(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, tree: nullblood.r3d.Mesh, leaf: nullblood.r3d.MaterialId) -> Backdrop {
+    let rock = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x6d6880), second: nullblood.r3d.rgb(0x37344a), mottle: 0.8, rough: 0.95, finish: .Stone, size: 2.2, relief: 1.6 })
+    let grass = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x3d5c46), second: nullblood.r3d.rgb(0x26392f), mottle: 0.8, rough: 1.0, finish: .Soil, size: 1.2 })
+    let dark = s.material(nullblood.r3d.Material { color: math.Vec3.ZERO, rough: 1.0 })
+    let far = s.look(mut g, "$AROUND$FAR")
+    let paper = s.look(mut g, "$AROUND$PAPER")
+    let sheet = s.mesh(nullblood.r3d.cylinder(900.0, 0.02, 900.0, 0.0, 64))
+    let ball = s.mesh(nullblood.r3d.sphere(1.0, 32))
+    let lantern = s.mesh(nullblood.r3d.lathe([v(0.0, -0.02), v(0.26, 0.0), v(0.34, 0.2), v(0.38, 0.5), v(0.33, 0.74), v(0.14, 0.88), v(0.0, 0.9)], 16))
+    Backdrop {
+        mist: s.group(sheet, [], s.look(mut g, "$AROUND$MIST"), false)
+        moon: s.group(ball, [], s.look(mut g, MOON), false)
+        crags: s.group(s.mesh(crag(1.0, 11)), [], far, false)
+        rocks: s.group(s.mesh(crag(0.0, 5)), [], far, false)
+        tops: s.group(s.mesh(turf()), [], far, false)
+        trees: s.group(tree, [], far, false)
+        lights: s.group(ball, [], paper, false)
+        lanterns: s.group(lantern, [], paper, false)
+        rock, grass, leaf, dark, islands: islands(), list: Vec.with_capacity<nullblood.r3d.Instance>(256)
+    }
+}
+
+/// Puts a rock below each floor, and takes an island away where the level is.
+fn Backdrop.lay(mut b: Backdrop, mut s: nullblood.r3d.Scene, w: World) {
+    let low = w.start.y
+    for o in w.blocks { low = std.f32.min(low, o.at.y) }
+    b.level = low - BELOW
+    b.list.clear()
+    for o in w.blocks {
+        let .Some(deep) = o.root(w.blocks) else { continue }
+        b.list.push(nullblood.r3d.Instance { at: o.at.add(math.Vec3.Y.scale(0.02)), turn: o.turn, scale: math.Vec3.new(o.half.x * 0.985, deep, o.half.z * 0.985), material: b.rock })
+    }
+    s.set(b.crags, b.list)
+
+    let shown: Vec<Island> = []
+    for i in b.islands { if !i.is_in(w.blocks) { shown.push(i) } }
+    let base = low
+    b.list.clear()
+    for i in shown { b.list.push(nullblood.r3d.Instance { at: i.at.add(up(base)), turn: math.Quat.from_rotation_y(i.turn), scale: math.Vec3.new(i.size, i.size * 1.15, i.size), material: b.rock }) }
+    s.set(b.rocks, b.list)
+    b.list.clear()
+    for i in shown { b.list.push(nullblood.r3d.Instance { at: i.at.add(up(base)), turn: math.Quat.from_rotation_y(i.turn), scale: math.Vec3.splat(i.size), material: b.grass }) }
+    s.set(b.tops, b.list)
+    b.list.clear()
+    for i in shown {
+        let r = nullblood.feel.Rand.stream(i.seed, 3)
+        for _ in 0..4 + (i.size * 0.8).to_u32() {
+            let (a, far) = (r.range(0.0, 6.28), i.size * (0.15 + 0.6 * r.unit().sqrt()))
+            b.list.push(nullblood.r3d.Instance { at: i.at.add(math.Vec3.new(a.cos() * far, base + 0.05 * i.size, a.sin() * far)), scale: math.Vec3.new(1.0, r.range(0.8, 1.3), 1.0).scale(r.range(0.8, 1.5)), material: b.leaf })
+        }
+    }
+    s.set(b.trees, b.list)
+    b.list.clear()
+    for i in shown {
+        let r = nullblood.feel.Rand.stream(i.seed, 7)
+        for _ in 0u32..2 {
+            let (a, far) = (r.range(0.0, 6.28), i.size * r.range(0.3, 0.8))
+            b.list.push(nullblood.r3d.Instance { at: i.at.add(math.Vec3.new(a.cos() * far, base + 0.9, a.sin() * far)), scale: math.Vec3.splat(0.24), material: b.dark, data: math.Vec4.new(9.0, 4.4, 1.3, 0.0) })
+        }
+    }
+    s.set(b.lights, b.list)
+}
+
+/// The moon and the lanterns. `won` is the time since the end of the level: then many more go up.
+fn Backdrop.drift(mut b: Backdrop, mut s: nullblood.r3d.Scene, seconds: f32, won: f32) {
+    // The moon stands where its light comes from, but low, so that a player sees it.
+    let flat = math.Vec3.new(s.sun.to.x, 0.0, s.sun.to.z).normalize_or_zero()
+    let to = flat.add(up(0.085)).normalize_or_zero()
+    s.params[0] = math.Vec4.new(b.level, to.x, to.y, to.z)
+    let light = s.sun.color.scale(2.2)
+    // The moon and the mist go with the camera, so that no level comes to their end.
+    let here = math.Vec3.new(s.camera.eye.x, b.level, s.camera.eye.z)
+    s.set(b.mist, [nullblood.r3d.Instance { at: here, material: b.dark }])
+    let sky = here.add(up(BELOW))
+    b.moon_at = sky.add(to.scale(530.0))
+    s.set(b.moon, [nullblood.r3d.Instance { at: sky.add(to.scale(560.0)), scale: math.Vec3.splat(27.0), material: b.dark, data: glow(light) }])
+    b.list.clear()
+    for i in 0..LANTERNS {
+        let r = nullblood.feel.Rand.stream(i, 9)
+        let feast = i >= LANTERNS / 3
+        let rise = r.range(0.5, 1.1) * if feast { 2.2 } else { 1.0 }
+        let high = 46.0
+        let gone = if feast { won * rise - r.range(0.0, 7.0) } else { (seconds * rise + r.range(0.0, high)) % high }
+        if gone <= 0.0 || gone >= high { continue }
+        let (a, far) = (r.range(0.0, 6.28), if feast { r.range(16.0, 64.0) } else { r.range(24.0, 90.0) })
+        let sway = (seconds * r.range(0.2, 0.5) + a * 5.0).sin()
+        // The lanterns of the feast come out of the mist beside the yard.
+        let at = math.Vec3.new(a.cos() * far + sway * 0.8, b.level + gone + if feast { 7.0 } else { 0.0 }, a.sin() * far - 14.0 + sway * 0.5)
+        let grow = std.f32.smoothstep(0.0, 3.0, gone) * (1.0 - std.f32.smoothstep(high - 9.0, high, gone))
+        // One that comes near the camera would cover the picture.
+        grow *= std.f32.smoothstep(12.0, 18.0, at.distance(s.camera.eye))
+        let warm = math.Vec3.new(5.2, 2.0, 0.42).scale(r.range(0.7, 1.2))
+        b.list.push(nullblood.r3d.Instance { at, turn: math.Quat.from_rotation_z(sway * 0.08), scale: math.Vec3.splat(grow * r.range(0.8, 1.3)), material: b.dark, data: math.Vec4.new(warm.x, warm.y, warm.z, 1.1) })
+    }
+    s.set(b.lanterns, b.list)
+}
+
+/// How deep the rock below a floor goes. A ramp has none, and a floor with another one close below has none.
+priv fn Block.root(b: Block, all: [Block]) -> Option<f32> {
+    if b.kind != .Slab || b.turn.mul_vec3(math.Vec3.Y).y < 0.999 { return .None }
+    let deep = 0.9 + 0.62 * std.f32.min(b.half.x, b.half.z) + 0.12 * std.f32.max(b.half.x, b.half.z)
+    for o in all {
+        let below = b.at.y - o.at.y
+        if o.kind == .Slab && below > 0.05 && below < deep + 1.0 && (o.at.x - b.at.x).abs() < o.half.x + b.half.x && (o.at.z - b.at.z).abs() < o.half.z + b.half.z { return .None }
+    }
+    .Some(deep)
+}
+
+priv fn Island.is_in(i: Island, all: [Block]) -> bool {
+    for o in all {
+        let room = i.size + 7.0
+        if (o.at.x - i.at.x).abs() < o.half.x + room && (o.at.z - i.at.z).abs() < o.half.z + room { return true }
+    }
+    false
+}
+
+/// Three rings of islands. The near ones are lower than the level, so that they do not hide it.
+priv fn islands() -> Vec<Island> {
+    let out: Vec<Island> = []
+    let r = nullblood.feel.Rand.stream(4, 1)
+    for n in 0u32..26 {
+        let ring = n % 3
+        let a = n.to_f32() * 2.39996 + 0.4 * r.spread()
+        let (near, size): (f32, f32) = match ring { 0 => (27.0, 3.0), 1 => (50.0, 6.0), _ => (92.0, 12.0) }
+        let far = near * r.range(0.9, 1.35)
+        let y = match ring { 0 => r.range(-8.5, -4.0), 1 => r.range(-7.0, 0.5), _ => r.range(-5.0, 7.0) }
+        out.push(Island { at: math.Vec3.new(a.cos() * far, y, a.sin() * far - 12.0), size: size * r.range(0.7, 1.3), turn: r.range(0.0, 6.28), seed: n + 40 })
+    }
+    out
+}
+
+/// A rock that hangs: its top is at 0 and its point is at -1. `square` 1 has the outline of a floor, and 0 is round.
+priv fn crag(square: f32, seed: u32) -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    let (rings, sides) = (15u32, 44u32)
+    for k in 0..=rings {
+        let t = k.to_f32() / rings.to_f32()
+        for i in 0..=sides {
+            let a = (i % sides).to_f32() / sides.to_f32() * std.f32.TAU
+            let (c, d) = (a.cos(), a.sin())
+            let corner = 1.0 / std.f32.max(c.abs(), d.abs())
+            let edge = std.f32.lerp(1.0, corner, square * (1.0 - std.f32.smoothstep(0.0, 0.75, t)))
+            let rough = nullblood.draw.noise(c * 2.3 + seed.to_f32() * 3.0 + 20.0, d * 2.3 + t * 3.4 + 20.0) - 0.5
+            let small = nullblood.draw.noise(c * 6.1 + 40.0, d * 6.1 + t * 11.0 + seed.to_f32() + 40.0) - 0.5
+            // Layers of stone: steps in the way down.
+            let step = (t * 5.0 + rough * 0.8).fract()
+            let slim = std.f32.max(1.0 - t.pow(1.35), 0.0) * (0.97 + 0.07 * step)
+            let bump = std.f32.smoothstep(0.0, 0.14, t)
+            let far = edge * std.f32.min(slim * (1.0 + bump * (rough * 0.7 + small * 0.26)), 1.0 - 0.3 * t)
+            let drop = 0.0 - t * (1.0 + bump * rough * 0.5)
+            let _ = out.vertex(math.Vec3.new(c * far, drop, d * far), math.Vec3.Y)
+        }
+    }
+    let wide = sides + 1
+    for k in 0..rings { for i in 0..sides { out.quad((k + 1) * wide + i + 1, (k + 1) * wide + i, k * wide + i + 1, k * wide + i) } }
+    out.smooth()
+    out
+}
+
+/// The grass on an island: a low hill that goes over the edge of its rock.
+priv fn turf() -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.lathe([v(0.86, -0.12), v(1.02, -0.05), v(1.03, 0.0), v(0.9, 0.05), v(0.6, 0.075), v(0.3, 0.085), v(0.0, 0.09)], 40)
+    out.displace { p => (nullblood.draw.noise(p.x * 3.0 + 20.0, p.z * 3.0 + 20.0) - 0.5) * 0.12 }
+    out
+}

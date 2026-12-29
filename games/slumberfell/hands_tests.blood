@@ -1,0 +1,274 @@
+/// What two thumbs can do: no press is lost, and each button is in reach on each screen of the phone.
+namespace slumberfell
+
+const SCREENS: [(f32, f32); 3] = [(382.0, 580.0), (594.0, 368.0), (669.0, 743.0)]
+
+/// The palm of the hand is flat.
+priv fn palm() -> World {
+    let w = start(120.0, -110.0, std.f32.PI * 0.5)
+    let i = nullblood.Input.new()
+    w.run(mut i, 20)
+    w
+}
+
+/// Presses `name` for one tick, or holds it.
+priv fn World.press(mut w: World, mut i: nullblood.Input, name: str, hold: bool = false) {
+    i.signal(name, 1.0)
+    w.run(mut i, 1)
+    if !hold { i.signal(name, 0.0) }
+}
+
+test "a jump in a strike or a step comes when the act lets it go" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    let swing = SWINGS[0]
+    for (act, early, least) in [("strike", 9u32, swing.wind + swing.hit + 2), ("step", 14, Feel {}.hop.carries)] {
+        w.put(w.hero.at(), 1.5)
+        w.run(mut i, 60)
+        w.press(mut i, act)
+        w.run(mut i, early)
+        w.press(mut i, "jump", true)
+        let ticks = early + 2
+        while w.hero.walk.grounded && ticks < 60 { w.run(mut i, 1); ticks += 1 }
+        i.signal("jump", 0.0)
+        let _ = dbg("$act: the jump comes in tick $ticks")
+        assert ticks >= least && ticks <= least + 2
+        w.run(mut i, 60)
+    }
+}
+
+test "use counts when the hero is about to land" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    w.press(mut i, "jump")
+    let air: u32 = 1
+    while !w.hero.walk.grounded { w.run(mut i, 1); air += 1 }
+    for early in [6u32, 14] {
+        w.hero.lamp.held = true
+        w.press(mut i, "jump")
+        w.run(mut i, air - early - 1)
+        assert !w.hero.walk.grounded
+        w.press(mut i, "act")
+        w.run(mut i, 20)
+        // The lamp goes to the ground, because nothing else is near.
+        assert w.hero.lamp.held == (early > 9)
+    }
+}
+
+/// Ticks in the air for a jump that is held.
+priv fn World.leap(mut w: World, mut i: nullblood.Input, again: Option<u32>) -> (u32, bool) {
+    w.press(mut i, "jump", true)
+    let (ticks, glided): (u32, bool) = (1, false)
+    while !w.hero.walk.grounded && ticks < 200 {
+        if again == .Some(ticks) { i.signal("jump", 0.0) }
+        if again is .Some(t) && ticks == t + 1 { i.signal("jump", 1.0) }
+        w.run(mut i, 1)
+        ticks += 1
+        glided = glided || w.hero.walk.gliding
+    }
+    i.signal("jump", 0.0)
+    w.run(mut i, 30)
+    (ticks, glided)
+}
+
+test "a held jump on the flat is a jump, and a second press opens the cloak" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    let (ticks, glided) = w.leap(mut i, .None)
+    let _ = dbg("held $ticks")
+    assert ticks <= 41 && !glided
+    let (long, opened) = w.leap(mut i, .Some(20))
+    let _ = dbg("two presses $long")
+    assert opened && long > ticks
+}
+
+test "a held jump from a cliff opens the cloak" {
+    let w = World.open(1)
+    let i = nullblood.Input.new()
+    w.phase = .Play
+    w.tale.glided = true
+    w.hero.green = false
+    i.signal("walkY", -1.0)
+    let ticks: u32 = 0
+    while w.hero.walk.grounded && ticks < 400 || ticks < 20 { w.run(mut i, 1); ticks += 1 }
+    w.press(mut i, "jump", true)
+    w.run(mut i, 60)
+    assert w.hero.walk.gliding
+}
+
+test "a press just before the ground is the next jump, also when it stays down" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    let (air, _) = w.leap(mut i, .None)
+    for early in [2u32, 4, 6] {
+        w.press(mut i, "jump", true)
+        w.run(mut i, air - early - 2)
+        i.signal("jump", 0.0)
+        w.run(mut i, 1)
+        w.press(mut i, "jump", true)
+        w.run(mut i, early + 5)
+        assert !w.hero.walk.grounded && w.hero.walk.velocity.y > 2.0
+        i.signal("jump", 0.0)
+        w.run(mut i, 60)
+    }
+}
+
+test "a thumb sprints to each side, and one swipe turns the view a quarter" {
+    for (wide, high) in SCREENS {
+        for (x, y) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            let i = nullblood.Input.new()
+            let from = math.Vec2.new(72.0, high - 110.0)
+            i.pointer(1, from.x / wide, from.y / high, wide, high, true)
+            i.pointer(1, (from.x + x * 66.0) / wide, (from.y + y * 66.0) / high, wide, high, true)
+            assert wish(i, 1.0).sprint
+            i.pointer(1, (from.x + x * 50.0) / wide, (from.y + y * 50.0) / high, wide, high, true)
+            let near = wish(i, 1.0)
+            assert !near.sprint && near.stick.length() > 0.9
+        }
+        let i = nullblood.Input.new()
+        i.pointer(1, 0.55, 0.3, wide, high, true)
+        i.end_tick()
+        i.pointer(1, 0.99, 0.3, wide, high, true)
+        let quarter = wish(i, 1.0).turn.x / (std.f32.PI * 0.5)
+        let _ = dbg("swipe on $wide: $quarter")
+        assert quarter > 0.95 && quarter < 1.1
+    }
+}
+
+test "the buttons lie in reach of the right thumb and not on each other" {
+    for (wide, high) in SCREENS {
+        let p = pads(wide, high)
+        let all = [p.strike, p.jump, p.step, p.act, p.sip]
+        for a in 0..5 {
+            assert all[a].r * 2.0 >= 44.0 && all[a].x - all[a].r > wide * STICK.right && all[a].y - all[a].r > 44.0
+            assert std.f32.hypot(wide - all[a].x, high - all[a].y) < 380.0
+            for b in 0..a { assert std.f32.hypot(all[a].x - all[b].x, all[a].y - all[b].y) > all[a].r + all[b].r }
+        }
+    }
+}
+
+test "a rest forgets the presses that wait, and a jump is before a drink" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    let air: u32 = 1
+    w.press(mut i, "jump")
+    while !w.hero.walk.grounded { w.run(mut i, 1); air += 1 }
+    // A step and "use" before the feet touch the ground beside a knot.
+    let knot = w.wild.knots[0]
+    w.put(knot.add(math.Vec3.new(-0.9, 0.0, 1.6)), 0.0)
+    w.run(mut i, 60)
+    w.press(mut i, "jump")
+    while w.hero.walk.velocity.y > 0.0 || w.hero.at().y - w.valley.height(w.hero.at().x, w.hero.at().z) > 0.25 { w.run(mut i, 1) }
+    w.press(mut i, "step")
+    w.press(mut i, "act")
+    w.run(mut i, 30)
+    assert w.camp
+    // A strike, a drink and then a jump: the jump breaks the strike.
+    let b = palm()
+    let j = nullblood.Input.new()
+    b.hero.health = 30.0
+    b.press(mut j, "strike")
+    b.run(mut j, 7)
+    b.press(mut j, "sip")
+    b.run(mut j, 4)
+    b.press(mut j, "jump", true)
+    b.run(mut j, 8)
+    assert !b.hero.walk.grounded && b.hero.act == .Free
+}
+
+test "start again forgets a strike that waits" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    w.press(mut i, "step")
+    w.run(mut i, 18)
+    w.press(mut i, "strike")
+    w.again()
+    for _ in 0..30 { w.run(mut i, 1); assert w.hero.act != .Strike }
+}
+
+test "start again at a fire closes the shop, so a press buys nothing" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    let knot = w.wild.knots[0]
+    w.put(knot.add(math.Vec3.new(-0.9, 0.0, 1.6)), 0.0)
+    w.run(mut i, 60)
+    w.press(mut i, "act")
+    w.run(mut i, 30)
+    assert w.camp
+    w.hero.gold = 10000
+    w.again()
+    assert !w.camp
+    w.press(mut i, "strike")
+    w.run(mut i, 5)
+    assert w.hero.gold == 10000
+}
+
+test "a knot sells only to a person who can pay or who paid before, and for the others a strike stands up" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    w.camp = true
+    w.hero.gold = w.price() - 1
+    assert !w.sells()
+    w.press(mut i, "strike")
+    w.run(mut i, 4)
+    assert !w.camp && w.grown == [0; 2] && w.hero.gold == w.price() - 1
+    w.run(mut i, 60)
+    w.camp = true
+    w.hero.gold = w.price()
+    w.press(mut i, "strike")
+    w.run(mut i, 4)
+    // They paid all of it. The prices stay, and now they are dim.
+    assert w.camp && w.grown == [1, 0] && w.hero.gold == 0 && w.sells()
+}
+
+test "the right button of the mouse, K and a short tap of Shift dodge, and a short run does not" {
+    // Ticks that Shift is down. 13 is just longer than a tap.
+    for (key, ticks, dodge) in [(nullblood.Key.MouseRight, 1u32, true), (.KeyK, 1, true), (.ShiftLeft, 3, true), (.ShiftLeft, 11, true), (.ShiftLeft, 13, false), (.ShiftLeft, 40, false)] {
+        let w = palm()
+        let i = nullblood.Input.new()
+        i.key(.KeyW, true)
+        w.run(mut i, 30)
+        i.key(key, true)
+        let (first, runs) = (0u32, false)
+        for t in 1u32..60 {
+            w.run(mut i, 1)
+            if t == ticks { i.key(key, false) }
+            if first == 0 && w.hero.act == .Step { first = t }
+            if wish(i, 1.0).sprint { runs = true }
+        }
+        dbg("$ticks ticks: the dodge starts in tick $first")
+        assert (first > 0) == dodge && (first == 0 || first <= ticks + 1)
+        // The run starts at once, also in a tap.
+        assert runs == (key == .ShiftLeft)
+    }
+    // Another key or button in the press: it was a run, so there is one dodge at most.
+    for other in [nullblood.Key.Space, .KeyJ, .MouseLeft] {
+        let w = palm()
+        let i = nullblood.Input.new()
+        for t in 0u32..60 {
+            i.key(.ShiftLeft, t >= 5 && t < 13)
+            i.key(other, t == 8)
+            w.run(mut i, 1)
+            assert w.hero.act != .Step
+        }
+    }
+}
+
+test "the pictures of the buttons follow the device: the mouse stays while the other hand walks" {
+    let w = palm()
+    let i = nullblood.Input.new()
+    let use: fn(mut World, mut nullblood.Input, nullblood.Key) = { mut w, mut i, k => i.key(k, true); w.run(mut i, 1); i.key(k, false); w.run(mut i, 1) }
+    assert !w.mouse
+    i.signal("mouseX", 6.0)
+    w.run(mut i, 1)
+    assert w.mouse
+    for k in [nullblood.Key.KeyW, .ShiftLeft, .Space, .KeyE] { use(mut w, mut i, k); assert w.mouse }
+    use(mut w, mut i, .KeyJ)
+    assert !w.mouse && !w.pad
+    use(mut w, mut i, .MouseRight)
+    assert w.mouse
+    use(mut w, mut i, .PadB)
+    assert !w.mouse && w.pad
+    use(mut w, mut i, .MouseLeft)
+    assert w.mouse && !w.pad
+}

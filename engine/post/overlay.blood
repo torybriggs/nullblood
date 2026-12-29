@@ -1,0 +1,105 @@
+namespace nullblood.post
+
+/// Trace at half or quarter resolution. Apply signed radiance to the scene in a second pass.
+/// Read the scene only in the trace pass. Never sample an active attachment.
+@derive(Copy)
+struct Overlay {
+    ratio: u32
+    data: nullblood.gfx.Buffer
+    trace_layout: nullblood.gfx.BindLayout
+    apply_layout: nullblood.gfx.BindLayout
+    trace: nullblood.gfx.RenderPipeline
+    apply: nullblood.gfx.RenderPipeline
+}
+
+@derive(Copy)
+struct Layer {
+    half: Image
+    gather: Screen
+    blend: Screen
+}
+
+fn overlay(mut g: nullblood.gfx.Gpu, label: str, frame_wgsl: str, shader: str, move entries: Vec<nullblood.gfx.Slot>, ratio: u32 = 2) -> Overlay {
+    entries.push(nullblood.gfx.Slot.buffer(0, FRAG, "uniform"))
+    entries.push(nullblood.gfx.Slot.texture(1, FRAG, "depth"))
+    entries.push(nullblood.gfx.Slot.buffer(2, FRAG, "uniform"))
+    let trace_layout = g.bind_layout(label.clone(), move entries)
+    let apply_layout = g.bind_layout(label.clone(), [
+        nullblood.gfx.Slot.texture(1, FRAG, "depth")
+        nullblood.gfx.Slot.texture(10, FRAG, "float")
+        nullblood.gfx.Slot.texture(11, FRAG, "float")
+    ])
+    let module = g.shader(label.clone(), "$TRIANGLE$frame_wgsl const RATIO = ${ratio}; $OVERLAY$shader")
+    let trace = fragment(mut g, trace_layout, module, "gather_light", HDR)
+    let apply = g.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: label.clone(), layout: g.pipeline_layout([apply_layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState {
+            module, entry_point: "add_light"
+            targets: [nullblood.gfx.Target { format: HDR, blend: .Some(nullblood.gfx.Blend.add()), write_mask: 7 }]
+        })
+    })
+    Overlay { ratio, data: uniform(mut g, label.clone(), 16), trace_layout, apply_layout, trace, apply }
+}
+
+fn Overlay.build(o: Overlay, mut g: nullblood.gfx.Gpu, label: str, hdr: nullblood.gfx.TextureView, depth: nullblood.gfx.TextureView,
+                 frame: nullblood.gfx.Buffer, bytes: u64, width: u32, height: u32, move inputs: Vec<nullblood.gfx.Bind>,
+                 mask: Option<nullblood.gfx.TextureView> = .None) -> Layer {
+    let half = image(mut g, label, HDR, (width+o.ratio-1)/o.ratio, (height+o.ratio-1)/o.ratio)
+    inputs.push(nullblood.gfx.Bind.buffer(0, frame, 0, bytes))
+    inputs.push(nullblood.gfx.Bind.view(1, depth))
+    inputs.push(nullblood.gfx.Bind.buffer(2, o.data, 0, 16))
+    let input = g.bind_group(label.clone(), o.trace_layout, move inputs)
+    let combine = g.bind_group(label.clone(), o.apply_layout, [
+        nullblood.gfx.Bind.view(1, depth), nullblood.gfx.Bind.view(10, half.view), nullblood.gfx.Bind.view(11, mask ?? half.view)
+    ])
+    let pass = g.pass(nullblood.gfx.PassDesc {
+        label: label.clone(), color_attachments: [nullblood.gfx.ColorAttachment { view: hdr, load_op: "load" }]
+    })
+    Layer {
+        half, gather: screen(mut g, label, half.view, o.trace, input)
+        blend: Screen { pass, pipe: o.apply, group: combine }
+    }
+}
+
+fn Layer.draw(l: Layer, mut g: nullblood.gfx.Gpu) {
+    l.gather.draw(mut g)
+    l.blend.draw(mut g)
+}
+
+const OVERLAY: str = r"
+@group(0) @binding(1) var zmap: texture_depth_2d;
+@group(0) @binding(2) var<uniform> settings: vec4f;
+@group(0) @binding(10) var gathered: texture_2d<f32>;
+@group(0) @binding(11) var maskMap: texture_2d<f32>;
+
+fn fullPixel(v: Pixel) -> vec2i {
+    return min(vec2i(v.pos.xy)*RATIO+RATIO/2,vec2i(textureDimensions(zmap))-1);
+}
+fn eyeRay(p: vec2i) -> vec3f {
+    let uv = (vec2f(p)+0.5)*frame.size.zw - frame.jitter.xy;
+    let ndc = (uv-0.5)*vec2f(2,-2);
+    return frame.ahead.xyz + ndc.x*frame.right.w*frame.right.xyz + ndc.y*frame.up.w*frame.up.xyz;
+}
+
+@fragment fn add_light(v: Pixel) -> @location(0) vec4f {
+    let pixel = vec2i(v.pos.xy);
+    if (!receive(pixel)) { return vec4f(0); }
+    let z = textureLoad(zmap,pixel,0);
+    let q = (vec2f(pixel)-f32(RATIO/2))/f32(RATIO);
+    let p = vec2i(floor(q));
+    let w = fract(q);
+    var sum = vec3f(0);
+    var total = 0.0;
+    for (var i=0; i<4; i++) {
+        let delta = vec2i(i & 1,i >> 1);
+        let xy = clamp(p+delta,vec2i(0),vec2i(textureDimensions(gathered))-1);
+        let tap = textureLoad(gathered,xy,0);
+        let bilinear = select(1.0-w,w,delta>vec2i(0));
+        let weight = bilinear.x*bilinear.y*saturate(1.0-abs(tap.a-z)*16.0/max(1e-5,z));
+        sum += weight*tap.rgb;
+        total += weight;
+    }
+    return vec4f(sum / max(total,0.2),0);
+}
+"

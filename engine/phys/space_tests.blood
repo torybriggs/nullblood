@@ -1,0 +1,89 @@
+namespace nullblood.phys
+
+test "A 3D face supports four contacts and a stack stays up without heap growth" {
+    let w = World.new(xy(0.0,-10.0),9)
+    let _ = w.add(box3(math.Vec3.new(4.0,0.5,4.0),math.Quat.IDENTITY),xy(0.0,-0.5),0.0)
+    for i in 0..8 {
+        let _ = w.add(box3(math.Vec3.splat(0.5),math.Quat.IDENTITY),xy(0.0,i.to_f32()+0.5),1.0)
+    }
+    w.step(nullblood.DT)
+    assert w.events.len() == 8 && w.events[0].points == 4
+    let before = std.perf.heap_allocs()
+    for _ in 0..300 { w.step(nullblood.DT) }
+    assert std.perf.heap_allocs() == before
+    assert w.bodies[8].position.y > 7.4
+    assert w.bodies[8].position.z.abs() < 0.1
+}
+
+test "Fast spheres stop at either side of a static mesh" (seed: u64) {
+    let w = World.new(math.Vec3.ZERO,3)
+    let _ = w.mesh([xy(-5.0,-5.0),xy(5.0,-5.0),xy(5.0,5.0),xy(-5.0,5.0)],[0,1,2,0,2,3])
+    let dir: f32 = if seed%2 == 0 { 1.0 } else { -1.0 }
+    let p = math.Vec3.new((seed%5).to_f32()*0.3,0.0,dir*2.0)
+    let id = w.add(sphere(0.25),p,1.0)
+    w.bodies[id].velocity.z = -dir*(200.0+(seed%101).to_f32()*10.0)
+    w.step(nullblood.DT)
+    assert w.events.len() > 0
+    assert (w.bodies[id].position.z*dir-0.25).abs() < 0.0002
+    assert w.bodies[id].velocity.length_sq() < 0.0001
+}
+
+test "Use the rotated box axes. Friction spins a ball on the box." {
+    let w = World.new(math.Vec3.ZERO,2)
+    let q = math.Quat.from_rotation_y(1.5707963)
+    let _ = w.add(box3(math.Vec3.new(3.0,0.5,0.25),q),math.Vec3.ZERO,0.0)
+    assert w.overlap(sphere(0.1),math.Vec3.new(0.0,0.0,2.0)) is .Some(_)
+    assert w.overlap(sphere(0.1),xy(1.0,0.0)) is .None
+    let id = w.add(sphere(0.5),xy(0.0,1.0),1.0)
+    w.bodies[id].velocity = math.Vec3.new(0.0,-3.0,1.0)
+    w.step(nullblood.DT)
+    assert w.bodies[id].angular_velocity.x.abs() > 0.1
+    assert w.bodies[id].velocity.z < 1.0
+}
+
+test "Slide a character down a slope and through a sensor" {
+    let w = World.new(math.Vec3.ZERO,3)
+    let a = math.Vec3.new(-5.0,2.5,-5.0)
+    let b = math.Vec3.new(5.0,-2.5,-5.0)
+    let c = math.Vec3.new(0.0,0.0,5.0)
+    let _ = w.add(triangle(a,b,c),math.Vec3.ZERO,0.0)
+    let sensor = w.add(sphere(0.1),xy(0.0,1.5),0.0)
+    w.bodies[sensor].sensor = true
+    let id = w.add(capsule3(xy(0.0,-0.5),xy(0.0,0.5),0.25),xy(0.0,2.0),0.0)
+    let result = w.slide(id,xy(0.0,-3.0),math.Vec3.Y,0.7)
+    assert result.grounded && result.ground_normal.y > 0.89
+    assert result.position.x > 0.5 && result.position.y > 0.0
+    assert result.position == w.bodies[id].position
+}
+
+test "The corner of a box leaves room outside the rounded radius" {
+    let w = World.new(math.Vec3.ZERO,1)
+    let _ = w.add(box3(math.Vec3.ONE,math.Quat.IDENTITY),math.Vec3.ZERO,0.0)
+    assert w.overlap(sphere(0.5),math.Vec3.splat(1.4)) is .None
+    assert w.overlap(sphere(0.5),math.Vec3.splat(1.2)) is .Some(_)
+}
+
+@overflow(wrap)
+priv fn bounce_hash(seed: u64) -> u64 {
+    let w = World.new(math.Vec3.ZERO,2)
+    let k = (seed%17).to_f32()*0.05
+    let _ = w.add(box3(math.Vec3.new(2.0,2.0,0.1),math.Quat.from_rotation_y(0.2)),math.Vec3.ZERO,0.0)
+    let id = w.add(sphere(0.5),math.Vec3.new(k,0.0,1.0),1.0)
+    w.bodies[id].velocity = math.Vec3.new(k,-k,-60.0)
+    w.bodies[id].bounce = k
+    let initial = w.bodies[id].velocity.length_sq()
+    w.step(nullblood.DT)
+    assert w.events.len() == 1
+    let b = w.bodies[id]
+    assert b.velocity.length_sq()+0.1*b.angular_velocity.length_sq() <= initial+0.001
+    let hash = seed
+    for v in [b.position.x,b.position.y,b.position.z,b.velocity.x,b.velocity.y,b.velocity.z,
+              b.angular_velocity.x,b.angular_velocity.y,b.angular_velocity.z,b.rotation.w] {
+        hash = hash*16777619 ^ v.to_bits().to_u64()
+    }
+    hash
+}
+
+test "A glancing 3D hit is repeatable and does not add kinetic energy" (seed: u64) {
+    assert bounce_hash(seed) == bounce_hash(seed)
+}

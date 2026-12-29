@@ -1,0 +1,244 @@
+/// An open land with no tiles. Rings of one fixed mesh follow the camera, each ring twice as large as the one
+/// inside it, and the vertex shader reads the height from `ground`. New land thus costs nothing: no mesh is
+/// made, sent or stored. A vertex near the outer edge of a ring moves to the place that the next ring has, so
+/// the rings meet with no hole and no jump.
+///
+///     let land = nullblood.land.Land.open(mut scene, mut gpu, seed)
+///     land.place(mut gpu, hero, motion, night)          // before `draw_own`
+///     scene.draw_own(mut gpu, .., { mut g => land.solid(mut g) }, ..)
+///
+/// Other looks of the game start with `LAND_CODE` and use `land.layout` and `land.group` as group 2.
+namespace nullblood.land
+
+/// Cells along one side of a ring, a multiple of 8. A phone has half of them, two times as wide: the shortest
+/// wave of the land is 61 m, so 1 m is enough near the camera.
+const RING: u32 = 128
+/// The outer ring reaches `RING / 2 * STEP * 2^(RINGS-1)` meters from the camera.
+const RINGS: u32 = 9
+/// Meters between two vertices of the inner ring.
+const STEP: f32 = 0.5
+/// Cells of 1 m along one side of the press map.
+pub const PRESS: u64 = 128
+const UNIFORM_FLOATS: u64 = 44
+
+pub struct Land {
+    pub ground: Ground
+    pub layout: nullblood.gfx.BindLayout
+    pub group: nullblood.gfx.BindGroup
+    /// The columns of the herd, one after the other. The game writes them.
+    pub herd: nullblood.gfx.Buffer
+    /// A push for each cell of the press map: x and z.
+    pub press: nullblood.gfx.Buffer
+    uniform: nullblood.gfx.Buffer
+    look: nullblood.r3d.OwnLook
+    vertices: nullblood.gfx.Buffer
+    indices: nullblood.gfx.Buffer
+    /// The full middle has more triangles than a ring with a hole.
+    full: u32
+    hollow: u32
+    values: Vec<f32>
+}
+
+/// `herd_floats` is the size of `herd`.
+pub fn Land.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, ground: Ground, herd_floats: u64) -> Land {
+    gpu.lens.uses |= nullblood.debug.LAND
+    let both = nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT
+    let layout = gpu.bind_layout("land", [
+        nullblood.gfx.Slot.buffer(0, both, "uniform"), nullblood.gfx.Slot.buffer(1, both, "read-only-storage"), nullblood.gfx.Slot.buffer(2, both, "read-only-storage")
+    ])
+    let storage = nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
+    let uniform = gpu.buffer(nullblood.gfx.BufferDesc { label: "land", size: UNIFORM_FLOATS * 4, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let herd = gpu.buffer(nullblood.gfx.BufferDesc { label: "herd", size: herd_floats * 4, usage: storage })
+    let press = gpu.buffer(nullblood.gfx.BufferDesc { label: "press", size: PRESS * PRESS * 8, usage: storage })
+    let group = gpu.bind_group("land", layout, [
+        nullblood.gfx.Bind.buffer(0, uniform, 0, UNIFORM_FLOATS * 4), nullblood.gfx.Bind.buffer(1, herd, 0, herd_floats * 4), nullblood.gfx.Bind.buffer(2, press, 0, PRESS * PRESS * 8)
+    ])
+    let split: u32 = if gpu.graphics.fine_land { 1 } else { 2 }
+    let look = s.own_look(mut gpu, "land", "${LAND_CODE}const SPLIT: f32 = ${split};\n${RING_SHADER}${if split == 1 { RING_PIXELS } else { RING_VERTICES }}", [nullblood.gfx.VertexBuffer {
+        array_stride: 8, attributes: [nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x2" }]
+    }], .Some(layout), "none")
+    let (points, all, full, hollow) = ring(RING / split)
+    let vertices = gpu.buffer(nullblood.gfx.BufferDesc { label: "ring", size: points.len() * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+    let indices = gpu.buffer(nullblood.gfx.BufferDesc { label: "ring", size: all.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+    gpu.write_f32(vertices, 0, points)
+    gpu.write_u32(indices, 0, all)
+    Land { ground, layout, group, herd, press, uniform, look, vertices, indices, full, hollow, values: Vec.with_capacity<f32>(UNIFORM_FLOATS) }
+}
+
+/// The points of a ring in cells from its middle, and two index lists in one: the ring with a hole, then its middle.
+/// The hole is one cell smaller than the ring inside it, because each ring moves in steps of its own cells.
+priv fn ring(cells: u32) -> (Vec<f32>, Vec<u32>, u32, u32) {
+    let points: Vec<f32> = []
+    let half = cells.to_f32() * 0.5
+    for z in 0..cells + 1 {
+        for x in 0..cells + 1 {
+            points.push(x.to_f32() - half)
+            points.push(z.to_f32() - half)
+        }
+    }
+    let out: Vec<u32> = []
+    let hollow: u32 = 0
+    for inside in [false, true] {
+        for z in 0..cells {
+            for x in 0..cells {
+                let (lo, hi) = (cells / 4 + 1, cells * 3 / 4 - 1)
+                let hole = x >= lo && x < hi && z >= lo && z < hi
+                if hole != inside { continue }
+                let a = z * (cells + 1) + x
+                let (b, c, d) = (a + 1, a + cells + 1, a + cells + 2)
+                // The diagonals change direction like a chess board, so that no crease follows one direction.
+                if (x + z) % 2 == 0 { for i in [a, c, b, b, c, d] { out.push(i) } } else { for i in [a, c, d, a, d, b] { out.push(i) } }
+            }
+        }
+        if !inside { hollow = out.len().to_u32() }
+    }
+    let full = out.len().to_u32()
+    (move points, move out, full, hollow)
+}
+
+/// Sends the values of this frame. `hero`: place and heading. `motion`: velocity x and z, seconds since the
+/// last tick, seconds.
+/// `night`: the z where the dark starts, then free values.
+pub fn Land.place(mut l: Land, mut gpu: nullblood.gfx.Gpu, hero: math.Vec4, motion: math.Vec4, night: math.Vec4) {
+    l.values.clear()
+    for v in l.ground.k { l.values.push(v) }
+    for v in [hero, motion, night] {
+        for x in [v.x, v.y, v.z, v.w] { l.values.push(x) }
+    }
+    gpu.write_f32(l.uniform, 0, l.values)
+}
+
+/// Draws the land. Group 2 stays bound for the looks after it.
+pub fn Land.solid(l: Land, mut gpu: nullblood.gfx.Gpu) {
+    gpu.use_render(l.look.solid)
+    gpu.bind(2, l.group)
+    gpu.vertex_buffer(0, l.vertices)
+    gpu.index_buffer(l.indices, true)
+    gpu.draw_indexed(l.full, 1)
+    gpu.draw_indexed(l.hollow, RINGS - 1, 0, 0, 1)
+}
+
+/// The cells of land that the inner ring entered on the way from one place to the other. It is only a count
+/// for a report: no work belongs to a cell.
+pub fn cells_entered(x0: f32, z0: f32, x1: f32, z1: f32) -> u32 {
+    let (dx, dz) = (((x1 / STEP).floor() - (x0 / STEP).floor()).abs(), ((z1 / STEP).floor() - (z0 / STEP).floor()).abs())
+    (dx + dz).to_u32() * RING
+}
+
+/// The start of each look of the game: the values of the land, the ground and its color.
+pub const LAND_CODE: str = "${LAND_VALUES}${GROUND_CODE}${LAND_COLOR}"
+
+const LAND_VALUES: str = r"
+struct Land { waves: array<vec4f, 8>, hero: vec4f, motion: vec4f, night: vec4f }
+@group(2) @binding(0) var<uniform> land: Land;
+@group(2) @binding(1) var<storage, read> herd: array<f32>;
+@group(2) @binding(2) var<storage, read> press: array<vec2f>;
+fn press_cell(c: vec2i) -> vec2f { return press[(c.y & 127) * 128 + (c.x & 127)]; }
+/// The push of the animals on the grass, smooth.
+fn press_at(p: vec2f) -> vec2f {
+    if (distance(p, land.hero.xz) > 60) { return vec2f(0); }
+    let i = floor(p);
+    let f = p - i;
+    let c = vec2i(i);
+    return mix(mix(press_cell(c), press_cell(c + vec2i(1, 0)), f.x), mix(press_cell(c + vec2i(0, 1)), press_cell(c + vec2i(1, 1)), f.x), f.y);
+}
+"
+
+const LAND_COLOR: str = r"
+/// Dry steppe: gold on the open ground, olive in patches, green in the valleys where the water stays.
+fn land_color(p: vec2f) -> vec3f { return land_color_at(p, ground(p).z); }
+/// The same with the height of the land at `p`.
+fn land_color_at(p: vec2f, height: f32) -> vec3f {
+    let wide = value_noise(p * 0.011) * 0.6 + value_noise(p * 0.043 + 7.3) * 0.4;
+    let fine = value_noise(p * 0.31 + 3.1);
+    let gold = mix(vec3f(0.33, 0.215, 0.070), vec3f(0.45, 0.31, 0.115), fine);
+    let olive = mix(vec3f(0.150, 0.150, 0.050), vec3f(0.23, 0.205, 0.075), fine);
+    let green = mix(vec3f(0.050, 0.110, 0.038), vec3f(0.105, 0.170, 0.055), fine);
+    let wet = smoothstep(0.0, -16.0, height + (wide - 0.5) * 22);
+    return mix(mix(olive, gold, smoothstep(0.28, 0.62, wide)), green, wet);
+}
+/// The light of the sky in the shade: blue and violet, against the warm sun.
+fn shade_light(n: vec3f) -> vec3f { return sky_diffuse(n) * vec3f(0.72, 0.86, 1.55); }
+/// The light on a field of grass from far away. The land and the far blades use it, so they have one color.
+/// `view` is the unit vector from the camera. `sun` is the part of the sun that is not in shadow.
+fn field_light(color: vec3f, n: vec3f, view: vec3f, sun: f32) -> vec3f {
+    // Blades stand, so a low sun lights them well. Against the sun, the light comes through them.
+    let toward = saturate(dot(view, frame.sun.xyz));
+    let through = toward * toward * toward;
+    let facing = saturate(dot(n, frame.sun.xyz) * 1.6 + 0.42);
+    let warm = mix(vec3f(1), vec3f(1.25, 0.98, 0.52), through);
+    return color * (frame.sunlight.rgb * warm * (sun * facing * (0.55 + 1.3 * through) / PI) + shade_light(n) * 0.95);
+}
+/// The dark behind the herd: 0 in the light, 1 deep in the night.
+fn night_at(p: vec3f) -> f32 {
+    let past = p.z - land.night.x;
+    if (past < -45) { return 0; }
+    let ragged = (value_noise(p.xz * 0.02 + land.motion.w * 0.3) - 0.5) * 40;
+    return smoothstep(-25.0, 70.0, past + ragged);
+}
+/// How near the night is to the bull: 0 is far, 1 is here.
+fn night_near() -> f32 { return saturate(1 - (land.night.x - land.hero.z) / 190); }
+/// The gold light of the bull on the things around it. Multiply it with the color.
+fn hero_glow(world: vec3f) -> vec3f {
+    let d = world - land.hero.xyz - vec3f(0, 1.2, 0);
+    let far = dot(d, d);
+    return vec3f(1.0, 0.50, 0.10) * (1.4 / (1 + far * 0.12)) * saturate(1 - far / 260);
+}
+/// The night, then the fog. The bull uses this, all the others use `finish`.
+fn veil(color: vec3f, world: vec3f) -> vec4f {
+    let away = world - frame.eye.xyz;
+    let far = length(away);
+    let dark = night_at(world);
+    // The light gets cold before the dark is here.
+    let cold = color * mix(vec3f(1), vec3f(0.42, 0.52, 0.85), night_near() * 0.8);
+    let lit = fogged(mix(cold, vec3f(0.004, 0.006, 0.016), dark), away / far, far);
+    return vec4f(min(mix(lit, vec3f(0.006, 0.009, 0.022), dark * 0.9), vec3f(frame.jitter.w)), 1);
+}
+/// The last step of each look.
+fn finish(color: vec3f, world: vec3f) -> vec4f { return veil(color * (1 + hero_glow(world)), world); }
+"
+
+const RING_SHADER: str = r"
+fn ring_point(cell: vec2f, ring: u32) -> vec3f {
+    let step = 0.5 * SPLIT * exp2(f32(ring));
+    // The middle moves in steps of two cells, so a vertex keeps its place in the world.
+    let middle = floor(frame.eye.xz / (step * 2)) * step * 2;
+    // Near the edge, an odd vertex moves to its even neighbour: the edge is then the edge of the next ring.
+    let edge = max(abs(cell.x), abs(cell.y)) * SPLIT / 64;
+    let odd = cell - 2 * floor(cell * 0.5);
+    let p = middle + (cell - odd * smoothstep(0.72, 0.94, edge)) * step;
+    var y = ground(p).z;
+    // Far land goes down with the curve of the earth, a little more than the real one.
+    let far = distance(p, frame.eye.xz);
+    y -= far * far * 1.2e-6;
+    return vec3f(p.x, y, p.y);
+}
+@vertex fn vs_shadow(@location(0) cell: vec2f) -> @builtin(position) vec4f { return to_shadow(vec3f(cell.x, 0, cell.y)); }
+fn ring_light(world: vec3f, sun: f32, g: vec3f) -> vec4f {
+    let n = normalize(vec3f(-g.x, 1, -g.y));
+    return finish(field_light(land_color_at(world.xz, g.z), n, normalize(world - frame.eye.xyz), sun), world);
+}
+"
+/// The light of each pixel.
+const RING_PIXELS: str = r"
+struct Out { @builtin(position) clip: vec4f, @location(0) world: vec3f }
+@vertex fn vs(@location(0) cell: vec2f, @builtin(instance_index) ring: u32) -> Out {
+    let world = ring_point(cell, ring);
+    return Out(frame.clip * vec4f(world, 1), world);
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f {
+    let g = ground(v.world.xz);
+    let sun = sun_shadow(v.world, normalize(vec3f(-g.x, 1, -g.y)), dot(v.world - frame.eye.xyz, frame.ahead.xyz), v.clip.xy);
+    return ring_light(v.world, sun, g);
+}
+"
+/// A phone: the light of each vertex. Near the camera, grass covers most of the land.
+const RING_VERTICES: str = r"
+struct Out { @builtin(position) clip: vec4f, @location(0) light: vec4f }
+@vertex fn vs(@location(0) cell: vec2f, @builtin(instance_index) ring: u32) -> Out {
+    let world = ring_point(cell, ring);
+    let sun = sun_point(world, dot(world - frame.eye.xyz, frame.ahead.xyz));
+    return Out(frame.clip * vec4f(world, 1), ring_light(world, sun, ground(world.xz)));
+}
+@fragment fn fs(v: Out) -> @location(0) vec4f { return v.light; }
+"

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Bring the build for Linux to a computer with Linux and link the host there: LINUX_HOST=<name for ssh> native/linux
+# First on the Mac: native/build --target linux --host GAME... Result: nullblood/nullblood in the folder LINUX_FOLDER (default: nullblood-native) there.
+# SDL3 comes from its source, one time. All work is in that folder. It uses no sudo and no system package.
+# The computer needs clang, cmake, ninja and the packages that SDL3 names for its build.
+set -eu
+cd "$(dirname "$0")/.."
+cache="$HOME/.cache/ichor/native"
+on=${LINUX_HOST:?is not set: the name of the Linux computer for ssh}
+above=${LINUX_FOLDER:-nullblood-native}
+there=$above/nullblood
+# A person can play this build: a new library beside a running game can crash it.
+if ssh -o BatchMode=yes "$on" "mkdir -p $there $above/deps && pgrep -x 'nullblood|ichor'"; then echo "REFUSED: a game runs on $on. Wait until the person closes it."; exit 9; fi
+rsync -a --delete native/src native/glue "$on:$there/source/"
+rsync -a --delete .build/native/linux/lib/pictures.a .build/native/linux/lib/synth.a "$on:$there/lib/"
+rsync -a --delete .build/native/linux/games/ "$on:$there/games/"
+rsync -a "$cache/linux/wgpu" "$cache/dl/SDL3-3.4.22.tar.gz" "$on:$above/deps/"
+ssh -o BatchMode=yes "$on" "cd $there && sh -eus" <<'THERE'
+if [ ! -f ../deps/sdl/lib/libSDL3.a ]; then
+  tar xzf ../deps/SDL3-3.4.22.tar.gz -C ../deps
+  cmake -S ../deps/SDL3-3.4.22 -B ../deps/sdl-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF \
+    -DCMAKE_INSTALL_PREFIX="$PWD/../deps/sdl" -DCMAKE_INSTALL_LIBDIR=lib > ../deps/sdl.log 2>&1
+  nice ninja -C ../deps/sdl-build -j 8 install >> ../deps/sdl.log 2>&1 || { tail -30 ../deps/sdl.log; exit 1; }
+  rm -rf ../deps/sdl-build ../deps/SDL3-3.4.22
+fi
+clang -std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Isource/glue -I../deps/wgpu/include -I../deps/sdl/include \
+  source/src/*.c lib/pictures.a lib/synth.a ../deps/wgpu/lib/libwgpu_native.a ../deps/sdl/lib/libSDL3.a -lm -ldl -lpthread -o nullblood.new
+mv nullblood.new nullblood
+echo "newest libc name: $(objdump -T nullblood games/*.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+THERE

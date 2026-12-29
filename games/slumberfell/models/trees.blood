@@ -1,0 +1,228 @@
+/// Trees of the valley: trunk and branches as one mesh, and the places of the leaves as a list. The leaves are cards of the
+/// surface code, so this file gives only where they are. The foot is at y = 0 and the roots go below it.
+namespace slumberfell.models
+
+/// The place of a bunch of leaves, the direction away from the crown, and its size in meters.
+@derive(Copy)
+pub struct Leaf { pub at: math.Vec3, pub way: math.Vec3, pub size: f32 }
+
+pub struct Wood {
+    pub shape: nullblood.r3d.Shape
+    /// The branches at the trunk, each with its twigs, and the branch of each vertex: 0 is the trunk, 1 is the first branch.
+    pub limbs: Vec<nullblood.land.Limb>
+    pub limb_of: Vec<u32>
+    /// `LEAVES` of them. Each first part of the list covers the full crown evenly: 40 are a far tree.
+    pub leaves: Vec<Leaf>
+    /// The radius of the crown and the height of the tree.
+    pub wide: f32
+    pub high: f32
+}
+
+pub const LEAVES: u64 = 320
+
+/// The kinds: a broad tree of 9 m, an old tree of 5 m that the wind bent, and a fir of 12 m. Each `seed` gives another tree.
+pub fn wood(kind: u32, seed: u32) -> Wood {
+    let g = Grow { dice: seed * 7919 + kind * 104_729 + 17, shape: nullblood.r3d.Shape.new(), leaves: [] }
+    match kind { 0 => g.broad(), 1 => g.bent(), _ => g.fir() }
+    g.mark(0)
+    let leaves = spread(g.leaves)
+    let (wide, high): (f32, f32) = (0.0, 0.0)
+    for l in leaves { wide = std.f32.max(wide, std.f32.hypot(l.at.x, l.at.z)); high = std.f32.max(high, l.at.y) }
+    Wood { shape: g.shape, limbs: g.limbs, limb_of: g.limb_of, leaves, wide, high }
+}
+
+pub fn bark() -> nullblood.r3d.Material {
+    nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5A4B3E), second: nullblood.r3d.rgb(0x2B2520), mottle: 0.6, rough: 0.92, finish: .Soil, size: 0.35, relief: 0.9 }
+}
+
+struct Grow { dice: u32, shape: nullblood.r3d.Shape, leaves: Vec<Leaf>, limbs: Vec<nullblood.land.Limb> = [], limb_of: Vec<u32> = [], limb: u32 = 0 }
+
+/// What comes after this is a part of the branch `next`.
+priv fn Grow.mark(mut g: Grow, next: u32) {
+    while g.limb_of.len() < g.shape.words.len() / 7 { g.limb_of.push(g.limb) }
+    g.limb = next
+}
+
+/// A branch at the trunk. The twigs after it are a part of it.
+priv fn Grow.bough(mut g: Grow, from: math.Vec3, way: math.Vec3, long: f32, thick: f32, pull: math.Vec3, sides: u32, parts: u32) -> Vec<nullblood.r3d.Knot> {
+    g.mark(g.limbs.len().to_u32() + 1)
+    let line = g.branch(from, way, long, thick, pull, sides, parts)
+    g.limbs.push(nullblood.land.Limb { from: line[0].at, to: line[line.len() - 1].at })
+    line
+}
+
+/// The next number from 0 to 1.
+@overflow(wrap)
+priv fn Grow.roll(mut g: Grow) -> f32 {
+    g.dice = g.dice * 1_664_525 + 1_013_904_223
+    (g.dice >> 8).to_f32() / 16_777_216.0
+}
+/// From -1 to 1.
+priv fn Grow.sway(mut g: Grow) -> f32 { g.roll() * 2.0 - 1.0 }
+
+/// A branch from `from`: it starts in the direction `way` and turns to `pull`. The answer is its line.
+priv fn Grow.branch(mut g: Grow, from: math.Vec3, way: math.Vec3, long: f32, thick: f32, pull: math.Vec3, sides: u32, parts: u32) -> Vec<nullblood.r3d.Knot> {
+    let line: Vec<nullblood.r3d.Knot> = []
+    let (at, dir) = (from, way.normalize_or_zero())
+    for i in 0..=parts {
+        let t = i.to_f32() / parts.to_f32()
+        line.push(nullblood.r3d.Knot { at, radius: if i == parts { 0.0 } else { thick * (1.0 - 0.75 * t) } })
+        dir = dir.add(pull.scale(1.0 / parts.to_f32())).add(v(g.sway(), g.sway() * 0.6, g.sway()).scale(0.20)).normalize_or_zero()
+        at = at.add(dir.scale(long / parts.to_f32()))
+    }
+    g.shape.add(nullblood.r3d.sweep(line, sides, 1))
+    line
+}
+
+/// A place on a line, and the direction there.
+priv fn on(line: [nullblood.r3d.Knot], t: f32) -> (math.Vec3, math.Vec3, f32) {
+    let x = std.f32.clamp(t, 0.0, 0.999) * (line.len() - 1).to_f32()
+    let i = x.to_u64()
+    let (a, b) = (line[i], line[i + 1])
+    (a.at.lerp(b.at, x - x.floor()), b.at.sub(a.at).normalize_or_zero(), a.radius + (b.radius - a.radius) * (x - x.floor()))
+}
+
+/// Twigs on a limb, with leaves around them.
+priv fn Grow.twigs(mut g: Grow, limb: [nullblood.r3d.Knot], count: u32, long: f32, middle: math.Vec3, first: f32, leaf: f32) {
+    for i in 0..count {
+        let t = first + (1.0 - first) * (i.to_f32() + g.roll() * 0.6) / count.to_f32()
+        let (at, dir, thick) = on(limb, t)
+        let side = dir.cross(v(g.sway(), g.sway() + 0.2, g.sway())).normalize_or_zero()
+        let way = dir.scale(0.7).add(side.scale(0.9)).add(v(0.0, 0.25, 0.0))
+        let size = long * (1.15 - 0.55 * t) * (0.75 + 0.5 * g.roll())
+        let twig = g.branch(at, way, size, std.f32.max(thick * 0.62, 0.012), v(0.0, 0.45, 0.0), 4, 3)
+        for k in 0u32..5 { g.leaf_at(twig, 0.42 + 0.145 * k.to_f32(), middle, leaf) }
+    }
+    for k in 0u32..4 { g.leaf_at(limb, 0.66 + 0.11 * k.to_f32(), middle, leaf) }
+}
+
+priv fn Grow.leaf_at(mut g: Grow, line: [nullblood.r3d.Knot], t: f32, middle: math.Vec3, size: f32) {
+    let (at, dir, _) = on(line, t)
+    let off = v(g.sway(), g.sway(), g.sway()).scale(size * 0.55)
+    let at = at.add(off)
+    let way = at.sub(middle).normalize_or_zero().add(dir.scale(0.5)).add(off.scale(0.4 / size)).normalize_or_zero()
+    g.leaves.push(Leaf { at, way, size: size * (0.75 + 0.5 * g.roll()) })
+}
+
+/// Roots that go from the trunk into the ground.
+priv fn Grow.roots(mut g: Grow, count: u32, thick: f32) {
+    for i in 0..count {
+        let (sin, cos) = ((i.to_f32() + 0.35 * g.sway()) / count.to_f32() * std.f32.TAU).sin_cos()
+        let far = thick * (2.0 + 1.3 * g.roll())
+        g.shape.add(nullblood.r3d.sweep([
+            knot(cos * thick * 0.30, thick * 2.4, sin * thick * 0.30, thick * 0.40), knot(cos * thick * 0.80, thick * 0.80, sin * thick * 0.80, thick * 0.42)
+            knot(cos * far * 0.70, thick * 0.02, sin * far * 0.70, thick * 0.26), knot(cos * far, 0.0 - thick * 0.5, sin * far, thick * 0.10)
+        ], 5, 2))
+    }
+}
+
+priv fn Grow.broad(mut g: Grow) {
+    let middle = v(0.0, 5.4, 0.0)
+    let (a, b) = (g.sway() * 0.35, g.sway() * 0.35)
+    let trunk = [
+        knot(0.0, -0.4, 0.0, 0.50), knot(0.0, 0.25, 0.0, 0.40), knot(a * 0.4, 1.3, b * 0.3, 0.33), knot(a, 2.6, b, 0.29), knot(a * 0.7, 3.9, b * 1.3, 0.23)
+        knot(a * 1.3, 5.2, b * 0.8, 0.17), knot(a * 0.6, 6.6, b * 0.4, 0.10), knot(a * 1.0, 8.0, b * 0.9, 0.0)
+    ]
+    g.shape.add(nullblood.r3d.sweep(trunk, 10, 2))
+    g.roots(6, 0.38)
+    let turn = g.roll() * std.f32.TAU
+    for i in 0u32..13 {
+        let k = i.to_f32() / 12.0
+        let (at, _, thick) = on(trunk, 0.42 + 0.46 * k)
+        let (sin, cos) = (turn + i.to_f32() * 2.399 + g.sway() * 0.2).sin_cos()
+        let up = 0.62 + 0.75 * k + 0.12 * g.sway()
+        let limb = g.bough(at, v(sin, up, cos), 3.9 - 2.1 * k * k + 0.3 * g.sway(), std.f32.max(thick * 0.58, 0.06), v(0.0, 0.22, 0.0), 5, 4)
+        g.twigs(limb, 4, 1.5 - 0.5 * k, middle, 0.36, 0.95)
+    }
+    g.mark(0)
+    g.twigs(trunk, 4, 1.1, middle, 0.80, 0.80)
+}
+
+/// The wind comes from -X for all its life.
+priv fn Grow.bent(mut g: Grow) {
+    let middle = v(1.1, 3.0, 0.0)
+    let side = g.sway() * 0.35
+    let trunk = [
+        knot(0.0, -0.4, 0.0, 0.44), knot(0.02, 0.18, 0.0, 0.33), knot(-0.16, 0.72, side * 0.3, 0.27), knot(-0.38, 1.35, side * 0.5, 0.24), knot(-0.30, 2.0, side * 0.2, 0.215)
+        knot(0.10, 2.55, 0.0 - side * 0.3, 0.185), knot(0.70, 2.98, 0.0 - side * 0.2, 0.15), knot(1.40, 3.34, side * 0.3, 0.10), knot(2.15, 3.62, side, 0.05), knot(2.75, 3.72, side * 1.2, 0.0)
+    ]
+    g.shape.add(nullblood.r3d.sweep(trunk, 10, 2))
+    g.roots(7, 0.34)
+    for i in 0u32..11 {
+        let k = i.to_f32() / 10.0
+        let (at, dir, thick) = on(trunk, 0.36 + 0.56 * k)
+        let hand: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        // The branches go up, to both sides and away from the wind.
+        let way = v(0.30 + 0.35 * g.roll() - 0.8 * std.f32.max(0.25 - k, 0.0) * 3.0, 0.75 + 0.35 * g.roll(), hand * (0.35 + 0.55 * g.roll())).add(dir.scale(0.2))
+        let limb = g.bough(at, way, 1.9 - 0.7 * k + 0.35 * g.sway(), std.f32.max(thick * 0.55, 0.035), v(0.75, 0.05, 0.0), 5, 5)
+        g.twigs(limb, 5, 0.85 - 0.2 * k, middle, 0.36, 0.52)
+    }
+    g.mark(0)
+    g.twigs(trunk, 3, 0.7, middle, 0.86, 0.52)
+}
+
+priv fn Grow.fir(mut g: Grow) {
+    let a = g.sway() * 0.12
+    let trunk = [knot(0.0, -0.5, 0.0, 0.34), knot(0.0, 0.3, 0.0, 0.27), knot(a, 4.0, a * 0.5, 0.19), knot(a * 0.4, 8.0, 0.0 - a, 0.10), knot(0.0, 12.0, 0.0, 0.0)]
+    g.shape.add(nullblood.r3d.sweep(trunk, 9, 3))
+    g.roots(5, 0.24)
+    let turn: f32 = 0.0
+    for ring in 0u32..18 {
+        let k = ring.to_f32() / 17.0
+        let y = 1.5 + 9.9 * k
+        let count: u32 = if ring < 9 { 6 } else { 4 }
+        turn += 0.55 + 0.3 * g.roll()
+        for i in 0..count {
+            let (sin, cos) = (turn + (i.to_f32() + 0.25 * g.sway()) / count.to_f32() * std.f32.TAU).sin_cos()
+            let long = (2.75 * (1.0 - k).pow(0.85) + 0.28) * (0.80 + 0.35 * g.roll())
+            let at = v(a * 0.6 * cos.abs(), y + 0.12 * g.sway(), 0.0)
+            // It goes down with its own weight, and its end comes up again.
+            let limb = g.bough(at, v(sin, 0.10 + 0.5 * k, cos), long, 0.050 * (1.0 - k) + 0.014, v(0.0, -0.45 + 0.35 * k, 0.0), 4, 3)
+            let n: u32 = if ring < 6 { 5 } else if ring < 12 { 4 } else { 3 }
+            for m in 0..n { g.leaf_at(limb, 0.30 + 0.69 * m.to_f32() / (n - 1).to_f32(), v(0.0, y - 0.8, 0.0), 0.34 + 0.32 * (1.0 - k)) }
+        }
+    }
+}
+
+/// `LEAVES` of the list. Each next one is the one that is farthest from all before it, so each first part covers the crown.
+priv fn spread(all: [Leaf]) -> Vec<Leaf> {
+    let out = Vec.with_capacity<Leaf>(LEAVES)
+    let far: Vec<f32> = []
+    for l in all { far.push(1.0e9 + l.at.y) }
+    while out.len() < LEAVES {
+        let best: u64 = 0
+        for i in 1..far.len() { if far[i] > far[best] { best = i } }
+        // A small tree uses some places two times, turned a little.
+        let one = all[best]
+        out.push(one)
+        far[best] = -1.0
+        for i in 0..far.len() { if far[i] >= 0.0 { far[i] = std.f32.min(far[i], all[i].at.distance(one.at)) } }
+        if out.len() % all.len() == 0 { for i in 0..far.len() { far[i] = 1.0e9 + all[i].at.x } }
+    }
+    out
+}
+
+/// A look at a tree, with a plain card for each bunch of leaves.
+priv fn with_leaves(kind: u32, seed: u32) -> nullblood.model.Model {
+    let m = nullblood.model.Model.new()
+    let w = wood(kind, seed)
+    m.add(m.paint("bark", bark()), w.shape)
+    let green = m.paint("leaves", nullblood.r3d.Material { color: if kind == 2 { nullblood.r3d.rgb(0x33452F) } else { nullblood.r3d.rgb(0xC2561E) }, second: if kind == 2 { nullblood.r3d.rgb(0x5C6638) } else { nullblood.r3d.rgb(0xE0982C) }, mottle: 0.8, rough: 0.8, size: 0.7, finish: .Soil })
+    for l in w.leaves {
+        let s = nullblood.r3d.sphere(l.size * 0.5, 5)
+        s.warp { p => v(p.x, p.y * 0.35, p.z) }
+        m.add(green, s, l.at, math.Quat.from_rotation_arc(math.Vec3.Y, l.way))
+    }
+    m
+}
+priv fn bare(kind: u32, seed: u32) -> nullblood.model.Model {
+    let m = nullblood.model.Model.new()
+    m.add(m.paint("bark", bark()), wood(kind, seed).shape)
+    m
+}
+pub fn tree_broad() -> nullblood.model.Model { with_leaves(0, 1) }
+pub fn tree_bent() -> nullblood.model.Model { with_leaves(1, 1) }
+pub fn tree_fir() -> nullblood.model.Model { with_leaves(2, 1) }
+pub fn wood_broad() -> nullblood.model.Model { bare(0, 1) }
+pub fn wood_bent() -> nullblood.model.Model { bare(1, 1) }
+pub fn wood_fir() -> nullblood.model.Model { bare(2, 1) }

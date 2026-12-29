@@ -1,0 +1,165 @@
+namespace nullblood.post
+
+/// Both passes change scene-linear RGB in place after TAA copies its history.
+@derive(Copy)
+pub struct Optics {
+    /// Fraction of a frame to integrate. Zero turns motion blur off.
+    pub shutter: f32 = 0.0
+    /// Distance in meters and far blur radius in pixels. Zero radius turns focus off.
+    pub focus: f32 = 5.0
+    pub radius: f32 = 0.0
+}
+
+@derive(Copy)
+struct LensTargets {
+    hdr: nullblood.gfx.Texture
+    scratch: nullblood.gfx.Texture
+    motion: Screen
+    first: Screen
+    focus: Screen
+    width: u32
+    height: u32
+}
+
+@derive(Copy)
+pub struct Lens {
+    layout: nullblood.gfx.BindLayout
+    data: nullblood.gfx.Buffer
+    lin: nullblood.gfx.Sampler
+    targets: LensTargets
+}
+
+fn lens_targets(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, data: nullblood.gfx.Buffer, lin: nullblood.gfx.Sampler,
+                pipe: nullblood.gfx.RenderPipeline, taa: Taa,
+                depth: nullblood.gfx.TextureView, velocity: nullblood.gfx.TextureView) -> LensTargets {
+    let hdr = taa.history.current.texture
+    let width = taa.history.width
+    let height = taa.history.height
+    let scene = taa.view
+    let temp = image(mut g, "lens", HDR, width, height, nullblood.gfx.TEXTURE_COPY_DST)
+    let groups: Vec<nullblood.gfx.BindGroup> = []
+    for view in [scene, temp.view, temp.view] {
+        let offset: u64 = if groups.len()==2 { 256 } else { 0 }
+        groups.push(g.bind_group("lens", layout, [
+            nullblood.gfx.Bind.view(0, view), nullblood.gfx.Bind.view(1, depth), nullblood.gfx.Bind.view(2, velocity)
+            nullblood.gfx.Bind.sampler(3, lin), nullblood.gfx.Bind.buffer(4, data, offset, 32)
+        ]))
+    }
+    LensTargets {
+        hdr, scratch: temp.texture, width, height
+        motion: screen(mut g, "motion", scene, pipe, groups[1])
+        first: screen(mut g, "motion", temp.view, pipe, groups[0])
+        focus: screen(mut g, "focus", scene, pipe, groups[2])
+    }
+}
+
+/// Use the TAA output after it copies the previous frame.
+pub fn Lens.create(mut g: nullblood.gfx.Gpu, taa: Taa, depth: nullblood.gfx.TextureView, velocity: nullblood.gfx.TextureView) -> Lens {
+    let layout = g.bind_layout("lens", [
+        nullblood.gfx.Slot.texture(0, FRAG, "float")
+        nullblood.gfx.Slot.texture(1, FRAG, "depth")
+        nullblood.gfx.Slot.texture(2, FRAG, "float")
+        nullblood.gfx.Slot.sampler(3, FRAG, "filtering")
+        nullblood.gfx.Slot.buffer(4, FRAG, "uniform")
+    ])
+    let module = g.shader("lens", "$TRIANGLE$LENS")
+    let pipe = fragment(mut g, layout, module, "lensPass", HDR)
+    let data = uniform(mut g, "lens", 288)
+    let lin = linear_sampler(mut g)
+    let targets = lens_targets(mut g, layout, data, lin, pipe, taa, depth, velocity)
+    Lens { layout, data, lin, targets }
+}
+
+pub fn Lens.resize(mut l: Lens, mut g: nullblood.gfx.Gpu, taa: Taa, depth: nullblood.gfx.TextureView, velocity: nullblood.gfx.TextureView) {
+    g.destroy_texture(l.targets.scratch)
+    l.targets = lens_targets(mut g, l.layout, l.data, l.lin, l.targets.motion.pipe, taa, depth, velocity)
+}
+
+pub fn Lens.prepare(l: Lens, mut g: nullblood.gfx.Gpu, camera: Camera, opt: Optics) {
+    if opt.shutter<=0.0 && opt.radius<=0.0 { return }
+    let shutter = if camera.cut { 0.0 } else { opt.shutter }
+    if opt.shutter>0.0 { g.write_f32(l.data, 0, [shutter,opt.focus,opt.radius,camera.near,0.0,0.0,0.0,0.0]) }
+    if opt.radius>0.0 { g.write_f32(l.data, 256, [shutter,opt.focus,opt.radius,camera.near,1.0,0.0,0.0,0.0]) }
+}
+
+pub fn Lens.draw(l: Lens, mut g: nullblood.gfx.Gpu, opt: Optics) {
+    if opt.shutter<=0.0 && opt.radius<=0.0 { return }
+    let t = l.targets
+    if opt.shutter>0.0 && opt.radius>0.0 {
+        t.first.draw(mut g)
+    } else {
+        g.copy_texture(t.hdr, t.scratch, nullblood.gfx.Extent { width: t.width, height: t.height })
+    }
+    if opt.radius>0.0 { t.focus.draw(mut g) } else { t.motion.draw(mut g) }
+}
+
+const LENS: str = r"
+@group(0) @binding(0) var scene: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var velocity: texture_2d<f32>;
+@group(0) @binding(3) var lin: sampler;
+@group(0) @binding(4) var<uniform> optics: array<vec4f,2>;
+
+fn depthAt(uv: vec2f, size: vec2f) -> f32 {
+    return textureLoad(depth,vec2i(clamp(uv*size,vec2f(0),size-1)),0);
+}
+
+fn motion(v: Pixel) -> vec4f {
+    let lens = optics[0];
+    let p = vec2i(v.pos.xy);
+    let center = textureLoad(scene,p,0);
+    let size = vec2f(textureDimensions(depth));
+    let pixelsPerUV = vec2f(textureDimensions(scene));
+    let delta = textureLoad(velocity,vec2i(v.uv*size),0).xy*lens.x;
+    let pixels = length(delta*pixelsPerUV);
+    if (pixels<0.5) { return center; }
+    let span = delta*min(1.0,32.0/pixels);
+    let z = depthAt(v.uv,size);
+    var sum = center.rgb;
+    var total = 1.0;
+    for (var i=-5; i<=5; i++) {
+        if (i==0) { continue; }
+        let t = f32(i)/10.0;
+        let uv = v.uv+t*span;
+        let sampleZ = depthAt(uv,size);
+        // A nearer surface can hide this moving point.
+        let mask = 1-smoothstep(0.01,0.06,(sampleZ-z)/max(sampleZ,1e-6));
+        let weight = mask*(1-abs(t));
+        sum += weight*textureSampleLevel(scene,lin,uv,0).rgb;
+        total += weight;
+    }
+    return vec4f(sum/total,center.a);
+}
+
+fn focus(v: Pixel) -> vec4f {
+    let lens = optics[0];
+    let p = vec2i(v.pos.xy);
+    let center = textureLoad(scene,p,0);
+    let size = vec2f(textureDimensions(depth));
+    let z = depthAt(v.uv,size);
+    let pixelsPerUV = vec2f(textureDimensions(scene));
+    let radius = min(12.0,lens.z*abs(1-lens.y*z/lens.w));
+    if (radius<0.5) { return center; }
+    var sum = center.rgb;
+    var total = 1.0;
+    var offset = vec2f(1,0);
+    let turn = mat2x2f(vec2f(-0.737369,0.67549),vec2f(-0.67549,-0.737369));
+    for (var i=0; i<24; i++) {
+        let r = sqrt((f32(i)+0.5)/24.0)*radius;
+        let uv = v.uv+r*offset/pixelsPerUV;
+        let sampleZ = depthAt(uv,size);
+        let coc = lens.z*abs(1-lens.y*sampleZ/lens.w);
+        let near = smoothstep(0.0,0.05,(sampleZ-z)/max(sampleZ,1e-6));
+        let w = mix(1.0,smoothstep(r-0.5,r+0.5,coc),near);
+        sum += w*textureSampleLevel(scene,lin,uv,0).rgb;
+        total += w;
+        offset = turn*offset;
+    }
+    return vec4f(sum/total,center.a);
+}
+
+@fragment fn lensPass(v: Pixel) -> @location(0) vec4f {
+    if (optics[1].x>0) { return focus(v); }
+    return motion(v);
+}
+"

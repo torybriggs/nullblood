@@ -1,0 +1,181 @@
+/// Rollback for two players. A tick does not wait for the pad of the other player: it expects the last one again.
+///
+/// Each side has two worlds. The shown world is on the screen and runs ahead with guesses. The firm world runs only
+/// with pads that are known, so it is final and equal on both sides. When a guess was wrong, the shown world becomes a
+/// clone of the firm one and runs again up to now.
+namespace nullblood.duel
+
+/// The shown world waits when it is this number of ticks ahead of the pads of the other player. This limits the catch-up.
+pub const MOST_AHEAD: u32 = 15
+/// Ticks between two hashes of the firm world. Both sides compare them.
+pub const PROOF: u32 = 60
+/// The words of a message before its pads.
+const HEAD: u64 = 6
+
+pub struct Link<S> {
+    pub seat: u32
+    /// The world that is final.
+    firm: S
+    /// Ticks that the firm and the shown world did.
+    pub settled: u32 = 0
+    pub tick: u32 = 0
+    /// The pads of this side and of the other side from tick 0, and what we took for the pads of the other side.
+    mine: Vec<u32>
+    theirs: Vec<u32>
+    guesses: Vec<u32>
+    /// The other side has our pads before this tick.
+    acked: u32 = 0
+    /// How far each side is ahead of the last tick that it got from the other. The difference shows whose clock is ahead.
+    lead: i32 = 0
+    their_lead: i32 = 0
+    /// Ticks until this side can give one tick away again.
+    pace: u32 = 0
+    /// The last hash of each side: the tick and the value.
+    proof_tick: u32 = 0
+    proof: u32 = 0
+    pub stats: Stats = Stats {}
+}
+
+@derive(Copy, std.Json)
+pub struct Stats {
+    /// Corrections of the shown world, the ticks that ran again for them, and the most in one correction.
+    pub fixes: u32 = 0
+    pub again: u32 = 0
+    pub longest: u32 = 0
+    /// Ticks that waited, because the other side was silent or behind.
+    pub waits: u32 = 0
+    /// Hashes that both sides compared, and the first tick with a difference, or 0.
+    pub proofs: u32 = 0
+    pub broken: u32 = 0
+}
+
+pub fn Link.new<S: Duel>(seat: u32, move firm: S) -> Link<S> {
+    let room: u64 = 36000 // 10 minutes. After that, the lists grow.
+    Link<S> { seat, firm: move firm, mine: Vec.with_capacity<u32>(room), theirs: Vec.with_capacity<u32>(room), guesses: Vec.with_capacity<u32>(room) }
+}
+
+/// The state of the world that is final. It is equal on both sides at the same `settled`.
+pub fn Link.state<S: nullblood.Sim>(l: Link<S>) -> str { nullblood.Sim.state<S>(l.firm) }
+
+/// The pad of the other side in a tick: the real one if it is here (this side is behind), or else the last one again.
+priv fn Link.guess<S>(l: Link<S>, tick: u32) -> u32 {
+    let known = l.theirs.len()
+    if known == 0 { 0 } else { l.theirs[std.num.min(tick.to_u64(), known - 1)] }
+}
+
+priv fn Link.pads<S>(l: Link<S>, mine: u32, theirs: u32) -> [u32; 2] { if l.seat == 0 { [mine, theirs] } else { [theirs, mine] } }
+
+/// True if the shown world must wait in this tick.
+priv fn Link.waits<S>(mut l: Link<S>) -> bool {
+    let known = l.theirs.len().to_u32()
+    if l.tick >= known + MOST_AHEAD { return true }
+    // The clock of this side is ahead: it gives one tick away now and then, until both see the same delay.
+    if l.pace > 0 { l.pace -= 1; return false }
+    if l.lead - l.their_lead < 3 { return false }
+    l.pace = 12
+    true
+}
+
+/// Runs one tick of the shown world with the pad of this side. False if the world must wait: then keep the input.
+pub fn Link.step<S: Duel>(mut l: Link<S>, mut shown: S, pad: u32) -> bool {
+    if l.waits() { l.stats.waits += 1; return false }
+    let guess = l.guess(l.tick)
+    l.mine.push(pad)
+    l.guesses.push(guess)
+    let pads = l.pads(pad, guess)
+    Duel.step<S>(mut shown, pads)
+    l.tick += 1
+    true
+}
+
+/// Moves the firm world over all ticks whose pads are known. If a guess was wrong, it corrects the shown world.
+pub fn Link.settle<S: nullblood.Sim + Duel + std.Clone>(mut l: Link<S>, mut shown: S) {
+    let known = std.num.min(l.theirs.len().to_u32(), l.tick)
+    let wrong = false
+    while l.settled < known {
+        let t = l.settled.to_u64()
+        if l.guesses[t] != l.theirs[t] { wrong = true }
+        let pads = l.pads(l.mine[t], l.theirs[t])
+        Duel.step<S>(mut l.firm, pads)
+        l.settled += 1
+        if l.settled % PROOF == 0 {
+            l.proof_tick = l.settled
+            l.proof = digest(nullblood.Sim.state<S>(l.firm))
+        }
+    }
+    if !wrong { return }
+    shown = l.firm.clone()
+    for t in l.settled..l.tick {
+        let guess = l.guess(t)
+        l.guesses[t.to_u64()] = guess
+        let pads = l.pads(l.mine[t.to_u64()], guess)
+        Duel.step<S>(mut shown, pads)
+    }
+    let count = l.tick - l.settled
+    l.stats.fixes += 1
+    l.stats.again += count
+    l.stats.longest = std.num.max(l.stats.longest, count)
+}
+
+/// The message for the other side, for each tick: all pads that it did not confirm. So a lost message costs nothing.
+pub fn Link.message<S>(l: Link<S>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(HEAD + l.tick.to_u64() - l.acked.to_u64())
+    out.push(l.theirs.len().to_u32())
+    out.push(l.acked)
+    out.push(l.tick)
+    out.push((l.lead + 0x4000_0000).to_u32())
+    out.push(l.proof_tick)
+    out.push(l.proof)
+    for t in l.acked..l.tick { out.push(l.mine[t.to_u64()]) }
+    out
+}
+
+/// Takes a message. They can come late, two times or in the wrong order. A bad one changes nothing.
+pub fn Link.take<S>(mut l: Link<S>, words: [u32]) {
+    if words.len() < HEAD { return }
+    let from = words[1]
+    let known = l.theirs.len().to_u32()
+    if words[0] > l.tick || from > known || words[2] < from || (words[2] - from).to_u64() != words.len() - HEAD { return }
+    l.acked = std.num.max(l.acked, words[0])
+    if words[2] < known { return } // An old message. Its pads are here already.
+    for i in (known - from).to_u64()..(words.len() - HEAD) { l.theirs.push(words[HEAD + i]) }
+    l.lead = l.tick.to_i32() - words[2].to_i32()
+    l.their_lead = (words[3] & 0x7fff_ffff).to_i32() - 0x4000_0000
+    l.check(words[4], words[5])
+}
+
+/// Compares a hash of the other side with ours of the same tick.
+priv fn Link.check<S>(mut l: Link<S>, tick: u32, proof: u32) {
+    if tick == 0 || tick != l.proof_tick { return }
+    l.stats.proofs = tick / PROOF
+    if proof != l.proof && l.stats.broken == 0 { l.stats.broken = tick }
+}
+
+/// FNV-1a.
+@overflow(wrap)
+pub fn digest(text: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for c in text { h = (h ^ c.to_u32()) * 16777619 }
+    h
+}
+
+/// One displayed frame of a match: the ticks that are due, and the picture. Take the messages first.
+pub fn Link.frame<S: nullblood.Sim + Duel + std.Clone + std.Storable, V: nullblood.View<S> + std.Storable>(mut l: Link<S>, mut a: nullblood.App<S, V>, seconds: f64) {
+    let due = a.due(seconds)
+    l.run(mut a, due)
+    a.draw_due()
+}
+
+/// Exactly `ticks` ticks, less those that must wait.
+pub fn Link.run<S: nullblood.Sim + Duel + std.Clone + std.Storable, V: nullblood.View<S> + std.Storable>(mut l: Link<S>, mut a: nullblood.App<S, V>, ticks: u32) {
+    l.settle(mut a.sim)
+    for _ in 0..ticks {
+        let pad = Duel.pad<S>(a.sim, a.input, l.seat)
+        if !l.step(mut a.sim, pad) { continue }
+        // As in `App.step`.
+        a.input.end_tick()
+        a.ticks += 1
+        a.audio.tick = a.ticks.to_u32()
+        nullblood.View.hear<V>(mut a.view, a.sim, mut a.audio)
+    }
+}

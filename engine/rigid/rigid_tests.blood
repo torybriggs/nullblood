@@ -1,0 +1,183 @@
+namespace nullblood.rigid
+
+priv fn ground(capacity: u64) -> World {
+    let w = World.new(math.Vec3.new(0.0,-10.0,0.0),capacity)
+    let _ = w.box(math.Vec3.new(100.0,0.5,100.0),math.Vec3.new(0.0,-0.5,0.0),math.Quat.IDENTITY,0.0)
+    w
+}
+
+test "A stack of ten cubes stands, sleeps, and allocates nothing" {
+    let w = ground(16)
+    for i in 0..10 { let _ = w.box(math.Vec3.splat(0.5),math.Vec3.new(0.0,i.to_f32()+0.5,0.0),math.Quat.IDENTITY,1.0) }
+    let before = std.perf.heap_allocs()
+    for _ in 0..240 { w.step(nullblood.DT) }
+    assert std.perf.heap_allocs() == before
+    let top = w.bodies[10].at
+    assert top.y > 9.45 && top.y < 9.51
+    assert top.x.abs() < 0.01 && top.z.abs() < 0.01
+    assert !w.bodies[10].awake
+}
+
+test "A hit wakes the whole sleeping stack" {
+    let w = ground(16)
+    for i in 0..5 { let _ = w.box(math.Vec3.splat(0.5),math.Vec3.new(0.0,i.to_f32()+0.5,0.0),math.Quat.IDENTITY,1.0) }
+    let ball = w.ball(0.5,math.Vec3.new(-8.0,2.5,0.0),4.0)
+    w.hold(ball)
+    for _ in 0..120 { w.step(nullblood.DT) }
+    assert !w.bodies[1].awake
+    w.free(ball)
+    w.launch(ball,math.Vec3.new(30.0,1.0,0.0),math.Vec3.ZERO)
+    let hit = false
+    for _ in 0..30 {
+        w.step(nullblood.DT)
+        for h in w.hits { if h.a == ball || h.b == ball { hit = true } }
+    }
+    assert hit && w.bodies[1].awake && w.bodies[3].at.x > 0.5
+}
+
+test "A fast ball does not pass a thin wall" (seed: u64) {
+    let w = World.new(math.Vec3.ZERO,3)
+    let _ = w.box(math.Vec3.new(0.05,3.0,3.0),math.Vec3.ZERO,math.Quat.IDENTITY,0.0)
+    let ball = w.ball(0.3,math.Vec3.new(-4.0,(seed%3).to_f32()*0.2,0.0),1.0)
+    w.launch(ball,math.Vec3.new(60.0+(seed*17%50).to_f32(),0.0,0.0),math.Vec3.ZERO)
+    for _ in 0..30 { w.step(nullblood.DT) }
+    assert w.bodies[ball.to_u64()].at.x < -0.3
+}
+
+priv fn slide(angle: f32) -> f32 {
+    let w = World.new(math.Vec3.new(0.0,-10.0,0.0),2)
+    let q = math.Quat.from_rotation_z(angle)
+    let _ = w.box(math.Vec3.new(20.0,0.5,5.0),math.Vec3.ZERO,q,0.0)
+    let start = q.mul_vec3(math.Vec3.new(0.0,1.0,0.0))
+    let c = w.box(math.Vec3.splat(0.5),start,q,1.0)
+    for _ in 0..60 { w.step(nullblood.DT) }
+    w.bodies[c.to_u64()].at.distance(start)
+}
+
+test "A cube slides on a steep plane and holds on a flat one" {
+    // Friction 0.5 holds up to 26.6 degrees. At 35 degrees the way in 1 s is 0.5*g*(sin - 0.5*cos) = 0.82 m.
+    assert slide(0.40) < 0.02
+    let way = slide(0.6109)
+    assert way > 0.7 && way < 0.95
+}
+
+test "A held body stays, and falls when it is free" {
+    let w = ground(4)
+    let c = w.box(math.Vec3.splat(0.5),math.Vec3.new(0.0,4.0,0.0),math.Quat.IDENTITY,1.0)
+    w.hold(c)
+    for _ in 0..30 { w.step(nullblood.DT) }
+    assert w.bodies[c.to_u64()].at.y == 4.0
+    w.free(c)
+    for _ in 0..120 { w.step(nullblood.DT) }
+    assert (w.bodies[c.to_u64()].at.y-0.5).abs() < 0.01
+}
+
+priv fn heap(seed: u64) -> World {
+    let w = ground(80)
+    let r = std.rand.seeded(seed)
+    for i in 0..60 {
+        let at = math.Vec3.new(r.range_f32(-1.5,1.5),1.0+0.6*i.to_f32(),r.range_f32(-1.5,1.5))
+        if i%3 == 0 { let _ = w.ball(0.4,at,1.0) }
+        else { let _ = w.box(math.Vec3.new(0.5,0.3,0.4),at,math.Quat.from_rotation_x(r.unit_f32()*3.0),1.0) }
+    }
+    w
+}
+
+test "The same start gives the same state, and nothing falls through the ground" (seed: u64) {
+    let a = heap(seed)
+    let b = heap(seed)
+    for _ in 0..200 {
+        a.step(nullblood.DT)
+        b.step(nullblood.DT)
+        assert a.digest() == b.digest()
+    }
+    for x in a.bodies { assert x.fixed || x.at.y > 0.2 }
+}
+
+// Each pair of bounds that meet is in the list one time, also after bodies moved, slept and left.
+test "The grid finds the same pairs as a search of all pairs" (seed: u64) {
+    let w = heap(seed)
+    for t in 0..90 {
+        w.step(nullblood.DT)
+        if t%10 != 9 { continue }
+        // A step moves the bodies after its search. Search again before the comparison.
+        w.find_pairs(nullblood.DT)
+        let n: u64 = 0
+        for i in 0..w.bodies.len() {
+            for j in i+1..w.bodies.len() { if !apart(w.bodies[i],w.bodies[j]) { n += 1 } }
+        }
+        let met: u64 = 0
+        for k in 1..w.pairs.len() { if !apart(w.bodies[w.pairs[k].a.to_u64()],w.bodies[w.pairs[k].b.to_u64()]) { met += 1 } }
+        assert met == n
+    }
+}
+
+priv fn sleeper() -> World {
+    let w = World.new(math.Vec3.new(0.0,-10.0,0.0),1)
+    let _ = w.box(math.Vec3.new(3.0,0.5,3.0),math.Vec3.new(0.0,-0.5,0.0),math.Quat.IDENTITY,0.0)
+    let c = w.box(math.Vec3.splat(0.5),math.Vec3.new(0.0,0.5,0.0),math.Quat.IDENTITY,1.0)
+    for _ in 0..90 { w.step(nullblood.DT) }
+    assert !w.bodies[c.to_u64()].awake
+    w
+}
+
+// The world has room for one body, so this also tests that a full world gets more room.
+test "A sleeping cube falls when its floor goes away, and moves when its floor comes up" {
+    let w = sleeper()
+    w.place(0,math.Vec3.new(50.0,-0.5,0.0),math.Quat.IDENTITY)
+    for _ in 0..60 { w.step(nullblood.DT) }
+    assert w.bodies[1].at.y < -3.0
+    let up = sleeper()
+    for i in 1..60 {
+        up.place(0,math.Vec3.new(0.0,-0.5+0.01*i.to_f32(),0.0),math.Quat.IDENTITY)
+        up.step(nullblood.DT)
+    }
+    assert up.bodies[1].at.y > 1.0
+}
+
+test "A held body ignores a launch, and keeps no speed" {
+    let w = ground(4)
+    let c = w.box(math.Vec3.splat(0.5),math.Vec3.new(0.0,4.0,0.0),math.Quat.IDENTITY,1.0)
+    w.hold(c)
+    w.launch(c,math.Vec3.new(9.0,0.0,0.0),math.Vec3.ZERO)
+    w.free(c)
+    w.step(nullblood.DT)
+    assert w.bodies[c.to_u64()].at.x == 0.0
+}
+
+test "A ball that starts beside a thin wall, and a small ball, do not pass it" {
+    let w = World.new(math.Vec3.ZERO,4)
+    let _ = w.box(math.Vec3.new(0.05,3.0,3.0),math.Vec3.ZERO,math.Quat.IDENTITY,0.0)
+    let _ = w.box(math.Vec3.new(0.01,3.0,3.0),math.Vec3.new(10.0,0.0,0.0),math.Quat.IDENTITY,0.0)
+    let near = w.ball(0.3,math.Vec3.new(-0.4,0.0,0.0),1.0)
+    let small = w.ball(0.03,math.Vec3.new(9.0,0.0,0.0),1.0)
+    for _ in 0..5 { w.step(nullblood.DT) }
+    w.launch(near,math.Vec3.new(100.0,0.0,0.0),math.Vec3.ZERO)
+    w.launch(small,math.Vec3.new(5.0,0.0,0.0),math.Vec3.ZERO)
+    for _ in 0..60 { w.step(nullblood.DT) }
+    assert w.bodies[near.to_u64()].at.x < 0.0 && w.bodies[small.to_u64()].at.x < 10.0
+}
+
+// Slow motion makes the step short. The number of hits must not change.
+test "Each fall gives one hit, at each speed of the clock" (seed: u64) {
+    let slow = [1.0f32,0.5,0.25,0.1,0.03][seed%5]
+    let w = ground(4)
+    let c = w.ball(0.5,math.Vec3.new((seed%7).to_f32()*3.1,1.0+(seed%11).to_f32()*0.7,0.0),1.0)
+    w.launch(c,math.Vec3.new((seed%13).to_f32()*3.0,-3.0,0.0),math.Vec3.ZERO)
+    let hits: u64 = 0
+    let time: f32 = 0.0
+    while time < 1.6 {
+        w.step(nullblood.DT*slow)
+        time += nullblood.DT*slow
+        hits += w.hits.len()
+    }
+    assert hits == 1
+}
+
+// Two hundred bodies in one place meet each other: 19,900 pairs for a world with room for four bodies.
+test "The table of pairs grows" {
+    let w = World.new(math.Vec3.ZERO,4)
+    for i in 0..200 { let _ = w.ball(0.5,math.Vec3.new(i.to_f32()*0.0001,0.0,0.0),1.0) }
+    w.find_pairs(nullblood.DT)
+    assert w.pairs.len() == 19901
+}

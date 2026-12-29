@@ -1,0 +1,74 @@
+/// Marks on a surface: paint, cracks, burns. A decal is a thin copy of the part of a shape that is in a
+/// box, so it follows columns and rocks. It draws as a `glass` look: no render pass, no shader of its own.
+///
+///     let sign = column.decal(math.Vec3.new(0.0, 1.5, 0.8), math.Quat.IDENTITY, math.Vec3.new(1.0, 1.0, 0.6))
+///     s.place(s.mesh(sign), same_place_as_the_column, paint, false)
+namespace nullblood.r3d
+
+/// A corner of a triangle while the box cuts it. `at` is in the box: -0.5 to 0.5 inside.
+@derive(Copy)
+struct Corner { at: math.Vec3, normal: math.Vec3 }
+
+/// The part of the shape in a box with its middle at `at`. The picture comes from the +Z side of the box:
+/// `uv` goes from 0 to 1 along X and Y. Triangles that turn away from +Z stay clean. `lift` meters are
+/// between the mark and the surface.
+pub fn Shape.decal(s: Shape, at: math.Vec3, turn: math.Quat, size: math.Vec3, lift: f32 = 0.004) -> Shape {
+    let out = Shape.new()
+    let back = turn.conjugate()
+    let from = turn.mul_vec3(math.Vec3.Z)
+    let small = math.Vec3.new(1.0 / size.x, 1.0 / size.y, 1.0 / size.z)
+    for t in 0..s.indices.len() / 3 {
+        let ring: Vec<Corner> = []
+        for k in 0..3 {
+            let i = s.indices[t * 3 + k]
+            ring.push(Corner { at: back.mul_vec3(s.position(i).sub(at)).mul(small), normal: s.normal(i) })
+        }
+        let face = ring[0].normal.add(ring[1].normal).add(ring[2].normal)
+        if face.dot(from) < 0.3 { continue }
+        for axis in 0..3 {
+            for side in [-1.0f32, 1.0] { ring = cut(ring, axis, side) }
+        }
+        if ring.len() < 3 { continue }
+        let first = out.count()
+        for c in ring {
+            let place = at.add(turn.mul_vec3(c.at.mul(size))).add(c.normal.scale(lift))
+            let _ = out.vertex(place, c.normal, c.at.x + 0.5, c.at.y + 0.5)
+        }
+        for k in 2..ring.len().to_u32() { out.triangle(first, first + k - 1, first + k) }
+    }
+    out
+}
+
+/// Keeps the part of a polygon on the inner side of one side of the box.
+priv fn cut(ring: Vec<Corner>, axis: u64, side: f32) -> Vec<Corner> {
+    let out: Vec<Corner> = []
+    for i in 0..ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+        let (da, db) = (0.5 - side * along(a.at, axis), 0.5 - side * along(b.at, axis))
+        if da >= 0.0 { out.push(a) }
+        if (da >= 0.0) != (db >= 0.0) {
+            let k = da / (da - db)
+            out.push(Corner { at: a.at.lerp(b.at, k), normal: a.normal.lerp(b.normal, k).normalize_or_zero() })
+        }
+    }
+    out
+}
+
+priv fn along(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axis == 1 { v.y } else { v.z } }
+
+test "a decal is the part of the surface in its box" {
+    let mark = box(2.0, 2.0, 2.0, 0.0).decal(math.Vec3.new(0.25, 0.0, 1.0), math.Quat.IDENTITY, math.Vec3.new(1.0, 0.5, 0.4), 0.0)
+    assert mark.count() >= 4
+    let area: f32 = 0.0
+    for t in 0..mark.indices.len() / 3 {
+        let (a, b, c) = (mark.position(mark.indices[t * 3]), mark.position(mark.indices[t * 3 + 1]), mark.position(mark.indices[t * 3 + 2]))
+        let face = b.sub(a).cross(c.sub(a))
+        assert face.z >= 0.0
+        area += face.length() * 0.5
+    }
+    assert (area - 0.5).abs() < 0.001
+    for i in 0..mark.count() {
+        let p = mark.position(i)
+        assert (p.z - 1.0).abs() < 0.0001 && p.x > -0.2501 && p.x < 0.7501 && p.y.abs() < 0.2501
+    }
+}

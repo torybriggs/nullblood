@@ -1,0 +1,341 @@
+/// The Mender: movement, the needle, life and gold.
+namespace heartstitch
+
+@derive(Copy, Eq)
+enum Way { Side, Up, Down }
+
+@derive(Copy)
+struct Hero {
+    run: nullblood.feel.Runner
+    /// The place before the last step, for the picture between two ticks.
+    from_x: f32
+    from_y: f32
+    can_dash: bool = false
+    can_climb: bool = false
+    beads: u32 = BEADS
+    most: u32 = BEADS
+    /// Loose gold. It stays where the hero falls.
+    gold: u32 = 0
+    /// Gold in the seams of the giant. A fall cannot take it.
+    sewn: u32 = 0
+
+    way: Way = .Side
+    /// Ticks of this strike that are left, and its number. A thing takes one hit from each number.
+    strike: nullblood.feel.Timer = nullblood.feel.Timer {}
+    stroke: u32 = 0
+    /// The strike hit stone, so it does not sound again.
+    rang: bool = false
+    next: nullblood.feel.Timer = nullblood.feel.Timer {}
+    wish: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+
+    mercy: nullblood.feel.Timer = nullblood.feel.Timer {}
+    hurt: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Ticks on the knees. At `HEAL` a bead comes back.
+    kneel: u32 = 0
+    /// Live in a dash and at its start: it goes through a scar.
+    rips: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Lives in a dash and one tick after it: foes and stone go through the hero.
+    ghost: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Ticks until the hero is back on safe ground: thorns.
+    back: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Ticks since the death. 0 is alive.
+    dead: u32 = 0
+    /// Ticks at the knot after a rest.
+    rest: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Ticks after a landing, for the picture.
+    landed: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Lilies since the last landing.
+    sprung: u32 = 0
+    safe_x: f32
+    safe_y: f32
+}
+
+const WIDTH: f32 = 0.6
+const HEIGHT: f32 = 1.35
+const RUN: nullblood.feel.RunnerConfig = nullblood.feel.RunnerConfig {
+    width: WIDTH, height: HEIGHT, run_speed: 8.2, start_ticks: 5, stop_ticks: 4, turn_boost: 2.2, air_control: 0.85
+    jump_height: 3.4, rise_ticks: 20, jump_cut: 0.4, fall_gravity: 1.9, max_fall: 21.0, glide_ticks: 60, steep: 2.4
+    dash_ticks: 10, dash_rest: 16, dash_jump: 1.4, wall_kick: 8.6, wall_ticks: 8
+}
+const DASH_SPEED: f32 = 19.0
+const WALL_SLIDE: f32 = 3.2
+
+/// The needle. It hits in the tick of the press.
+const STRIKE: u32 = 16
+const STRIKE_LIVE: u32 = 5
+const STRIKE_REST: u32 = 17
+/// A press waits for these ticks. It is longer than a dash.
+const STRIKE_WISH: u32 = 12
+const BOUNCE: f32 = 2.4
+const SPRING: f32 = 4.4
+const RECOIL: f32 = 4.5
+const NEEDLE: u32 = 2
+/// Both bodies stand still for this long.
+const STOP_HIT: u32 = 5
+const STOP_LAST: u32 = 9
+
+const MERCY: u32 = 70
+const HURT: u32 = 18
+const HEAL: u32 = 45
+const HEAL_COST: u32 = 10
+const GENTLE_COST: u32 = 5
+const BEADS: u32 = 5
+/// From the last bead to the knot: about a second with the slow motion. A new try must come fast.
+const DEATH: u32 = 32
+/// Half of this time the picture closes, and half of it opens.
+const BACK: u32 = 26
+const REST: u32 = 60
+const LEARN: u32 = 110
+
+fn Hero.new() -> Hero { Hero { run: nullblood.feel.Runner { x: 0.0, y: 0.0 }, from_x: 0.0, from_y: 0.0, safe_x: 0.0, safe_y: 0.0 } }
+
+fn Hero.box(h: Hero) -> nullblood.feel.Box2 { nullblood.feel.Box2.at(h.run.x, h.run.y, 0.0, 0.0, WIDTH, HEIGHT) }
+
+/// True while the player has the control.
+fn Hero.free(h: Hero) -> bool { h.dead == 0 && !h.back.live() && !h.rest.live() }
+
+fn Hero.config(h: Hero) -> nullblood.feel.RunnerConfig {
+    nullblood.feel.RunnerConfig { dash_speed: if h.can_dash { DASH_SPEED } else { 0.0 }, wall_slide: if h.can_climb { WALL_SLIDE } else { 0.0 }, ..RUN }
+}
+
+/// Can a foe, a shard or the heap hurt the hero now? Thorns also hurt in a dash.
+fn Hero.open(h: Hero) -> bool { h.free() && !h.mercy.live() && !h.ghost.live() }
+
+/// The part of the world that the needle hits.
+fn Hero.reach(h: Hero) -> nullblood.feel.Box2 {
+    let (x, y, side) = (h.run.x, h.run.y, h.run.facing)
+    match h.way {
+        .Side => {
+            let (a, b) = (x - 0.2 * side, x + 1.85 * side)
+            nullblood.feel.Box2 { x0: std.f32.min(a, b), y0: y + 0.1, x1: std.f32.max(a, b), y1: y + 1.35 }
+        }
+        .Up => nullblood.feel.Box2 { x0: x - 0.75, y0: y + 0.9, x1: x + 0.75, y1: y + 2.45 }
+        .Down => nullblood.feel.Box2 { x0: x - 0.65, y0: y - 1.0, x1: x + 0.65, y1: y + 0.5 }
+    }
+}
+
+/// Where the needle points: a unit vector.
+fn Hero.aim(h: Hero) -> (f32, f32) {
+    match h.way { .Side => (h.run.facing, 0.0), .Up => (0.0, 1.0), .Down => (0.0, -1.0) }
+}
+
+fn World.place(mut w: World, x: f32, y: f32) {
+    w.hero.run = nullblood.feel.Runner { x, y, facing: w.hero.run.facing }
+    w.hero.from_x = x
+    w.hero.from_y = y
+    w.hero.safe_x = x
+    w.hero.safe_y = y
+}
+
+/// One step of the hero.
+fn World.act(mut w: World, c: Controls) {
+    w.hero.strike.tick()
+    w.hero.next.tick()
+    w.hero.mercy.tick()
+    w.hero.hurt.tick()
+    w.hero.rest.tick()
+    w.hero.landed.tick()
+    w.hero.rips.tick()
+    w.hero.ghost.tick()
+    let (jump, dash, strike) = (w.jump.take(), w.dash.take(), w.strike.take())
+    if w.hero.back.live() {
+        w.hero.back.tick()
+        if w.hero.back.left == BACK / 2 {
+            w.place(w.hero.safe_x, w.hero.safe_y)
+            w.emit(.Returned)
+        }
+        return
+    }
+    if w.hero.can_dash && (dash || w.hero.run.dash.live()) { w.hero.rips.start(8) }
+    let free = w.hero.free()
+    // A new move ends the kneel, and the press is not lost.
+    let kneels = free && !jump && !dash && !strike && w.kneel(c)
+    let r = w.hero.run
+    let input = if free && !kneels {
+        nullblood.feel.RunnerInput { move_x: c.x, jump_pressed: jump, jump_held: c.jump.held, dash_pressed: dash }
+    } else { nullblood.feel.RunnerInput {} }
+    let out = r.tick(w.hero.config(), input) { p => w.solid(p) }
+    w.hero.run = r
+    let (x, y, side) = (r.x, r.y, r.facing)
+    w.shade.learned(out)
+    if out.kicked { w.emit(.Kicked { x, y, side }) } else if out.jumped { w.emit(.Jumped { x, y }) }
+    if r.dash.live() { w.hero.ghost.start(2) }
+    if out.dashed { w.emit(.Dashed { x, y, side }) }
+    if r.grounded { w.hero.sprung = 0 }
+    if out.landed > 3.0 { w.hero.landed.start(10); w.emit(.Landed { x, y, speed: out.landed }) }
+    if out.bumped { w.emit(.Bumped { x, y: y + HEIGHT }) }
+    if !free { return }
+    // The time of a press runs on the knees too.
+    w.hero.wish.feed(strike, STRIKE_WISH)
+    if kneels { w.look_out(); return }
+    w.hero.kneel = 0
+
+    if w.hero.wish.window.live() && !w.hero.next.live() && !r.held.live() && !r.dash.live() {
+        w.hero.wish.clear()
+        w.hero.way = if c.up { .Up } else if c.down && !r.grounded { .Down } else { .Side }
+        if r.sliding && w.hero.way == .Side { w.hero.run.facing = -r.wall }
+        w.hero.strike.start(STRIKE)
+        w.hero.next.start(STRIKE_REST)
+        w.hero.stroke += 1
+        w.hero.rang = false
+        w.emit(.Swung)
+    }
+    if w.hero.strike.left > STRIKE - STRIKE_LIVE { w.hit() } else if w.hero.strike.live() && w.hero.way == .Down && !w.hero.run.grounded { w.late_hit() }
+    w.look_out()
+}
+
+/// Down on the ground: the hero kneels, and gold becomes a bead. True while they are on their knees.
+priv fn World.kneel(mut w: World, c: Controls) -> bool {
+    let h = w.hero
+    if !c.kneel || c.x != 0.0 || !h.run.grounded || h.strike.live() || h.run.held.live() || h.run.dash.live() {
+        w.hero.kneel = 0
+        return false
+    }
+    w.hero.kneel += 1
+    let done = w.hero.kneel >= HEAL
+    let cost = if w.gentle { GENTLE_COST } else { HEAL_COST }
+    if h.beads >= w.full() || h.gold < cost { w.hero.kneel = std.num.min(w.hero.kneel, 8) }
+    else if done {
+        w.hero.kneel = 8
+        w.hero.gold -= cost
+        w.hero.beads += 1
+        w.emit(.Healed { x: h.run.x, y: h.run.y })
+    }
+    true
+}
+
+/// A lily answers a stroke down for as long as the needle points down in the picture, so a stroke from the top of a jump also finds it.
+/// Foes, shards and thorns do not: a fight stays exact, and a pit of thorns is no way.
+priv fn World.late_hit(mut w: World) {
+    let reach = w.hero.reach()
+    for i in 0..w.props.len() {
+        let p = w.props[i]
+        if p.kind != .Lily || p.struck == w.hero.stroke || !p.box().touches(reach) { continue }
+        w.props[i].struck = w.hero.stroke
+        w.strike_prop(i, 0.0, -1.0)
+        w.clock.world.stop(STOP_HIT)
+        w.hero.thrown(SPRING)
+        return
+    }
+}
+
+/// The needle threw the hero up.
+priv fn Hero.thrown(mut h: Hero, height: f32) {
+    let r = h.run
+    r.bounce(h.config(), height)
+    h.run = r
+}
+
+/// The needle meets foes, things, thorns and stone, in this order.
+priv fn World.hit(mut w: World) {
+    let reach = w.hero.reach()
+    let (dx, dy) = w.hero.aim()
+    let n = w.hero.stroke
+    let (landed, last, soft, shard) = (false, false, true, false)
+    let sprung = w.hero.sprung
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if f.gone || f.struck == n || !f.box().touches(reach) { continue }
+        landed = true
+        if w.strike_foe(i, dx, dy) { last = true }
+    }
+    let (heap, end) = w.strike_cairn(reach, dx, dy)
+    landed = landed || heap
+    last = last || end
+    for i in 0..w.props.len() {
+        let p = w.props[i]
+        if !p.rings() || p.struck == n || !p.box().touches(reach) { continue }
+        w.props[i].struck = n
+        // A scar rings like stone: it gives no jump and no new dash.
+        if p.kind == .Scar { w.hero.rang = true; soft = false; w.clock.world.stop(2) } else { landed = true }
+        w.strike_prop(i, dx, dy)
+    }
+    for s in mut w.shards {
+        if s.back || s.wait > 0 || s.struck == n || !s.box().touches(reach) { continue }
+        s.back = true
+        s.struck = n
+        s.t = 0
+        s.vx = dx * 15.0
+        s.vy = dy * 15.0
+        landed = true
+        shard = true
+    }
+    if shard { w.emit(.Clinked { x: w.hero.run.x + dx, y: w.hero.run.y + 0.7 + dy, dx, dy }) }
+    if !landed && !w.hero.rang && w.giant.thorn_at(reach) && w.hero.way == .Down {
+        landed = true
+        w.hero.rang = true
+        w.emit(.Clinked { x: w.hero.run.x, y: w.hero.run.y - 0.5, dx, dy })
+    }
+    if landed {
+        w.clock.world.stop(if last { STOP_LAST } else { STOP_HIT })
+        if w.hero.way == .Down { w.hero.thrown(if w.hero.sprung > sprung { SPRING } else { BOUNCE }) }
+    } else if !w.hero.rang && w.meets_stone(dx, dy) {
+        // The wall, the roof or the floor answers.
+        w.hero.rang = true
+        soft = false
+        w.clock.world.stop(2)
+        w.emit(.Clinked { x: w.hero.run.x + dx * 1.1, y: w.hero.run.y + 0.7 + dy * (if dy > 0.0 { 1.4 } else { 0.7 }), dx, dy })
+    }
+    // The hit pushes back a little, and the player feels that the thing has weight.
+    if w.hero.way == .Side && (landed || !soft) {
+        w.hero.run.vx = -dx * RECOIL
+        w.hero.run.held.start(4)
+    }
+}
+
+/// Is the point of the needle in stone? Down, the ground must be near, so that a jump over it does not ring.
+priv fn World.meets_stone(w: World, dx: f32, dy: f32) -> bool {
+    let r = w.hero.run
+    let (x, y) = (r.x + dx * 1.3, r.y + if dy > 0.0 { HEIGHT + 0.8 } else if dy < 0.0 { -0.7 } else { 0.6 })
+    w.solid(nullblood.feel.Probe { to: nullblood.feel.Box2.at(x, y, 0.0, 0.0, 0.1, 0.1), from: nullblood.feel.Box2.at(r.x, r.y + if dy < 0.0 { 0.0 } else { -100.0 }, 0.0, 0.0, 0.1, 0.1) })
+}
+
+/// Thorns, safe ground and the touch of a foe.
+priv fn World.look_out(mut w: World) {
+    let box = w.hero.box()
+    let r = w.hero.run
+    if w.giant.thorn_at(box) {
+        if !w.hero.mercy.live() { w.harm(0.0) }
+        if w.hero.dead == 0 { w.hero.back.start(BACK) }
+        return
+    }
+    if r.grounded && w.giant.stone_at(r.x - 0.7, r.y - 0.1) && w.giant.stone_at(r.x + 0.7, r.y - 0.1) {
+        w.hero.safe_x = r.x
+        w.hero.safe_y = r.y
+    }
+    if !w.hero.open() { return }
+    for f in w.foes {
+        if f.gone || !f.hurts() || !f.box().touches(box) { continue }
+        w.harm(if r.x < f.x { -1.0 } else { 1.0 })
+        return
+    }
+}
+
+/// The hero loses a bead. `side` is the direction of the throw, or 0 for none.
+fn World.harm(mut w: World, side: f32) {
+    if w.whole { w.hero.mercy.start(MERCY); return }
+    let (x, y) = (w.hero.run.x, w.hero.run.y + 0.7)
+    w.hero.beads -= std.num.min(w.hero.beads, 1)
+    w.hero.mercy.start(if w.gentle { MERCY + 40 } else { MERCY })
+    w.hero.hurt.start(HURT)
+    w.hero.kneel = 0
+    w.hero.strike.stop()
+    w.hero.wish.clear()
+    if side != 0.0 {
+        let r = w.hero.run
+        r.push(side * 8.0, 7.0, 11)
+        w.hero.run = r
+    }
+    w.clock.world.stop(12)
+    w.emit(.Hurt { x, y, side })
+    if w.hero.beads > 0 { return }
+    // The loose gold stays on the last safe ground. An older heap is lost.
+    if !w.gentle {
+        w.heap = Heap { gold: w.hero.gold, x: w.hero.safe_x, y: w.hero.safe_y }
+        w.hero.gold = 0
+    }
+    w.falls += 1
+    w.hero.dead = 1
+    w.clock.world.slow_motion(64, 12, 10)
+    w.emit(.Died { x, y })
+}

@@ -1,0 +1,126 @@
+namespace nullblood.fx
+
+/// A continuous cloud. Each slot starts on the first dispatch and restarts
+/// when its lifetime ends. Use CPU particles for count-limited bursts.
+/// Bind instances as a 32-byte vertex stream or read it in a vertex shader.
+pub struct Cloud {
+    pub instances: nullblood.gfx.Buffer
+    pub count: u32
+    state: nullblood.gfx.Buffer
+    params: nullblood.gfx.Buffer
+    pass: nullblood.gfx.ComputePass
+    pipeline: nullblood.gfx.ComputePipeline
+    group: nullblood.gfx.BindGroup
+    seed: u32
+    tick: u32 = 0
+}
+
+pub fn Cloud.new(mut g: nullblood.gfx.Gpu, count: u32, seed: u32) -> Cloud {
+    assert count > 0 && count <= 1000000
+    let size = count.to_u64()*32
+    let state = g.buffer(nullblood.gfx.BufferDesc { label: "Particle state", size, usage: nullblood.gfx.BUFFER_STORAGE })
+    let instances = g.buffer(nullblood.gfx.BufferDesc { label: "Particle instances", size,
+        usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_SRC })
+    let params = g.buffer(nullblood.gfx.BufferDesc { label: "Particle controls", size: 160,
+        usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let layout = g.bind_layout("Particles",[
+        nullblood.gfx.Slot.buffer(0,nullblood.gfx.STAGE_COMPUTE,"uniform"),
+        nullblood.gfx.Slot.buffer(1,nullblood.gfx.STAGE_COMPUTE,"storage"),
+        nullblood.gfx.Slot.buffer(2,nullblood.gfx.STAGE_COMPUTE,"storage"),
+    ])
+    let group = g.bind_group("Particles",layout,[
+        nullblood.gfx.Bind.buffer(0,params,0,160),
+        nullblood.gfx.Bind.buffer(1,state,0,size),
+        nullblood.gfx.Bind.buffer(2,instances,0,size),
+    ])
+    let shader = g.shader("Particles",STEP_SHADER.clone())
+    let pl = g.pipeline_layout([layout])
+    let pipeline = g.compute_pipeline("Particles",pl,shader,"step_particles")
+    let pass = g.compute_pass("Particles")
+    Cloud { instances, count, state, params, pass, pipeline, group, seed }
+}
+
+/// Call once per submission before the render pass. Rate does not change
+/// the slot count. Jitter varies particle lifetimes and spreads the restarts.
+pub fn Cloud.step(mut c: Cloud, mut g: nullblood.gfx.Gpu, e: Emitter, f: Forces, curve: Curve, dt: f32) {
+    assert dt >= 0.0 && f.drag >= 0.0 && e.lifetime > e.jitter && e.jitter >= 0.0
+    let a = curve.start.color
+    let b = curve.middle.color
+    let z = curve.end.color
+    let data: [f32; 40] = [
+        e.position.x, e.position.y, e.position.z, dt,
+        e.extent.x, e.extent.y, e.extent.z, e.lifetime,
+        e.velocity.x, e.velocity.y, e.velocity.z, e.jitter,
+        e.spread.x, e.spread.y, e.spread.z, std.f32.from_bits(c.seed),
+        f.acceleration.x, f.acceleration.y, f.acceleration.z, f.drag,
+        f.centre.x, f.centre.y, f.centre.z, f.strength,
+        curve.start.radius, curve.middle.radius, curve.end.radius, std.f32.from_bits(c.tick),
+        a.x,a.y,a.z,a.w, b.x,b.y,b.z,b.w, z.x,z.y,z.z,z.w,
+    ]
+    g.write_f32(c.params,0,data)
+    g.begin_compute(c.pass)
+    g.use_compute(c.pipeline)
+    g.bind(0,c.group)
+    g.dispatch((c.count+127)/128)
+    g.end()
+    c.tick = c.tick.wrapping_add(1)
+}
+
+pub fn Cloud.close(move c: Cloud, mut g: nullblood.gfx.Gpu) {
+    g.destroy_buffer(c.instances)
+    g.destroy_buffer(c.state)
+    g.destroy_buffer(c.params)
+}
+
+priv const STEP_SHADER: str = """
+struct Controls {
+    origin: vec3f, dt: f32,
+    extent: vec3f, lifetime: f32,
+    velocity: vec3f, jitter: f32,
+    spread: vec3f, seed: u32,
+    acceleration: vec3f, drag: f32,
+    centre: vec3f, strength: f32,
+    radius: vec3f, tick: u32,
+    start: vec4f, middle: vec4f, end: vec4f,
+}
+struct Particle {
+    position: vec3f, age: f32,
+    velocity: vec3f, rate: f32,
+}
+struct Instance { sphere: vec4f, color: vec4f }
+@group(0) @binding(0) var<uniform> c: Controls;
+@group(0) @binding(1) var<storage,read_write> particles: array<Particle>;
+@group(0) @binding(2) var<storage,read_write> instances: array<Instance>;
+
+fn random_signed(s: u32) -> f32 {
+    var v = s * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return f32(((v >> 22u) ^ v) >> 8u) * (2.0/16777216.0) - 1.0;
+}
+fn noise3(s: u32) -> vec3f {
+    return vec3f(random_signed(s),random_signed(s+1u),random_signed(s+2u));
+}
+
+@compute @workgroup_size(128)
+fn step_particles(@builtin(global_invocation_id) id: vec3u) {
+    let i = id.x;
+    if (i >= arrayLength(&particles)) { return; }
+    var p = particles[i];
+    if (p.rate == 0.0 || p.age >= 1.0) {
+        let s = c.seed + i*7u + c.tick*10000019u;
+        p.position = c.origin + c.extent * noise3(s);
+        p.velocity = c.velocity + c.spread * noise3(s+3u);
+        p.rate = 1.0 / (c.lifetime + c.jitter * random_signed(s+6u));
+        p.age = 0.0;
+    }
+    let force = c.acceleration + (c.centre - p.position)*c.strength;
+    p.velocity = (p.velocity + force*c.dt)/(1.0+c.dt*c.drag);
+    p.position += p.velocity*c.dt;
+    p.age += c.dt*p.rate;
+    particles[i] = p;
+    let t = clamp(2.0*p.age,0.0,2.0);
+    let radius = mix(mix(c.radius.x,c.radius.y,min(t,1.0)),c.radius.z,max(t-1.0,0.0));
+    let color = mix(mix(c.start,c.middle,min(t,1.0)),c.end,max(t-1.0,0.0));
+    instances[i] = Instance(vec4f(p.position,radius),color);
+}
+"""

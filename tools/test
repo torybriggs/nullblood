@@ -1,0 +1,144 @@
+#!/usr/bin/env node
+// The tests of the engine and one game, or of all games: tools/test [game] [--shot TICK[,TICK...]] [--device phone]
+// It runs the Blood tests, each script in games/<game>/plays and each picture check. Each line ends with its seconds.
+// `--shot 60` is the edit loop in one command: it also takes a smoke picture to .build/<game>/shot.png, at the same time.
+// `--plays` is the part of the merge gate: only the builds, the scripts and the matches of two players, with no GPU.
+// A script that passed with the same game.wasm, the same text and the same harness passes again, so it does not run: `known`.
+// It also keeps a game in dist/ whose sources did not change.
+// `--device` is only for the smoke picture. A script gives its own screen with a line `device phone`.
+// The last line is the verdict and the seconds. It takes its own `tools/cpu` slots, so do not put `tools/cpu` before it:
+// a wait for the GPU must not hold a slot.
+import { execFile } from 'node:child_process'
+import { existsSync, globSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { promisify } from 'node:util'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+import { software } from './lib/os.mjs'
+import { closure, files, packages } from './lib/packages.mjs'
+import { keyOf, proved } from './lib/proved.mjs'
+import { bindings } from './harness/script.mjs'
+
+process.chdir(root)
+process.env.PATH = process.env.HOME + '/.blood/bin:' + process.env.PATH
+const run = (cmd, args) => promisify(execFile)(cmd, args, { maxBuffer: 64 << 20 })
+const names = (dir, suffix) => existsSync(dir) ? readdirSync(dir).filter(x => x.endsWith(suffix)).sort() : []
+const available = readdirSync('games').filter(g => existsSync(`games/${g}/package.blood`))
+const { values: o, positionals } = args(import.meta.url, { allowPositionals: true, options: { plays: { type: 'boolean' }, shot: { type: 'string' }, device: { type: 'string', default: 'desktop' } } })
+const only = positionals[0]
+if (positionals.length > 1 || (only && !available.includes(only)) || (o.shot && (!only || o.plays))) {
+  console.error('Usage: tools/test [game] [--plays | --shot TICK]  (' + available.join(', ') + ')')
+  process.exit(2)
+}
+const begin = performance.now()
+const since = t => ((performance.now() - t) / 1000).toFixed(1) + ' s'
+let failed = 0
+
+// `tools/cpu` limits all threads together. This limit holds when a caller already has a slot.
+let free = Number(process.env.CPU_COUNT ?? 4)
+const waiting = []
+async function slot(task) {
+  if (free > 0) free--
+  else await new Promise(go => waiting.push(go))
+  try { return await task() } finally { waiting.length ? waiting.shift()() : free++ }
+}
+
+const heavy = (...command) => slot(() => run('tools/cpu', command))
+/** A game that never ends its tick cannot stop itself, so a clock of the system ends it. */
+const node = (...command) => heavy('perl', '-e', 'alarm 150; exec @ARGV', process.execPath, ...command)
+  .catch((e) => { throw e.signal === 'SIGALRM' || e.code === 142 ? Error('no end in 150 s') : e })
+const HARNESS = globSync(['tools/harness/{checkpoint,duel-test,heap,replay,run,script}.mjs', 'tools/lib/files.mjs', 'host/{wasm,input,past,duel}.js', 'engine/core/input.blood']).sort()
+/** The games that must not ask for memory in their normal frames. `tools/harness/heap.mjs` has the limits. */
+const STEADY = ['heartstitch', 'slumberfell']
+let plays = 0, known = 0
+/** Runs a script of the harness for one built game, one time for each content of `dist/<game>/game.wasm` and `files`. */
+async function play(game, files, ...commands) {
+  plays++
+  const [text, old] = await proved([`dist/${game}/game.wasm`, ...files, ...HARNESS], JSON.stringify([commands, [...bindings(game)].sort()]), async () =>
+    (await Promise.all(commands.map((c) => node(...c)))).map((r) => r.stdout.trim()).join(' '))
+  if (old) known++
+  return text + (old ? ' known' : '')
+}
+
+const COMMON = files('engine/**/*', 'host/**/*', 'tools/{build,exports}', 'tools/lib/{swap,blood}.sh', 'workspace.blood', 'package.lock', 'site/games.json').filter((f) => !f.startsWith('host/tests/'))
+/** Builds a game. With `--plays` a game in `dist/` stays there when all files that make it are the same. */
+async function build(game) {
+  const made = `dist/${game}/game.wasm`, note = `.build/built/${game}`
+  const mode = ['build', 'exports'].map((f) => statSync('tools/' + f).mode).join()
+  const key = () => keyOf([...COMMON, ...closure(packages(), 'games/' + game), ...files(`web/${game}/*`), made], 'build ' + mode)
+  if (o.plays && existsSync(made) && existsSync(note) && readFileSync(note, 'utf8') === key()) return 'known'
+  const { stdout } = await heavy('tools/build', game)
+  mkdirSync('.build/built', { recursive: true })
+  writeFileSync(note, key())
+  return stdout.trim().split('\n').pop()
+}
+
+function line(ok, label, detail = '') {
+  if (!ok) { process.exitCode = 1; failed++ }
+  console.log([ok ? 'PASS' : 'FAIL', label, detail].join(' ').trim().replace(/\s+/g, ' '))
+}
+
+async function test(label, task) {
+  const start = performance.now()
+  try { line(true, label, `${await task() ?? ''} ${since(start)}`); return true }
+  catch (e) { line(false, label, e.stderr || e.message); return false }
+}
+
+async function blood() {
+  const targets = only ? ['engine', 'games/' + only] : ['.']
+  const { stdout, stderr } = await heavy('blood', '--json', 'test', '--all-reaching', ...targets).catch(e => e)
+  let report
+  try { report = JSON.parse(stdout) } catch { throw Error(stderr || stdout || 'no Blood report') }
+  for (const c of report.choices ?? []) {
+    const o = c.observation
+    const pass = !c.refusal && o?.stop === 'Complete'
+    line(pass, c.name, pass ? '' : [c.refusal, o?.detail, o?.stderr, o?.rerun].filter(Boolean).join(' '))
+  }
+  if (!report.ok) throw Error(stderr || JSON.stringify(report.refusals ?? report).slice(0, 800))
+  return report.passed + ' passed'
+}
+
+async function gameTests(game) {
+  const dir = 'games/' + game
+  const scripts = names(dir + '/plays', '.play')
+  const images = o.plays ? [] : names(dir + '/goldens', '.png')
+  const duel = readdirSync(dir).some(f => f.endsWith('.blood') && readFileSync(dir + '/' + f, 'utf8').includes('impl nullblood.duel.Duel for World'))
+  if (!scripts.length && !images.length && !duel && !STEADY.includes(game) && !o.shot && !o.plays) return
+  if (!await test('build ' + game, () => build(game))) return
+  const jobs = scripts.map(name => test(game + '/' + name, async () => {
+    const file = dir + '/plays/' + name
+    return 'seeds 1,2 ' + await play(game, [file], ...['1', '2'].map(seed => ['tools/harness/checkpoint.mjs', game, file, seed]))
+  }))
+  for (const name of images) jobs.push(test(game + '/' + name, async () => {
+    const m = /^(.+)-(\d+)\.png$/.exec(name)
+    if (!m || !scripts.includes(m[1] + '.play')) throw Error('expected <play>-<tick>.png and a matching script')
+    const args = ['tools/harness/golden.mjs', game, dir + '/plays/' + m[1] + '.play', dir + '/goldens/' + name, m[2]]
+    return (await run(process.execPath, args)).stdout
+  }))
+  if (STEADY.includes(game)) jobs.push(test(game + '/memory', () => play(game, [], ['tools/harness/heap.mjs', game])))
+  if (duel) {
+    jobs.push(test(game + '/two players', () => play(game, [], ['tools/harness/duel-test.mjs', game])))
+    if (!o.plays) jobs.push(test('relay', async () => (await run(process.execPath, ['tools/harness/relay-test.mjs'])).stdout))
+  }
+  if (o.shot) jobs.push(test('picture .build/' + game + '/shot.png', async () => {
+    const { stderr } = await run('tools/shot', [game, '--built', '--frames', o.shot, '--device', o.device, '--out', '.build/' + game + '/shot.png'])
+    return /waited \d+ s for the GPU/.exec(stderr)?.[0]
+  }))
+  if (game === 'kite' && !o.shot && !o.plays) jobs.push(...[['saves in the page', 'save'], ['the debug menu in the page', 'debug'], ['a report from the page', 'report']].map(([title, file]) =>
+    software ? console.log(`SKIP ${title}: it plays in real time, and this computer has no graphics card`) : test(title, async () => (await run(process.execPath, [`tools/harness/${file}-test.mjs`])).stdout)),
+    test('the caught player of tools/hunt', async () => (await run(process.execPath, ['tools/harness/hunt-test.mjs'])).stdout),
+    test('a session', async () => (await run(process.execPath, ['tools/harness/session-test.mjs'])).stdout),
+    test('a measurement opens its page, and a dead page ends', async () => (await run(process.execPath, ['tools/harness/open-test.mjs'])).stdout),
+    test('a live page', async () => (await run(process.execPath, ['tools/harness/live-test.mjs'])).stdout))
+  if (game === 'spin' && !o.shot && !o.plays) {
+    for (const [title, file] of [['browser controls', 'input'], ['scoreboard', 'board']])
+      jobs.push(test(title, async () => (await run(process.execPath, ['tools/harness/' + file + '-test.mjs'])).stdout))
+  }
+  await Promise.all(jobs)
+}
+
+const games = only ? [only] : available
+if (!o.plays) for (const name of games) await run('tools/exports', [name]).catch(e => { if (e.code !== 3) throw e; process.stderr.write(e.stderr) })
+await run('tools/lib/packages.sh', [])
+await Promise.all([!o.plays && test('Blood tests', blood), !only && !o.plays && test('a model to Blender and back', async () => (await run(process.execPath, ['tools/harness/blender-test.mjs'])).stdout), ...games.map(gameTests)])
+if (o.plays) console.log(`plays=${plays} known=${known} failed=${failed}`)
+console.log(`${failed ? 'FAILED ' + failed : 'OK'} in ${since(begin)}`)

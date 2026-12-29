@@ -1,0 +1,379 @@
+/// One run of one level. The same hands give the same ride, bit for bit.
+/// A respawn builds a new physics world at the last relay, so each try from a relay is the same.
+namespace afterglow.ride
+
+pub struct Run {
+    pub state: State = State {}
+    /// What happened in the last step.
+    pub facts: Vec<Fact> = Vec.with_capacity<Fact>(64)
+    w: nullblood.box2d.World
+    bike: Bike
+    terrain: Terrain
+    gadgets: Gadgets
+    trick: Trick = Trick {}
+    battery: Battery = Battery {}
+    /// Parts of the rider after a crash.
+    limp: Option<[nullblood.box2d.BodyId; 6]> = .None
+    /// How often each trick was paid since the last different one, now and at the last relay.
+    stale: [u32; 4] = [0; 4]
+    banked_stale: [u32; 4] = [0; 4]
+    /// This jump is a hop from flat ground.
+    hopped: bool = false
+    /// Turns of a landed flip that waits for the rider. Positive is a backflip.
+    owed: i32 = 0
+    /// Steps of the run clock. Whole numbers, so that a medal time is exact.
+    ran: u32 = 0
+    /// Seconds on its back without movement.
+    stranded: f64 = 0.0
+    hooked: Held = Held { gap: 0.25 }
+    /// Hit on the rider in this step, -1 is none.
+    head_hit: f64 = -1.0
+    /// No new `Hit` before this time of the phase: one scrape is one fact.
+    quiet: f64 = 0.0
+}
+
+/// A new run. `relay`: start at this relay, -1 is the start line.
+pub fn Run.open(level: Level, relay: i32 = -1) -> Run {
+    let w = new_world()
+    let terrain = Terrain.open(mut w, level)
+    let gadgets = Gadgets.open(mut w, level)
+    let bike = Bike.open(mut w, place(level, relay))
+    w.watch = bike.chassis
+    let r = Run { w: move w, bike, terrain: move terrain, gadgets: move gadgets }
+    r.state.relay = relay
+    r.show()
+    r
+}
+
+/// A bike in an empty world, for a place that must hold a run before there is one.
+pub fn Run.empty() -> Run {
+    let w = new_world()
+    let bike = Bike.open(mut w, Vec2 {})
+    Run { w: move w, bike, terrain: Terrain {}, gadgets: Gadgets {} }
+}
+
+fn new_world() -> nullblood.box2d.World { nullblood.box2d.World.new(nullblood.box2d.WorldDef { gravity: p2(0.0, -GRAVITY), allow_sleep: false }) }
+fn place(level: Level, relay: i32) -> Vec2 { if relay < 0 { level.start } else { level.relays[relay.to_u64()] } }
+
+/// A new world with the bike at the last relay.
+fn Run.respawn(mut r: Run, level: Level) {
+    r.w = new_world()
+    r.terrain = Terrain.open(mut r.w, level)
+    r.gadgets = Gadgets.open(mut r.w, level)
+    r.bike = Bike.open(mut r.w, place(level, r.state.relay))
+    r.w.watch = r.bike.chassis
+    r.limp = .None
+    r.trick.reset()
+    r.owed = 0
+    r.hopped = false
+    r.battery.surging = false
+    r.battery.shocked = std.f64.INFINITY
+    r.state.regen = 0.0
+    r.state.air_time = 0.0
+    r.state.air_spin = 0.0
+    r.state.wheelie = 0.0
+    r.stranded = 0.0
+    r.hooked = Held { gap: 0.25 }
+    r.head_hit = -1.0
+    r.enter(.Ready)
+}
+
+fn Run.enter(mut r: Run, phase: Phase) {
+    r.state.phase = phase
+    r.state.phase_time = 0.0
+    r.quiet = 0.0
+}
+
+/// One step of `STEP` seconds.
+pub fn Run.step(mut r: Run, level: Level, hands: Hands) {
+    r.facts.clear()
+    r.state.step += 1
+    r.state.phase_time += STEP
+    if hands.respawn && r.state.phase != .Finished && r.ran > 0 {
+        if r.state.phase == .Riding { r.state.crashes += 1 }
+        // An empty battery must not make the way ahead impossible: each section is proven with this charge.
+        r.battery.charge = most(r.battery.banked, CHARGE_START)
+        r.stale = r.banked_stale
+        r.respawn(level)
+        r.facts.push(.Respawn { at: vec(r.w.position(r.bike.chassis)) })
+    }
+    // After the finish the bike brakes by itself. After a crash the motor is dead.
+    let keys = match r.state.phase {
+        .Finished => Hands { brake: 0.6 }
+        .Crashed => Hands {}
+        _ => hands
+    }
+    let input = keys
+    if r.trick.takes(keys) is .Some(name) { if name == .Tabletop { input.brake = 0.0 } else { input.surge = false } }
+    r.battery.shocked += STEP
+    if r.battery.shocked < SHOCK_CUT {
+        input.throttle = 0.0
+        input.surge = false
+    }
+    if r.state.phase == .Ready && (hands.throttle > 0.0 || hands.brake > 0.0 || hands.lean != 0.0 || hands.surge || hands.hop) {
+        if r.ran == 0 { r.facts.push(.Start) }
+        r.enter(.Riding)
+    }
+    if r.state.phase == .Riding || (r.state.phase == .Crashed && r.ran > 0) { r.ran += 1 }
+    r.state.hands = input
+
+    r.battery.riding = r.state.phase == .Riding
+    r.state.regen = if input.brake > 0.0 { r.bike.braking } else { 0.0 }
+    r.battery.step(r.state.regen, input.surge, r.trick.burning(), mut r.facts)
+    if r.state.phase != .Crashed {
+        r.bike.loose = r.trick.out > 0.3
+        let rise = r.w.linear_velocity(r.bike.chassis).y
+        let push = input
+        // To let go of the button saves the rider now. It is no hop.
+        if r.trick.slipping() { push.hop = false }
+        r.bike.drive(mut r.w, push, r.battery.surging)
+        if r.bike.popped > 0.0 {
+            r.hopped = rise < 1.2
+            r.facts.push(.Hop { at: vec(r.w.position(r.bike.rear.body)), power: r.bike.popped })
+        }
+    }
+    r.gadgets.step(mut r.w, r.bike, mut r.battery, level, r.state.relay, mut r.facts)
+    let at = r.w.position(r.bike.chassis)
+    r.terrain.gate(mut r.w, level, at)
+
+    let before = r.w.linear_velocity(r.bike.chassis)
+    // A bike that fell out of the world stays there until the respawn.
+    if r.state.phase != .Crashed || before.y > 0.0 || at.y > level.kill_y - 6.0 {
+        r.w.step(STEP, 10, 6)
+        r.listen()
+    }
+    r.bike.limit(mut r.w)
+    r.bike.sense(r.w)
+    if r.state.phase != .Crashed { r.track(keys, before) }
+    if r.state.phase == .Riding { r.rules(level) }
+    r.show()
+}
+
+/// The hits of the last physics step.
+fn Run.listen(mut r: Run) {
+    for i in 0..r.w.post_solves.len() {
+        let e = r.w.post_solves[i]
+        let power = e.normal_impulse
+        if r.bike.rider.exists() && (e.body_a == r.bike.rider || e.body_b == r.bike.rider) {
+            // A helmet may touch nothing. A shoulder may brush things, but not hit them, and not carry a bike that tips over.
+            let hit = power / MASS_RIDER
+            let part = if e.body_a == r.bike.rider { e.fixture_a } else { e.fixture_b }
+            if part == r.bike.head || hit > SHOULDER || e.watched_angle.cos() < 0.3 { r.head_hit = most(most(r.head_hit, 0.0), hit) }
+        } else if power > 90.0 && r.state.phase_time > r.quiet && (e.body_a == r.bike.chassis || e.body_b == r.bike.chassis) {
+            let other = if e.body_a == r.bike.chassis { e.fixture_b } else { e.fixture_a }
+            r.quiet = r.state.phase_time + 0.2
+            r.facts.push(.Hit { at: vec(e.point), impact: power / MASS_CHASSIS, stuff: stuff_of(r.w.tag(other)) })
+        }
+    }
+}
+
+/// A hop on the spot could fill the battery.
+fn Run.small(r: Run) -> bool { r.hopped && r.state.air_time < TRICK_FLAT }
+
+/// Charge for the tricks of one jump. A small jump shows a trick, but it must not become a way to fill the battery, and nor must one trick many times.
+fn Run.pay_tricks(mut r: Run) {
+    if r.small() { return }
+    let sum: f64 = 0.0
+    let paid: [bool; 4] = [false; 4]
+    let count: u32 = 0
+    for d in r.trick.done {
+        let rules = d.name.rules()
+        if !d.counts() || r.state.air_time <= rules.air { continue }
+        let k = d.name.index()
+        let share: f64 = 1.0
+        for _ in 0u32..r.stale[k] { share *= TRICK_AGAIN }
+        sum += (rules.flat + rules.rate * d.seconds) * share
+        paid[k] = true
+        count += 1
+    }
+    if count == 0 { return }
+    for k in 0u64..4 { r.stale[k] = if paid[k] { r.stale[k] + 1 } else if r.stale[k] > 0 { r.stale[k] - 1 } else { 0 } }
+    r.battery.add(sum * (if count > 1 { TRICK_CHAIN } else { 1.0 }), .Trick, mut r.facts)
+}
+fn TrickName.index(t: TrickName) -> u64 { match t { .Superman => 0, .NoHander => 1, .Tabletop => 2, .Kiss => 3 } }
+
+fn Run.pay_flips(mut r: Run, at: Vec2) {
+    if r.owed == 0 { return }
+    let count = r.owed.abs().to_u32()
+    r.facts.push(.Flip { at, back: r.owed > 0, count })
+    r.owed = 0
+    r.state.flips += count
+    r.battery.add(CHARGE_FLIP * count.to_f64(), .Flip, mut r.facts)
+}
+
+/// Air time, flips, landings and wheelies.
+fn Run.track(mut r: Run, keys: Hands, before: nullblood.box2d.V2) {
+    let at = vec(r.w.position(r.bike.chassis))
+    let airborne = r.bike.airborne()
+    // The ray casts cost time, so ask only when a rule can need the answer.
+    let clear = Clear {
+        tap: airborne && !keys.hop && r.trick.going && clear_ahead(r.w, r.bike, 0.3)
+        near: airborne && keys.hop && !r.trick.going && r.trick.early && clear_ahead(r.w, r.bike, TRICK_NEAR)
+    }
+    let what = r.trick.step(keys, airborne, clear)
+    let trick = r.trick.kind() ?? .Superman
+    match what {
+        .Nothing => {}
+        .Fall => {
+            r.crash(true, most(0.0, -before.y))
+            return
+        }
+        .Stretch => {
+            let room = trick != .NoHander && clear_ahead(r.w, r.bike, TRICK_CALM)
+            r.facts.push(.Stretch { at, trick, room })
+        }
+        .Reach => r.facts.push(.Reach { at, trick })
+        .Slip => r.facts.push(.Slip { at })
+        .Close => {
+            r.facts.push(.Close { at })
+            r.pay_flips(at)
+        }
+    }
+    if airborne {
+        r.state.air_time += STEP
+        // Shorter hops are only tyre chatter.
+        if r.state.air_time >= 0.1 && r.state.air_time - STEP < 0.1 { r.facts.push(.Takeoff { at }) }
+        r.state.air_spin += r.w.angular_velocity(r.bike.chassis) * STEP
+    } else if r.state.air_time > 0.0 {
+        if r.state.air_time > 0.2 { r.land(at, before) }
+        // A flip counts when the rider is on the bike again.
+        if !r.trick.slipping() {
+            r.trick.done.clear()
+            r.pay_flips(at)
+        }
+        r.state.air_time = 0.0
+        r.state.air_spin = 0.0
+        r.hopped = false
+    }
+    let (rear, front) = (r.bike.rear.grounded, r.bike.front.grounded)
+    if rear && !front && r.w.linear_velocity(r.bike.chassis).x.abs() > 2.0 {
+        r.state.wheelie += STEP
+        if r.state.wheelie > 0.6 { r.battery.charge = clamp(r.battery.charge + CHARGE_WHEELIE * STEP, 0.0, 1.0) }
+    } else {
+        if r.state.wheelie > 1.0 && front { r.facts.push(.Wheelie { seconds: r.state.wheelie }) }
+        r.state.wheelie = 0.0
+    }
+}
+
+fn Run.land(mut r: Run, at: Vec2, before: nullblood.box2d.V2) {
+    let (n, contact) = if r.bike.rear.grounded { (r.bike.rear.normal, r.bike.rear.contact) } else { (r.bike.front.normal, r.bike.front.contact) }
+    let air = r.state.air_time
+    let slope = std.f64.atan2(-n.x, n.y)
+    let off = ((r.w.angle(r.bike.chassis) - slope + std.f64.PI * 9.0) % std.f64.TAU - std.f64.PI).abs()
+    let clean = off < 0.35
+    r.facts.push(.Land { at: vec(contact), impact: most(0.0, -(before.x * n.x + before.y * n.y)), clean, air })
+    if !r.trick.slipping() {
+        let of: u32 = 0
+        for d in r.trick.done { if d.counts() { of += 1 } }
+        let index: u32 = 0
+        for d in r.trick.done {
+            if !d.counts() { continue }
+            r.facts.push(.Trick { at, trick: d.name, seconds: d.seconds, index, of })
+            index += 1
+        }
+        if of > 0 { r.pay_tricks() }
+    }
+    // A landing on a slope can take 75 degrees off a full turn.
+    let turns = ((r.state.air_spin.abs() + 1.3) / std.f64.TAU).floor().to_i32()
+    if turns > 0 {
+        let all = turns + r.owed.abs()
+        r.owed = if r.state.air_spin > 0.0 { all } else { -all }
+    } else if clean && air > JUMP && !r.trick.busy() && !r.small() { r.battery.add(CHARGE_AIR * air, .Air, mut r.facts) }
+}
+
+fn Run.rules(mut r: Run, level: Level) {
+    let p = r.w.position(r.bike.chassis)
+    let chest = r.w.position(r.bike.rider)
+    if r.head_hit >= 0.0 { return r.crash(true, r.head_hit) }
+    if p.y < level.kill_y { return r.crash(false, 0.0) }
+    // On its back and still: nothing the player does can help. The frame must lie on something, because the top of a high jump is slow too.
+    let vel = r.w.linear_velocity(r.bike.chassis)
+    let still = r.state.air_time > 1.2 && std.f64.hypot(vel.x, vel.y) < 0.4 && r.bike.lying(r.w)
+    r.stranded = if still { r.stranded + STEP } else { 0.0 }
+    if r.stranded > 0.3 { return r.crash(true, 0.0) }
+    // The same with a wheel that still touches: a bike that hangs over the edge of a deck by its front wheel, and moves with it.
+    let over = r.w.angle(r.bike.chassis).cos() < -0.2 && r.bike.lying(r.w) && !r.bike.rear.on_mag() && !r.bike.front.on_mag()
+    if r.hooked.step(over) > 1.5 { return r.crash(true, 0.0) }
+    for i in 0..level.cells.len() {
+        let c = level.cells[i]
+        if r.state.cells[i] || least(std.f64.hypot(c.x - p.x, c.y - p.y), std.f64.hypot(c.x - chest.x, c.y - chest.y)) > 0.95 { continue }
+        r.state.cells[i] = true
+        r.facts.push(.Cell { at: c, index: i.to_u32() })
+    }
+    for i in (r.state.relay + 1).to_u64()..level.relays.len() {
+        let at = level.relays[i]
+        // No upper limit: a rider who jumps over a relay still needs the machines that it powers.
+        if (p.x - at.x).abs() > 0.6 || p.y < at.y - 1.0 { continue }
+        r.state.relay = i.to_i32()
+        r.facts.push(.Relay { at, index: i.to_u32() })
+        r.battery.add(CHARGE_RELAY, .Relay, mut r.facts)
+        r.battery.banked = r.battery.charge
+        r.banked_stale = r.stale
+    }
+    if p.x >= level.finish.x && p.y > level.finish.y - 6.0 {
+        r.enter(.Finished)
+        r.facts.push(.Finish { at: vec(p), time: r.ran.to_f64() / 120.0 })
+    }
+}
+
+fn Run.crash(mut r: Run, head: bool, impact: f64) {
+    if r.state.phase != .Riding { return }
+    let chest = r.w.position(r.bike.rider)
+    let vel = r.w.linear_velocity(r.bike.rider)
+    r.state.crashes += 1
+    r.enter(.Crashed)
+    r.bike.drop_rider(mut r.w)
+    if r.battery.surging { r.facts.push(.Surge { on: false }) }
+    r.battery.surging = false
+    r.state.regen = 0.0
+    let bike = pose_of(r.w, r.bike.chassis)
+    let spin = r.w.angular_velocity(r.bike.chassis) * 0.6
+    r.limp = .Some(ragdoll(mut r.w, bike, chest, p2(vel.x, vel.y + 1.5), spin))
+    r.facts.push(.Crash { at: vec(chest), impact, head })
+}
+
+/// Copies the physics to the state.
+fn Run.show(mut r: Run) {
+    let chassis = pose_of(r.w, r.bike.chassis)
+    let vel = r.w.linear_velocity(r.bike.chassis)
+    r.state.time = r.ran.to_f64() / 120.0
+    r.state.chassis = chassis
+    r.state.vx = vel.x
+    r.state.vy = vel.y
+    r.state.w = r.w.angular_velocity(r.bike.chassis)
+    r.state.rear = r.bike.rear.show(r.w)
+    r.state.front = r.bike.front.show(r.w)
+    r.state.limp = false
+    if r.limp is .Some(parts) {
+        r.state.limp = true
+        for i in 0u64..6 { r.state.ragdoll[i] = pose_of(r.w, parts[i]) }
+        r.state.body = v(r.state.ragdoll[0].x, r.state.ragdoll[0].y)
+        r.state.local = NEUTRAL
+    } else {
+        let body = r.w.position(r.bike.rider)
+        r.state.body = vec(body)
+        r.state.local = vec(rot(p2(body.x - chassis.x, body.y - chassis.y), -chassis.a))
+    }
+    r.state.crouch = r.bike.crouch
+    r.state.trick = r.trick.amount()
+    r.state.stunt = r.trick.kind()
+    r.state.speed = std.f64.hypot(vel.x, vel.y)
+    r.state.charge = r.battery.charge
+    r.state.surging = r.battery.surging
+    r.state.shock = clamp(1.0 - r.battery.shocked / SHOCK_CUT, 0.0, 1.0)
+    r.gadgets.show(r.w, r.state.relay, mut r.state.gadgets)
+}
+
+/// Height of the highest road at `x`. Over a gap: the last edge.
+pub fn surface(level: Level, x: f64) -> f64 {
+    let best = -1.0e9
+    let last = level.start.y
+    for g in level.grounds {
+        for i in 1..g.points.len() {
+            let (a, b) = (g.points[i - 1], g.points[i])
+            if b.x <= x { last = b.y }
+            if a.x <= x && x < b.x { best = std.f64.max(best, a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)) }
+        }
+    }
+    if best > -1.0e8 { best } else { last }
+}

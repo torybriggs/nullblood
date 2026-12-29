@@ -1,0 +1,231 @@
+/// The synth: it reads commands and makes stereo samples. It has no contact with the simulation.
+namespace nullblood.audio
+
+/// Playing layers, not sounds. When all are busy, the quietest one stops.
+priv const STRANDS: u64 = 160
+priv const TICK_SAMPLES: u32 = 800
+/// The level of the music under the effects.
+const MUSIC: f32 = 0.62
+
+pub struct Synth {
+    strands: Vec<Strand>
+    rings: Vec<f32>
+    mono: Vec<f32>
+    left: Vec<f32>
+    right: Vec<f32>
+    soft_l: Vec<f32>
+    soft_r: Vec<f32>
+    send: Vec<f32>
+    reverb: Reverb
+    master: Master
+    score: Score
+    tapes: Vec<Tape> = []
+    /// The game marks its phrases.
+    phrased: bool = false
+    seed: u32
+    /// The volumes of the player: the goal, and the value of this block, which follows it without a click.
+    music: f32 = 1.0
+    sound: f32 = 1.0
+    music_now: f32 = 1.0
+    sound_now: f32 = 1.0
+    /// 0 while the world stands, and its value of this block.
+    runs: f32 = 1.0
+    runs_now: f32 = 1.0
+    /// Samples of the current block that the host has not taken yet.
+    ready: u64 = 0
+    pub busy: u32 = 0
+    pub most_busy: u32 = 0
+    pub stolen: u32 = 0
+}
+
+pub fn Synth.new(seed: u32) -> Synth {
+    Synth {
+        strands: Vec.filled<Strand>(STRANDS, Strand.idle()), rings: Vec.filled<f32>(STRANDS * WIDE, 0.0)
+        mono: Vec.filled<f32>(BLOCK, 0.0), left: Vec.filled<f32>(BLOCK, 0.0), right: Vec.filled<f32>(BLOCK, 0.0)
+        soft_l: Vec.filled<f32>(BLOCK, 0.0), soft_r: Vec.filled<f32>(BLOCK, 0.0), send: Vec.filled<f32>(BLOCK, 0.0)
+        reverb: Reverb.new(Room {}), master: Master.new(), score: Score.new(seed), seed: seed.wrapping_mul(2654435761) | 1
+    }
+}
+
+/// Stops all sound, for a new run.
+pub fn Synth.reset(mut s: Synth) {
+    for x in mut s.strands { if x.live { x.release(0.05) } }
+    s.score.stop()
+    s.reverb.set(Room {})
+    s.master.level = 1.0
+    s.master.music = 1.0
+    s.music = 1.0
+    s.sound = 1.0
+    s.runs = 1.0
+}
+
+/// Runs the commands of one frame. After a slow frame many ticks come at once. Their sounds keep
+/// the time between the ticks, so they do not become one loud hit.
+pub fn Synth.feed(mut s: Synth, bytes: [u8]) {
+    let reader = bind.reader(bytes) catch { bind.TooLarge { .. } => return }
+    let first: Option<u32> = .None
+    while reader.at < bytes.len() {
+        let command = bind.Pack.unpack<Command>(bytes, mut reader) catch { Malformed { .. } => return }
+        if command is .Play { tick, .. } && first is .None { first = .Some(tick) }
+        s.run(command, first ?? 0)
+    }
+}
+
+pub fn Synth.run(mut s: Synth, command: Command, first: u32) {
+    match command {
+        .Play { voice, tick, grid, bus, duck, send, vary_pitch, vary_gain, place, layers } => {
+            let p = place
+            p.pitch = p.pitch * exp2(random11(mut s.seed) * vary_pitch * 1.4427)
+            p.volume = p.volume * (1.0 - vary_gain * random01(mut s.seed))
+            // A player without music pays nothing for it, and its notes take no place from an effect.
+            if bus == .Notes && s.music == 0.0 { return }
+            let late = std.num.min(tick.wrapping_sub(first), 8) * TICK_SAMPLES
+            let wait = match grid { .Some(g) => s.score.until(g), .None => late }
+            // A recording that is not fully here gives its place to its stand-in for all of this sound, so the two never play together.
+            let absent: u32 = 0
+            for l in layers.view() { if l.until != 0 && !s.plays_tape(l.until) { absent = l.until } }
+            for layer in layers.view() {
+                let l = layer
+                if l.until != 0 && l.until != absent || l.until == 0 && absent != 0 && l.source == .File && l.file == absent { continue }
+                if bus == .Loops { l.hold = FOREVER }
+                s.add(Strand.start(voice, bus, l, p, send, wait, next_random(mut s.seed)))
+            }
+            if duck > 0.0 { s.master.push_down(duck) }
+        }
+        .Tune { voice, place } => {
+            for x in mut s.strands { if x.live && x.voice == voice && x.bus == .Loops { x.place = place } }
+        }
+        .Stop { voice, fade } => {
+            for x in mut s.strands { if x.live && x.voice == voice && x.bus == .Loops { x.release(fade) } }
+        }
+        .Space { room } => s.reverb.set(room)
+        .Phrase => { s.phrased = true; for t in mut s.tapes { t.open = t.whole() } }
+        .Levels { master, music } => {
+            s.master.level = master
+            s.master.music = music
+        }
+        .Music { song } => s.score.play(song.clone())
+        .Intensity { value } => s.score.goal = value
+        .Hold { on } => s.runs = if on { 0.0 } else { 1.0 }
+        .File { id, name, loop_from, loop_to } => {
+            if tape_of(s.tapes, id) is .None { s.tapes.push(Tape { id, name: name.clone(), loop_from, loop_to }) }
+        }
+        .Player { music, sound } => {
+            s.music = music
+            s.sound = sound
+            // Nothing plays, so nothing can click.
+            if s.busy == 0 {
+                s.music_now = music
+                s.sound_now = sound
+            }
+        }
+    }
+}
+
+pub fn Synth.add(mut s: Synth, strand: Strand) {
+    let slot: u64 = 0
+    let least: f32 = 1.0e9
+    for i in 0..STRANDS {
+        if !s.strands[i].live {
+            slot = i
+            least = -1.0
+            break
+        }
+        // A strand that has not played yet is not quiet, so it does not lose its place.
+        let kept = s.strands[i].wait > 0 || s.strands[i].age == 0.0 || s.strands[i].bus == .Loops || s.strands[i].bus == .Music
+        let level = if kept { 1.0e6 } else { s.strands[i].peak * (s.strands[i].left + s.strands[i].right) }
+        if level < least {
+            least = level
+            slot = i
+        }
+    }
+    if least >= 0.0 { s.stolen += 1 }
+    // Each place has a loop or a sound that starts now: the new layer is lost.
+    if least >= 1.0e6 { return }
+    s.strands[slot] = strand
+    for i in slot * WIDE..(slot + 1) * WIDE { s.rings[i] = 0.0 }
+}
+
+/// Fills both channels. The length can be any number of samples.
+pub fn Synth.render(mut s: Synth, mut left: [f32], mut right: [f32]) {
+    for i in 0..left.len() {
+        if s.ready == 0 {
+            s.block()
+            s.ready = BLOCK
+        }
+        left[i] = s.left[BLOCK - s.ready]
+        right[i] = s.right[BLOCK - s.ready]
+        s.ready -= 1
+    }
+}
+
+pub fn Synth.block(mut s: Synth) {
+    s.play_score()
+    for i in 0..BLOCK {
+        s.left[i] = 0.0
+        s.right[i] = 0.0
+        s.soft_l[i] = 0.0
+        s.soft_r[i] = 0.0
+        s.send[i] = 0.0
+    }
+    let (music, sound) = (s.music_now, s.sound_now)
+    s.music_now = toward(music, s.music)
+    s.sound_now = toward(sound, s.sound)
+    let runs = s.runs_now
+    s.runs_now = toward(runs, s.runs)
+    let busy: u32 = 0
+    for i in 0..STRANDS {
+        if !s.strands[i].live { continue }
+        busy += 1
+        if s.strands[i].wait >= BLOCK.to_u32() {
+            s.strands[i].wait -= BLOCK.to_u32()
+            continue
+        }
+        if s.strands[i].layer.source == .File && !s.has_tape(s.strands[i].layer.file, s.strands[i].layer.from) {
+            // The file is not here yet. A loop waits for it, and a single sound waits a short time.
+            s.strands[i].late += BLOCK.to_f32() / RATE
+            if s.strands[i].falling || (s.strands[i].bus == .Effects || s.strands[i].bus == .Notes) && s.strands[i].late > PATIENCE { s.strands[i].live = false }
+            continue
+        }
+        let from = s.strands[i].wait.to_u64()
+        s.strands[i].wait = 0
+        if s.strands[i].bus == .Music {
+            s.strands[i].place.volume = MUSIC * s.master.music * s.score.volume(s.strands[i].voice)
+        }
+        s.strands[i].render(mut s.mono, from, s.tapes)
+        match s.strands[i].bus {
+            .Music => fade(mut s.mono, music * (0.4 + 0.6 * runs), s.music_now * (0.4 + 0.6 * s.runs_now))
+            .Notes => fade(mut s.mono, s.master.music * music * (0.4 + 0.6 * runs), s.master.music * s.music_now * (0.4 + 0.6 * s.runs_now))
+            .Loops => fade(mut s.mono, sound * runs, s.sound_now * s.runs_now)
+            _ => fade(mut s.mono, sound, s.sound_now)
+        }
+        if s.strands[i].bus == .Effects {
+            s.strands[i].mix(s.mono, mut s.rings.items.slice_mut(i * WIDE, (i + 1) * WIDE), mut s.left, mut s.right, mut s.send)
+        } else {
+            s.strands[i].mix(s.mono, mut s.rings.items.slice_mut(i * WIDE, (i + 1) * WIDE), mut s.soft_l, mut s.soft_r, mut s.send)
+        }
+    }
+    s.busy = busy
+    s.most_busy = std.num.max(s.most_busy, busy)
+    let from = s.master.duck
+    let to = s.master.duck_step()
+    for i in 0..BLOCK {
+        let g = from + (to - from) * i.to_f32() / BLOCK.to_f32()
+        s.left[i] += s.soft_l[i] * g
+        s.right[i] += s.soft_r[i] * g
+    }
+    s.reverb.render(s.send, mut s.left, mut s.right)
+    s.master.finish(mut s.left, mut s.right)
+}
+
+/// The next volume on the way to `goal`, over about 20 ms in all.
+priv fn toward(now: f32, goal: f32) -> f32 {
+    let next = now + (goal - now) * 0.12
+    if (goal - next).abs() < 0.001 { goal } else { next }
+}
+
+/// A volume that moves from `a` to `b` in one block. Full volume does not touch the samples.
+priv fn fade(mut x: Vec<f32>, a: f32, b: f32) {
+    if a == 1.0 && b == 1.0 { return }
+    for i in 0..BLOCK { x[i] = x[i] * (a + (b - a) * i.to_f32() / BLOCK.to_f32()) }
+}

@@ -1,0 +1,177 @@
+namespace nullblood.draw
+
+const FIELD: Box = Box { left: -10.0, bottom: -10.0, right: 10.0, top: 10.0 }
+
+/// The alpha of a picture of 20 × 20 units at a place.
+priv fn alpha(p: Pen, x: f32, y: f32) -> f32 {
+    let (i, j) = (((x - FIELD.left) * p.scale).to_u64(), ((FIELD.top - y) * p.scale).to_u64())
+    p.ink[(j * p.w + i) * 4 + 3]
+}
+
+priv fn drawn(f: (mut Pen) -> ()) -> Pen {
+    let p = Pen.new(FIELD, 2.0)
+    f(mut p)
+    p.finish()
+    move p
+}
+
+test "each shape fills its inside and not its outside" {
+    let paint = Paint { fill: nullblood.r2d.WHITE }
+    let p = drawn { mut p => p.part(paint); p.circle(4.0, 0.0, 3.0) }
+    assert alpha(p, 4.0, 0.0) == 1.0 && alpha(p, 6.2, 0.2) == 1.0 && alpha(p, 0.2, 0.0) == 0.0
+    let p = drawn { mut p => p.part(paint); p.round_rect(-4.0, 2.0, 6.0, 4.0, 1.0) }
+    assert alpha(p, -6.4, 2.0) == 1.0 && alpha(p, -4.0, 4.9) == 0.0 && alpha(p, 0.0, 2.0) == 0.0
+    let p = drawn { mut p => p.part(paint); p.taper(-8.0, 0.0, 8.0, 0.0, 6.0, 1.0) }
+    assert alpha(p, -7.0, 2.0) == 1.0 && alpha(p, 7.0, 2.0) == 0.0
+    let p = drawn { mut p => p.part(paint); p.polygon([-8.0, -8.0, 8.0, -8.0, -8.0, 8.0]) }
+    assert alpha(p, -6.0, -6.0) == 1.0 && alpha(p, 6.0, 6.0) == 0.0
+    let p = drawn { mut p => p.part(paint); p.blob([-6.0, -6.0, 6.0, -6.0, 6.0, 6.0, -6.0, 6.0]) }
+    assert alpha(p, 0.0, 0.0) == 1.0 && alpha(p, 9.5, 9.5) == 0.0
+}
+
+test "a cut takes a hole out of its part only" {
+    let paint = Paint { fill: nullblood.r2d.WHITE }
+    let p = drawn { mut p =>
+        p.part(paint)
+        p.circle(0.0, 0.0, 8.0)
+        p.cut()
+        p.circle(0.0, 0.0, 3.0)
+        p.part(paint)
+        p.circle(0.0, 6.0, 1.5)
+    }
+    assert alpha(p, 0.0, 0.0) == 0.0 && alpha(p, 5.0, 0.0) == 1.0 && alpha(p, 0.0, 6.0) == 1.0
+}
+
+test "a part with `on` stays on the picture below" {
+    let p = drawn { mut p =>
+        p.part(Paint { fill: nullblood.r2d.WHITE })
+        p.circle(-5.0, 0.0, 3.0)
+        p.part(Paint { fill: nullblood.r2d.BLACK, on: true })
+        p.stroke([-9.0, 0.0, 2.0, 9.0, 0.0, 2.0])
+    }
+    assert alpha(p, -5.0, 0.0) == 1.0 && alpha(p, 5.0, 0.0) == 0.0
+}
+
+test "the fast distance is the true distance near each border" {
+    let p = Pen.new(FIELD, 3.0)
+    p.part(Paint { fill: nullblood.r2d.WHITE })
+    p.blob([-7.0, -5.0, 2.0, -8.0, 7.0, 1.0, 0.0, 6.0, -5.0, 5.0], 0.5)
+    p.taper(-3.0, 0.0, 9.0, 8.0, 3.0, 0.6)
+    p.measure(Area { x0: 0, y0: 0, x1: p.w, y1: p.h }, 0.5, 4.0)
+    let near: u32 = 0
+    for j in 0..p.h {
+        for i in 0..p.w {
+            let (true_one, fast) = (p.distance_at(i, j, 0.5, 4.0), p.field[j * p.w + i])
+            if true_one.abs() < 0.6 { near += 1; assert (true_one - fast).abs() < 0.001 }
+        }
+    }
+    assert near > 20
+}
+
+test "a picture has its frames, its time and a note for tools/sprite" {
+    let atlas = nullblood.r2d.Atlas.new(128)
+    let walk = paint(mut atlas, "walk", FIELD, 1.0, { mut p, t => p.part(Paint { fill: nullblood.r2d.WHITE }); p.circle(t * 4.0, 0.0, 3.0) }, 4, 0.8)
+    assert walk.frames.len() == 4
+    assert walk.at(0.0).image == walk.frames[0].image && walk.at(0.79).image == walk.frames[3].image
+    // It starts again, and it does not stop before that.
+    assert walk.at(0.81).image == walk.frames[0].image && walk.at(-1.0).image == walk.frames[0].image
+    let fall = paint(mut atlas, "fall", FIELD, 1.0, { mut p, _ => p.part(Paint { fill: nullblood.r2d.WHITE }); p.circle(0.0, 0.0, 3.0) }, 2, 0.5, true)
+    assert fall.at(9.0).image == fall.frames[1].image
+    assert atlas.notes.starts_with("|walk,20,20,") && atlas.notes.contains("|fall,20,20,")
+}
+
+test "an empty border of a picture costs no place in the atlas" {
+    let atlas = nullblood.r2d.Atlas.new(128)
+    let art = paint(mut atlas, "dot", FIELD, 1.0, { mut p, _ => p.part(Paint { fill: nullblood.r2d.WHITE }); p.circle(4.0, 0.0, 3.0) })
+    let (b, size) = (art.frames[0].box, art.frames[0].image.size)
+    // The dot is 6 units wide, and the border of the filter is about two texels on each side.
+    assert b.left <= 1.0 && b.left >= -2.0 && b.right >= 7.0 && b.right <= 10.0
+    assert size & 0xffff == (b.right - b.left).to_u32() && size >> 16 == (b.top - b.bottom).to_u32()
+    let none = paint(mut atlas, "none", FIELD, 1.0, { mut _, _ => })
+    assert none.frames[0].image.size == 1 | (1 << 16)
+}
+
+priv fn frame(mut c: nullblood.r2d.Canvas, art: Art, gpu: nullblood.gfx.Gpu) {
+    c.begin(gpu, nullblood.r2d.Camera {})
+    for i in 0u32..50 { art.show(mut c, i.to_f32(), 0.0, i.to_f32() * 0.1, -1.0) }
+    spots(mut c, Field { step_x: 100.0, step_y: 90.0, wide: 20.0 }) { mut c, s => art.show(mut c, s.x, s.y) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_frame(mut c: nullblood.r2d.Canvas, art: Art, gpu: nullblood.gfx.Gpu) { frame(mut c, art, gpu) }
+
+test "a warm frame of pictures makes no heap allocation" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let atlas = nullblood.r2d.Atlas.new(128)
+    let art = paint(mut atlas, "dot", FIELD, 1.0, { mut p, _ => p.part(Paint { fill: nullblood.r2d.WHITE }); p.circle(0.0, 0.0, 3.0) })
+    let c = nullblood.r2d.Canvas.open(mut gpu, atlas)
+    for _ in 0..3 { frame(mut c, art, gpu) }
+    check_frame(mut c, art, gpu)
+}
+
+/// Each place that a layer shows with the camera at (x, 0).
+priv fn seen(x: f32, field: Field) -> Vec<Spot> {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let c = nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64))
+    c.begin(gpu, nullblood.r2d.Camera { x, see_w: 16.0, see_h: 9.0 })
+    let all: Vec<Spot> = []
+    spots(mut c, field) { mut _, s => all.push(s) }
+    move all
+}
+
+test "the spots of a layer fill the view, and a place is always the same" {
+    let field = Field { step_x: 3.0, step_y: 4.0, wide: 2.0, tall: 2.0, seed: 4 }
+    let (a, b) = (seen(0.0, field), seen(3.0, field))
+    let (left, right): (f32, f32) = (0.0, 0.0)
+    for s in a { left = std.f32.min(left, s.x); right = std.f32.max(right, s.x) }
+    assert left < -8.0 && right > 8.0
+    let same: u64 = 0
+    for s in a { for t in b { if s.column == t.column && s.row == t.row { assert s.x == t.x && s.y == t.y && s.a == t.a; same += 1 } } }
+    assert same > 12
+}
+
+test "fade takes the alpha to zero" {
+    let p = drawn { mut p => p.part(Paint { fill: nullblood.r2d.WHITE }); p.round_rect(0.0, 0.0, 12.0, 18.0, 0.0); p.fade(4.0, -6.0) }
+    assert alpha(p, 0.0, 6.0) == 1.0 && alpha(p, 0.0, -8.0) == 0.0
+    let half = alpha(p, 0.0, -1.0)
+    assert half > 0.3 && half < 0.7
+}
+
+test "rows of things with a height fill the view too" {
+    let field = Field { step_x: 3.0, step_y: 4.0, wide: 2.0, tall: 2.0, y: 50.0 }
+    let (low, high): (f32, f32) = (100.0, -100.0)
+    for s in seen(0.0, field) { low = std.f32.min(low, s.y); high = std.f32.max(high, s.y) }
+    assert low < -4.5 && low > -14.0 && high > 4.5 && high < 14.0
+}
+
+test "pixels are full squares, and an unknown character is clear" {
+    let p = drawn { mut p => p.pixels(-2.0, 1.0, ["ab", ".b"], "ab", [nullblood.r2d.Color.hex(0xff0000), nullblood.r2d.WHITE]) }
+    assert alpha(p, -1.9, 2.9) == 1.0 && alpha(p, -1.1, 2.1) == 1.0 && alpha(p, -0.1, 1.1) == 1.0
+    assert alpha(p, -1.5, 1.5) == 0.0 && alpha(p, 0.1, 1.5) == 0.0 && alpha(p, -1.5, 3.1) == 0.0 && alpha(p, -0.5, 0.9) == 0.0
+}
+
+test "a part with no form takes the place of the one before it" {
+    let p = drawn { mut p =>
+        p.part(Paint { fill: nullblood.r2d.WHITE })
+        p.circle(0.0, 0.0, 4.0)
+        p.part(Paint { fill: nullblood.r2d.WHITE })
+        p.stroke([0.0, 0.0, 2.0])
+        p.part(Paint { fill: nullblood.r2d.BLACK, on: true })
+        p.circle(0.0, 0.0, 4.0)
+    }
+    assert p.ink[(20 * p.w + 20) * 4] == 1.0
+}
+
+test "a flat form and a light from straight ahead make no fault in the color" {
+    let p = drawn { mut p =>
+        p.light = [0.0, 0.0, 1.0]
+        p.part(Paint { fill: nullblood.r2d.WHITE, light: nullblood.r2d.WHITE, dark: nullblood.r2d.BLACK, bevel: 3.0, gradient: .Vertical })
+        p.round_rect(0.0, 0.25, 12.0, 0.0, 0.0)
+        p.circle(5.0, 5.0, 3.0)
+    }
+    for v in p.ink { assert v >= 0.0 && v <= 1.001 }
+}
+
+test "a seed can be large" {
+    assert seen(-900.0, Field { step_x: 3.0, wide: 2.0, seed: 20000000 }).len() > 5
+}

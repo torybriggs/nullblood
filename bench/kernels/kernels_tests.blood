@@ -1,0 +1,94 @@
+namespace kernels;
+
+test "Transform four instances and one tail. Include rotation and unequal scales." {
+    let a: [f32; 50] = [0.0; 50]
+    let dst: [f32; 60] = [0.0; 60]
+    for i in 0..5 {
+        a[i] = 1.0
+        a[5+i] = 2.0
+        a[10+i] = 3.0
+        a[25+i] = 1.0
+        a[35+i] = 2.0
+        a[40+i] = 3.0
+        a[45+i] = 4.0
+    }
+    transform_simd(a, mut dst)
+    let expected: [f32; 12] = [-2.0,0.0,0.0,1.0, 0.0,-3.0,0.0,2.0, 0.0,0.0,4.0,3.0]
+    for i in 0..5 {
+        for j in 0..12 { assert dst[j*5+i] == expected[j] }
+    }
+}
+
+test "Keep a tangent sphere. Reject spheres outside either plane." {
+    let planes = [Plane { x: 1.0, y: 0.0, z: 0.0, d: 1.0 }, Plane { x: -1.0, y: 0.0, z: 0.0, d: 1.0 }]
+    let a: [f32; 20] = [-2.0, -3.0, 0.0, 2.0, 3.0, 0.0,0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0,0.0, 1.0,1.0,1.0,1.0,1.0]
+    let flags: [u32; 5] = [0; 5]
+    cull_simd(a, planes, mut flags)
+    assert flags[0] == 1 && flags[1] == 0 && flags[2] == 1 && flags[3] == 1 && flags[4] == 0
+}
+
+test "Use new vertical speed for four particles and one tail." {
+    let ps: [f32; 30] = [1.0; 30]
+    particle_simd(mut ps, 0.5)
+    for i in 0..5 {
+        assert ps[i] == 1.5 && ps[10+i] == 1.5
+        assert (ps[20+i] + 3.905).abs() < 0.00001
+        assert (ps[5+i] + 0.9525).abs() < 0.00001
+    }
+}
+
+test "Count contacts across a cell corner after motion. Ignore old links." {
+    let a: [f32; 20] = [1.75,2.75,2.0,126.5, 1.75,2.25,2.0,126.5, 0.0,-0.5,0.0,0.0, 0.0,0.0,0.0,0.0, 0.25,0.25,0.25,0.5]
+    let heads: [u32; 16384] = [1; 16384]
+    let links: [u32; 4] = [1; 4]
+    let pos: [f32; 12] = [0.0; 12]
+    let counts: [u32; 4] = [0; 4]
+    grid_soa(a, 1.0, mut pos, mut heads, mut links, mut counts)
+    assert counts[0] == 0 && counts[1] == 1 && counts[2] == 2 && counts[3] == 0
+}
+
+test "Sort duplicate keys, zero, and unsigned limits." {
+    let keys: [u32; 7] = [0xffffffff, 0, 256, 1, 0x80000000, 256, 65536]
+    let expected: [u32; 7] = [0, 1, 256, 256, 65536, 0x80000000, 0xffffffff]
+    let tmp: [u32; 7] = [0; 7]
+    let dst: [u32; 7] = [0; 7]
+    radix_soa(keys, mut tmp, mut dst)
+    for i in 0..7 { assert dst[i] == expected[i] }
+    radix_simd(keys, mut tmp, mut dst)
+    for i in 0..7 { assert dst[i] == expected[i] }
+}
+
+test "Use the same lane for translation, scale and rotation. Test six planes." {
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let x = std.simd.f32x4.from_array([-2.0, -3.0, 1.0, 3.0])
+    let batch = [Instance4 { px: x, py: zero, pz: zero, x: zero, y: zero, z: zero,
+                            w: one, sx: x, sy: one, sz: one }]
+    let dst = [Matrix4 { rows: [zero; 12] }]
+    transform_batch(batch, mut dst)
+    for i in 0..4 {
+        assert dst[0].rows[0].lane(i) == x.lane(i)
+        assert dst[0].rows[3].lane(i) == x.lane(i)
+        assert dst[0].rows[10].lane(i) == 1.0
+    }
+    let spheres = [Sphere4 { x: x, y: zero, z: zero, r: one }]
+    let planes = [Plane { x: 1.0, y: 0.0, z: 0.0, d: 1.0 }; 6]
+    planes[5].x = -1.0
+    let flags = [Flags4 { bits: std.simd.u32x4.splat(0) }]
+    cull_batch(spheres, planes, mut flags)
+    let bits = flags[0].bits.to_array()
+    assert bits[0] == 1 && bits[1] == 0 && bits[2] == 1 && bits[3] == 0
+}
+
+test "A slice borrows. A vector slice and an owned lookup allocate." {
+    let data = Vec.filled<u32>(64, 7)
+    let nested = Vec.filled<Vec<u32>>(1, move data)
+    let start = std.perf.heap_allocs()
+    let part = nested[0][1..16]
+    assert part[0] == 7 && std.perf.heap_allocs() == start
+    let subset = nested[0].slice(1,16)
+    assert subset[0] == 7 && std.perf.heap_allocs() > start
+    let before = std.perf.heap_allocs()
+    let item = nested.get(0)?
+    assert item[0] == 7 && std.perf.heap_allocs() > before
+}

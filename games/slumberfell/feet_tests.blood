@@ -1,0 +1,200 @@
+/// The feet stand on what the picture shows: the drawn stone of the shrine against the solids of the rules.
+namespace slumberfell
+
+/// The upper side of a drawn form at a place, or -100. `at` and `turn` are where the picture puts it.
+priv struct Drawn { tops: Vec<[math.Vec3; 3]> = [] }
+priv fn Drawn.add(mut d: Drawn, s: nullblood.r3d.Shape, at: math.Vec3, turn: f32, scale: math.Vec3 = math.Vec3.ONE) {
+    let q = math.Quat.from_rotation_y(turn)
+    let t: u64 = 0
+    while t < s.indices.len() {
+        let p: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        for k in 0u64..3 { p[k] = at.add(q.mul_vec3(s.position(s.indices[t + k]).mul(scale))) }
+        if (p[1].sub(p[0]).cross(p[2].sub(p[0]))).y > 0.0 { d.tops.push(p) }
+        t += 3
+    }
+}
+priv fn Drawn.of(mut d: Drawn, m: nullblood.model.Model, at: math.Vec3, turn: f32) { for p in m.pieces { d.add(p.shape, at, turn) } }
+priv fn Drawn.height(d: Drawn, x: f32, z: f32) -> f32 {
+    let best: f32 = -100.0
+    for t in d.tops {
+        let (a, b, c) = (t[0], t[1], t[2])
+        let all = (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+        if all.abs() < 0.000001 { continue }
+        let u = ((x - a.x) * (c.z - a.z) - (z - a.z) * (c.x - a.x)) / all
+        let w = ((b.x - a.x) * (z - a.z) - (b.z - a.z) * (x - a.x)) / all
+        if u >= 0.0 && w >= 0.0 && u + w <= 1.0 { best = std.f32.max(best, a.y + (b.y - a.y) * u + (c.y - a.y) * w) }
+    }
+    best
+}
+/// The upper side of the solids. `from` is a height above it.
+priv fn stood(w: World, x: f32, z: f32, from: f32) -> f32 {
+    if w.room.ray(math.Vec3.new(x, from, z), math.Vec3.new(x, -3.0, z)) is .Some(h) { from - (from + 3.0) * h.fraction } else { -100.0 }
+}
+
+/// How many of the places are more than `most` meters apart, and the places. Edges are not sharp in the picture, so some places can be.
+priv struct Apart { n: u32 = 0, of: u32 = 0, text: str = "" }
+priv fn Apart.see(mut a: Apart, w: World, d: Drawn, x: f32, z: f32, from: f32, most: f32) {
+    let (drawn, solid) = (std.f32.max(d.height(x, z), -1.1), std.f32.max(stood(w, x, z, from), -1.1))
+    a.of += 1
+    if (drawn - solid).abs() > most { a.n += 1; if a.n % 9 == 1 && a.n < 150 { a.text = "${a.text} (${x - SHRINE.x}, ${z - SHRINE.z}) ${drawn} ${solid}\n" } }
+}
+/// Nothing if at most this part of 100 places is wrong, or the text of the first ones.
+priv fn Apart.fault(a: Apart, percent: u32) -> str { if a.n * 100 <= a.of * percent { "" } else { "${a.n} of ${a.of}: x, z, drawn, solid\n${a.text}" } }
+
+/// The leaves are over the water beside the lowest step. A test of the stone does not see them.
+priv fn World.no_leaves(mut w: World) {
+    for l in w.pool.lilies { for k in 0..LEAF.len() { w.room.bodies[l.body.to_u64() + k].enabled = false } }
+}
+
+test "the feet are on the drawn steps of the shrine" {
+    let w = start(SHRINE.x, SHRINE.z + 20.0, 0.0)
+    w.no_leaves()
+    let d = Drawn {}
+    for i in 0u32..3 { d.of(slumberfell.models.shrine_floor(), around(column_turn(i), 20.0, RING_FLOOR), column_turn(i)) }
+    let a = Apart {}
+    for i in 0u32..61 { for k in 0u32..52 {
+        // From the water at one side to the water at the other side. The columns are not in this form.
+        let p = around(column_turn(1) + (i.to_f32() / 60.0 - 0.5) * 0.392, 15.2 + k.to_f32() * 0.193, 0.0)
+        if std.f32.hypot(p.x - around(column_turn(1), COLUMN_AT, 0.0).x, p.z - around(column_turn(1), COLUMN_AT, 0.0).z) < 1.6 { continue }
+        if std.f32.hypot(p.x - around(column_turn(0), COLUMN_AT, 0.0).x, p.z - around(column_turn(0), COLUMN_AT, 0.0).z) < 1.6 || std.f32.hypot(p.x - around(column_turn(2), COLUMN_AT, 0.0).x, p.z - around(column_turn(2), COLUMN_AT, 0.0).z) < 1.6 { continue }
+        a.see(w, d, p.x, p.z, 3.0, 0.03)
+    } }
+    assert a.fault(4) == ""
+}
+
+test "the feet are on the drawn isle and on the rocks around it" {
+    let w = start(SHRINE.x, SHRINE.z + 20.0, 0.0)
+    w.no_leaves()
+    let d = Drawn {}
+    d.of(slumberfell.models.shrine_isle(), math.Vec3.new(SHRINE.x, ISLE_FLOOR, SHRINE.z), 0.0)
+    let isle = Apart {}
+    for i in 0u32..40 { for k in 0u32..8 {
+        let p = around(i.to_f32() * 0.157, 1.0 + k.to_f32() * 0.23, 0.0)
+        isle.see(w, d, p.x, p.z, 3.0, 0.05)
+    } }
+    let rock = boulder(5.0, 0.34)
+    let rocks = Apart {}
+    for k in isle_rocks() {
+        let one = Drawn {}
+        one.add(rock, k.at, k.turn, k.size)
+        // The middle of the rock, where a foot lands.
+        for (a, b) in [(0.0f32, 0.0f32), (0.3, 0.0), (-0.3, 0.0), (0.0, 0.3), (0.0, -0.3)] {
+            let p = k.at.add(math.Quat.from_rotation_y(k.turn).mul_vec3(math.Vec3.new(a * k.size.x, 0.0, b * k.size.z)))
+            if std.f32.hypot(p.x - SHRINE.x, p.z - SHRINE.z) < 3.2 { continue }
+            rocks.see(w, one, p.x, p.z, 3.0, 0.12)
+        }
+    }
+    assert "${isle.fault(12)}${rocks.fault(10)}" == ""
+}
+
+test "a hero who stands on the ring, or who comes out of the lake up the stairs, has the feet on the drawn stone" {
+    let turn = column_turn(1) + std.f32.PI / COLUMNS.to_f32()
+    let w = start(around(turn, 28.0, 0.0).x, around(turn, 28.0, 0.0).z, turn + std.f32.PI)
+    let d = Drawn {}
+    for i in 0u32..4 { d.of(slumberfell.models.shrine_floor(), around(column_turn(i), 20.0, RING_FLOOR), column_turn(i)) }
+    let c = w.feel.walk
+    let i = nullblood.Input.new()
+    let (stood, off): (str, u32) = ("", 0)
+    for k in 0u32..12 { for far in [15.95f32, 16.65, 17.5, 20.9, 22.6, 23.4, 24.2] {
+        let at = around(turn + (k.to_f32() / 11.0 - 0.5) * 0.24, far, RING_FLOOR + 0.1)
+        w.hero.walk.place(mut w.room, c, at, 0.0)
+        w.run(mut i, 40)
+        let (now, drawn) = (w.hero.at(), d.height(w.hero.at().x, w.hero.at().z))
+        if (now.y - drawn).abs() > 0.03 { off += 1; stood = "${stood} (${far}, ${k}) ${now.y} ${drawn}\n" }
+    } }
+    // A foot over a joint is on the edges of the slabs.
+    assert off < 5 || stood == ""
+    w.put(around(turn, 28.0, CHEST), turn + std.f32.PI)
+    i.signal("walkY", -1.0)
+    let (steps, wrong): (u32, u32) = (0, 0)
+    for _ in 0u32..200 {
+        w.run(mut i, 1)
+        let at = w.hero.at()
+        if std.f32.hypot(at.x - SHRINE.x, at.z - SHRINE.z) < 17.5 { break }
+        if w.hero.walk.floor is .None || w.hero.walk.climbed > 0.0 { continue }
+        steps += 1
+        // On an edge half of a foot is on the higher step.
+        if (at.y - d.height(at.x, at.z)).abs() > 0.03 { wrong += 1 }
+    }
+    assert w.hero.at().y == RING_FLOOR && steps > 30 && wrong * 6 < steps
+}
+
+test "the feet are on the drawn stones of the way through the lake" {
+    let w = start(SHRINE.x, SHRINE.z + 30.0, 0.0)
+    let stone = slumberfell.models.stepping_stone()
+    let a = Apart {}
+    for b in w.blocks {
+        if b.form != .Stone { continue }
+        let d = Drawn {}
+        d.of(stone, b.at.add(math.Vec3.Y.scale(b.half.y)), b.turn)
+        for i in 0u32..13 { for k in 0u32..13 {
+            let (x, z) = (b.at.x - 2.1 + i.to_f32() * 0.35, b.at.z - 2.1 + k.to_f32() * 0.35)
+            // The first stone is partly on the steps.
+            if std.f32.hypot(x - SHRINE.x, z - SHRINE.z) > 24.8 { a.see(w, d, x, z, 3.0, 0.08) }
+        } }
+    }
+    assert a.fault(13) == ""
+}
+
+test "a hero who comes to the isle from any side stands on it, or the water gives them back, and nobody stops between the rocks" {
+    let w = start(SHRINE.x, SHRINE.z + 20.0, 0.0)
+    w.no_leaves()
+    let c = w.feel.walk
+    let (caught, low, isle): (str, u32, u32) = ("", 0, 0)
+    for n in 0u32..32 { for far in [2.95f32, 3.2, 3.7] {
+        let turn = n.to_f32() / 32.0 * std.f32.TAU
+        let i = nullblood.Input.new()
+        w.hero.health = 100.0
+        w.hero.walk.place(mut w.room, c, around(turn, far, 0.8), turn + std.f32.PI)
+        w.aim = nullblood.phys.Aim.new(turn + std.f32.PI, 0.1)
+        w.run(mut i, 25)
+        // Between the isle and a rock the feet are at most 25 cm below the stone.
+        let at = std.f32.hypot(w.hero.at().x - SHRINE.x, w.hero.at().z - SHRINE.z)
+        if at < 3.3 && w.hero.at().y < ISLE_FLOOR - 0.25 { low += 1 }
+        // To the isle, along the gap, and away from it.
+        for (x, y) in [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0)] {
+            let from = w.hero.at()
+            i.signal("walkX", x)
+            i.signal("walkY", y)
+            w.run(mut i, 35)
+            i.signal("walkX", 0.0)
+            i.signal("walkY", 0.0)
+            w.run(mut i, 5)
+            if w.hero.at().distance(from) < 0.35 { caught = "${caught} ($n, ${far}: ${x} ${y} at ${w.hero.at().x - SHRINE.x} ${w.hero.at().y} ${w.hero.at().z - SHRINE.z})\n" }
+            if y < 0.0 && w.hero.at().y > ISLE_FLOOR - 0.03 && std.f32.hypot(w.hero.at().x - SHRINE.x, w.hero.at().z - SHRINE.z) < 4.2 { isle += 1 }
+        }
+        if w.hero.at().y < -0.3 { w.run(mut i, 150) }
+        let end = std.f32.hypot(w.hero.at().x - SHRINE.x, w.hero.at().z - SHRINE.z)
+        if end > 3.0 && end < 16.0 && w.hero.at().y < -0.3 { caught = "${caught} ($n, ${far}: stays in the water at ${end})\n" }
+    } }
+    assert caught == ""
+    assert low == 0 && isle > 60
+}
+
+test "a lamp beside a hero on the stairs stands on the next step, and not in it" {
+    let turn = column_turn(1) + std.f32.PI / COLUMNS.to_f32()
+    let w = start(around(turn, 23.4, 0.0).x, around(turn, 23.4, 0.0).z, turn + std.f32.PI)
+    let i = nullblood.Input.new()
+    // While the well sleeps, the button sends the lamp to a stand.
+    w.wells[1] = true
+    for n in 0u32..8 {
+        w.hero.lamp = Lamp { held: true, ..w.hero.lamp }
+        w.hero.walk.place(mut w.room, w.feel.walk, around(turn, 23.4, 0.9), n.to_f32() * 0.785)
+        w.run(mut i, 20)
+        i.signal("act", 1.0)
+        w.run(mut i, 2)
+        i.signal("act", 0.0)
+        w.run(mut i, 2)
+        let at = w.hero.lamp.at
+        let floor = stood(w, at.x, at.z, 2.2)
+        assert !w.hero.lamp.held && (at.y - floor).abs() < 0.02
+    }
+}
+
+test "the feet are on the drawn stones at the top of the lonely pier" {
+    let w = start(SHRINE.x, SHRINE.z + 30.0, 0.0)
+    let (d, top) = (Drawn {}, Apart {})
+    d.of(slumberfell.models.bridge_top(), LONE.at(), 0.0)
+    for i in 0u32..30 { for k in 0u32..30 { top.see(w, d, LONE.x - 3.4 + i.to_f32() * 0.234, LONE.z - 3.4 + k.to_f32() * 0.234, LONE.y + 0.5, 0.08) } }
+    assert top.fault(15) == ""
+}

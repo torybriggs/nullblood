@@ -1,0 +1,304 @@
+namespace gilt
+
+priv fn hash(w: World) -> u64 {
+    let h: u64 = 14695981039346656037
+    let bytes: [u8] = nullblood.Sim.state<World>(w)
+    for b in bytes { h = mix(h, b.to_u64()) }
+    h
+}
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+/// The height of the highest floor at a point, from the collision shapes.
+priv fn floor_at(l: Level, x: f32, z: f32, near: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    for p in l.strips {
+        let (s, above) = p.clamp(p.spot(x, z))
+        if !above { continue }
+        let y = p.at(s.s, s.t).y
+        if (y - near).abs() < 1.0 && y > (best ?? -1000.0) { best = .Some(y) }
+    }
+    best
+}
+
+test "spot is the inverse of at" {
+    for p in Level.island().strips {
+        for i in 0..9 {
+            for j in 0..5 {
+                let s = p.length * i.to_f32() / 8.0
+                let t = p.width * (j.to_f32() / 4.0 - 0.5) * 0.9
+                let at = p.at(s, t)
+                let back = p.spot(at.x, at.z)
+                assert (back.s - s).abs() < 0.01 && (back.t - t).abs() < 0.01
+            }
+        }
+    }
+}
+
+test "the path is 2 m wide or more at each point" {
+    let l = Level.island()
+    // The first and the last metre are the round ends of the island.
+    for i in 2..(l.marks.len() - 2) {
+        let m = l.marks[i]
+        if m.width == 0.0 { continue }
+        for k in 0..9 {
+            let side = right_of(m.heading).scale((k.to_f32() / 8.0 - 0.5) * 1.98)
+            let at = m.at.add(side)
+            let y = floor_at(l, at.x, at.z, m.at.y)
+            assert y.is_some()
+            assert ((y ?? 0.0) - m.at.y).abs() < 0.02
+        }
+    }
+}
+
+test "the island fits and no two parts of the path touch" {
+    let l = Level.island()
+    let last = l.marks.len()
+    for i in 0..last {
+        let a = l.marks[i].at
+        assert a.x.abs() < 56.0 && a.z.abs() < 56.0
+        for j in (i + 40)..last {
+            let b = l.marks[j].at
+            let gap = std.f32.hypot(a.x - b.x, a.z - b.z)
+            if gap < 1.2 + (l.marks[i].width + l.marks[j].width) * 0.5 { dbg("${i} ${j} ${gap}") }
+            assert gap > 1.2 + (l.marks[i].width + l.marks[j].width) * 0.5
+        }
+    }
+}
+
+test "the drop rolls over each joint without a hop" {
+    let w = World.new()
+    let rolled: u32 = 0
+    let bot = Bot {}
+    for _ in 0..6000 {
+        if w.phase == .Won { break }
+        let s = bot.stick(w)
+        w.advance(s.x, s.y, false)
+        // Only the launch may leave the floor.
+        if !w.flying { rolled += 1; assert w.drop.grounded || w.drop.v.y.abs() < 3.0 }
+    }
+    assert rolled > 600
+}
+
+test "the launch lands 1 m or more inside the far floor at each speed" {
+    for push in [0.4f32, 0.7, 1.0] {
+        let w = World.new()
+        let bot = Bot { push: push }
+        while !w.flying && w.tick < 9000 { 
+            let s = bot.stick(w)
+            w.advance(s.x, s.y, false)
+        }
+        assert w.flying
+        while w.flying && w.tick < 9999 { w.advance(1.0, -1.0, false) }
+        assert !w.flying && w.falls == 0
+        for k in 0..8 {
+            let a = k.to_f32() * TAU / 8.0
+            let (s, c) = a.sin_cos()
+            assert floor_at(w.level, w.drop.at.x + s, w.drop.at.z + c, w.drop.at.y - DROP_RADIUS).is_some()
+        }
+    }
+}
+
+test "the bot wins without a fall, and the same input gives the same run" {
+    let w = World.new()
+    let log = Bot {}.play(mut w, 6000)
+    dbg("time ${w.time} gilt ${w.gilt()} length ${w.level.length()} falls ${w.falls} lamps ${w.lamps()} along ${w.along} awake ${w.awake}")
+    assert w.phase == .Won && w.falls == 0
+    assert w.time < 50 * 60
+    let again = World.new()
+    for s in log { again.advance(s.x, s.y, false) }
+    assert hash(again) == hash(w)
+}
+
+test "a fall returns to the last idol in 30 ticks" {
+    let w = World.new()
+    let bot = Bot {}
+    while w.along < 82.0 {
+        let s = bot.stick(w)
+        w.advance(s.x, s.y, false)
+    }
+    let fell: u64 = 0
+    while w.falls == 0 && w.tick < 9000 {
+        w.advance(1.0, 0.0, false)
+    }
+    assert w.falls == 1
+    fell = w.tick
+    while w.drop.v.length() > 0.0 { w.advance(0.0, 0.0, false) }
+    assert w.tick - fell <= 30
+    assert w.awake == 2
+}
+
+/// `blood test games/gilt -k script --show-output` prints the replay of a whole run.
+test "script: the autopilot also wins with ten stick moves in a second" {
+    let text = Bot {}.script()
+    dbg("${text}")
+    assert text.contains("phase won") && text.contains("falls 0")
+}
+
+/// One held direction for the whole run. It gives the ticks of play, or 0 if the drop never got to the gate.
+priv fn hold(mut w: World, x: f32, y: f32) -> u32 {
+    for _ in 0..4000 {
+        if w.phase == .Won { return w.time }
+        w.advance(x, y, false)
+    }
+    0
+}
+
+/// A person sees the picture and moves the thumb later, and never exactly.
+priv fn person(mut w: World, b: Bot, late: u64, error: f32, seed: u32) {
+    let r = nullblood.feel.Rand.stream(seed, 3)
+    let log: Vec<math.Vec2> = []
+    let (now, wrong) = (math.Vec2.ZERO, 0.0f32)
+    for i in 0..6000 {
+        if w.phase == .Won { break }
+        log.push(b.stick(w))
+        if i % 9 == 0 { wrong = r.spread() * error }
+        now = if i > late { log[i - late] } else { math.Vec2.Y }
+        let (s, c) = wrong.sin_cos()
+        w.advance(now.x * c - now.y * s, now.x * s + now.y * c, false)
+    }
+}
+
+test "a stick that is held in one direction does not win without a fall" {
+    for x in [-0.2f32, -0.1, 0.0, 0.05, 0.1, 0.15, 0.2] {
+        let w = World.new()
+        let t = hold(mut w, x, 1.0)
+        assert w.falls > 0
+        assert t == 0 || w.medal() != .Gold
+    }
+}
+
+test "a slow and inexact person wins, and lamps are the way to gold" {
+    for seed in 0..3 {
+        // 14 ticks late and up to 8 degrees wrong, near the centre line.
+        let w = World.new()
+        person(mut w, Bot { look: 4.9, lamps: false }, 14, 0.15, seed.to_u32())
+        dbg("careful: ${w.time} falls ${w.falls} lamps ${w.lamps()}")
+        assert w.phase == .Won && w.falls <= 1 && w.medal() != .Gold
+        // A quick person who takes the lamps.
+        let v = World.new()
+        person(mut v, Bot { look: 4.2 }, 8, 0.15, seed.to_u32())
+        dbg("quick: ${v.time} falls ${v.falls} lamps ${v.lamps()}")
+        assert v.phase == .Won && v.medal() == .Gold && v.lamps() > w.lamps()
+    }
+}
+
+test "a second run starts clean, and each reader gets its events" {
+    let w = World.new()
+    let ear = nullblood.feel.Reader {}
+    let _ = Bot {}.play(mut w, 6000)
+    while w.events.next(mut ear) is .Some(_) {}
+    for _ in 0..(AGAIN_TICKS + 2) { w.advance(0.0, 0.0, false) }
+    let first = w.time
+    w.restart()
+    assert w.phase == .Play && w.awake == 0 && w.lit == 0 && w.best == first
+    let begins: u32 = 0
+    for _ in 0..200 {
+        while w.events.next(mut ear) is .Some(e) { if e.what is .Begin { begins += 1 } }
+        w.advance(0.0, 1.0, false)
+    }
+    assert begins == 1
+    let _ = Bot {}.play(mut w, 6000)
+    assert w.phase == .Won
+}
+
+/// `blood test games/gilt -k finger --show-output` prints the replay for `tools/play --device phone`.
+test "finger: a run with only touch drags wins" {
+    let text = Bot { look: 3.6, lamps: false }.touch_script(382.0, 580.0)
+    dbg("${text}")
+    assert text.contains("phase won")
+}
+
+test "the camera does not touch an arch, and its picture does not jump" {
+    for aspect in [0.66f32, 1.78] {
+        let w = World.new()
+        let rig = Rig {}
+        let bot = Bot {}
+        let last: Option<math.Vec3> = .None
+        let near: f32 = 100.0
+        for _ in 0..6000 {
+            if w.phase == .Won { break }
+            let s = bot.stick(w)
+            w.advance(s.x, s.y, false)
+            let c = rig.step(Shot { drop: w.drop.at, path: path_behind(w, w.drop.at), speed: w.drop.v.length(), yaw: w.yaw, phase: w.phase, aspect, time: w.tick.to_f32() / 60.0 }, 1.0 / 60.0)
+            if last is .Some(p) { assert w.tick < 90 || c.eye.distance(p) < 0.6 }
+            last = .Some(c.eye)
+            for d in w.level.idols {
+                let to = c.eye.sub(d.arch())
+                let (deep, side) = (to.dot(ahead(d.exit)).abs() - 0.62, to.dot(right_of(d.exit)).abs())
+                // The opening is 6.8 m wide. Above the springing it is an ellipse.
+                let (a, b) = (2.2f32 * 1.62, 2.2f32 * 1.55)
+                let up = std.f32.max(to.y - 4.0 * 1.55, 0.0)
+                let inside = 1.0 - std.f32.hypot(side / a, up / b)
+                if deep < 0.0 && to.length() < 11.0 {
+                    near = std.f32.min(near, inside * a)
+                }
+            }
+        }
+        dbg("aspect ${aspect}: the camera is ${near} m from an arch")
+        assert near > 0.8
+    }
+}
+
+/// The speed of the drop after each of `taps`: ticks with the finger down, and the same number with it up.
+priv fn poke(ticks: u32, taps: u32) -> World {
+    let w = World.new()
+    let input = nullblood.Input.new()
+    for _ in 0..taps {
+        for down in [true, false] {
+            input.pointer(1, 0.5, 0.7, 382.0, 580.0, down)
+            for _ in 0..ticks {
+                w.tick(input)
+                input.end_tick()
+            }
+        }
+    }
+    w
+}
+
+test "a finger that only rests or taps on the screen moves the drop" {
+    let start = World.new().drop.at
+    let w = World.new()
+    let input = nullblood.Input.new()
+    input.pointer(1, 0.5, 0.7, 382.0, 580.0, true)
+    for _ in 0..90 {
+        w.tick(input)
+        input.end_tick()
+    }
+    assert w.phase == .Play && w.drop.at.distance(start) > 3.0 && w.falls == 0
+    assert poke(12, 6).drop.at.distance(start) > 0.8
+}
+
+test "a tick makes no heap allocation" {
+    let w = World.new()
+    let input = nullblood.Input.new()
+    input.pointer(1, 0.5, 0.7, 382.0, 580.0, true)
+    nullblood.no_alloc(mut w, mut input, 300)
+    assert w.awake > 0 || w.along > 5.0
+}
+
+test "the drop does not go through a pillar of an arch" {
+    let l = Level.island()
+    for i in l.idols {
+        for side in [-1.0f32, 1.0] {
+            let post = i.arch().add(right_of(i.exit).scale(side * ARCH_HALF))
+            let from = i.floor.add(math.Vec3.new(0.0, DROP_RADIUS, 0.0))
+            let way = post.sub(i.floor).normalize_or_zero()
+            let d = Drop { at: from, v: way.scale(10.0), grounded: true }
+            let near: f32 = 100.0
+            for _ in 0..90 {
+                let _ = d.move_on(l, nullblood.DT)
+                near = std.f32.min(near, flat_distance(d.at, post))
+            }
+            assert near > PILLAR_RADIUS + DROP_RADIUS - 0.05
+        }
+    }
+}
+
+test "a thumb that drags at a small angle wakes two idols before the first fall" {
+    for x in [-0.2f32, 0.0, 0.2] {
+        let w = World.new()
+        while w.falls == 0 { w.advance(x, 1.0, false) }
+        assert w.awake >= 2 && w.time > 9 * 60
+    }
+}

@@ -1,0 +1,215 @@
+/// The living rider: the place of the body and the controls become a pose. The result is joints in the world.
+namespace afterglow.bike
+
+/// Lean of the whole bike to the camera when one foot is on the ground.
+const LEAN: f32 = 0.25
+
+/// Hips and lean of the torso for a place of the weight, in the space of the chassis.
+@derive(Copy)
+struct Key { x: f32, y: f32, pitch: f32 }
+const SIT_BACK: Key = Key { x: -0.6, y: 0.545, pitch: 0.98 }
+const RIDE: Key = Key { x: -0.31, y: 0.69, pitch: 0.54 }
+const SIT_FORWARD: Key = Key { x: 0.04, y: 0.74, pitch: 0.7 }
+/// Against a high wheelie: chest over the bars, elbows out.
+const RESCUE: Key = Key { x: 0.14, y: 0.76, pitch: 1.5 }
+const REST_AT: Key = Key { x: -0.27, y: 0.49, pitch: 0.42 }
+priv fn Key.mix(a: Key, b: Key, t: f32) -> Key { Key { x: mixf(a.x, b.x, t), y: mixf(a.y, b.y, t), pitch: mixf(a.pitch, b.pitch, t) } }
+
+struct Rider {
+    bones: Bones = Bones {}
+    tilt: Tilt = Tilt {}
+    space: Space = Space {}
+    tricks: Tricks = Tricks {}
+    air: Bob = Bob { hz: 2.2, damping: 0.8 }
+    dip: Bob = Bob { hz: 5.0, damping: 0.5 }
+    push: Bob = Bob { hz: 2.6, damping: 0.7 }
+    look: Bob = Bob { hz: 3.2, damping: 0.72 }
+    flare: Bob = Bob { hz: 3.0, damping: 0.6 }
+    cheer: Bob = Bob { hz: 2.4, damping: 0.62 }
+    rescue: Bob = Bob { hz: 4.5, damping: 0.5 }
+    sit: Bob = Bob { hz: 1.8, damping: 0.85 }
+    /// Legs of a hop: down in the crouch, long at the push, then the bike comes up into the rider.
+    legs: Bob = Bob { hz: 5.2, damping: 0.62 }
+    /// After a trick the bike carries the rider again: knees and elbows give way, then push back.
+    brace: Bob = Bob { hz: 2.7, damping: 0.7 }
+    /// The way down of a jump: the rider makes room for the landing.
+    fall: Bob = Bob { hz: 2.4, damping: 0.85 }
+    /// Low behind the bars at a high speed.
+    tuck: Bob = Bob { hz: 0.9, damping: 1.0 }
+    /// 0 on the ground: no trick turns the bike there.
+    loose: f32 = 0.0
+    crouch: f32 = 0.0, ended: f32 = 0.0
+    /// Seconds since the push of a hop, and its strength.
+    pushed: f32 = 9.0, power: f32 = 0.0
+    time: f32 = 0.0, last_vy: f32 = 0.0
+    /// 0 to 1: how much of the pose comes from the crash.
+    crash: f32 = 0.0
+}
+
+/// A new start: no spring must see the way there as speed.
+fn Rider.rest(mut r: Rider, s: afterglow.ride.State) {
+    let time = r.time
+    r = Rider { time, crash: if s.limp { 1.0 } else { 0.0 }, last_vy: s.vy.to_f32() }
+    r.sit.rest(if s.phase == .Ready { 1.0 } else { 0.0 })
+    r.look.rest(s.chassis.a.to_f32() * 0.3)
+}
+
+/// Roll of all about the line of the ground.
+fn Rider.roll(r: Rider) -> f32 { clamp(r.sit.x, 0.0, 1.0) * LEAN * (1.0 - r.crash) }
+fn floor_of(s: afterglow.ride.State) -> f32 { std.f64.min(s.rear.at.y, s.front.at.y).to_f32() - WHEEL }
+
+/// `c` is the frame of the bike, which can rock on its springs.
+fn Rider.step(mut r: Rider, s: afterglow.ride.State, c: afterglow.ride.Pose, dt: f32) {
+    r.time += dt
+    let f = Space.of(c)
+    let k = Bones {}
+    let (vx, vy, w_bike) = (s.vx.to_f32(), s.vy.to_f32(), s.w.to_f32())
+    let flying = !s.rear.grounded && !s.front.grounded
+    let air_time = s.air_time.to_f32()
+    let (rear, front) = (s.rear.compression.to_f32(), s.front.compression.to_f32())
+    let air = r.air.to(if flying { smooth(air_time, 0.06, 0.3) } else { 0.0 }, dt)
+    let push = r.push.to(s.hands.throttle.to_f32() * (if s.surging { 1.5 } else { 0.8 }) - s.hands.brake.to_f32() * 1.1, dt)
+    let legs = r.hop(s, flying, dt)
+    // A jump of the vertical speed kicks a soft spring, so the body sinks and comes back.
+    r.dip.v -= clamp(vy - r.last_vy, 0.0, 6.0) * 0.42
+    r.last_vy = vy
+    let dip = clamp(r.dip.to(0.0, dt), -0.2, 0.05)
+    let sit = r.sit.to(if s.phase == .Ready && s.speed < 0.6 { 1.0 } else { 0.0 }, dt)
+    let breath = (r.time * 2.3).sin()
+
+    // Where the weight is between its back, neutral and forward places. What is left over is lag from hits.
+    let (lx, ly) = (s.local.x.to_f32(), s.local.y.to_f32())
+    let u = if lx < -0.1 { std.f32.max(-1.15, (lx + 0.1) / 0.52) } else { std.f32.min(1.15, (lx + 0.1) / 0.4) }
+    let w = u.abs()
+    let lag = clamp(ly - mixf(0.92, if u < 0.0 { 0.72 } else { 0.98 }, std.f32.min(w, 1.0)), -0.22, 0.12)
+    let key = RIDE.mix(if u < 0.0 { SIT_BACK } else { SIT_FORWARD }, w)
+    key.x += legs * 0.6
+    key.y += lag * 0.85 + dip + legs + air * 0.04 - std.f32.max(rear, front) * 0.06 + breath * 0.004
+    key.pitch += push * 0.12 + breath * 0.012 - lag * 1.3 - dip * 1.5 - legs * 2.6 - air * 0.1
+    // Down from a jump: long legs, hips back, and the arms push the front away.
+    let fall = r.fall.to(if flying { smooth(-vy, 2.0, 8.0) * smooth(air_time, 0.25, 0.6) } else { 0.0 }, dt)
+    let tuck = r.tuck.to(if flying || s.phase != .Riding { 0.0 } else { smooth(s.speed.to_f32(), 11.0, 18.0) * (1.0 - w * 0.7) }, dt)
+    let proud = clamp(r.cheer.x, 0.0, 1.1)
+    key.x -= fall * 0.09 + tuck * 0.05
+    key.y += fall * 0.05 - tuck * 0.05 + proud * 0.05
+    key.pitch += fall * 0.1 + tuck * 0.16 - proud * 0.3
+    let slope = std.f32.atan2(-s.rear.normal.x.to_f32(), s.rear.normal.y.to_f32())
+    let high = if !s.front.grounded && air_time < 0.2 { smooth(wrap(f.a - slope), 0.3, 0.7) * clamp((u + s.hands.lean.to_f32()) * 0.6, 0.0, 1.0) } else { 0.0 }
+    let over = r.rescue.to(high, dt)
+    key = key.mix(RESCUE, over).mix(Key { pitch: REST_AT.pitch + breath * 0.012, y: REST_AT.y + breath * 0.003, ..REST_AT }, sit)
+
+    r.tricks.update(s, dt)
+    let tilt = Tilt {}
+    r.tricks.bike(mut tilt)
+    r.loose = if flying && !s.limp { std.f32.min(1.0, r.loose + dt / 0.12) } else { r.loose * std.f32.exp(-40.0 * dt) }
+    tilt.build(r.loose)
+    let plan = Plan { x: key.x, y: key.y, pitch: key.pitch }
+    r.tricks.body(mut plan)
+    k.stretch = plan.long
+    r.brace.v += plan.caught * 13.0
+    let brace = clamp(r.brace.to(0.0, dt), -0.1, 0.8) * (1.0 - plan.away)
+    plan.x -= brace * 0.1
+    plan.y -= brace * 0.26
+    plan.pitch += brace * 0.42
+
+    let ankle = -0.12 - 0.25 * smooth(-u, 0.0, 1.0) + 0.1 * smooth(u, 0.0, 1.0) - air * 0.12
+    let shoulder = r.hold(mut plan, mut f, tilt, ankle, sit)
+    let (hx, hy, pitch) = (plan.x, plan.y, plan.pitch)
+    let torso = f.a - pitch
+    k.torso_turn = spin(torso)
+    k.hip_turn = spin(f.a - r.tricks.hips(pitch * 0.45 - 0.05))
+    let shift = sit * 0.07
+    k.hip = f.put(v3(hx, hy, shift))
+    k.neck = f.put(v3(hx + pitch.sin() * TORSO, hy + pitch.cos() * TORSO, shift * 0.5))
+
+    // The head is level with the horizon. In the air it looks along the flight, and in a flip it leads the turn.
+    let path = if flying { clamp(std.f32.atan2(vy, std.f32.max(3.0, vx.abs())), -0.8, 0.4) * 0.8 } else { 0.0 }
+    let flip = if w_bike.abs() > 2.5 { w_bike * 0.07 } else { 0.0 }
+    // With the head down the way back to level is the long way: the neck must not turn over.
+    let far = clamp((pitch - 2.0) * 1.5, 0.0, 1.2)
+    let nod = r.look.to(clamp(far + wrap(path + flip - 0.06 - torso - far), -0.35, 1.25 + plan.feet * 0.4) + breath * 0.01, dt)
+    k.head_turn = spin(torso + nod)
+    let neck = torso + nod * 0.55
+    k.head = v3(k.neck.x - neck.sin() * 0.165, k.neck.y + neck.cos() * 0.165, shift * 0.4)
+    r.tricks.trunk(mut k, f, tilt, plan.away)
+
+    let flare = r.flare.to(clamp(std.f32.max(0.0, u) * 0.35 - dip * 3.0 + over * 0.5 + if s.surging { 0.3 } else { 0.0 }, 0.0, 1.0), dt)
+    let cheer = r.cheer.to(if s.phase == .Finished { 1.0 } else { 0.0 }, dt)
+    let world_tilt = spin(f.a).mul(tilt.frame.turn).mul(spin(-f.a))
+    for i in 0u64..2 {
+        let z = side_of(i)
+        let arm = Limb { root: f.put(v3(shoulder.x, shoulder.y, z * SHOULDER_Z + shift * 0.5)), end: f.grips[i] }
+        if i == 0 && cheer > 0.001 { arm.end = arm.end.lerp(v3(arm.root.x + 0.1, arm.root.y + 0.56 + (r.time * 9.0).sin() * 0.035 * cheer, 0.26), clamp(cheer, 0.0, 1.1)) }
+        arm.solve(UPPER_ARM * k.stretch, FORE_ARM * k.stretch, f.dir(-0.45, 0.42 + flare * 0.5, z * (0.62 + flare * 0.8)))
+        k.arms[i] = arm
+        r.tricks.arm(i, mut k, f)
+        let leg = Limb { root: f.put(v3(hx, hy - 0.01, z * HIP_Z + shift)), end: f.pegs[i] }
+        let foot = f.a + ankle
+        if i == 0 && sit > 0.001 {
+            // One foot on the ground beside the bike.
+            let t = clamp(sit, 0.0, 1.0)
+            let (sin, cos) = (t * LEAN).sin_cos()
+            leg.end = leg.end.lerp(v3(f.x, floor_of(s) + 0.17 * cos + 0.4 * sin, 0.4 * cos - 0.17 * sin), t).add(v3(0.0, 0.08, 0.06).scale((t * PI).sin()))
+            foot = mixf(foot, -0.45, t)
+        }
+        leg.solve(THIGH * k.stretch, SHIN * k.stretch, f.dir(1.0, 0.25, z * (0.3 + 0.25 * std.f32.max(0.0, -u))))
+        k.legs[i] = leg
+        k.feet[i] = world_tilt.mul(boot(foot, i))
+        r.tricks.leg(i, mut k, f)
+    }
+    r.crash = if s.limp { std.f32.min(1.0, r.crash + dt / 0.09) } else { 0.0 }
+    if r.crash > 0.0 { k = k.blend(fallen(s.ragdoll, s.phase_time.to_f32()), r.crash) }
+    r.bones = k
+    r.tilt = tilt
+    r.space = f
+}
+
+/// How long the legs are for a hop: sink, push off, fold while the bike rises, and long again for the ground.
+priv fn Rider.hop(mut r: Rider, s: afterglow.ride.State, flying: bool, dt: f32) -> f32 {
+    let crouch = s.crouch.to_f32()
+    let vy = s.vy.to_f32()
+    r.pushed += dt
+    if crouch > 0.0 { r.crouch = std.f32.max(crouch, r.crouch); r.ended = 0.0 }
+    else if r.crouch > 0.0 {
+        r.ended += dt
+        if vy > 0.5 { r.pushed = 0.0; r.power = r.crouch; r.crouch = 0.0; r.last_vy = vy } else if r.ended > 0.05 { r.crouch = 0.0 }
+    }
+    let size = if r.pushed < 0.9 && (flying || r.pushed < 0.12) { 0.45 + 0.55 * r.power } else { 0.0 }
+    let fold = smooth(r.pushed, 0.1, 0.2) * smooth(vy, -2.6, -0.4)
+    r.legs.to(if size > 0.0 { size * (0.24 * (1.0 - smooth(r.pushed, 0.09, 0.17)) - 0.2 * fold) } else { -0.2 * smooth(crouch, 0.0, 0.9) }, dt)
+}
+
+/// Hands and boots never leave the bike, only a trick frees them: the shoulder comes into the reach of the arms,
+/// and the hip into the reach of the legs. The answer is the shoulder.
+priv fn Rider.hold(r: Rider, mut b: Plan, mut f: Space, tilt: Tilt, ankle: f32, sit: f32) -> math.Vec2 {
+    let (sa, ca) = ankle.sin_cos()
+    let (ax, ay) = (PEG_AT.x - (ca * PEG_X - sa * SOLE), PEG_AT.y + 0.006 - (sa * PEG_X + ca * SOLE))
+    let grip = math.Vec3.ZERO
+    let peg = math.Vec3.ZERO
+    for i in 0u64..2 {
+        let g = tilt.frame.put(tilt.bars.put(v3(GRIP_AT.x - 0.004, GRIP_AT.y, side_of(i) * HAND_Z)))
+        let q = tilt.frame.put(v3(ax, ay, side_of(i) * FOOT_Z))
+        grip = grip.add(g.scale(0.5))
+        peg = peg.add(q.scale(0.5))
+        f.grips[i] = f.put(g)
+        f.pegs[i] = f.put(q)
+    }
+    let arm = ARM_REACH * b.long + b.hands
+    let leg = LEG_REACH + sit * 0.3 + b.feet * 2.0
+    let (sx, sy) = (0.0f32, 0.0f32)
+    for _ in 0u32..4 {
+        sx = b.x + b.pitch.sin() * SHOULDER
+        sy = b.y + b.pitch.cos() * SHOULDER
+        let gd = std.f32.hypot(sx - grip.x, sy - grip.y)
+        if gd > arm { sx = grip.x + (sx - grip.x) / gd * arm; sy = grip.y + (sy - grip.y) / gd * arm }
+        let (tx, ty) = (sx - b.x, sy - b.y)
+        b.pitch += wrap(std.f32.atan2(tx, ty) - b.pitch)
+        let slack = std.f32.hypot(tx, ty) - SHOULDER
+        b.x += b.pitch.sin() * slack
+        b.y += b.pitch.cos() * slack
+        let ld = std.f32.hypot(b.x - peg.x, b.y - peg.y)
+        if ld > leg { b.x = peg.x + (b.x - peg.x) / ld * leg; b.y = peg.y + (b.y - peg.y) / ld * leg }
+        b.y = std.f32.max(b.y, 0.525 - sit * 0.04 + std.f32.max(0.0, -0.35 - b.x) * 0.14)
+    }
+    math.Vec2.new(sx, sy)
+}

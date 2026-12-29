@@ -1,0 +1,606 @@
+namespace nullblood.audio
+
+/// The sound of the commands in `a`: the energy left and right, and the energy of the steps
+/// between samples, which is large for a bright sound.
+priv struct Heard { left: f32, right: f32, steps: f32, first: u64, peak: f32 }
+
+priv fn hear(mut s: Synth, a: Audio, samples: u64) -> Heard {
+    s.feed(a.state)
+    s.feed(a.cues)
+    let l = Vec.filled<f32>(samples, 0.0)
+    let r = Vec.filled<f32>(samples, 0.0)
+    s.render(mut l, mut r)
+    let h = Heard { left: 0.0, right: 0.0, steps: 0.0, first: samples, peak: 0.0 }
+    for i in 1..samples {
+        h.left += l[i] * l[i]
+        h.right += r[i] * r[i]
+        h.steps += (l[i] - l[i - 1]) * (l[i] - l[i - 1])
+        h.peak = std.num.max(h.peak, l[i].abs())
+        if h.first == samples && l[i].abs() > 0.002 { h.first = i }
+    }
+    h
+}
+
+priv fn hiss() -> Sound { Sound { layers: Layers.of([Layer { source: .Noise, hold: 0.2, gain: 0.3 }]), vary_gain: 0.0, send: 0.0 } }
+
+test "a strike makes sound, then the synth is silent again" {
+    let a = Audio.new()
+    a.play(Sound.of([Layer { source: .Modal, material: .Metal, freq: 300.0, decay: 0.3 }]))
+    let s = Synth.new(1)
+    let strike = hear(mut s, a, 4800)
+    assert strike.peak > 0.05 && strike.peak < 0.9
+    let _ = hear(mut s, Audio.new(), 144000)
+    assert s.busy == 0
+    assert hear(mut s, Audio.new(), 4800).peak < 0.001
+}
+
+test "a loop keeps the gain of its recipe after tune" {
+    let quiet = Sound { layers: Layers.of([Layer { source: .Noise, gain: 0.3 }]), gain: 0.1, send: 0.0, vary_gain: 0.0 }
+    let a = Audio.new()
+    let l = a.start(quiet)
+    let s = Synth.new(1)
+    let before = hear(mut s, a, 9600)
+    let b = Audio.new()
+    b.tune(l, 1.0)
+    let after = hear(mut s, b, 9600)
+    assert after.left < before.left * 1.3 && after.left > before.left * 0.7
+}
+
+test "distance is quiet and dark, and a wall is darker" {
+    let near = Audio.new()
+    near.play_at(hiss(), math.Vec3.new(0.0, 0.0, -2.0))
+    let far = Audio.new()
+    far.play_at(hiss(), math.Vec3.new(0.0, 0.0, -40.0))
+    let wall = Audio.new()
+    wall.play_at(hiss(), math.Vec3.new(0.0, 0.0, -2.0), 1.0, 1.0, 1.0)
+    let (n, f, w) = (hear(mut Synth.new(1), near, 9600), hear(mut Synth.new(1), far, 9600), hear(mut Synth.new(1), wall, 9600))
+    assert f.left < n.left * 0.02
+    assert f.steps / f.left < 0.7 * n.steps / n.left
+    assert w.steps / w.left < 0.2 * n.steps / n.left
+}
+
+test "a sound on the right is louder on the right" {
+    let a = Audio.new()
+    a.play_at(hiss(), math.Vec3.new(6.0, 0.0, 0.0))
+    let h = hear(mut Synth.new(1), a, 9600)
+    assert h.right > h.left * 6.0
+}
+
+test "play_on waits for the beat" {
+    let a = Audio.new()
+    let song = Song.drive()
+    song.pad = 0.0
+    a.levels(1.0, 0.0)
+    a.music(move song)
+    let s = Synth.new(1)
+    // 0.1 s after the first beat. A beat at 122 BPM is 23,607 samples.
+    let _ = hear(mut s, a, 4800)
+    let b = Audio.new()
+    b.play_on(.Beat, hiss())
+    let h = hear(mut s, b, 24000)
+    let at = h.first + 4800
+    dbg(at)
+    // The limiter adds 96 samples.
+    assert at > 23607 && at < 23607 + 160
+}
+
+test "the ladder is D minor pentatonic" {
+    assert pentatonic(0) == 62.0 && pentatonic(3) == 69.0 && pentatonic(5) == 74.0
+    assert pentatonic(-1) == 60.0 && pentatonic(-5) == 50.0 && pentatonic(6) == 77.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn play_all(mut a: Audio) {
+    a.play(bell(62.0, 1.0, 1.0))
+    a.play(win())
+    a.play(bell_break())
+    a.play(chord([50.0f32, 57.0, 62.0, 65.0], 1.0))
+    a.play(impact(.Metal, 0.8))
+    a.play(step(.Grass))
+}
+
+test "to play a sound makes no heap allocation" {
+    let a = Audio.new()
+    a.cues.reserve(65536)
+    play_all(mut a)
+    assert a.cues.len() > 0
+    for s in [win(), bell_break(), lose()] { assert s.layers.view().len() < 32 }
+}
+
+test "the bytes of the player command are those of the packer" {
+    let a = Audio.new()
+    a.player(0.25, 0.81)
+    let b = Audio.new()
+    Command.Player { music: 0.25, sound: 0.81 }.pack(mut b.state.items)
+    assert a.state == b.state
+}
+
+/// Half a second of a loop, an effect and a song at these volumes of the player.
+priv fn mixed(loops: bool, song: bool, music: f32, sound: f32) -> Heard {
+    let a = Audio.new()
+    a.player(music, sound)
+    if loops {
+        let _ = a.start(hiss())
+        a.play(hiss())
+    }
+    if song { a.music(Song { id: 9, tempo: 120.0, root: 2, chords: [1, 4], hold: 1, pluck: .Saw }) }
+    a.intensity(1.0)
+    hear(mut Synth.new(1), a, 24000)
+}
+
+test "the player turns the music and the sound down, each alone" {
+    assert mixed(true, false, 1.0, 0.0).peak < 0.0001 && mixed(false, true, 0.0, 1.0).peak < 0.0001
+    assert mixed(true, false, 0.0, 1.0).left == mixed(true, false, 1.0, 1.0).left
+    assert mixed(false, true, 1.0, 0.0).left == mixed(false, true, 1.0, 1.0).left
+    let (half, full) = (mixed(true, false, 1.0, 0.5).left, mixed(true, false, 1.0, 1.0).left)
+    assert half < full * 0.4 && half > full * 0.15
+}
+
+test "a volume that changes in play makes no click and stays after a change of the mix" {
+    let s = Synth.new(1)
+    let a = Audio.new()
+    let _ = a.start(Sound { layers: Layers.of([Layer { source: .Sine, freq: 110.0, gain: 0.3 }]), vary_gain: 0.0, vary_pitch: 0.0, send: 0.0 })
+    let _ = hear(mut s, a, 24000)
+    let calm = hear(mut s, Audio.new(), 9600)
+    let b = Audio.new()
+    b.player(1.0, 0.0)
+    let turn = hear(mut s, b, 9600)
+    assert turn.steps <= calm.steps
+    let c = Audio.new()
+    c.levels(1.0, 1.0)
+    assert hear(mut s, c, 9600).peak < 0.0001
+}
+
+priv fn loud(music: f32, hit: bool) -> f32 {
+    let a = Audio.new()
+    a.player(music, 1.0)
+    a.note(Sound { layers: Layers.of([Layer { freq: 440.0, hold: 1.0, gain: 0.3 }]), vary_gain: 0.0, send: 0.0 })
+    if hit { a.play(Sound { layers: Layers.of([Layer { gain: 0.0 }]), duck: 0.8 }) }
+    let s = Synth.new(1)
+    let _ = hear(mut s, a, 2400)
+    hear(mut s, Audio.new(), 2400).left
+}
+
+test "a note of the game has the volume of the music, and a hit pushes it down" {
+    assert loud(1.0, false) > 1.0 && loud(0.0, false) < 0.000001
+    assert loud(1.0, true) < 0.3 * loud(1.0, false)
+}
+
+test "a muted note takes no voice" {
+    let a = Audio.new()
+    a.note(guitar(50.0, 1.0))
+    let s = Synth.new(1)
+    s.run(Command.Player { music: 0.0, sound: 1.0 }, 0)
+    s.feed(a.cues)
+    assert s.busy == 0 && hear(mut s, Audio.new(), 4800).peak < 0.000001
+}
+
+
+test "the song of the Sleeper comes home only in its last bar" {
+    for bar in 0..8u64 { for step in SLEEPER_TUNE[bar] { assert (step == 5) == (bar == 7 && step != REST) || step == REST } }
+}
+
+test "a pause stops the loops and keeps the effects" {
+    let s = Synth.new(1)
+    let a = Audio.new()
+    let _ = a.start(hiss())
+    let loud = hear(mut s, a, 24000).peak
+    let b = Audio.new()
+    b.hold(true)
+    let _ = hear(mut s, b, 9600)
+    let c = Audio.new()
+    assert loud > 0.01 && hear(mut s, c, 9600).peak < 0.0001
+    c.play(hiss())
+    assert hear(mut s, c, 9600).peak > 0.01
+}
+
+test "music at level 0 is silent from the first sample of each note" {
+    let a = Audio.new()
+    a.levels(1.0, 0.0)
+    a.music(Song { id: 9, tempo: 120.0, root: 2, chords: [1, 4], hold: 1, pluck: .Saw })
+    a.intensity(1.0)
+    assert hear(mut Synth.new(1), a, 96000).peak < 0.0001
+}
+
+/// A synth with a file of `frames` samples in one channel. `wave` gives the sample.
+priv fn with_file(mut a: Audio, frames: u64, rate: u32, loop_from: f32, loop_to: f32, wave: (u64) -> f32) -> (Synth, File) {
+    let f = a.file("a.wav", loop_from, loop_to)
+    let s = Synth.new(1)
+    s.feed(a.state)
+    a.state.clear()
+    assert s.wanted() == "a.wav" && s.wanted() == ""
+    let part: Vec<i16> = []
+    for i in 0..frames {
+        part.push((wave(i) * 32767.0).to_i16())
+        if part.len() == PART || i + 1 == frames {
+            s.give("a.wav", rate, 1, frames.to_u32(), part)
+            part.clear()
+        }
+    }
+    (move s, f)
+}
+
+/// How many times the left side of the next samples goes up through 0, and how large its largest step is.
+priv fn waves(mut s: Synth, a: Audio, samples: u64) -> (u32, f32) {
+    s.feed(a.state)
+    s.feed(a.cues)
+    let l = Vec.filled<f32>(samples, 0.0)
+    let r = Vec.filled<f32>(samples, 0.0)
+    s.render(mut l, mut r)
+    let count: u32 = 0
+    let most: f32 = 0.0
+    for i in 1..samples {
+        if l[i - 1] < 0.0 && l[i] >= 0.0 { count += 1 }
+        most = std.num.max(most, (l[i] - l[i - 1]).abs())
+    }
+    (count, most)
+}
+
+/// The sound of a file without reverb.
+priv fn dry(f: File) -> Sound { Sound { send: 0.0, ..f.sound() } }
+
+priv fn tone(i: u64) -> f32 { 0.3 * sine(wrap(i.to_f32() * 0.01)) }
+
+test "a file plays one time at its pitch, and then the synth is silent" {
+    let a = Audio.new()
+    let (s, f) = with_file(mut a, 48000, 48000, 0.0, 0.0, tone)
+    a.play(dry(f))
+    // One second at 480 Hz.
+    let (count, _) = waves(mut s, a, 60000)
+    assert count >= 479 && count <= 481
+    assert s.busy == 0
+    // One octave up, it lasts half as long and has as many waves. The rate of the file counts too.
+    let b = Audio.new()
+    let (s, f) = with_file(mut b, 24000, 24000, 0.0, 0.0, tone)
+    b.play(dry(f), 1.0, 2.0)
+    let (count, _) = waves(mut s, b, 26000)
+    assert count >= 239 && count <= 241
+    assert s.busy == 0
+}
+
+priv fn island(i: u64) -> f32 { if i >= 14400 && i < 24000 { tone(i) } else { 0.0 } }
+
+test "a take plays only its own part of the file, at each pitch" {
+    // Three takes of 0.2 s with silence between them. Only the second one is a wave here: a take that runs too far is loud.
+    let cuts: [Cut; 2] = [Cut { from: 0.3, long: 0.2 }, Cut { from: 0.05, long: 0.2 }]
+    for cents in [0.0f32, 1200.0, -1200.0] {
+        let a = Audio.new()
+        let (s, f) = with_file(mut a, 48000, 48000, 0.0, 0.0, island)
+        // Number 2 is the first take again.
+        a.play(Sound { layers: Layers.of([Layer { detune: cents, ..f.take(cuts, 2) }]), send: 0.0, vary_pitch: 0.0, vary_gain: 0.0 })
+        let (count, _) = waves(mut s, a, 24000)
+        assert count >= 94 && count <= 97
+        assert s.busy == 0
+        // The other take is the silence before the wave, and it stops before it, also with a long fall.
+        let a = Audio.new()
+        let (s, f) = with_file(mut a, 48000, 48000, 0.0, 0.0, island)
+        a.play(Sound { layers: Layers.of([Layer { detune: cents, hold: 0.1, decay: 3.0, ..f.take(cuts, 1) }]), send: 0.0, vary_pitch: 0.0, vary_gain: 0.0 })
+        let (_, most) = waves(mut s, a, 24000)
+        assert most < 0.0001
+    }
+}
+
+test "a loop of a file has no step at its seam" {
+    let a = Audio.new()
+    // The loop is from 0.25 s to 0.75 s: full waves. Before it there is a fast tone, which must not come back.
+    let (s, f) = with_file(mut a, 70000, 48000, 0.25, 0.75) { i => if i < 12000 { 0.3 * sine(wrap(i.to_f32() * 0.05)) } else { tone(i) } }
+    let l = a.start(dry(f))
+    let _ = hear(mut s, a, 14400)
+    let (count, most) = waves(mut s, Audio.new(), 96000)
+    assert count >= 958 && count <= 962
+    // The largest step of the tone itself is 0.3 × 2π × 0.01.
+    assert most < 0.0195
+    let b = Audio.new()
+    b.tune(l, 1.0, 0.7)
+    let (_, slow) = waves(mut s, b, 96000)
+    assert slow < 0.0195
+    let c = Audio.new()
+    c.stop(l, 0.1)
+    let _ = hear(mut s, c, 48000)
+    assert s.busy == 0
+}
+
+test "a sound waits a short time for its file, a loop waits until it comes, and a new run keeps the file" {
+    let a = Audio.new()
+    let f = a.file("late.wav")
+    let s = Synth.new(1)
+    a.play(f.sound())
+    let _ = a.start(f.sound())
+    assert hear(mut s, a, 48000).peak < 0.000001
+    assert s.wanted() == "late.wav"
+    assert s.busy == 1
+    s.give("late.wav", 48000, 2, 3, [16384i16, 0, 16384, 0, 16384, 0])
+    let h = hear(mut s, Audio.new(), 4800)
+    assert h.peak > 0.2
+    s.reset()
+    let b = Audio.new()
+    let same = b.file("late.wav")
+    b.play(same.part(0.0, 0.00001))
+    let _ = hear(mut s, b, 9600)
+    assert same == f && s.wanted() == "" && s.tapes.len() == 1 && s.busy == 0
+}
+
+test "a recorded song plays in stereo on the bus of the music, and it stops for the next song" {
+    let a = Audio.new()
+    let f = a.file("song.wav")
+    let s = Synth.new(1)
+    a.music(Song.of(f, 120.0))
+    assert hear(mut s, a, 4800).peak < 0.000001
+    let part: Vec<i16> = []
+    for i in 0..4800u64 {
+        part.push((tone(i) * 32767.0).to_i16())
+        part.push(0)
+    }
+    s.give("song.wav", 48000, 2, 4800, part)
+    let h = hear(mut s, Audio.new(), 24000)
+    assert h.left > 1.0 && h.right < h.left * 0.001 && h.peak > 0.28 && h.peak < 0.32
+    // The player turns the music off, not the sound.
+    let b = Audio.new()
+    b.player(0.0, 1.0)
+    let _ = hear(mut s, b, 9600)
+    assert hear(mut s, Audio.new(), 4800).peak < 0.0001
+    // The next song starts at a bar. One bar at 120 BPM is 2 seconds.
+    let c = Audio.new()
+    c.player(1.0, 1.0)
+    c.song = f.id
+    c.music(Song.silence())
+    let _ = hear(mut s, c, 96000)
+    let _ = hear(mut s, Audio.new(), 96000)
+    assert s.busy == 0
+}
+
+test "the sound of a file is frozen" {
+    // The number changes when any part of the way from the file to the ear changes. After a change that you want, take the new number.
+    let a = Audio.new()
+    let (s, f) = with_file(mut a, 9600, 44100, 0.02, 0.18) { i => tone(i) * (1.0 - i.to_f32() / 9600.0) }
+    let _ = a.start(f.sound(), 0.8, 1.3, -0.4)
+    let sound = f.sound()
+    sound.layers.all[0].filter = .Low
+    a.play_at(sound, math.Vec3.new(3.0, 0.0, -2.0))
+    s.feed(a.state)
+    s.feed(a.cues)
+    let l = Vec.filled<f32>(12000, 0.0)
+    let r = Vec.filled<f32>(12000, 0.0)
+    s.render(mut l, mut r)
+    let sum: u32 = 0
+    for i in 0..12000u64 {
+        sum = sum.wrapping_mul(31).wrapping_add((l[i] * 4096.0 + 8192.5).to_u32())
+        sum = sum.wrapping_mul(31).wrapping_add((r[i] * 4096.0 + 8192.5).to_u32())
+    }
+    assert sum == 1463051301
+}
+
+test "a file with strange numbers has an end, and its loop does not stop the synth" {
+    for (loop_to, pitch) in [(0.00001f32, 1.0f32), (0.00003, 1.0e20), (0.0, -1.0), (0.0, 0.0)] {
+        let a = Audio.new()
+        let (s, f) = with_file(mut a, 3, 48000, 0.0, loop_to) { i => if i == 1 { 0.5 } else { 0.0 } }
+        let _ = a.start(dry(f), 1.0, pitch)
+        a.play(dry(f), 1.0, pitch)
+        assert hear(mut s, a, 4800).peak < 1.1
+        assert s.busy == 1
+    }
+}
+
+test "a loop that stops before its file comes gives its place back" {
+    let a = Audio.new()
+    let f = a.file("never.wav")
+    let s = Synth.new(1)
+    let wind = a.start(f.sound())
+    let _ = hear(mut s, a, 480)
+    assert s.busy == 1
+    a.cues.clear()
+    a.stop(wind)
+    let _ = hear(mut s, a, 480)
+    assert s.busy == 0
+}
+
+test "a part of a file waits for its own samples" {
+    let a = Audio.new()
+    let f = a.file("long.wav")
+    let s = Synth.new(1)
+    s.feed(a.state)
+    a.state.clear()
+    let part = Vec.filled<i16>(PART, 12000)
+    for _ in 0..3 { s.give("long.wav", 48000, 1, 131072, part) }
+    a.play(Sound { send: 0.0, ..f.part(2.5, 0.02) })
+    assert hear(mut s, a, 4800).peak < 0.000001
+    s.give("long.wav", 48000, 1, 131072, part)
+    assert hear(mut s, Audio.new(), 4800).peak > 0.1
+}
+
+test "a song that waits for a bad file goes when the next song comes" {
+    let a = Audio.new()
+    let f = a.file("empty.wav")
+    let s = Synth.new(1)
+    a.music(Song.of(f, 120.0))
+    let _ = hear(mut s, a, 480)
+    s.give("empty.wav", 48000, 1, 0, [])
+    a.music(Song.drive())
+    assert hear(mut s, a, 48000).peak > 0.01
+}
+
+test "the end of a recorded song does not stop a loop of the game" {
+    let a = Audio.new()
+    let (s, f) = with_file(mut a, 4800, 48000, 0.0, 0.0, tone)
+    a.play(dry(f))
+    a.play(dry(f))
+    let _ = a.start(dry(f))
+    a.music(Song.of(f))
+    let _ = hear(mut s, a, 9600)
+    assert s.busy == 3
+    let b = Audio.new()
+    b.song = f.id
+    b.music(Song.silence())
+    let _ = hear(mut s, b, 144000)
+    assert s.busy == 1
+}
+
+test "the synth stands in for a recording only until it is here" {
+    let a = Audio.new()
+    let (s, f) = with_file(mut a, 48000, 48000, 0.0, 0.0, island)
+    a.play(f.or(dry(f), Sound { gain: 0.5, ..Sound.of([Layer { freq: 400.0, hold: 0.2 }, Layer { freq: 500.0, hold: 0.2 }]) }))
+    let _ = hear(mut s, a, 480)
+    assert s.busy == 1
+    // This file never comes: the two layers of the synth play, and the recording waits.
+    let b = Audio.new()
+    let t = Synth.new(1)
+    let g = b.file("late.m4a")
+    b.play(g.or(dry(g), Sound.of([Layer { freq: 400.0, hold: 0.2 }, Layer { freq: 500.0, hold: 0.2 }])))
+    let _ = hear(mut t, b, 480)
+    assert t.busy == 2
+    // It comes in the middle of the note: this note stays with the synth, and the next one is the recording.
+    let samples = Vec.filled<i16>(48000, 9000)
+    t.give("late.m4a", 48000, 1, 48000, samples)
+    let _ = hear(mut t, Audio.new(), 480)
+    assert t.busy == 2
+    let _ = hear(mut t, Audio.new(), 48000)
+    let c = Audio.new()
+    let h = c.file("late.m4a")
+    c.play(h.or(dry(h), Sound.of([Layer { freq: 400.0, hold: 0.2 }, Layer { freq: 500.0, hold: 0.2 }])))
+    let _ = hear(mut t, c, 480)
+    assert t.busy == 1
+}
+
+test "a game with phrases changes to the recording at the start of a phrase" {
+    let a = Audio.new()
+    let t = Synth.new(1)
+    a.phrase()
+    let f = a.file("late.m4a")
+    let both = f.or(dry(f), Sound.of([Layer { freq: 400.0, hold: 0.2 }, Layer { freq: 500.0, hold: 0.2 }]))
+    let _ = hear(mut t, a, 480)
+    t.give("late.m4a", 48000, 1, 48000, Vec.filled<i16>(48000, 9000))
+    let b = Audio.new()
+    b.play(both)
+    let _ = hear(mut t, b, 48000)
+    assert t.busy == 0 // The synth: a recording is still here after one second.
+    let c = Audio.new()
+    c.phrase()
+    c.play(both)
+    let _ = hear(mut t, c, 480)
+    assert t.busy == 1
+}
+
+test "the nearest take of a note is tuned to it, and equal takes come in turns" {
+    let a = Audio.new()
+    let f = a.file("band.m4a")
+    let cuts: [Cut; 3] = [Cut { from: 1.0, long: 1.0, midi: 50.0 }, Cut { from: 2.0, long: 1.0, midi: 50.02 }, Cut { from: 3.0, long: 1.0, midi: 53.0 }]
+    let (one, two, three) = (f.tone(cuts, 51.0, 0), f.tone(cuts, 51.0, 1), f.tone(cuts, 51.0, 2))
+    assert one.from == 1.0 && two.from == 2.0 && three.from == 1.0
+    assert (one.detune - 100.0).abs() < 0.1 && (two.detune - 98.0).abs() < 0.1
+    let high = f.tone(cuts, 52.5, 1)
+    assert high.from == 3.0 && (high.detune + 50.0).abs() < 0.1
+    let short = f.tone(cuts, 51.0, 1)
+    assert short.to == 3.0
+}
+
+test "each note of the song has a recording that is at most two semitones away" {
+    let a = Audio.new()
+    let b = a.band()
+    for part in 0..8u64 {
+        let notes = SLEEPER_CHORDS[part]
+        for l in [b.file.tone(CUT_CELLO, notes[0]), b.file.tone(CUT_VIOLA, notes[1]), b.file.tone(CUT_VIOLA, notes[2]), b.file.tone(CUT_VIOLIN, notes[3])] { assert l.detune.abs() < 211.0 }
+        for step in SLEEPER_TUNE[part] {
+            if step == REST { continue }
+            let midi = pentatonic(step)
+            for l in [b.file.tone(CUT_FLUTE, midi), b.file.tone(CUT_FLUTE, midi + 12.0), b.file.tone(CUT_HORN, midi - 12.0), b.file.tone(CUT_CELLO, midi - 12.0), b.file.tone(CUT_VIOLIN, midi)] { assert l.detune.abs() < 211.0 }
+        }
+    }
+}
+
+test "a strike that starts in the middle of a block is the same strike, later" {
+    let layer = Layer { source: .Modal, material: .Metal, freq: 300.0, contact: 0.0009, decay: 1.0, grit: 0.6 }
+    let on_time = Strand.start(0, .Effects, layer, Place {}, 0.0, 0, 7)
+    let late = Strand.start(0, .Effects, layer, Place {}, 0.0, 0, 7)
+    let (a, b): (Vec<f32>, Vec<f32>) = ([], [])
+    let mono = Vec.filled<f32>(BLOCK, 0.0)
+    for k in 0..4 {
+        on_time.render(mut mono, 0, [])
+        for x in mono { a.push(x) }
+        late.render(mut mono, if k == 0 { 16 } else { 0 }, [])
+        for x in mono { b.push(x) }
+    }
+    let loud: f32 = 0.0
+    for i in 0..16u64 { assert b[i] == 0.0 }
+    for i in 16..b.len() {
+        loud = std.num.max(loud, b[i].abs())
+        assert (b[i] - a[i - 16]).abs() < 0.00001
+    }
+    assert loud > 0.01
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_render(mut s: Synth, mut left: Vec<f32>, mut right: Vec<f32>) { s.render(mut left, mut right) }
+
+test "a song with chords makes no heap allocation in the audio thread" {
+    let a = Audio.new()
+    a.music(Song.drive())
+    a.intensity(1.0)
+    let s = Synth.new(1)
+    assert hear(mut s, a, 24000).peak > 0.0
+    let (l, r) = (Vec.filled<f32>(96000, 0.0), Vec.filled<f32>(96000, 0.0))
+    check_render(mut s, mut l, mut r)
+    let loud: f32 = 0.0
+    for x in l { loud = std.num.max(loud, x.abs()) }
+    assert loud > 0.01
+}
+
+/// The largest step between two samples of the reverb in `blocks`, with no new sound.
+priv fn reverb_step(mut r: Reverb, blocks: u32, mut last: f32) -> (f32, f32) {
+    let (step, peak): (f32, f32) = (0.0, 0.0)
+    let quiet = [0.0f32; 128]
+    for _ in 0..blocks {
+        let left = [0.0f32; 128]
+        let right = [0.0f32; 128]
+        r.render(quiet, mut left, mut right)
+        for x in left {
+            step = std.f32.max(step, (x - last).abs())
+            peak = std.f32.max(peak, x.abs())
+            last = x
+        }
+    }
+    (step, peak)
+}
+
+/// A low, loud sound in a field, and the tail after it.
+priv fn loud_field() -> Reverb {
+    let r = Reverb.new(Room.field())
+    for b in 0..150u32 {
+        let send = [0.0f32; 128]
+        for i in 0..128u64 { send[i] = (6.2831853 * 220.0 * ((b * 128).to_f32() + i.to_f32()) / RATE).sin() }
+        let left = [0.0f32; 128]
+        let right = [0.0f32; 128]
+        r.render(send, mut left, mut right)
+    }
+    r
+}
+
+test "a change of the room in a tail has no click" {
+    let r = loud_field()
+    let last: f32 = 0.0
+    let _ = reverb_step(mut r, 1, mut last)
+    let (before, _) = reverb_step(mut r, 8, mut last)
+    r.set(Room.forest())
+    let (after, _) = reverb_step(mut r, 60, mut last)
+    assert after < 1.5 * before
+}
+
+test "a room that changes many times on an edge has no click and comes back" {
+    let r = loud_field()
+    let last: f32 = 0.0
+    let _ = reverb_step(mut r, 1, mut last)
+    let (before, _) = reverb_step(mut r, 8, mut last)
+    for i in 0..12u32 {
+        r.set(if i % 2 == 0 { Room.forest() } else { Room.field() })
+        let (step, _) = reverb_step(mut r, 3, mut last)
+        assert step < 1.5 * before
+    }
+    let _ = reverb_step(mut r, 60, mut last)
+    assert r.open == 1.0
+    let send = [0.0f32; 128]
+    send[0] = 1.0
+    let left = [0.0f32; 128]
+    let right = [0.0f32; 128]
+    r.render(send, mut left, mut right)
+    let (_, peak) = reverb_step(mut r, 60, mut last)
+    assert peak > 0.001
+}

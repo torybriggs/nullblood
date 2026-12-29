@@ -1,0 +1,92 @@
+/// The camera in the great fight. The test player fights, and the test looks through the camera of three screens.
+namespace slumberfell
+
+/// Where a point is in the picture: -1 to 1 from left to right and from the bottom to the top. Behind the camera it is far outside.
+priv fn seen(c: nullblood.r3d.Camera, wide: f32, p: math.Vec3) -> math.Vec2 {
+    let (right, up, ahead) = c.axes()
+    let to = p.sub(c.eye)
+    let deep = to.dot(ahead)
+    if deep < 0.1 { return math.Vec2.new(99.0, 99.0) }
+    let half = std.f32.tan(c.fov * 0.5) * deep
+    math.Vec2.new(to.dot(right) / (half * wide), to.dot(up) / half)
+}
+
+test "in the full game the hero stays in the middle of the picture, and in the great fight nothing is in front of them" {
+    // A phone that is closed, a phone that is open, and a desktop.
+    let screens = [382.0f32 / 580.0, 1.4, 16.0 / 9.0]
+    let views = [Follow {}, Follow {}, Follow {}]
+    let w = World.open(1)
+    let bot = Pilot {}
+    let controls = nullblood.Input.new()
+    let (tick, fight, side, hidden, away) = (0u32, 0u32, 0u32, 0u32, 0u32)
+    while tick < 26000 && !nullblood.Bot.done<Pilot>(bot, w) {
+        nullblood.Bot.input<Pilot>(mut bot, w, tick, mut controls)
+        nullblood.Sim.tick<World>(mut w, controls)
+        controls.end_tick()
+        tick += 1
+        for k in 0..3 {
+            let c = views[k].step(w, screens[k], 1.0, 1.0, nullblood.DT)
+            if w.phase != .Play || w.since < 120 || w.film is .Some(_) { continue }
+            let (feet, head) = (seen(c, screens[k], w.hero.at()), seen(c, screens[k], w.hero.at().add(math.Vec3.Y.scale(1.7))))
+            if feet.x.abs() > 0.7 || head.x.abs() > 0.7 || head.y > 1.0 { side += 1; if side < 6 { dbg("tick $tick screen $k at ${w.hero.at().x} ${w.hero.at().z} feet ${feet.x} ${feet.y} head ${head.x} ${head.y} far ${c.eye.distance(w.hero.at())} ground ${w.hero.walk.grounded}") } }
+            // The nearest point of the line from the camera to the hero, from above.
+            let (e, t) = (c.eye.sub(w.warden.at), w.hero.at().sub(c.eye))
+            let part = std.f32.clamp(-(e.x * t.x + e.z * t.z) / std.f32.max(t.x * t.x + t.z * t.z, 0.01), 0.0, 1.0)
+            if part < 0.95 && std.f32.hypot(e.x + t.x * part, e.z + t.z * part) < GIRTH { hidden += 1 }
+            if w.target is .Some(.Warden) {
+                fight += 1
+                let body = seen(c, screens[k], w.warden.at.add(math.Vec3.Y.scale(2.0)))
+                if feet.y < -1.0 || body.x.abs() > 1.0 || body.y.abs() > 1.0 { away += 1 }
+            }
+        }
+    }
+    dbg("tick $tick fight $fight side $side hidden $hidden away $away")
+    assert fight > 1000 && side == 0 && hidden == 0 && away == 0
+}
+
+test "an arm of the Warden between the camera and the hero opens, and an arm beside them stays whole" {
+    let view = Sight { eye: math.Vec3.new(0.0, 3.0, -7.0), hero: math.Vec3.new(0.0, 1.0, 0.0) }
+    let fist = ARMS[7]
+    assert veil_of(nullblood.r3d.Instance { at: math.Vec3.new(0.6, 3.6, -2.0) }, fist, view) == VEIL
+    assert veil_of(nullblood.r3d.Instance { at: math.Vec3.new(4.0, 3.6, -2.0) }, fist, view) == 0.0
+    // Behind the hero it hides nothing.
+    assert veil_of(nullblood.r3d.Instance { at: math.Vec3.new(0.6, 3.6, 3.0) }, fist, view) == 0.0
+    // No other part opens.
+    assert veil_of(nullblood.r3d.Instance { at: math.Vec3.new(0.0, 2.0, -2.0) }, ARMS[0], view) == 0.0
+}
+
+test "from the edge to the glide the hero stays in the middle half of the picture, and the horizon above them" {
+    let screens = [382.0f32 / 580.0, 0.9, 16.0 / 9.0]
+    let brow = BROW.at()
+    // Straight off the first cliff, along its wall, a run in the lane, a jump there, and off the stone of the well into the warm wind.
+    for (place, yaw, jumps) in [(brow, VIEW, false), (brow, VIEW + 0.65, false), (math.Vec3.new(-265.0, 0.0, 190.0), std.f32.PI, false), (math.Vec3.new(-265.0, 0.0, 190.0), std.f32.PI, true), (LONE.at().sub(math.Vec3.X.scale(2.0)), 0.86, false)] {
+        let views = [Follow {}, Follow {}, Follow {}]
+        let w = World.open(1)
+        w.enter(.Play)
+        let falls = place.z != 190.0
+        w.put(math.Vec3.new(place.x, std.f32.max(place.y, w.valley.floor(place.x, place.z).y), place.z), yaw)
+        let i = nullblood.Input.new()
+        for _ in 0u32..90 { w.run(mut i, 1); for k in 0u64..3 { let _ = views[k].step(w, screens[k], 1.0, 1.0, nullblood.DT) } }
+        i.signal("walkY", -1.0)
+        let was = [math.Vec3.ZERO; 3]
+        let over: f32 = 0.0
+        for t in 0u32..160 {
+            if jumps && t == 20 { i.signal("jump", 1.0) }
+            if jumps && t == 24 { i.signal("jump", 0.0) }
+            w.run(mut i, 1)
+            for k in 0u64..3 {
+                let c = views[k].step(w, screens[k], 1.0, 1.0, nullblood.DT)
+                let (middle, arm) = (seen(c, screens[k], w.hero.at().add(math.Vec3.Y.scale(0.9))), c.eye.distance(w.hero.at().add(math.Vec3.Y.scale(1.6))))
+                assert middle.y.abs() < 0.5 && middle.x.abs() < 0.5 && arm > 3.6
+                let look = c.target.sub(c.eye).normalize_or_zero()
+                // The horizon, and so the giant and the light of the well, is below the top of the picture.
+                assert !falls || std.f32.tan((-look.y).asin()) / std.f32.tan(c.fov * 0.5) < 0.85
+                // No jump of the view: less than 3 degrees in one picture.
+                assert t == 0 || was[k].cross(look).length() < 0.05
+                was[k] = look
+                over = std.f32.max(over, views[k].over.x)
+            }
+        }
+        assert if falls { over > 0.2 } else { over < 0.01 }
+    }
+}

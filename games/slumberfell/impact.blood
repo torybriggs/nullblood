@@ -1,0 +1,222 @@
+/// How a blow shows: the arc of light behind the staff, the push of the camera, and what flies from the point of contact.
+/// All of it starts at the tick of contact, and in the stop it goes on while both fighters stand.
+namespace slumberfell
+
+/// Seconds that a place of the arc stays.
+const ARC_LIFE: f32 = 0.12
+/// The camera goes this far along the blow, in meters for each unit of speed: the top of a spring without a swing back.
+const PUSH: nullblood.feel.Spring = nullblood.feel.Spring { hz: 3.2, damping: 1.0 }
+
+@derive(Copy)
+priv struct Edge { butt: math.Vec3, hook: math.Vec3, chest: math.Vec3, time: f32 }
+
+pub struct Impact {
+    push: nullblood.feel.Spring3 = nullblood.feel.Spring3 {}
+    zoom: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// 0 to 1: the staff goes through the grass.
+    brush: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// 0 to 1: a small enemy is near, and the grass between the two lies flat. `ring` is the last way to its half.
+    fight: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    ring: math.Vec3 = math.Vec3.ZERO
+    /// 0 to 1: the body rolls through the grass.
+    press: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// The way of a dodge at the last moment, in gold: its places and their times.
+    way: Vec<(math.Vec3, f32)> = []
+    way_open: bool = false
+    way_since: u32 = 0
+    /// Seconds since the last contact. The enemy is white in the first two pictures, and it trembles in the stop.
+    pub age: f32 = 10.0
+    /// Seconds since the staff hit wood, and the way of that blow: a post trembles.
+    pub wood: f32 = 10.0
+    pub wood_way: math.Vec3 = math.Vec3.ZERO
+    edges: Vec<Edge> = []
+    line: Vec<math.Vec3> = []
+}
+
+pub fn Impact.see(mut i: Impact, what: Fact) {
+    match what {
+        .Hit { way, heavy, end, .. } => {
+            i.age = 0.0
+            i.push.v = i.push.v.add(way.scale(if heavy || end { 4.4 } else { 2.8 }))
+            if heavy || end { i.zoom.v -= 2.2 }
+        }
+        // Stone sends the blow back.
+        .Knocked { way, heavy, stuff, .. } => {
+            i.push.v = i.push.v.sub(way.scale(if heavy { 2.6 } else { 1.7 }))
+            if stuff == .Wood { i.wood = 0.0; i.wood_way = way }
+        }
+        _ => {}
+    }
+}
+
+/// Before the camera has its place. `dt` goes on in a stop. `foe` is where a small enemy is that the hero looks at.
+pub fn Impact.step(mut i: Impact, h: Hero, foe: Option<math.Vec3>, dt: f32) {
+    i.fight.to = 0.0
+    if foe is .Some(at) && at.distance(h.at()) < 4.2 { i.fight.to = 1.0; i.ring = at.sub(h.at()).scale(0.5) }
+    i.fight.step(nullblood.feel.Spring { hz: 0.9 }, dt)
+    i.age += dt
+    i.wood += dt
+    i.push.step(PUSH, dt)
+    i.zoom.step(PUSH, dt)
+    let s = SWINGS[h.swing]
+    i.brush.to = if h.act == .Strike && h.since + 2 >= s.wind && h.since < s.wind + s.hit + 4 { 1.0 } else { 0.0 }
+    i.press.to = if h.act == .Step && h.since < 24 { 1.0 } else { 0.0 }
+    i.press.step(nullblood.feel.Spring { hz: if i.press.to > 0.0 { 7.0 } else { 1.1 }, damping: 1.0 }, dt)
+    i.brush.step(nullblood.feel.Spring { hz: if i.brush.to > 0.0 { 9.0 } else { 1.4 }, damping: 0.8 }, dt)
+}
+
+/// `motion` is 0 for a person who wants less of it.
+pub fn Impact.camera(i: Impact, c: nullblood.r3d.Camera, motion: f32) -> nullblood.r3d.Camera {
+    let off = i.push.x.scale(0.25 + 0.75 * motion)
+    nullblood.r3d.Camera { eye: c.eye.add(off), target: c.target.add(off), fov: c.fov * (1.0 + i.zoom.x * motion), ..c }
+}
+
+/// The place and the radius that bend the grass.
+pub fn Impact.grass(i: Impact, h: Hero) -> math.Vec4 {
+    let at = h.at().add(nullblood.phys.way_of(h.walk.facing).scale(0.95 * i.brush.x).lerp(i.ring, i.fight.x))
+    math.Vec4.new(at.x, h.at().y, at.z, std.f32.max(0.5 + 1.05 * std.f32.max(i.brush.x, i.press.x), (0.9 + i.ring.length()) * i.fight.x))
+}
+
+/// A dodge at the last moment leaves three gold threads that wind around its way, from the place of the blow to the hero.
+/// `time` is the time of the world, so they stay long in the slow part.
+pub fn Impact.gold_way(mut i: Impact, mut fx: nullblood.fx.Effects, h: Hero, at: math.Vec3, time: f32) {
+    let dodges = h.act == .Step
+    if dodges && (!i.way_open || h.since < i.way_since) { i.way.clear() }
+    i.way_open = dodges
+    i.way_since = h.since
+    // In a stop the time stands, and there is no new place.
+    if dodges && (i.way.is_empty() || time > i.way[i.way.len() - 1].1) { i.way.push((at.add(math.Vec3.Y.scale(0.55)), time)) }
+    let n = i.way.len()
+    if n < 3 || !h.keen.live() { return }
+    let (_, last) = i.way[n - 1]
+    let light = 1.0 - (time - last) / 0.22
+    if light <= 0.0 || light > 1.0 { return }
+    let aside = math.Vec3.new(h.way.z, 0.0, -h.way.x)
+    let (first, _) = i.way[0]
+    let long = std.f32.max(first.distance(i.way[n - 1].0), 0.1)
+    for thread in 0u32..3 {
+        i.line.clear()
+        for k in 0..n {
+            let (place, _) = i.way[n - 1 - k]
+            let u = 1.0 - std.f32.min(place.distance(first) / long, 1.0)
+            let (sin, cos) = (u * -7.5 + thread.to_f32() * 2.094).sin_cos()
+            let reach = 0.46 * (u * std.f32.PI).sin()
+            i.line.push(place.add(aside.scale(cos * reach)).add(math.Vec3.Y.scale(sin * reach)))
+        }
+        fx.ribbon(i.line, nullblood.fx.Ribbon { wide: 0.075, color: math.Vec4.new(3.4 * light, 1.75 * light, 0.38 * light, 0.9 * light), end: math.Vec4.new(1.7 * light, 0.65 * light, 0.08 * light, 0.5 * light), shine: 0.8, thin: 0.6 })
+    }
+}
+
+/// The arc from the last places of the staff. `time` is the time of the world, so in the stop the arc stands with it.
+pub fn Impact.arc(mut i: Impact, mut fx: nullblood.fx.Effects, h: Hero, ends: [math.Vec3; 2], time: f32) {
+    let s = SWINGS[h.swing]
+    if h.act == .Strike && h.since + 3 >= s.wind && h.since <= s.wind + s.hit {
+        let n = i.edges.len()
+        let e = Edge { butt: ends[0], hook: ends[1], chest: h.at().add(math.Vec3.Y.scale(1.2)), time }
+        if n > 0 && time - i.edges[n - 1].time < 0.001 { i.edges[n - 1] = e } else { i.edges.push(e) }
+    }
+    i.edges.retain({ e => time - e.time < ARC_LIFE && time >= e.time })
+    let n = i.edges.len()
+    if n < 3 { return }
+    // The staff goes around the chest, and a tick of a fast strike is a quarter of a turn: the line is round, and not straight. The newest place is first.
+    i.line.clear()
+    let edge = i.edges[n - 1]
+    for k in 0..n - 1 {
+        let j = n - 1 - k
+        let (a, b, c, d) = (i.high(std.num.min(j + 1, n - 1)), i.high(j), i.high(j - 1), i.high(if j > 1 { j - 2 } else { 0 }))
+        let (from, to) = (i.edges[j].chest, i.edges[j - 1].chest)
+        for q in 0u32..8 {
+            let t = q.to_f32() * 0.125
+            i.line.push(from.lerp(to, t).add(curve(a, b, c, d, t).normalize_or_zero().scale(b.length() + (c.length() - b.length()) * t)))
+        }
+    }
+    i.line.push(i.edges[0].chest.add(i.high(0)))
+    let staff = edge.hook.sub(edge.butt)
+    let face = staff.cross(i.edges[n - 1].hook.sub(i.edges[n - 3].hook)).normalize_or_zero()
+    let strong: f32 = if h.swing == 2 { 1.4 } else { 1.0 }
+    let fresh = 1.0 - (time - edge.time) / ARC_LIFE
+    // The contact is the brightest thing: from that moment the arc goes away, also in the stop. After it the staff leaves only a weak line.
+    let light = strong * fresh * (if i.age < 0.38 { 1.0 - 0.8 * std.f32.smoothstep(0.0, 0.09, i.age) } else { 1.0 })
+    // A tick is a long way for a fast staff. This takes the corners out of the line, and its first point stays at the hook.
+    let last = i.line.len() - 1
+    for _ in 0..18 {
+        let before = i.line[0]
+        for k in 1..last {
+            let own = i.line[k]
+            i.line[k] = own.scale(0.5).add(before.add(i.line[k + 1]).scale(0.25))
+            before = own
+        }
+    }
+    // The head is wide and bright, and the tail is thin and dark.
+    let head = i.line[0..(last + 1) * 9 / 20]
+    fx.ribbon(i.line, nullblood.fx.Ribbon { wide: 0.055, color: math.Vec4.new(4.0 * light, 2.6 * light, 0.9 * light, fresh), end: math.Vec4.new(0.7 * light, 0.22 * light, 0.03 * light, 0.0), shine: 0.7, thin: 0.9 })
+    fx.ribbon(head, nullblood.fx.Ribbon { wide: 0.15, color: math.Vec4.new(6.5 * light, 4.8 * light, 2.2 * light, fresh), end: math.Vec4.new(2.4 * light, 1.3 * light, 0.3 * light, 0.0), shine: 0.7, face, thin: 0.85 })
+}
+/// The part of the staff that makes the arc, a little below the hook, from the chest.
+priv fn Impact.high(i: Impact, k: u64) -> math.Vec3 { i.edges[k].butt.lerp(i.edges[k].hook, 0.95).sub(i.edges[k].chest) }
+
+/// A Catmull-Rom curve from `b` to `c`.
+fn curve(a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, t: f32) -> math.Vec3 {
+    let (t2, t3) = (t * t, t * t * t)
+    b.scale(2.0).add(c.sub(a).scale(t)).add(a.scale(2.0).sub(b.scale(5.0)).add(c.scale(4.0)).sub(d).scale(t2)).add(b.scale(3.0).sub(a).sub(c.scale(3.0)).add(d).scale(t3)).scale(0.5)
+}
+
+/// One star, and sparks along the blow. All of the light is gone in a quarter of a second.
+pub fn burst_at(mut fx: nullblood.fx.Effects, at: math.Vec3, way: math.Vec3, stuff: Stuff, strong: f32, floor: f32, gold: bool) {
+    let out = way.add(math.Vec3.Y.scale(0.35)).normalize_or_zero()
+    let s = nullblood.fx.Source { at, way: out, size: 1.0, floor }
+    let hot = if gold { math.Vec3.new(1.0, 0.72, 0.30) } else { math.Vec3.new(1.0, 0.86, 0.62) }
+    if stuff == .Stone {
+        let star = nullblood.fx.Puff { cell: nullblood.fx.STAR, life: 0.13, vary: 0.0, size: [0.34 * strong, 0.62 * strong, 0.22], color: [rgba(hot, 26.0, 1.0), rgba(hot, 15.0, 0.9), rgba(hot, 5.0, 0.0)], shine: 1.0, soft: 0.02 }
+        fx.burst(star, s, 1)
+        fx.burst(nullblood.fx.Puff { cell: nullblood.fx.SOFT, size: [0.55 * strong, 0.8 * strong, 0.9 * strong], color: [rgba(hot, 3.0, 0.7), rgba(hot, 1.4, 0.4), rgba(hot, 0.3, 0.0)], ..star }, s, 1)
+        fx.burst(nullblood.fx.Puff { life: 0.26, vary: 0.4, speed: 9.5, wide: 0.30, drag: 4.0, streak: 0.05, size: [0.022, 0.016, 0.004], ..nullblood.fx.spark() }, s, (13.0 * strong).to_u32())
+    }
+}
+
+/// Chips and dust. They come when the stop is over, so that nothing hides the contact. Chips keep their weight, and they stay a moment on the ground.
+pub fn chips_at(mut fx: nullblood.fx.Effects, at: math.Vec3, way: math.Vec3, stuff: Stuff, strong: f32, floor: f32) {
+    let s = nullblood.fx.Source { at, way: way.add(math.Vec3.Y.scale(0.35)).normalize_or_zero(), size: 1.0, floor }
+    let (dark, count) = if stuff == .Stone { (math.Vec3.new(0.34, 0.32, 0.28), 11.0f32) } else { (math.Vec3.new(0.52, 0.33, 0.17), 26.0f32) }
+    let chip = nullblood.fx.Puff {
+        cell: if stuff == .Stone { nullblood.fx.SOFT } else { nullblood.fx.LONG_LEAF }, life: 0.95, vary: 0.45, size: if stuff == .Stone { [0.044, 0.040, 0.024] } else { [0.056, 0.052, 0.034] }, color: [rgba(math.Vec3.ONE, 1.0, 1.0), rgba(math.Vec3.ONE, 1.0, 1.0), rgba(math.Vec3.ONE, 1.0, 0.0)]
+        lit: 1.0, speed: 4.6, wide: 0.42, drag: 0.5, lift: -9.8, spin: 9.0, bounce: 0.35, soft: 0.01
+    }
+    fx.burst(chip, nullblood.fx.Source { tint: dark, ..s }, (count * strong).to_u32())
+    powder(mut fx, at, 0.5 * strong, dark.scale(1.35))
+}
+
+/// Dust of stone or earth: soft, low and wide, with a little shape in it.
+pub fn powder(mut fx: nullblood.fx.Effects, at: math.Vec3, size: f32, tint: math.Vec3) {
+    let white = math.Vec3.ONE
+    let soft = nullblood.fx.Puff { cell: nullblood.fx.SOFT, life: 0.8, size: [0.22, 0.62, 0.95], color: [rgba(white, 1.0, 0.42), rgba(white, 1.0, 0.20), rgba(white, 1.0, 0.0)], soft: 0.3, ..nullblood.fx.dust_cloud() }
+    let s = nullblood.fx.Source { at, size, tint, reach: math.Vec3.new(0.25, 0.08, 0.25).scale(size) }
+    fx.burst(soft, s, 9)
+    fx.burst(nullblood.fx.Puff { color: [rgba(white, 1.0, 0.16), rgba(white, 1.0, 0.10), rgba(white, 1.0, 0.0)], ..nullblood.fx.dust_cloud() }, s, 4)
+}
+
+/// Dust on the ground that goes out to all sides. What falls in the middle stays in sight.
+pub fn dust_ring(mut fx: nullblood.fx.Effects, at: math.Vec3, size: f32, tint: math.Vec3) {
+    let white = math.Vec3.ONE
+    let puff = nullblood.fx.Puff { cell: nullblood.fx.SOFT, life: 0.9, size: [0.18, 0.60, 1.00], color: [rgba(white, 1.0, 0.24), rgba(white, 1.0, 0.10), rgba(white, 1.0, 0.0)], vary: 0.5, speed: 3.4, wide: 0.34, lift: 0.05, soft: 0.3, ..nullblood.fx.dust_cloud() }
+    for k in 0u32..14 {
+        let way = nullblood.phys.way_of(k.to_f32() * std.f32.TAU / 14.0)
+        fx.burst(puff, nullblood.fx.Source { at: at.add(way.scale(0.35 * size)).add(math.Vec3.Y.scale(0.08)), way, size, tint, reach: math.Vec3.new(0.22, 0.05, 0.22).scale(size), floor: at.y - 0.03 }, 2)
+    }
+}
+
+/// Blades and leaves along the way of the staff.
+pub fn cut_grass(mut fx: nullblood.fx.Effects, at: math.Vec3, way: math.Vec3, strong: f32) {
+    let blade = nullblood.fx.Puff {
+        cell: nullblood.fx.LONG_LEAF, life: 0.9, vary: 0.4, size: [0.075, 0.07, 0.05], color: [rgba(math.Vec3.ONE, 1.0, 1.0), rgba(math.Vec3.ONE, 1.0, 1.0), rgba(math.Vec3.ONE, 1.0, 0.0)]
+        lit: 1.0, speed: 4.2, wide: 0.45, drag: 2.6, lift: -4.5, drift: 0.6, spin: 7.0, soft: 0.01
+    }
+    let s = nullblood.fx.Source { at: at.add(math.Vec3.Y.scale(0.35)), way: way.add(math.Vec3.Y.scale(0.7)).normalize_or_zero(), reach: math.Vec3.new(0.7, 0.12, 0.7), tint: math.Vec3.new(0.34, 0.36, 0.10), floor: at.y }
+    fx.burst(blade, s, (16.0 * strong).to_u32())
+}
+
+/// The lean of a post after a blow.
+pub fn Impact.tremble(i: Impact) -> math.Quat {
+    let a = 0.055 * (i.wood * 62.0).sin() * (-i.wood * 6.5).exp()
+    math.Quat.from_axis_angle(math.Vec3.new(i.wood_way.z, 0.0, 0.0 - i.wood_way.x), a)
+}

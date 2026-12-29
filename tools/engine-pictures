@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+// Make the pictures of the page site/engine/: tools/engine-pictures [id...] [--built]
+// Each pair is one moment of one scene, with one switch off and then on. Nothing else changes.
+// The full pictures go to .build/engine/, and the page gets WebP files in site/engine/pictures/.
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { build, underGPU } from './harness/run.mjs'
+import { root } from './lib/files.mjs'
+
+// `off` and `on` are what changes: `tune` sets knobs, `keys` are keys of the scene. `all` is the same in both pictures.
+// `crop` is x, y, width of a 16:9 part of the picture, in parts of the full width and height.
+const yard = { game: 'lab3d', ticks: 90 }
+const temple = { game: 'labpost', seed: 2, ticks: 60 }
+const coast = { game: 'labpost', seed: 5, ticks: 60 }
+const PAIRS = {
+  // Only the screen effects are off. The lamps, the materials and the moon shadow stay.
+  all: { ...temple, all: [], off: { keys: ['KeyF', 'KeyS', 'KeyR', 'KeyB', 'KeyA', 'KeyJ'] }, on: { keys: ['KeyI'] } },
+  fog: { ...temple, all: ['KeyS', 'KeyR'], off: { keys: ['KeyF'] }, on: {} },
+  reflections: { ...temple, all: [], off: { keys: ['KeyR'] }, on: {} },
+  clouds: { ...coast, all: ['KeyW'], off: { keys: ['KeyO'] }, on: {} },
+  ocean: { ...coast, all: [], off: { keys: ['KeyW'] }, on: {} },
+  bloom: { ...yard, night: true, ticks: 420, off: { tune: { bloom: 0 } }, on: {} },
+  smooth: { ...yard, crop: [0.36, 0.1, 0.3], off: { tune: { smooth: 0 } }, on: {} },
+  upscale: { ...temple, crop: [0.1, 0.35, 0.4], off: { keys: ['KeyU', 'KeyJ'] }, on: { keys: ['KeyU'] } },
+  lamps: { ...yard, night: true, ticks: 420, on: {} },
+  crowd: { game: 'labpost', seed: 3, ticks: 60, on: {} },
+}
+
+const args = process.argv.slice(2)
+const names = args.filter((a) => !a.startsWith('--'))
+for (const name of names) if (!PAIRS[name]) { console.error(`engine-pictures: no ${name}. Use ${Object.keys(PAIRS).join(', ')}`); process.exit(2) }
+const list = Object.entries(PAIRS).filter(([name]) => !names.length || names.includes(name))
+for (const game of new Set(list.map(([, p]) => p.game))) build(game, args.includes('--built'))
+await underGPU(args.includes('--built') ? [] : ['--built'], true)
+
+const { openGame } = await import('./lib/browser.mjs')
+const work = join(root, '.build/engine'), out = join(root, 'site/engine/pictures')
+mkdirSync(work, { recursive: true })
+mkdirSync(out, { recursive: true })
+
+/** One picture. TAA needs a history, so the last 16 ticks are drawn. */
+async function picture(p, side) {
+  const { browser, page, errors } = await openGame(p.game, {
+    size: p.size ?? [1280, 720], query: `paused&seed=${p.seed ?? 1}&quality=${side.quality ?? 2}`,
+  })
+  try {
+    const data = await page.evaluate(async ({ keys, tune, night, ticks }) => {
+      const app = window.nullblood
+      for (const [name, value] of Object.entries(tune)) app.tune(name, value)
+      if (night) keys = [...keys, 'Space']
+      for (const key of keys) app.key(key, true)
+      app.step(1)
+      for (const key of keys) app.key(key, false)
+      app.step(ticks - 18)
+      for (let i = 0; i < 16; i++) { app.step(1); app.draw(); await app.idle() }
+      app.step(1) // `capture` draws this one. A second picture of one tick has no motion.
+      return app.capture()
+    }, { keys: [...p.all ?? [], ...side.keys ?? []], tune: side.tune ?? {}, night: p.night, ticks: p.ticks })
+    if (errors.length) throw Error(errors.join('\n'))
+    return Buffer.from(data.split(',')[1], 'base64')
+  } finally { await browser.close() }
+}
+
+async function pair([name, p]) {
+  const files = []
+  for (const side of ['off', 'on']) if (p[side]) files.push([side, await picture(p, p[side])])
+  if (files.length === 2 && files[0][1].equals(files[1][1])) throw Error(`${name}: the switch changes no pixel`)
+  for (const [side, data] of files) {
+    const png = join(work, `${name}-${side}.png`)
+    writeFileSync(png, data)
+    const [wide, high] = p.size ?? [1280, 720]
+    const [x, y, part] = p.crop ?? [0, 0, 1]
+    const cut = [Math.round(x * wide), Math.round(y * high), Math.round(part * wide), Math.round(part * high)]
+    // A picture is never made larger than its pixels: the browser does that.
+    execFileSync('cwebp', ['-quiet', '-q', '76', '-m', '6', '-sharp_yuv', '-crop', ...cut.map(String), '-resize', String(Math.min(1280, cut[2])), '0', png, '-o', join(out, `${name}-${side}.webp`)])
+  }
+  console.log(name)
+}
+
+// One pair at a time, because other jobs use this computer too. One bad pair does not stop the others.
+let bad = 0
+for (const one of list) await pair(one).catch((e) => { bad++; console.error(`FAILED ${e.message}`) })
+process.exit(bad ? 1 : 0)

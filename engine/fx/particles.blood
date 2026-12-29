@@ -1,0 +1,149 @@
+/// Particle instances use two float4 attributes. The first is position and
+/// radius. The second is straight linear RGBA. The stride is 32 bytes.
+namespace nullblood.fx
+
+@derive(Copy)
+pub struct Emitter {
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub extent: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub spread: math.Vec3 = math.Vec3.ZERO
+    pub lifetime: f32 = 1.0
+    pub jitter: f32 = 0.0
+    pub rate: f32 = 0.0
+    carry: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Forces {
+    pub acceleration: math.Vec3 = math.Vec3.ZERO
+    pub drag: f32 = 0.0
+    pub centre: math.Vec3 = math.Vec3.ZERO
+    /// Linear attraction to the centre. Use a negative value for repulsion.
+    pub strength: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Key {
+    pub radius: f32 = 1.0
+    pub color: math.Vec4 = math.Vec4.ONE
+}
+
+@derive(Copy)
+pub struct Curve {
+    pub start: Key = Key {}
+    pub middle: Key = Key {}
+    pub end: Key = Key { radius: 0.0, color: math.Vec4.ZERO }
+}
+
+@inline
+priv fn blend(a: Key, b: Key, t: f32) -> Key {
+    Key { radius: a.radius+(b.radius-a.radius)*t, color: a.color.add(b.color.sub(a.color).scale(t)) }
+}
+
+@inline
+pub fn Curve.sample(curve: Curve, age: f32) -> Key {
+    let t = std.num.clamp(age,0.0,1.0)*2.0
+    if t < 1.0 { blend(curve.start,curve.middle,t) }
+    else { blend(curve.middle,curve.end,t-1.0) }
+}
+
+pub struct Particles {
+    pub count: u64 = 0
+    x: Vec<f32>, y: Vec<f32>, z: Vec<f32>
+    vx: Vec<f32>, vy: Vec<f32>, vz: Vec<f32>
+    age: Vec<f32>, rate: Vec<f32>
+    random: nullblood.feel.Rand
+}
+
+pub fn Particles.new(capacity: u64, seed: u32) -> Particles {
+    Particles {
+        x: Vec.filled<f32>(capacity,0.0), y: Vec.filled<f32>(capacity,0.0), z: Vec.filled<f32>(capacity,0.0)
+        vx: Vec.filled<f32>(capacity,0.0), vy: Vec.filled<f32>(capacity,0.0), vz: Vec.filled<f32>(capacity,0.0)
+        age: Vec.filled<f32>(capacity,0.0), rate: Vec.filled<f32>(capacity,0.0)
+        random: nullblood.feel.Rand.stream(seed,0)
+    }
+}
+
+/// Spawn at most the free capacity. Extent, spread and jitter are half ranges.
+pub fn Particles.burst(mut p: Particles, e: Emitter, requested: u64) -> u64 {
+    assert e.lifetime > e.jitter && e.jitter >= 0.0
+    let count = std.num.min(requested,p.x.len()-p.count)
+    for i in p.count..p.count+count {
+        p.x[i] = e.position.x + e.extent.x*p.random.range(-1.0,1.0)
+        p.y[i] = e.position.y + e.extent.y*p.random.range(-1.0,1.0)
+        p.z[i] = e.position.z + e.extent.z*p.random.range(-1.0,1.0)
+        p.vx[i] = e.velocity.x + e.spread.x*p.random.range(-1.0,1.0)
+        p.vy[i] = e.velocity.y + e.spread.y*p.random.range(-1.0,1.0)
+        p.vz[i] = e.velocity.z + e.spread.z*p.random.range(-1.0,1.0)
+        p.age[i] = 0.0
+        p.rate[i] = 1.0/(e.lifetime+e.jitter*p.random.range(-1.0,1.0))
+    }
+    p.count += count
+    count
+}
+
+/// Keep the fractional part on each emitter. Drop excess when the pool is full.
+pub fn Particles.emit(mut p: Particles, mut e: Emitter, dt: f32) -> u64 {
+    assert dt >= 0.0 && e.rate >= 0.0
+    let total = e.carry+e.rate*dt
+    e.carry = total-total.floor()
+    p.burst(e,total.to_u64())
+}
+
+priv fn integrate(mut x: [f32], mut v: [f32], n: u64, a: f32, centre: f32,
+                  strength: f32, damp: f32, dt: f32) {
+    for i in 0..n {
+        let speed = (v[i]+(a+(centre-x[i])*strength)*dt)*damp
+        v[i] = speed
+        x[i] += speed*dt
+    }
+}
+
+pub fn Particles.step(mut p: Particles, f: Forces, dt: f32) {
+    assert dt >= 0.0 && f.drag >= 0.0
+    let i: u64 = 0
+    while i < p.count {
+        let age = p.age[i]+p.rate[i]*dt
+        if age >= 1.0 {
+            p.count -= 1
+            let j = p.count
+            p.x[i] = p.x[j]
+            p.y[i] = p.y[j]
+            p.z[i] = p.z[j]
+            p.vx[i] = p.vx[j]
+            p.vy[i] = p.vy[j]
+            p.vz[i] = p.vz[j]
+            p.age[i] = p.age[j]
+            p.rate[i] = p.rate[j]
+        } else {
+            p.age[i] = age
+            i += 1
+        }
+    }
+    let damp = 1.0/(1.0+dt*f.drag)
+    integrate(mut p.x,mut p.vx,p.count,f.acceleration.x,f.centre.x,f.strength,damp,dt)
+    integrate(mut p.y,mut p.vy,p.count,f.acceleration.y,f.centre.y,f.strength,damp,dt)
+    integrate(mut p.z,mut p.vz,p.count,f.acceleration.z,f.centre.z,f.strength,damp,dt)
+}
+
+pub fn Particles.write(p: Particles, curve: Curve, mut out: [f32]) {
+    assert out.len() >= p.count*8
+    for i in 0..p.count {
+        let k = curve.sample(p.age[i])
+        out[8*i] = p.x[i]
+        out[8*i+1] = p.y[i]
+        out[8*i+2] = p.z[i]
+        out[8*i+3] = k.radius
+        out[8*i+4] = k.color.x
+        out[8*i+5] = k.color.y
+        out[8*i+6] = k.color.z
+        out[8*i+7] = k.color.w
+    }
+}
+
+/// Supply a VERTEX | COPY_DST buffer of capacity*32 bytes. Return the draw count.
+pub fn Particles.upload(p: Particles, curve: Curve, mut g: nullblood.gfx.Gpu, dst: nullblood.gfx.Buffer) -> u32 {
+    if p.count > 0 { g.stage(dst,0,p.count*8) { mut out => p.write(curve,mut out) } }
+    p.count.to_u32()
+}

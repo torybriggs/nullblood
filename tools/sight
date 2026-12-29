@@ -1,0 +1,130 @@
+#!/usr/bin/env node
+// What a person sees along the ways of Slumberfell: a table, and a map with the gaps.
+// tools/sight [--out FILE.jpg] [--every METERS]   The default file is docs/showcase/slumberfell-map.jpg, and one point each 28 m.
+// It copies the engine and the game to a folder of its own and runs a small Blood program there, with the functions of
+// games/slumberfell/sees_tests.blood. So the map always shows the real land, the real trees and the real landmarks.
+// A new landmark: add it to `landmarks` and `LANDMARKS`. A new way: add it to `PATHS`. Both are in that file.
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { chromium } from 'playwright-core'
+import { args } from './lib/args.mjs'
+import { workspace } from './lib/blood.mjs'
+import { root } from './lib/files.mjs'
+import { CHROME } from './lib/os.mjs'
+
+const { values: o } = args(import.meta.url, { options: { out: { type: 'string', default: join(root, 'docs/showcase/slumberfell-map.jpg') }, every: { type: 'string', default: '28' } } })
+const every = Number(o.every)
+if (!(every >= 2)) { console.error('sight: --every needs 2 meters or more'); process.exit(2) }
+
+/** Lines of the program: H heights of one row, T trees, M a landmark, W a way, S one point of a way. */
+const program = `namespace slumberfell
+test "sight: the land, the trees and the ways" {
+    let v = Valley.new()
+    let (all, marks) = (trees(v), landmarks(v))
+    for row in 0u32..201 {
+        let line = "H"
+        for c in 0u32..201 { line = "$line \${(v.height(c.to_f32() * 4.0 - 400.0, row.to_f32() * 4.0 - 400.0) * 10.0).round().to_i32()}" }
+        dbg(line)
+    }
+    for t in all { dbg("T \${t.x} \${t.z} \${t.radius}") }
+    for i in 0..marks.len() { dbg("M \${marks[i].at.x} \${marks[i].at.z} \${LANDMARKS[i]}") }
+    for (name, points) in PATHS {
+        dbg("W $name")
+        let (gone, next): (f32, f32) = (0.0, 0.0)
+        for i in 1u64..8 {
+            let (a, b) = (points[i - 1], points[i])
+            let (dx, dz) = (b[0] - a[0], b[1] - a[1])
+            let long = std.f32.hypot(dx, dz)
+            if long < 0.1 { break }
+            while next <= gone + long {
+                let p = v.eyes(a[0] + dx * (next - gone) / long, a[1] + dz * (next - gone) / long)
+                let line = "S $next \${p.x} \${p.z}"
+                for m in marks {
+                    let turn = nullblood.feel.wrap_angle(std.f32.atan2(m.at.x - p.x, m.at.z - p.z) - std.f32.atan2(dx, dz)) * 57.29578
+                    line = "$line \${sees(v, all, p, m)} $turn"
+                }
+                dbg(line)
+                next += ${every.toFixed(1)}
+            }
+            gone += long
+        }
+    }
+}
+`
+const scratch = mkdtempSync(join(tmpdir(), 'nullblood-sight-'))
+let text
+try {
+  for (const part of ['engine', 'package.lock', 'games/slumberfell']) cpSync(join(root, part), join(scratch, part), { recursive: true, filter: (p) => !/\.(png|jpg|glb|ogg|m4a)$/.test(p) })
+  writeFileSync(join(scratch, 'workspace.blood'), workspace('engine', 'games/*'))
+  writeFileSync(join(scratch, 'games/slumberfell/sight_program_tests.blood'), program)
+  const r = spawnSync(join(root, 'tools/cpu'), ['blood', 'test', 'games/slumberfell', '-k', 'sight: the land', '--show-output'], {
+    cwd: scratch, encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, PATH: `${process.env.HOME}/.blood/bin:${process.env.PATH}` },
+  })
+  text = r.stdout + r.stderr
+  if (r.status !== 0) { console.error(text.slice(-3000)); process.exit(1) }
+} finally { rmSync(scratch, { recursive: true, force: true }) }
+
+const d = { h: [], trees: [], marks: [], ways: [] }
+for (const line of text.split('\n')) {
+  const m = /\b([HTMWS]) (.+?)"?$/.exec(line)
+  if (!m) continue
+  const words = m[2].split(' '), n = words.map(Number)
+  if (m[1] === 'H') d.h.push(n.map((x) => x / 10))
+  if (m[1] === 'T') d.trees.push(n)
+  if (m[1] === 'M') d.marks.push({ x: n[0], z: n[1], name: words.slice(2).join(' ') })
+  if (m[1] === 'W') d.ways.push({ name: m[2], points: [] })
+  if (m[1] === 'S') d.ways.at(-1).points.push({ s: n[0], x: n[1], z: n[2], sees: d.marks.map((mark, i) => ({ name: mark.name, high: n[3 + i * 2], turn: n[4 + i * 2] })) })
+}
+if (d.h.length !== 201 || !d.ways.length) { console.error(`sight: no data. ${text.slice(-1500)}`); process.exit(1) }
+
+for (const { name, points } of d.ways) {
+  console.log(`\n${name}: ${points.at(-1).s.toFixed(0)} m, ${(points.at(-1).s / 5.6).toFixed(0)} s`)
+  for (const p of points) {
+    const seen = p.sees.filter((v) => v.high >= 1).map((v) => `${v.name} ${v.high.toFixed(0)}°${Math.abs(v.turn) < 40 ? '' : Math.abs(v.turn) < 100 ? ' beside' : ' behind'}`)
+    console.log(`${(p.s / 5.6).toFixed(0).padStart(4)} s (${p.x.toFixed(0)}, ${p.z.toFixed(0)})  ${seen.join(', ') || 'nothing'}`)
+  }
+}
+
+const browser = await chromium.launch(CHROME)
+try {
+  const page = await browser.newPage({ viewport: { width: 1500, height: 1500 } })
+  await page.setContent('<body style="margin:0"><canvas id="c" width="1500" height="1500"></canvas>')
+  await page.evaluate((d) => {
+    const g = document.getElementById('c').getContext('2d'), S = 1500 / 800, at = (x) => (x + 400) * S
+    const height = (x, z) => {
+      const a = Math.min((x + 400) / 4, 199.99), b = Math.min((z + 400) / 4, 199.99), i = a | 0, j = b | 0, u = a - i, v = b - j
+      return (d.h[j][i] * (1 - u) + d.h[j][i + 1] * u) * (1 - v) + (d.h[j + 1][i] * (1 - u) + d.h[j + 1][i + 1] * u) * v
+    }
+    const picture = g.createImageData(1500, 1500)
+    for (let y = 0; y < 1500; y++) for (let x = 0; x < 1500; x++) {
+      const a = x / S - 400, b = y / S - 400, up = height(a, b)
+      const light = Math.max(0.35, Math.min(1.25, 0.82 + (height(Math.min(a + 3, 399), Math.min(b + 3, 399)) - up) * 0.11)), t = Math.min(up / 75, 1)
+      picture.data.set(up < -0.2 ? [120, 158, 178, 255] : [(205 + 30 * t) * light, (200 + 30 * t) * light, (176 + 50 * t) * light, 255], (y * 1500 + x) * 4)
+    }
+    g.putImageData(picture, 0, 0)
+    g.fillStyle = '#5b7a4866'
+    for (const [x, z, r] of d.trees) { g.beginPath(); g.arc(at(x), at(z), r * S, 0, 7); g.fill() }
+    g.lineCap = 'round'
+    const line = (a, b, color, wide) => { g.strokeStyle = color; g.lineWidth = wide; g.beginPath(); g.moveTo(at(a.x), at(a.z)); g.lineTo(at(b.x), at(b.z)); g.stroke() }
+    for (const { points } of d.ways) for (let i = 1; i < points.length; i++) {
+      const best = Math.max(0, ...points[i - 1].sees.filter((v) => Math.abs(v.turn) < 40).map((v) => v.high))
+      line(points[i - 1], points[i], '#0009', 11)
+      line(points[i - 1], points[i], best < 4 ? '#d3222a' : best < 9 ? '#f0a21c' : '#2f9e53', 7)
+    }
+    g.font = '600 21px system-ui'
+    for (const { x, z, name } of d.marks) {
+      g.beginPath(); g.arc(at(x), at(z), 8, 0, 7); g.fillStyle = '#111'; g.fill()
+      const left = Math.min(at(x) + 13, 1490 - g.measureText(name).width)
+      g.fillStyle = '#fffd'; g.fillRect(left - 5, at(z) - 15, g.measureText(name).width + 10, 28)
+      g.fillStyle = '#111'; g.fillText(name, left, at(z) + 6)
+    }
+    g.fillStyle = '#fffe'; g.fillRect(20, 20, 520, 158)
+    for (const [i, [color, words]] of [['#d3222a', 'Nothing ahead is 4° high'], ['#f0a21c', 'A landmark ahead: 4° to 9°'], ['#2f9e53', 'A landmark ahead: more than 9°'], ['#fff', 'North is up. The map is 800 m wide']].entries()) {
+      g.fillStyle = color; g.fillRect(36, 38 + i * 34, 40, 12); g.fillStyle = '#111'; g.fillText(words, 90, 52 + i * 34)
+    }
+  }, d)
+  await page.screenshot({ path: o.out, type: 'jpeg', quality: 86 })
+  console.log(`\n${o.out}`)
+} finally { await browser.close() }

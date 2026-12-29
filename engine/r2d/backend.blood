@@ -1,0 +1,380 @@
+/// The GPU side of the canvas: textures, pipelines, uploads and passes.
+namespace nullblood.r2d
+
+const HDR: str = "rgba16float"
+/// A uniform for one layer starts at each multiple of this.
+const LAYER_BYTES: u32 = 256
+const FRAME_BYTES: u64 = 112
+
+struct Backend {
+    frame: nullblood.gfx.Buffer
+    layers: nullblood.gfx.Buffer
+    instances: nullblood.gfx.Buffer
+    instance_room: u64
+    points: nullblood.gfx.Buffer
+    point_room: u64
+    sampler: nullblood.gfx.Sampler
+    atlas: nullblood.gfx.TextureView
+    letters: Letters
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup
+    /// One for each `WAY_` number.
+    ways: [nullblood.gfx.RenderPipeline; 5]
+    hud: nullblood.gfx.RenderPipeline
+    air: nullblood.gfx.RenderPipeline
+    cover: nullblood.gfx.RenderPipeline
+    quads: nullblood.gfx.RenderPipeline
+    /// The first `bake` makes them.
+    mesh_pipes: Option<MeshPipes> = .None
+    plate_pipe: Option<PlatePipe> = .None
+    batches: Vec<Batch>
+    lamps: Lamps
+    hud_pass: nullblood.gfx.Pass
+    post: nullblood.post.Post
+    screen: Screen
+    /// Only the HUD is drawn, over another picture. The picture of the world and its light have one pixel.
+    over: bool
+    /// The first instance of each layer in this frame.
+    starts: [u32; 17] = [0; 17]
+}
+
+/// The sheet of the font on the GPU.
+@derive(Copy)
+struct Letters { texture: nullblood.gfx.Texture, view: nullblood.gfx.TextureView, rows: u32 }
+
+/// What depends on the size of the canvas.
+@derive(Copy)
+struct Screen {
+    width: u32
+    height: u32
+    hdr: nullblood.gfx.Texture
+    view: nullblood.gfx.TextureView
+    pass: nullblood.gfx.Pass
+    light: LightMap
+}
+
+fn Backend.open(mut gpu: nullblood.gfx.Gpu, atlas: Atlas, mut font: Font, over: bool) -> Backend {
+    if !over { gpu.lens.uses |= nullblood.debug.LIGHT }
+    let uniform = nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST
+    let frame = gpu.buffer(nullblood.gfx.BufferDesc { label: "r2d frame", size: FRAME_BYTES, usage: uniform })
+    let layers = gpu.buffer(nullblood.gfx.BufferDesc { label: "r2d layers", size: LAYER_BYTES.to_u64() * LAYERS, usage: uniform })
+    let instance_room: u64 = 4096
+    let point_room: u64 = 2048
+    let instances = storage(mut gpu, "r2d instances", instance_room * STRIDE)
+    let points = storage(mut gpu, "r2d points", point_room * 2)
+    let sampler = gpu.sampler(nullblood.gfx.SamplerDesc {
+        label: "r2d", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge"
+    })
+    let both = nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT
+    let layout = gpu.bind_layout("r2d", [
+        nullblood.gfx.Slot.buffer(0, both, "uniform")
+        nullblood.gfx.Slot.buffer(1, both, "uniform", true)
+        nullblood.gfx.Slot.buffer(2, both, "read-only-storage")
+        nullblood.gfx.Slot.buffer(3, nullblood.gfx.STAGE_FRAGMENT, "read-only-storage")
+        nullblood.gfx.Slot.sampler(4, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+        nullblood.gfx.Slot.texture(5, both, "float")
+        nullblood.gfx.Slot.texture(6, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.texture(7, nullblood.gfx.STAGE_FRAGMENT, "float")
+        nullblood.gfx.Slot.texture(8, nullblood.gfx.STAGE_FRAGMENT, "float")
+    ])
+    let pipes = gpu.pipeline_layout([layout])
+    let shapes = gpu.shader("r2d shapes", SHAPES_WGSL.clone())
+    let atlas_view = upload_atlas(mut gpu, atlas)
+    let letters = Letters.make(mut gpu, font.rows)
+    letters.write(mut gpu, mut font)
+    // With `over`, only the HUD draws. Each pipeline costs load time.
+    let none = nullblood.gfx.RenderPipeline { id: 0 }
+    let ways = if over { [none; 5] } else { [
+        shape_pipeline(mut gpu, pipes, shapes, HDR, "vs", "fs")
+        shape_pipeline(mut gpu, pipes, shapes, HDR, "vs_plain", "fs_plain")
+        shape_pipeline(mut gpu, pipes, shapes, HDR, "vs_plain", "fs_plain_solid", false)
+        shape_pipeline(mut gpu, pipes, shapes, HDR, "vs_image", "fs_image")
+        shape_pipeline(mut gpu, pipes, shapes, HDR, "vs_image", "fs_image_solid", false)
+    ] }
+    let hud = shape_pipeline(mut gpu, pipes, shapes, nullblood.gfx.CANVAS_FORMAT, "vs", "fs")
+    let air = if over { none } else { shape_pipeline(mut gpu, pipes, shapes, HDR, "vs_full", "fs_air") }
+    let cover = shape_pipeline(mut gpu, pipes, shapes, nullblood.gfx.CANVAS_FORMAT, "vs_full", "fs_cover")
+    let quads = if over { none } else { shape_pipeline(mut gpu, pipes, gpu.shader("r2d quads", QUADS_WGSL.clone()), HDR, "vs", "fs") }
+    let screen = Screen.make(mut gpu, over)
+    let b = Backend {
+        frame, layers, instances, instance_room, points, point_room, sampler, atlas: atlas_view
+        letters, layout, group: nullblood.gfx.BindGroup { id: 0 }, ways, hud, air, cover, quads, batches: [], lamps: Lamps.open(mut gpu, over)
+        hud_pass: gpu.pass(nullblood.gfx.PassDesc {
+            label: "2D HUD", color_attachments: [nullblood.gfx.ColorAttachment { view: nullblood.gfx.CANVAS, load_op: "load" }]
+        })
+        post: nullblood.post.Post.create(mut gpu, screen.view, over), screen, over
+    }
+    b.rebind(mut gpu)
+    b
+}
+
+fn Backend.resize(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
+    gpu.destroy_texture(b.screen.hdr)
+    gpu.destroy_texture(b.screen.light.color)
+    gpu.destroy_texture(b.screen.light.dir)
+    b.screen = Screen.make(mut gpu, b.over)
+    b.post.resize(mut gpu, b.screen.view)
+    b.rebind(mut gpu)
+}
+
+priv fn Screen.make(mut gpu: nullblood.gfx.Gpu, over: bool) -> Screen {
+    let (width, height) = (gpu.width, gpu.height)
+    let hdr = gpu.texture(nullblood.gfx.TextureDesc {
+        label: "r2d hdr", size: if over { nullblood.gfx.Extent { width: 1, height: 1 } } else { nullblood.gfx.Extent { width, height } }
+        format: HDR, usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+    })
+    let view = gpu.view(nullblood.gfx.ViewDesc { texture: hdr })
+    let pass = gpu.pass(nullblood.gfx.PassDesc { label: "2D shapes", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+    Screen { width, height, hdr, view, pass, light: LightMap.make(mut gpu, over) }
+}
+
+priv fn Backend.rebind(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
+    b.group = b.bind(mut gpu, b.instances, b.instance_room * STRIDE * 4)
+    for i in 0..b.batches.len() {
+        let old = b.batches[i]
+        old.group = b.bind(mut gpu, old.buffer, old.room * QUAD_WORDS * 4)
+        b.batches[i] = old
+    }
+}
+
+fn Backend.bind(b: Backend, mut gpu: nullblood.gfx.Gpu, instances: nullblood.gfx.Buffer, bytes: u64) -> nullblood.gfx.BindGroup {
+    gpu.bind_group("r2d", b.layout, [
+        nullblood.gfx.Bind.buffer(0, b.frame, 0, FRAME_BYTES)
+        nullblood.gfx.Bind.buffer(1, b.layers, 0, 32)
+        nullblood.gfx.Bind.buffer(2, instances, 0, bytes)
+        nullblood.gfx.Bind.buffer(3, b.points, 0, b.point_room * 8)
+        nullblood.gfx.Bind.sampler(4, b.sampler)
+        nullblood.gfx.Bind.view(5, b.atlas)
+        nullblood.gfx.Bind.view(6, b.letters.view)
+        nullblood.gfx.Bind.view(7, b.screen.light.color_view)
+        nullblood.gfx.Bind.view(8, b.screen.light.dir_view)
+    ])
+}
+
+/// Makes the buffers large enough for this frame. The room doubles, so this is rare.
+fn Backend.reserve(mut b: Backend, mut gpu: nullblood.gfx.Gpu, instances: u64, points: u64) {
+    if instances <= b.instance_room && points <= b.point_room { return }
+    if instances > b.instance_room {
+        while b.instance_room < instances { b.instance_room *= 2 }
+        gpu.destroy_buffer(b.instances)
+        b.instances = storage(mut gpu, "r2d instances", b.instance_room * STRIDE)
+    }
+    if points > b.point_room {
+        while b.point_room < points { b.point_room *= 2 }
+        gpu.destroy_buffer(b.points)
+        b.points = storage(mut gpu, "r2d points", b.point_room * 2)
+    }
+    b.rebind(mut gpu)
+}
+
+fn storage(mut gpu: nullblood.gfx.Gpu, move label: str, words: u64) -> nullblood.gfx.Buffer {
+    gpu.buffer(nullblood.gfx.BufferDesc { label: move label, size: words * 4, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
+}
+
+priv fn texture(mut gpu: nullblood.gfx.Gpu, move label: str, width: u32, height: u32, move format: str, mips: u32, more: u32 = 0) -> nullblood.gfx.Texture {
+    gpu.texture(nullblood.gfx.TextureDesc {
+        label: move label, size: nullblood.gfx.Extent { width, height }, format: move format, mip_level_count: mips
+        usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | more
+    })
+}
+
+priv fn Letters.make(mut gpu: nullblood.gfx.Gpu, rows: u32) -> Letters {
+    let t = texture(mut gpu, "r2d letters", SHEET_W, rows, "r16float", 1)
+    Letters { texture: t, view: gpu.view(nullblood.gfx.ViewDesc { texture: t }), rows }
+}
+
+/// Uploads the rows that changed. A new sheet gets all rows, because an empty row counts as ink.
+priv fn Letters.write(l: Letters, mut gpu: nullblood.gfx.Gpu, mut font: Font) {
+    let (from, to) = (font.fresh, if font.fresh == 0 { font.rows } else { font.y + font.row })
+    let words = (SHEET_W / 2).to_u64()
+    gpu.write_texture(l.texture, 0, 0, nullblood.gfx.Extent { width: SHEET_W, height: to - from }, SHEET_W * 2, font.sheet.view_of()[from.to_u64() * words..to.to_u64() * words], from)
+    font.fresh = CLEAN
+}
+
+/// Puts the letters that this frame shows for the first time on the GPU.
+fn Canvas.new_letters(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    if c.font.rows != c.gl.letters.rows {
+        gpu.destroy_texture(c.gl.letters.texture)
+        c.gl.letters = Letters.make(mut gpu, c.font.rows)
+        c.font.fresh = 0
+        c.gl.rebind(mut gpu)
+    }
+    c.gl.letters.write(mut gpu, mut c.font)
+}
+
+priv fn upload_atlas(mut gpu: nullblood.gfx.Gpu, atlas: Atlas) -> nullblood.gfx.TextureView {
+    let t = texture(mut gpu, "r2d atlas${atlas.notes}", atlas.side, atlas.side, "rgba8unorm-srgb", ATLAS_MIPS, if atlas.files.len() > 0 { nullblood.gfx.TEXTURE_TARGET } else { 0 })
+    let side = atlas.side
+    gpu.write_texture(t, 0, 0, nullblood.gfx.Extent { width: side, height: side }, side * 4, atlas.texels)
+    let level = halve(atlas.texels, side)
+    for mip in 1..ATLAS_MIPS {
+        side /= 2
+        gpu.write_texture(t, mip, 0, nullblood.gfx.Extent { width: side, height: side }, side * 4, level)
+        level = halve(level, side)
+    }
+    for f in atlas.files { put_file(mut gpu, t, atlas.side, f) }
+    gpu.view(nullblood.gfx.ViewDesc { texture: t })
+}
+
+priv fn over() -> nullblood.gfx.BlendPart { nullblood.gfx.BlendPart { src_factor: "one", dst_factor: "one-minus-src-alpha" } }
+
+fn blending(mix: bool) -> Option<nullblood.gfx.Blend> { if mix { .Some(nullblood.gfx.Blend { color: over(), alpha: over() }) } else { .None } }
+
+/// Premultiplied alpha. A shape that adds light writes alpha 0, so both blend modes share one pipeline.
+priv fn shape_pipeline(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, format: str, vertex: str, fragment: str, mix: bool = true) -> nullblood.gfx.RenderPipeline {
+    gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "r2d shapes", layout
+        vertex: nullblood.gfx.VertexState { module, entry_point: vertex.clone() }
+        fragment: .Some(nullblood.gfx.FragmentState {
+            module, entry_point: fragment.clone(), targets: [nullblood.gfx.Target { format: format.clone(), blend: blending(mix) }]
+        })
+        primitive: nullblood.gfx.Primitive { topology: "triangle-strip" }
+    })
+}
+
+/// Uploads the frame and draws it: the world to the HDR target, the post effects, then the HUD.
+pub fn Canvas.end(mut c: Canvas, mut gpu: nullblood.gfx.Gpu)
+    requires !c.gl.over
+{
+    c.upload(mut gpu)
+    c.draw_world(mut gpu, c.gl.screen.pass)
+    let l = gpu.graphics.live
+    c.gl.post.run(mut gpu, nullblood.post.Settings { exposure: c.post.exposure * l.exposure, bloom: c.post.bloom * l.bloom, ..c.post })
+    c.draw_hud(mut gpu)
+}
+
+/// For a game with its own scene. Call `upload` in place of `end`, then `draw_world` with a pass
+/// that loads your HDR target (`rgba16float`), then your post effects, then `draw_hud`.
+pub fn Canvas.upload(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    if gpu.width != c.gl.screen.width || gpu.height != c.gl.screen.height { c.gl.resize(mut gpu) }
+    if c.font.fresh != CLEAN { c.new_letters(mut gpu) }
+    if c.script.wanted.len() + c.script.asked.len() > 0 { c.ask_letters(mut gpu) }
+    let total: u64 = 0
+    for b in c.buckets { total += b.len() }
+    c.gl.reserve(mut gpu, total / STRIDE, c.points.len() / 2)
+    gpu.write_f32(c.gl.points, 0, c.points)
+
+    let lit = c.lights.len() > 0
+    let sun = c.sun_dir
+    let far = std.num.max((sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt(), 1e-6)
+    let cover = c.cover ?? Cover { amount: 0.0 }
+    let shape: f32 = match cover.shape { .Iris => 0.0, .Wipe => 1.0, .Fade => 2.0 }
+    gpu.write_f32(c.gl.frame, 0, [
+        c.width, c.height, if lit { 1.0 } else { 0.0 }, c.air
+        c.ambient.r, c.ambient.g, c.ambient.b, 1.0
+        sun[0] / far, sun[1] / far, sun[2] / far, 0.0
+        c.sun.r, c.sun.g, c.sun.b, 0.0
+        cover.color.r, cover.color.g, cover.color.b, cover.color.a
+        cover.edge.r, cover.edge.g, cover.edge.b, cover.edge.a
+        shape, cover.amount, cover.x * c.dpr, cover.y * c.dpr
+    ])
+
+    let first: u32 = 0
+    for i in 0..LAYERS {
+        c.gl.starts[i] = first
+        let words = c.buckets[i].view_of()
+        if words.len() > 0 { gpu.write_u32(c.gl.instances, first * STRIDE.to_u32() * 4, words) }
+        gpu.write_f32(c.gl.layers, i.to_u32() * LAYER_BYTES, c.layer_uniform(i))
+        first += (words.len() / STRIDE).to_u32()
+    }
+    c.gl.starts[LAYERS] = first
+}
+
+/// Draws the lights and the world layers.
+pub fn Canvas.draw_world(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, pass: nullblood.gfx.Pass)
+    requires !c.gl.over
+{
+    let lit = c.lights.len() > 0
+    if lit { c.draw_lights(mut gpu, c.camera_uniform(1.0)) }
+
+    let front = std.num.min(c.air_layer, WORLD_LAYERS)
+    gpu.begin(pass)
+    c.draw_layers(mut gpu, 0, front)
+    if lit && c.air > 0.0 {
+        gpu.use_render(c.gl.air)
+        gpu.bind_at(0, c.gl.group, 0)
+        gpu.draw(3)
+    }
+    c.draw_layers(mut gpu, front, WORLD_LAYERS)
+    gpu.end()
+}
+
+/// Uploads the frame and draws only the HUD, over a picture that is already on the canvas.
+/// A 3D game calls it after `nullblood.r3d.Scene.draw`.
+pub fn Canvas.end_over(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    c.upload(mut gpu)
+    c.draw_hud(mut gpu)
+}
+
+/// Draws the HUD layers on the canvas, over what is there, and then the cover.
+pub fn Canvas.draw_hud(c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    if gpu.lens.on {
+        gpu.lens.uses |= nullblood.debug.HUD
+        if !gpu.lens.hud { return }
+    }
+    gpu.begin(c.gl.hud_pass)
+    // The debug menu lies there.
+    let f = gpu.lens.free
+    if f[2] > 0.0 { gpu.scissor(f[0].to_u32(), f[1].to_u32(), f[2].to_u32(), f[3].to_u32()) }
+    c.draw_layers(mut gpu, WORLD_LAYERS, LAYERS)
+    if c.cover.is_some() {
+        gpu.use_render(c.gl.cover)
+        gpu.bind_at(0, c.gl.group, 0)
+        gpu.draw(3)
+    }
+    gpu.end()
+}
+
+priv fn Canvas.draw_layers(c: Canvas, mut gpu: nullblood.gfx.Gpu, from: u64, to: u64) {
+    let starts = c.gl.starts
+    for i in from..to {
+        let count = starts[i + 1] - starts[i]
+        if count > 0 {
+            gpu.bind_at(0, c.gl.group, i.to_u32() * LAYER_BYTES)
+            let (way, done) = (WAY_ANY, 0u32)
+            for run in c.runs {
+                if run.layer != i { continue }
+                c.draw_run(mut gpu, i, way, done, run.first)
+                way = run.way
+                done = run.first
+            }
+            c.draw_run(mut gpu, i, way, done, count)
+        }
+        if i < WORLD_LAYERS { c.draw_quads(mut gpu, i) }
+    }
+}
+
+/// Draws the instances `from` to `to` of layer `i` with one pipeline.
+priv fn Canvas.draw_run(c: Canvas, mut gpu: nullblood.gfx.Gpu, i: u64, way: u32, from: u32, to: u32) {
+    if from == to { return }
+    let first = c.gl.starts[i] + from
+    if way >= WAY_PLATE {
+        c.draw_plate(mut gpu, way - WAY_PLATE, first)
+        return
+    }
+    if way >= WAY_MESH {
+        c.draw_mesh(mut gpu, way - WAY_MESH, first, c.layer_uniform(i))
+        return
+    }
+    gpu.use_render(if i < WORLD_LAYERS { c.gl.ways[way.to_u64()] } else { c.gl.hud })
+    gpu.draw(4, to - from, 0, first)
+}
+
+/// World or HUD units to clip space, then pixels for each unit and the direction of y.
+priv fn Canvas.layer_uniform(c: Canvas, i: u64) -> [f32; 8] {
+    if i >= WORLD_LAYERS {
+        let (sx, sy) = (2.0 * c.dpr / c.width, -2.0 * c.dpr / c.height)
+        return [sx, 0.0, 0.0, sy, -1.0, 1.0, c.dpr, -1.0]
+    }
+    c.camera_uniform(c.parallax[i])
+}
+
+/// A layer that follows the camera by the factor `k`.
+priv fn Canvas.camera_uniform(c: Canvas, k: f32) -> [f32; 8] {
+    let cam = c.camera
+    let px = cam.scale(c.width, c.height)
+    let (sx, sy) = (2.0 * px / c.width, 2.0 * px / c.height)
+    let (sn, cs) = (cam.turn + cam.shake_turn).sin_cos()
+    let (x, y) = ((cam.x + cam.shake_x) * k, (cam.y + cam.shake_y) * k)
+    [cs * sx, -sn * sy, sn * sx, cs * sy, -(x * cs + y * sn) * sx, (x * sn - y * cs) * sy, px, 1.0]
+}

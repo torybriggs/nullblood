@@ -1,0 +1,736 @@
+/// A character that walks in a 3D `World`: stairs, slopes, edges, lifts, turning floors, low ceilings, and light things
+/// that it pushes. It is a kinematic body, so other bodies feel it.
+///
+///     let hero = nullblood.phys.Walker.open(mut w.room, w.config, math.Vec3.ZERO)
+///     // in each tick: first move the lifts, then the walker, then the other bodies
+///     let step = hero.tick(mut w.room, w.config, nullblood.phys.WalkerInput { way, jump_pressed, jump_held })
+///     w.room.step(nullblood.DT)
+///
+/// The capsule of the body starts `step_up` above the feet. So all that is lower does not stop it, and a ball that goes
+/// down from the capsule finds the height of the floor. That one rule gives stairs, slopes and curbs.
+///
+/// The ground can also be a function: `tick_on` takes `(x, z)` to a height and a slope, for a land with no triangles. The higher
+/// one of the land and the bodies holds the feet. Loose bodies do not feel that land.
+///
+/// Angles are turns around y of a thing that looks along +z: `way_of(facing)` is its direction.
+namespace nullblood.phys
+
+/// All numbers of the character. Meters, seconds, kilograms. A tick is 1/60 s.
+@derive(Copy)
+pub struct WalkerConfig {
+    pub radius: f32 = 0.3
+    /// From the feet to the top of the head.
+    pub height: f32 = 1.5
+    pub run_speed: f32 = 5.0
+    /// Ticks from still to full speed, and from full speed to still.
+    pub start_ticks: u32 = 7
+    pub stop_ticks: u32 = 5
+    /// The acceleration is this much stronger if the character turns back.
+    pub turn_boost: f32 = 2.0
+    /// The part of the ground acceleration that stays in the air.
+    pub air_control: f32 = 0.55
+    /// How fast the body turns to its way, radians a second.
+    pub turn_speed: f32 = 14.0
+    /// The height of a full jump, and the ticks up to its top.
+    pub jump_height: f32 = 1.25
+    pub rise_ticks: u32 = 20
+    /// The part of the speed that stays when the player lets go: a tap gives a small hop.
+    pub jump_cut: f32 = 0.45
+    /// Falling is heavier than rising.
+    pub fall_gravity: f32 = 1.8
+    pub max_fall: f32 = 24.0
+    /// Near the top (speed below this part of the take-off speed), gravity is weaker.
+    pub hang_band: f32 = 0.15
+    pub hang_gravity: f32 = 0.55
+    /// A jump works this many ticks after an edge, and a press this many ticks before the ground.
+    pub coyote_ticks: u32 = 6
+    pub buffer_ticks: u32 = 7
+    /// The highest step, and how far down the feet follow the floor. Keep `step_up` above the radius:
+    /// then a floor that is not too steep does not touch the capsule.
+    pub step_up: f32 = 0.38
+    pub snap_down: f32 = 0.38
+    /// The steepest floor that holds the feet, radians.
+    pub steepest: f32 = 0.87
+    /// It presses with this mass on a loose thing below it.
+    pub weight: f32 = 50.0
+    /// It moves a loose thing of this mass at half of its speed. A heavier one is slower.
+    pub push: f32 = 30.0
+    /// The highest edge that it climbs, above the feet: 1.6 is up to its head. 0 is off. In the air it catches the edge. On the
+    /// ground it climbs if the player holds the way into it for `climb_wait` ticks.
+    pub climb: f32 = 0.0
+    pub climb_ticks: u32 = 26
+    pub climb_wait: u32 = 8
+    /// With `WalkerInput.glide`: the fall speed, the speed over the ground, and the ticks to get it.
+    pub glide_fall: f32 = 1.6
+    pub glide_speed: f32 = 8.0
+    pub glide_ticks: u32 = 45
+}
+
+@derive(Copy)
+pub struct WalkerInput {
+    /// The way to go in the world, x and z, length 0 to 1: `aim.way(stick)`.
+    pub way: math.Vec3 = math.Vec3.ZERO
+    pub jump_pressed: bool = false
+    pub jump_held: bool = false
+    /// Hold it to glide in the air.
+    pub glide: bool = false
+    /// The speed of the air up, in meters a second. A glide goes toward `lift - glide_fall`, so it rises in a strong wind, and an open glide
+    /// stays open there. Only a glide feels it. With 0 the air is still, and a glide only goes down.
+    pub lift: f32 = 0.0
+    /// The player has no control in this tick: `velocity` stays as the game set it. For a dash or a hit.
+    pub thrown: bool = false
+}
+
+@derive(Copy)
+pub struct Walker {
+    /// Its body in the world.
+    pub body: u64
+    /// The feet.
+    pub at: math.Vec3
+    /// Without the motion of the floor below it.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// The motion of the floor. In the air: of the floor that it jumped from.
+    pub carry: math.Vec3 = math.Vec3.ZERO
+    pub facing: f32 = 0.0
+    /// The way that the player asks for in this tick, length 0 to 1. The picture of a walker that gets slower needs it: a stop, or only a run after a glide.
+    pub asked: math.Vec3 = math.Vec3.ZERO
+    pub grounded: bool = false
+    /// Rising from a jump that the player still holds.
+    pub jumping: bool = false
+    /// The floor below it is too steep.
+    pub sliding: bool = false
+    pub gliding: bool = false
+    /// How far it is on its way over an edge, 0 to 1. 0 is no climb.
+    pub climbed: f32 = 0.0
+    /// The edge that it climbs, for the hands of the picture.
+    pub edge: math.Vec3 = math.Vec3.ZERO
+    /// The body that it stands on (none on the land), and the direction out of that floor.
+    pub floor: Option<u64> = .None
+    pub normal: math.Vec3 = math.Vec3.Y
+    /// Meters on foot, without the motion of the floor. The legs of a figure follow from it.
+    pub walked: f32 = 0.0
+    /// A step up or down is one jump of the feet. The picture shows it later by this height, which goes to 0.
+    pub ease: f32 = 0.0
+    pub coyote: nullblood.feel.Coyote = nullblood.feel.Coyote {}
+    pub buffer: nullblood.feel.Buffer = nullblood.feel.Buffer {}
+    /// The place of the floor in the last tick.
+    floor_at: math.Vec3 = math.Vec3.ZERO
+    floor_turn: math.Quat = math.Quat.IDENTITY
+    /// The way over the edge, and the ticks that the player pushed at one.
+    over: math.Vec3 = math.Vec3.ZERO
+    pushing: u32 = 0
+    /// The picture of the last tick.
+    was: math.Vec3
+    was_facing: f32 = 0.0
+}
+
+/// What happened in one tick. The game makes its events from this.
+@derive(Copy)
+pub struct WalkerStep {
+    pub jumped: bool = false
+    /// The fall speed at the landing, or 0 without a landing.
+    pub landed: f32 = 0.0
+    /// The head hit something.
+    pub bumped: bool = false
+    /// The speed into a wall, or 0.
+    pub walled: f32 = 0.0
+    /// It starts to climb an edge.
+    pub caught: bool = false
+    /// The loose thing that it pushes.
+    pub pushed: Option<u64> = .None
+    /// The turn of the floor. Add it to the camera in the first person.
+    pub turned: f32 = 0.0
+    /// A thing presses it against another one, and there is no way out. The game decides what that does.
+    pub squeezed: bool = false
+}
+
+/// The distance that a capsule keeps from a wall.
+priv const AIR: f32 = 0.001
+/// The part of the radius that looks for the floor.
+priv const FOOT: f32 = 0.7
+
+/// The direction of a turn around y: 0 is +z.
+pub fn way_of(turn: f32) -> math.Vec3 { math.Vec3.new(std.f32.sin(turn), 0.0, std.f32.cos(turn)) }
+
+/// Adds the body. The capacity of the world must have room for it.
+pub fn Walker.open(mut w: World, c: WalkerConfig, at: math.Vec3, facing: f32 = 0.0) -> Walker {
+    let half = (c.height - c.step_up) * 0.5 - c.radius
+    assert half > 0.0
+    let body = w.add(capsule3(xy(0.0, -half), xy(0.0, half), c.radius), at.add(c.middle()), 0.0)
+    Walker { body, at, was: at, facing, was_facing: facing }
+}
+
+/// Puts it at a new place, at rest.
+pub fn Walker.place(mut a: Walker, mut w: World, c: WalkerConfig, at: math.Vec3, facing: f32) {
+    a = Walker { body: a.body, at, was: at, facing, was_facing: facing }
+    w.bodies[a.body].position = at.add(c.middle())
+    w.bodies[a.body].velocity = math.Vec3.ZERO
+}
+
+/// The feet for the picture, `alpha` (0 to 1) of the way from the last tick to this one. Draw lifts at the same moment.
+pub fn Walker.shown(a: Walker, alpha: f32) -> math.Vec3 { a.was.lerp(a.at.add(xy(0.0, a.ease)), alpha) }
+pub fn Walker.turned(a: Walker, alpha: f32) -> f32 { a.was_facing + nullblood.feel.wrap_angle(a.facing - a.was_facing) * alpha }
+
+/// From the feet to the center of the capsule.
+priv fn WalkerConfig.middle(c: WalkerConfig) -> math.Vec3 { xy(0.0, (c.step_up + c.height) * 0.5) }
+
+/// A place with no land below it.
+pub const NO_LAND: nullblood.land.Spot = nullblood.land.Spot { y: -1.0e9, gx: 0.0, gz: 0.0 }
+
+/// One tick. Move the lifts before it.
+pub fn Walker.tick(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInput) -> WalkerStep {
+    a.tick_on(mut w, c, i) { _, _ => NO_LAND }
+}
+
+/// One tick on a land: `land` gives its height and its slope along x and z. It runs up to 9 times.
+pub fn Walker.tick_on(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInput, land: (f32, f32) -> nullblood.land.Spot) -> WalkerStep {
+    let out = WalkerStep {}
+    let start = a.at
+    a.was = a.at.add(xy(0.0, a.ease))
+    a.was_facing = a.facing
+    a.asked = i.way
+    a.ease *= 0.72
+    if a.ease.abs() < 0.001 { a.ease = 0.0 }
+
+    let ride = a.ride(w, mut out)
+    let (take_off, _) = c.jump()
+    let reach = ride.length() * 2.0 + (a.velocity.length() + a.carry.length() + c.run_speed + take_off) * nullblood.DT + c.radius + 0.1 + (if c.climb > 0.0 { c.radius * 2.0 } else { 0.0 })
+    w.gather(a.at.sub(math.Vec3.new(reach, reach + c.snap_down, reach)), a.at.add(math.Vec3.new(reach, reach + c.height + c.climb, reach)))
+    if ride != math.Vec3.ZERO {
+        let _ = a.sweep(mut w, c, ride, false, mut out)
+        // A steep land beside the floor holds it back.
+        let spot = land(a.at.x, a.at.z)
+        if c.cliff(start, a.at, spot) || spot.y > a.at.y && std.f32.hypot(spot.gx, spot.gz) > std.f32.tan(c.steepest) { a.at = math.Vec3.new(start.x, a.at.y, start.z) }
+        // The floor is not a wall for its own passenger.
+        out.walled = 0.0
+        out.bumped = false
+    }
+    if a.grounded || a.climbed > 0.0 { a.carry = ride.scale(1.0 / nullblood.DT) }
+    a.push_out(w, c, mut out)
+    let rode = a.at
+
+    if a.climbed > 0.0 {
+        a.edge = a.edge.add(ride)
+        a.climb(w, c, land)
+    } else {
+        if !i.thrown { a.steer(c, i) }
+        a.leave(c, i, mut out)
+        if a.grounded { a.walk(mut w, c, land, mut out) } else { a.fly(mut w, c, land, mut out) }
+        if c.climb > 0.0 { a.reach(w, c, i, out.walled > 0.0, mut out) }
+    }
+
+    let gone = a.at.sub(rode)
+    if a.grounded { a.walked += std.f32.hypot(gone.x, gone.z) }
+    a.hold_floor(mut w, c)
+    w.bodies[a.body].position = a.at.add(c.middle())
+    // Its own pushes move loose things. The solver only knows the motion with the floor.
+    w.bodies[a.body].velocity = if a.grounded { a.carry } else { math.Vec3.ZERO }
+    if !finite(a.at) { a.place(mut w, c, start, a.facing) }
+    out
+}
+
+priv fn finite(v: math.Vec3) -> bool { std.f32.is_finite(v.x + v.y + v.z) }
+
+/// How far the floor moved since the last tick, at the feet. It also turns the walker.
+priv fn Walker.ride(mut a: Walker, w: World, mut out: WalkerStep) -> math.Vec3 {
+    let .Some(id) = a.floor else { return math.Vec3.ZERO }
+    let b = w.bodies[id]
+    if !b.enabled { a.floor = .None; return math.Vec3.ZERO }
+    let ride = b.position.sub(a.floor_at)
+    if b.rotation != a.floor_turn {
+        let turn = b.rotation.mul(a.floor_turn.conjugate())
+        let arm = a.at.sub(a.floor_at)
+        ride = ride.add(turn.mul_vec3(arm).sub(arm))
+        let around = 2.0 * std.f32.atan2(turn.y, turn.w)
+        out.turned = nullblood.feel.wrap_angle(around)
+        a.facing = nullblood.feel.wrap_angle(a.facing + out.turned)
+        a.velocity = math.Quat.from_rotation_y(out.turned).mul_vec3(a.velocity)
+    }
+    // A floor that jumps to another place leaves the walker behind.
+    if ride.length_sq() > 1.0 { a.floor = .None; return math.Vec3.ZERO }
+    ride
+}
+
+/// The speed that the player asks for, and the direction of the body.
+priv fn Walker.steer(mut a: Walker, c: WalkerConfig, i: WalkerInput) {
+    let way = math.Vec3.new(i.way.x, 0.0, i.way.z)
+    let size = way.length()
+    if size > 1.0 { way = way.scale(1.0 / size) }
+    // On a floor that is too steep the player can only go down or along it.
+    if a.sliding {
+        let up = flat(a.normal).neg()
+        way = way.sub(up.scale(std.f32.max(way.dot(up), 0.0)))
+    }
+    let top = if a.gliding { c.glide_speed } else { c.run_speed }
+    let goal = way.scale(top)
+    let now = math.Vec3.new(a.velocity.x, 0.0, a.velocity.z)
+    let back = goal.dot(now) < 0.0
+    let faster = size > 0.0 && (back || goal.length_sq() >= now.length_sq())
+    let change = top / std.num.max(if a.gliding { c.glide_ticks } else if faster { c.start_ticks } else { c.stop_ticks }, 1).to_f32()
+    if back { change *= c.turn_boost }
+    if !a.grounded && !a.gliding { change *= c.air_control }
+    let rest = goal.sub(now)
+    let far = rest.length()
+    let next = if far <= change { goal } else { now.add(rest.scale(change / far)) }
+    // It has no grip there: its speed down stays.
+    if a.sliding {
+        let down = flat(a.normal)
+        next = next.add(down.scale(std.f32.max(now.sub(next).dot(down), 0.0)))
+    }
+    now = next
+    a.velocity.x = now.x
+    a.velocity.z = now.z
+    if size > 0.05 {
+        let turn = nullblood.feel.wrap_angle(std.f32.atan2(i.way.x, i.way.z) - a.facing)
+        let most = c.turn_speed * nullblood.DT
+        a.facing = nullblood.feel.wrap_angle(a.facing + std.f32.clamp(turn, -most, most))
+    }
+}
+
+/// The take-off, the short hop and the gravity.
+priv fn Walker.leave(mut a: Walker, c: WalkerConfig, i: WalkerInput, mut out: WalkerStep) {
+    a.buffer.feed(i.jump_pressed, c.buffer_ticks)
+    a.coyote.feed(a.grounded, c.coyote_ticks)
+    let (take_off, gravity) = c.jump()
+    let glide = std.f32.max(i.lift - c.glide_fall, -c.max_fall)
+    if a.buffer.window.live() && a.coyote.live() {
+        a.buffer.clear()
+        a.coyote.window.stop()
+        // A lift that rises adds its speed. One that falls takes nothing away.
+        // Half a tick of gravity more, so the steps of a tick reach the height of the config.
+        a.velocity.y = take_off + gravity * nullblood.DT * 0.5 + std.f32.max(a.carry.y, 0.0)
+        a.leave_floor()
+        a.jumping = true
+        out.jumped = true
+    } else if a.jumping && !i.jump_held {
+        // A wind that carries it holds its speed.
+        if a.velocity.y > 0.0 { a.velocity.y = std.f32.max(a.velocity.y * c.jump_cut, if i.glide { std.f32.min(a.velocity.y, glide) } else { 0.0 }) }
+        a.jumping = false
+    }
+    // It opens when the air is faster than the body, so wind never makes a jump lower.
+    a.gliding = i.glide && !a.grounded && !a.sliding && (a.velocity.y < 0.0 || i.lift > 0.0 && (a.gliding || a.velocity.y <= glide))
+    if a.grounded { a.velocity.y = 0.0; return }
+    if a.gliding {
+        // The cloth opens: a fast fall gets slow in about a quarter of a second.
+        let change = (glide - a.velocity.y) * 0.14
+        // At the end of a wind the rise gets slower as in a jump, and not faster.
+        a.velocity.y += if a.velocity.y > 0.0 { std.f32.max(change, -gravity * nullblood.DT) } else { change }
+        // The wind carries it now, so the end of the press does not cut its speed.
+        if i.lift > 0.0 { a.jumping = false }
+        return
+    }
+    let pull = gravity
+    if a.velocity.y.abs() < take_off * c.hang_band { pull *= c.hang_gravity }
+    else if a.velocity.y < 0.0 { pull *= c.fall_gravity }
+    a.velocity.y = std.f32.max(a.velocity.y - pull * nullblood.DT, -c.max_fall)
+}
+
+/// The take-off speed and the gravity, as for `feel.Runner`.
+pub fn WalkerConfig.jump(c: WalkerConfig) -> (f32, f32) {
+    let k = nullblood.feel.RunnerConfig { jump_height: c.jump_height, rise_ticks: c.rise_ticks, hang_band: c.hang_band, hang_gravity: c.hang_gravity }
+    k.jump()
+}
+
+priv fn Walker.leave_floor(mut a: Walker) {
+    a.gliding = false
+    a.grounded = false
+    a.sliding = false
+    a.floor = .None
+    a.carry.y = 0.0
+}
+
+/// On the ground: sideways first, then the feet find the floor.
+priv fn Walker.walk(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
+    let start = a.at
+    let speed = math.Vec3.new(a.velocity.x, 0.0, a.velocity.z)
+    for _ in 0..2 {
+        // The speed is along the floor, so a hill makes it slower on the map.
+        let climb = if a.normal.y > 0.1 { -(a.normal.x * speed.x + a.normal.z * speed.z) / a.normal.y } else { 0.0 }
+        let size = speed.length()
+        let slope = if size > 0.001 { climb / size } else { 0.0 }
+        let way = speed.scale(nullblood.DT / (1.0 + slope * slope).sqrt())
+        let _ = a.sweep(mut w, c, way, true, mut out)
+        let .Some(g) = a.find_floor(w, c, c.snap_down, land) else {
+            a.leave_floor()
+            return
+        }
+        if g.normal.y >= std.f32.cos(c.steepest) {
+            let rise = g.height - a.at.y
+            let cliff = g.id is .None && c.cliff(start, a.at, land(a.at.x, a.at.z))
+            if !cliff && a.head_room(w, c, rise) {
+                a.stand(g, slope * std.f32.hypot(a.at.x - start.x, a.at.z - start.z))
+                return
+            }
+            // No room for the head on that step, or a cliff: it is a wall.
+            if cliff { out.walled = speed.length() }
+            a.at = start
+            a.velocity.x = 0.0
+            a.velocity.z = 0.0
+            if a.find_floor(w, c, c.snap_down, land) is .Some(g) {
+                // The floor and a roof come together.
+                if !a.head_room(w, c, g.height - a.at.y - AIR * 2.0) { out.squeezed = true }
+                a.stand(g, 0.0)
+            }
+            return
+        }
+        // Down over an edge, also with the first small step from a stand.
+        if g.height < a.at.y - 0.02 || g.height < a.at.y && speed.dot(flat(g.normal)) > 0.0 {
+            a.leave_floor()
+            return
+        }
+        // Too steep: it is a wall. Try again along it.
+        let n = flat(g.normal)
+        if out.walled == 0.0 { out.walled = std.f32.max(-speed.dot(n), 0.0) }
+        speed = speed.sub(n.scale(std.f32.min(speed.dot(n), 0.0)))
+        a.velocity.x = speed.x
+        a.velocity.z = speed.z
+        a.at = start
+    }
+    // Between two steep walls: stay.
+    a.velocity.x = 0.0
+    a.velocity.z = 0.0
+}
+
+/// The feet are on `g`. `expected` is the change of height that the slope explains: the picture needs no `ease` for it.
+priv fn Walker.stand(mut a: Walker, g: Ground, expected: f32) {
+    let jump = g.height - a.at.y - expected
+    if jump.abs() > 0.01 { a.ease = std.f32.clamp(a.ease - jump, -0.6, 0.6) }
+    a.at.y = g.height
+    a.normal = g.normal
+    a.grounded = true
+    a.sliding = false
+    a.jumping = false
+    a.gliding = false
+    a.floor = g.id
+}
+
+/// In the air: all three directions, then the landing.
+priv fn Walker.fly(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
+    let fall = a.velocity.y
+    let start = a.at
+    // In the tick of the take-off the floor already moved it.
+    let drift = if out.jumped { math.Vec3.ZERO } else { a.carry }
+    let pinched = a.sweep(mut w, c, a.velocity.add(drift).scale(nullblood.DT), false, mut out)
+    if c.cliff(start, a.at, land(a.at.x, a.at.z)) {
+        out.walled = std.f32.max(out.walled, std.f32.hypot(a.velocity.x, a.velocity.z))
+        a.at = math.Vec3.new(start.x, a.at.y, start.z)
+        a.velocity = math.Vec3.new(-a.carry.x, a.velocity.y, -a.carry.z)
+    }
+    if fall < 0.0 && a.at.y - start.y > fall * nullblood.DT * 0.25 {
+        a.velocity.y = std.f32.max(a.velocity.y, std.f32.min(a.at.y - start.y, 0.0) / nullblood.DT)
+        // It hangs between two edges: that is as good as a floor.
+        if pinched { a.coyote.feed(true, c.coyote_ticks) }
+    }
+    a.sliding = false
+    if a.velocity.y > 0.0 {
+        // On the way up only a land that rises faster than the feet is in the way.
+        let spot = land(a.at.x, a.at.z)
+        if spot.y <= a.at.y { return }
+        if std.f32.hypot(spot.gx, spot.gz) > std.f32.tan(c.steepest) { a.leave_bank(mut w, c, spot, land, mut out) } else { a.at.y = spot.y }
+        return
+    }
+    let .Some(g) = a.find_floor(w, c, 0.02, land) else { return }
+    if g.id is .None && g.normal.y >= std.f32.cos(c.steepest) && !a.head_room(w, c, g.height - a.at.y) {
+        // The land and a roof come together there: it comes down where it was.
+        a.at = math.Vec3.new(start.x, a.at.y, start.z)
+        a.velocity = math.Vec3.new(-a.carry.x, a.velocity.y, -a.carry.z)
+        let .Some(back) = a.find_floor(w, c, 0.02, land) else { return }
+        g = back
+        if g.id is .None && !a.head_room(w, c, g.height - a.at.y) { out.squeezed = true }
+    }
+    if g.height < a.at.y && g.normal.y >= std.f32.cos(c.steepest) { return }
+    if g.normal.y >= std.f32.cos(c.steepest) {
+        if g.id is .Some(_) && !a.head_room(w, c, g.height - a.at.y) { return }
+        out.landed = std.f32.max(-fall, 0.001)
+        // The part of its speed that this floor does not have.
+        let all = a.velocity.add(a.carry)
+        a.carry = if g.id is .Some(id) { speed_at(w.bodies[id], math.Vec3.new(a.at.x, g.height, a.at.z)) } else { math.Vec3.ZERO }
+        a.velocity = math.Vec3.new(all.x - a.carry.x, 0.0, all.z - a.carry.z)
+        a.stand(g, 0.0)
+        return
+    }
+    // Slide down on it.
+    if g.id is .None && g.height > a.at.y { a.leave_bank(mut w, c, land(a.at.x, a.at.z), land, mut out) } else { a.at.y = g.height }
+    a.normal = g.normal
+    a.sliding = true
+    a.halt(flat(g.normal))
+    let all = a.velocity.add(a.carry)
+    let into = std.f32.min(all.dot(g.normal), 0.0)
+    a.velocity = all.sub(g.normal.scale(into)).sub(math.Vec3.new(a.carry.x, 0.0, a.carry.z))
+}
+
+/// Out of a land that is too steep: sideways, because a way up is a way to climb it.
+priv fn Walker.leave_bank(mut a: Walker, mut w: World, c: WalkerConfig, spot: nullblood.land.Spot, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
+    let side = flat(math.Vec3.new(-spot.gx, 0.0, -spot.gz))
+    let _ = a.sweep(mut w, c, side.scale((spot.y - a.at.y) / std.f32.hypot(spot.gx, spot.gz)), false, mut out)
+    a.halt(side)
+    a.at.y = std.f32.max(a.at.y, land(a.at.x, a.at.z).y)
+}
+
+/// Takes away the speed against a side.
+priv fn Walker.halt(mut a: Walker, side: math.Vec3) {
+    let into = std.f32.min(a.velocity.add(math.Vec3.new(a.carry.x, 0.0, a.carry.z)).dot(side), 0.0)
+    a.velocity = a.velocity.sub(side.scale(into))
+}
+
+priv fn speed_at(b: Body, point: math.Vec3) -> math.Vec3 { speed(b, point.sub(b.position)) }
+
+/// Keeps the place of the floor for the next tick, and presses on a loose one.
+priv fn Walker.hold_floor(mut a: Walker, mut w: World, c: WalkerConfig) {
+    if !a.grounded && a.climbed == 0.0 { a.floor = .None }
+    let .Some(id) = a.floor else { return }
+    a.floor_at = w.bodies[id].position
+    a.floor_turn = w.bodies[id].rotation
+    if w.bodies[id].inv_mass > 0.0 { impulse_at(mut w.bodies[id], w.gravity.scale(c.weight * nullblood.DT), a.at) }
+}
+
+/// Fills `near` with the bodies that touch this box.
+fn World.gather(mut w: World, low: math.Vec3, high: math.Vec3) {
+    w.near.clear()
+    let h = Hull {}
+    for i in 0..w.bodies.len() {
+        if !w.within(i, low, high) { continue }
+        let b = w.bodies[i]
+        if !b.enabled || b.sensor { continue }
+        pose(mut h, w.shapes[i], b.position, b.rotation, math.Vec3.ZERO)
+        if h.high.x < low.x || h.low.x > high.x || h.high.y < low.y || h.low.y > high.y || h.high.z < low.z || h.low.z > high.z { continue }
+        w.near.push(i)
+    }
+}
+
+/// The first body in `near` that stops the shape.
+priv fn block_near(w: World, shape: Shape, rotation: math.Quat, from: math.Vec3, delta: math.Vec3, skip: u64) -> Option<Hit> {
+    let a = Hull {}
+    let b = Hull {}
+    pose(mut a, shape, from, rotation, delta)
+    let best: Option<Hit> = .None
+    for i in w.near { if i != skip { cast_body(w, i, a, mut b, from, delta, true, mut best) } }
+    best
+}
+
+/// Moves the capsule and slides along what it meets. With `level` each contact is an upright wall and the height stays.
+/// True if it is between two faces that both hold it.
+priv fn Walker.sweep(mut a: Walker, mut w: World, c: WalkerConfig, way: math.Vec3, level: bool, mut out: WalkerStep) -> bool {
+    let rest = way
+    let before = math.Vec3.ZERO
+    let pinched = false
+    let steep = false
+    for k in 0..4 {
+        if rest.length_sq() < 1.0e-12 { break }
+        let from = a.at.add(c.middle())
+        let .Some(hit) = block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, from, rest, a.body) else {
+            a.at = a.at.add(rest)
+            break
+        }
+        let n = if level { flat(hit.normal) } else { hit.normal }
+        a.at = a.at.add(rest.scale(hit.fraction)).add(n.scale(AIR))
+        if n == math.Vec3.ZERO { break }                          // a flat thing at the head or the feet
+        rest = rest.scale(1.0 - hit.fraction)
+        a.meet(mut w, c, hit, n, mut out)
+        // A steep face gives no height to a run against it.
+        if n.y > 0.0 && n.y < std.f32.cos(c.steepest) {
+            steep = true
+            let side = flat(n)
+            rest = rest.sub(side.scale(std.f32.min(rest.dot(side), 0.0)))
+        }
+        rest = rest.sub(n.scale(std.f32.min(rest.dot(n), 0.0)))
+        // In a corner only the direction along both walls is free.
+        if k > 0 && rest.dot(before) < 0.0 {
+            let along = before.cross(n)
+            let size = along.length_sq()
+            let up = std.f32.max(rest.y, 0.0)
+            rest = if size > 0.0001 { along.scale(rest.dot(along) / size) } else { math.Vec3.ZERO }
+            if level { rest = math.Vec3.ZERO }
+            // Also not in the fold between two of them.
+            if steep && rest.y > up { rest = rest.scale(up / rest.y) }
+        }
+        if before.y > 0.05 && n.y > 0.05 && flat(before).dot(flat(n)) < -0.2 { pinched = true }
+        before = n
+    }
+    pinched
+}
+
+/// The effect of a contact on the speed of the walker and on a loose thing.
+priv fn Walker.meet(mut a: Walker, mut w: World, c: WalkerConfig, hit: Hit, n: math.Vec3, mut out: WalkerStep) {
+    let side = flat(n)
+    let into = -a.velocity.add(math.Vec3.new(a.carry.x, 0.0, a.carry.z)).dot(side)
+    let b = w.bodies[hit.id]
+    if b.inv_mass > 0.0 && n.y.abs() < 0.8 {
+        let share = c.push / (c.push + 1.0 / b.inv_mass)
+        let want = into * share
+        let have = -b.velocity.dot(side)
+        if into > 0.0 && have < want { w.bodies[hit.id].velocity = b.velocity.sub(side.scale(want - have)) }
+        out.pushed = .Some(hit.id)
+        return
+    }
+    if n.y < -0.5 && a.velocity.y > 0.0 {
+        a.velocity.y = 0.0
+        a.jumping = false
+        out.bumped = true
+    }
+    if n.y.abs() < 0.7 && into > 0.0 {
+        if out.walled == 0.0 { out.walled = into }
+        a.velocity.x += side.x * into
+        a.velocity.z += side.z * into
+    }
+}
+
+/// `v` without its height, length 1. Zero if it points up or down.
+priv fn flat(v: math.Vec3) -> math.Vec3 {
+    let size = std.f32.hypot(v.x, v.z)
+    if size < 0.05 { return math.Vec3.ZERO }
+    math.Vec3.new(v.x / size, 0.0, v.z / size)
+}
+
+/// Does the land rise more on this way than a step and the steepest slope explain? A fast walker can jump over the slope between.
+priv fn WalkerConfig.cliff(c: WalkerConfig, from: math.Vec3, to: math.Vec3, spot: nullblood.land.Spot) -> bool {
+    spot.y - from.y > std.f32.max(c.step_up, std.f32.hypot(to.x - from.x, to.z - from.z) * std.f32.tan(c.steepest)) + 0.01
+}
+
+/// Can the capsule go up by `rise`?
+priv fn Walker.head_room(a: Walker, w: World, c: WalkerConfig, rise: f32) -> bool {
+    if rise <= 0.0 { return true }
+    block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, a.at.add(c.middle()), xy(0.0, rise), a.body) is .None
+}
+
+/// A thing that moved into the capsule pushes it out.
+priv fn Walker.push_out(mut a: Walker, w: World, c: WalkerConfig, mut out: WalkerStep) {
+    let me = Hull {}
+    let b = Hull {}
+    let deep: f32 = 0.0
+    for _ in 0..4 {
+        deep = 0.0
+        let from = a.at.add(c.middle())
+        pose(mut me, w.shapes[a.body], from, w.bodies[a.body].rotation, math.Vec3.ZERO)
+        let push = math.Vec3.ZERO
+        for i in w.near {
+            if i == a.body || w.bodies[i].inv_mass > 0.0 { continue }
+            pose(mut b, w.shapes[i], w.bodies[i].position, w.bodies[i].rotation, math.Vec3.ZERO)
+            if !overlaps(me, b) { continue }
+            let gap = separation(me, b, w.bodies[i].position.sub(from))
+            if gap.distance < deep - 0.0001 {
+                deep = gap.distance
+                push = gap.normal.scale(gap.distance - AIR)
+            }
+        }
+        if deep == 0.0 { return }
+        a.at = a.at.add(push)
+    }
+    if deep < -0.03 { out.squeezed = true }
+}
+
+/// Looks for an edge in front that it can climb, and starts.
+priv fn Walker.reach(mut a: Walker, w: World, c: WalkerConfig, i: WalkerInput, walled: bool, mut out: WalkerStep) {
+    let way = flat(i.way)
+    a.pushing = if walled && way != math.Vec3.ZERO { a.pushing + 1 } else { 0 }
+    if a.pushing == 0 || a.velocity.y > 2.0 || (a.grounded && a.pushing < c.climb_wait) { return }
+    // A ball comes down on the far side of the wall.
+    let r = c.radius * FOOT
+    let over = way.scale(c.radius * 2.0)
+    let from = a.at.add(over).add(xy(0.0, c.climb + r + 0.02))
+    let .Some(hit) = block_near(w, sphere(r), math.Quat.IDENTITY, from, xy(0.0, c.step_up - c.climb), a.body) else { return }
+    if hit.normal.y < std.f32.cos(c.steepest) || hit.fraction <= 0.0 || w.bodies[hit.id].inv_mass > 0.0 { return }
+    let rise = hit.point.y - r - a.at.y + 0.01
+    if !a.head_room(w, c, rise) { return }
+    // Also the wall in front of that place is not too high.
+    if block_near(w, sphere(r), math.Quat.IDENTITY, a.at.add(xy(0.0, rise + r)), over, a.body) is .Some(_) { return }
+    let above = a.at.add(c.middle()).add(xy(0.0, rise))
+    if block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, above, over, a.body) is .Some(_) { return }
+    a.leave_floor()
+    a.over = over.add(xy(0.0, rise))
+    a.edge = a.at.add(way.scale(c.radius + 0.08)).add(xy(0.0, rise))
+    a.climbed = 0.0001
+    a.floor = .Some(hit.id)
+    a.pushing = 0
+    a.velocity = math.Vec3.ZERO
+    a.carry = math.Vec3.ZERO
+    a.facing = std.f32.atan2(way.x, way.z)
+    a.jumping = false
+    out.caught = true
+}
+
+/// One tick on the way over an edge: first up, then ahead.
+priv fn Walker.climb(mut a: Walker, w: World, c: WalkerConfig, land: (f32, f32) -> nullblood.land.Spot) {
+    let was = climb_path(a.climbed)
+    // A low edge takes less time.
+    let ticks = std.f32.max(c.climb_ticks.to_f32() * (0.45 + 0.55 * a.over.y / c.climb), 1.0)
+    a.climbed = std.f32.min(a.climbed + 1.0 / ticks, 1.0)
+    let now = climb_path(a.climbed)
+    let go = math.Vec3.new(a.over.x * (now.x - was.x), a.over.y * (now.y - was.y), a.over.z * (now.x - was.x))
+    // A thing came into its way, also one that is lower than the capsule: it lets go.
+    let r = c.radius * FOOT
+    let feet = a.at.add(xy(0.0, a.over.y * (1.0 - was.y) + r))
+    let blocked = block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, a.at.add(c.middle()), go, a.body) is .Some(_)
+    if blocked || block_near(w, sphere(r), math.Quat.IDENTITY, feet, math.Vec3.new(go.x, 0.0, go.z), a.body) is .Some(_) {
+        a.climbed = 0.0
+        a.leave_floor()
+        return
+    }
+    a.at = a.at.add(go)
+    if a.climbed < 1.0 { return }
+    a.climbed = 0.0
+    if a.find_floor(w, c, c.snap_down, land) is .Some(g) && a.head_room(w, c, g.height - a.at.y) { a.stand(g, 0.0) }
+}
+
+/// The part of the way ahead and the part of the way up.
+priv fn climb_path(t: f32) -> math.Vec2 { math.Vec2.new(std.f32.smoothstep(0.55, 1.0, t), std.f32.smoothstep(0.0, 0.7, t)) }
+
+@derive(Copy)
+priv struct Ground { height: f32, normal: math.Vec3, id: Option<u64> }
+
+/// The floor below the capsule, down to `down` below the feet: the land or a body.
+priv fn Walker.find_floor(a: Walker, w: World, c: WalkerConfig, down: f32, land: (f32, f32) -> nullblood.land.Spot) -> Option<Ground> {
+    let spot = land(a.at.x, a.at.z)
+    let body = a.find_body(w, c, down)
+    if body is .Some(g) && g.height >= spot.y { return body }
+    if spot.y < a.at.y - down { return body }
+    .Some(Ground { height: spot.y, normal: math.Vec3.new(-spot.gx, 1.0, -spot.gz).normalize_or_zero(), id: .None })
+}
+
+priv fn Walker.find_body(a: Walker, w: World, c: WalkerConfig, down: f32) -> Option<Ground> {
+    let r = c.radius * FOOT
+    let from = a.at.add(xy(0.0, c.step_up + c.radius))
+    let hit = block_near(w, sphere(r), math.Quat.IDENTITY, from, xy(0.0, r - down - c.step_up - c.radius), a.body)?
+    let contact = hit.point.sub(hit.normal.scale(r))
+    // At an edge the ball gives a direction between two faces. A short ray down, a little farther in, finds the upper face.
+    let far = flat(contact.sub(hit.point))
+    let above = contact.add(far.scale(0.01)).add(xy(0.0, 0.05))
+    let ray = Hull {}
+    let b = Hull {}
+    let drop = xy(0.0, -0.1)
+    pose(mut ray, Shape { spatial: true }, above, math.Quat.IDENTITY, drop)
+    let face: Option<Hit> = .None
+    cast_body(w, hit.id, ray, mut b, above, drop, true, mut face)
+    let normal = hit.normal
+    if face is .Some(f) && f.normal.y > normal.y { normal = f.normal }
+    let height = contact.y
+    if normal.dot(hit.normal) > 0.999 && normal.y > 0.1 {
+        // A plain floor: its height below the middle of the body.
+        height += ((contact.x - a.at.x) * normal.x + (contact.z - a.at.z) * normal.z) / normal.y
+    }
+    .Some(Ground { height, normal, id: .Some(hit.id) })
+}
+
+pub fn WalkerConfig.knobs(mut c: WalkerConfig, mut k: nullblood.feel.Knobs) {
+    k.number("run_speed", mut c.run_speed, 1.0, 20.0)
+    k.count("start_ticks", mut c.start_ticks, 1, 40)
+    k.count("stop_ticks", mut c.stop_ticks, 1, 40)
+    k.number("turn_boost", mut c.turn_boost, 1.0, 5.0)
+    k.number("air_control", mut c.air_control, 0.0, 1.0)
+    k.number("turn_speed", mut c.turn_speed, 2.0, 40.0)
+    k.number("jump_height", mut c.jump_height, 0.3, 6.0)
+    k.count("rise_ticks", mut c.rise_ticks, 8, 60)
+    k.number("jump_cut", mut c.jump_cut, 0.0, 1.0)
+    k.number("fall_gravity", mut c.fall_gravity, 1.0, 4.0)
+    k.number("hang_band", mut c.hang_band, 0.0, 0.5)
+    k.number("hang_gravity", mut c.hang_gravity, 0.1, 1.0)
+    k.count("coyote_ticks", mut c.coyote_ticks, 0, 20)
+    k.count("buffer_ticks", mut c.buffer_ticks, 0, 20)
+    k.number("steepest", mut c.steepest, 0.2, 1.3)
+    k.number("push", mut c.push, 0.0, 500.0)
+    k.number("climb", mut c.climb, 0.0, 3.0)
+    k.count("climb_ticks", mut c.climb_ticks, 4, 90)
+    k.number("glide_fall", mut c.glide_fall, 0.2, 8.0)
+    k.number("glide_speed", mut c.glide_speed, 1.0, 30.0)
+    k.count("glide_ticks", mut c.glide_ticks, 5, 180)
+}

@@ -1,0 +1,312 @@
+/// Stone that walks. Each foe has the same parts: it waits (`Walk`), it shows what comes (`Ready`), it does it (`Rush`), and then it
+/// is open (`Stun` or `Rest`). A hit always looks and sounds the same.
+namespace heartstitch
+
+/// `Cleft`: a slab that runs. `Splint`: a bone with wings that aims and darts. `Spall`: a bud that spits shards.
+@derive(Copy, Eq)
+enum FoeKind { Cleft, Splint, Spall }
+
+@derive(Copy, Eq)
+enum State { Walk, Ready, Rush, Stun, Rest }
+
+@derive(Copy)
+struct Foe {
+    kind: FoeKind
+    room: u32
+    home_x: f32
+    home_y: f32
+    /// The ends of its walk. It does not leave them.
+    lo: f32 = 0.0
+    hi: f32 = 0.0
+    /// A bud on the ground looks up. One on the ceiling hangs.
+    hangs: bool = false
+    /// The middle of the feet, or of the lower side.
+    x: f32
+    y: f32
+    from_x: f32
+    from_y: f32
+    /// A hit pushes it, and that dies away.
+    vx: f32 = 0.0
+    vy: f32 = 0.0
+    side: f32 = -1.0
+    /// Where it aims: a unit vector.
+    ax: f32 = 0.0
+    ay: f32 = -1.0
+    state: State = .Walk
+    /// Ticks in this state.
+    t: u32 = 0
+    life: u32
+    /// The number of the last stroke that hit it.
+    struck: u32 = 0
+    flash: nullblood.feel.Timer = nullblood.feel.Timer {}
+    /// Lives after the last hit: the body flies back, and at the end it breaks. It does no harm.
+    fall: nullblood.feel.Timer = nullblood.feel.Timer {}
+    gone: bool = false
+}
+
+/// A piece of stone in the air. The needle can send it back. `wait`: it is loose in the ceiling and falls after these ticks.
+@derive(Copy)
+struct Shard { x: f32, y: f32, from_x: f32, from_y: f32, vx: f32, vy: f32, t: u32 = 0, back: bool = false, struck: u32 = 0, wait: u32 = 0 }
+
+const SHARDS: u64 = 24
+const FLASH: u32 = 7
+
+const CLEFT_WALK: f32 = 1.6
+const CLEFT_RUSH: f32 = 10.5
+const CLEFT_READY: u32 = 38
+
+const SPLINT_FLY: f32 = 4.6
+const SPLINT_DART: f32 = 17.0
+const SPLINT_READY: u32 = 38
+
+/// Half of the smallest picture. A foe farther to the side does not attack, because the player does not see its start.
+const SEEN_SIDE: f32 = 6.0
+/// Ticks from the last hit until the body breaks.
+const FALL: u32 = 9
+const SPALL_READY: u32 = 38
+const SHARD_SPEED: f32 = 7.5
+
+fn Foe.new(kind: FoeKind, room: u32, x: f32, y: f32) -> Foe { Foe { kind, room, home_x: x, home_y: y, x, y, from_x: x, from_y: y, lo: x, hi: x, life: life_of(kind) } }
+
+fn life_of(kind: FoeKind) -> u32 { match kind { .Cleft => 6, .Splint => 4, .Spall => 4 } }
+fn gold_of(kind: FoeKind) -> u32 { match kind { .Cleft => 6, .Splint => 5, .Spall => 4 } }
+
+/// Back to its place with full life.
+fn Foe.wake(mut f: Foe) { f = Foe { struck: f.struck, lo: f.lo, hi: f.hi, hangs: f.hangs, ..Foe.new(f.kind, f.room, f.home_x, f.home_y) } }
+
+fn Foe.box(f: Foe) -> nullblood.feel.Box2 {
+    match f.kind {
+        .Cleft => nullblood.feel.Box2.at(f.x, f.y, 0.0, 0.0, 1.6, 1.05)
+        .Splint => nullblood.feel.Box2.at(f.x, f.y, 0.0, 0.0, 0.9, 0.8)
+        .Spall => nullblood.feel.Box2.at(f.x, f.y, 0.0, if f.hangs { -0.95 } else { 0.0 }, 1.1, 0.95)
+    }
+}
+
+/// The middle of the body.
+fn Foe.heart(f: Foe) -> (f32, f32) {
+    let b = f.box()
+    ((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5)
+}
+
+/// A foe that lies open does no harm.
+fn Foe.hurts(f: Foe) -> bool { f.state != .Stun }
+
+fn Foe.turn(mut f: Foe, to: State) {
+    f.state = to
+    f.t = 0
+}
+
+fn World.live(mut w: World) {
+    for i in 0..w.foes.len() {
+        let f = w.foes[i]
+        if f.gone && !f.fall.live() || f.room != w.room { continue }
+        f.t += 1
+        f.from_x = f.x
+        f.from_y = f.y
+        f.flash.tick()
+        if f.gone {
+            w.drop(mut f)
+            w.foes[i] = f
+            continue
+        }
+        match f.kind { .Cleft => w.cleft(mut f), .Splint => w.splint(mut f), .Spall => w.spall(mut f) }
+        f.vx *= 0.84
+        f.vy *= 0.84
+        w.foes[i] = f
+    }
+    w.fly()
+}
+
+/// The body after the last hit.
+priv fn World.drop(mut w: World, mut f: Foe) {
+    f.fall.tick()
+    let (x, y) = (f.x + f.vx * nullblood.DT, f.y + f.vy * nullblood.DT)
+    if w.giant.stone_at(x, y + 0.5) { f.vx = 0.0; f.vy = 0.0; f.fall.stop() } else { f.x = x; f.y = y }
+    if f.fall.live() { return }
+    let (hx, hy) = f.heart()
+    w.emit(.Fell { x: hx, y: hy })
+}
+
+/// It walks. When it sees the hero, it lowers its edge, and then it runs. A wall stuns it.
+priv fn World.cleft(mut w: World, mut f: Foe) {
+    let dx = w.hero.run.x - f.x
+    let speed: f32 = 0.0
+    match f.state {
+        .Walk => {
+            speed = CLEFT_WALK * f.side
+            if f.x <= f.lo { f.side = 1.0 }
+            if f.x >= f.hi { f.side = -1.0 }
+            if w.hero.free() && dx.abs() < 5.5 && (w.hero.run.y - f.y).abs() < 1.5 && f.t > 20 {
+                f.side = if dx < 0.0 { -1.0 } else { 1.0 }
+                f.turn(.Ready)
+                w.emit(.Ready { x: f.x, y: f.y })
+            }
+        }
+        .Ready => {
+            // It leans back before it runs.
+            speed = -0.7 * f.side
+            if f.t >= CLEFT_READY {
+                f.turn(.Rush)
+                w.emit(.Rushed { x: f.x, y: f.y })
+            }
+        }
+        .Rush => {
+            speed = CLEFT_RUSH * f.side * std.f32.min(f.t.to_f32() / 5.0, 1.0)
+            if w.giant.stone_at(f.x + f.side * 0.95, f.y + 0.5) {
+                f.turn(.Stun)
+                f.vx = -f.side * 5.0
+                w.emit(.Crashed { x: f.x + f.side * 0.8, y: f.y + 0.5 })
+            } else if f.t > 45 || f.side < 0.0 && f.x <= f.lo || f.side > 0.0 && f.x >= f.hi { f.turn(.Rest) }
+        }
+        .Stun => if f.t >= 60 { f.turn(.Walk) }
+        .Rest => if f.t >= 24 { f.turn(.Walk) }
+    }
+    f.x = std.f32.clamp(f.x + (speed + f.vx) * nullblood.DT, f.lo - 0.4, f.hi + 0.4)
+}
+
+/// It keeps its distance above the hero, stops, aims and darts. Stone holds it for a short time.
+priv fn World.splint(mut w: World, mut f: Foe) {
+    let (dx, dy) = (w.hero.run.x - f.x, w.hero.run.y + 0.5 - f.y)
+    let far = (dx * dx + dy * dy).sqrt()
+    let (vx, vy): (f32, f32) = (0.0, 0.0)
+    match f.state {
+        .Walk => {
+            let sees = w.hero.free() && far < 9.5
+            let (gx, gy) = if sees { (w.hero.run.x + if dx < 0.0 { 3.8 } else { -3.8 }, w.hero.run.y + 2.7) } else { (f.home_x, f.home_y + 0.3 * (f.t.to_f32() * 0.05).sin()) }
+            let (ex, ey) = (gx - f.x, gy - f.y)
+            let near = std.f32.max((ex * ex + ey * ey).sqrt(), 0.8)
+            vx = ex / near * SPLINT_FLY
+            vy = ey / near * SPLINT_FLY
+            if sees { f.side = if dx < 0.0 { -1.0 } else { 1.0 } } else if vx.abs() > 0.5 { f.side = if vx < 0.0 { -1.0 } else { 1.0 } }
+            if sees && f.t > 55 && far < 7.0 && dx.abs() < SEEN_SIDE {
+                f.turn(.Ready)
+                w.emit(.Ready { x: f.x, y: f.y })
+            }
+        }
+        .Ready => {
+            // The aim follows, and then it holds: the player sees where the dart goes.
+            if f.t < 20 {
+                f.ax = dx / std.f32.max(far, 0.1)
+                f.ay = dy / std.f32.max(far, 0.1)
+                f.side = if dx < 0.0 { -1.0 } else { 1.0 }
+            }
+            vx = -f.ax * 1.2
+            vy = -f.ay * 1.2
+            if f.t >= SPLINT_READY {
+                f.turn(.Rush)
+                w.emit(.Rushed { x: f.x, y: f.y })
+            }
+        }
+        .Rush => {
+            vx = f.ax * SPLINT_DART
+            vy = f.ay * SPLINT_DART
+            if w.giant.stone_at(f.x + f.ax * 0.6, f.y + 0.4 + f.ay * 0.6) {
+                f.turn(.Stun)
+                w.emit(.Crashed { x: f.x + f.ax * 0.6, y: f.y + 0.4 + f.ay * 0.6 })
+                return
+            }
+            if f.t > 22 { f.turn(.Rest) }
+        }
+        .Stun => if f.t >= 48 { f.turn(.Rest) }
+        .Rest => {
+            vy = 2.4
+            if f.t >= 30 { f.turn(.Walk) }
+        }
+    }
+    let room = w.giant.rooms[f.room].box
+    let (x, y) = (f.x + (vx + f.vx) * nullblood.DT, f.y + (vy + f.vy) * nullblood.DT)
+    if x > room.x0 + 0.5 && x < room.x1 - 0.5 && !w.giant.stone_at(x + if x > f.x { 0.4 } else { -0.4 }, f.y + 0.4) { f.x = x }
+    if y > room.y0 + 0.5 && y < room.y1 - 1.0 && !w.giant.stone_at(f.x, y + if y > f.y { 0.8 } else { 0.0 }) { f.y = y }
+}
+
+/// It opens, and a shard flies to the place where the hero is now.
+priv fn World.spall(mut w: World, mut f: Foe) {
+    let (hx, hy) = f.heart()
+    let (dx, dy) = (w.hero.run.x - hx, w.hero.run.y + 0.6 - hy)
+    let far = std.f32.max((dx * dx + dy * dy).sqrt(), 0.1)
+    match f.state {
+        .Ready => if f.t >= SPALL_READY {
+            f.turn(.Rush)
+            f.ax = dx / far
+            f.ay = dy / far
+            if w.shards.len() < SHARDS {
+                let (x, y) = (hx + f.ax * 0.5, hy + f.ay * 0.5)
+                w.shards.push(Shard { x, y, from_x: x, from_y: y, vx: f.ax * SHARD_SPEED, vy: f.ay * SHARD_SPEED })
+            }
+            w.emit(.Spat { x: hx, y: hy })
+        }
+        .Rush => if f.t >= 14 { f.turn(.Rest) }
+        .Rest | .Stun => if f.t >= 80 { f.turn(.Walk) }
+        .Walk => if w.hero.free() && far < 9.0 && dx.abs() < SEEN_SIDE && f.t > 12 {
+            f.turn(.Ready)
+            w.emit(.Ready { x: hx, y: hy })
+        }
+    }
+}
+
+/// The shards fly straight. One that the needle sent back breaks foes.
+priv fn World.fly(mut w: World) {
+    let box = w.hero.box()
+    let i: u64 = 0
+    while i < w.shards.len() {
+        let s = w.shards[i]
+        if s.wait > 0 { w.shards[i].wait -= 1; i += 1; continue }
+        s.t += 1
+        s.from_x = s.x
+        s.from_y = s.y
+        s.x += s.vx * nullblood.DT
+        s.y += s.vy * nullblood.DT
+        let b = s.box()
+        let over = s.t > 200 || w.giant.stone_at(s.x, s.y)
+        if s.back {
+            for n in 0..w.foes.len() {
+                let f = w.foes[n]
+                if over || f.gone || f.room != w.room || !f.box().touches(b) { continue }
+                let speed = std.f32.max((s.vx * s.vx + s.vy * s.vy).sqrt(), 0.1)
+                let _ = w.strike_foe(n, s.vx / speed, s.vy / speed)
+                over = true
+            }
+        } else if !over && w.hero.open() && b.touches(box) {
+            w.harm(if s.vx < 0.0 { -1.0 } else { 1.0 })
+            over = true
+        }
+        if over {
+            w.emit(.Broke { x: s.x, y: s.y })
+            let _ = w.shards.swap_remove(i) catch { NotFound { .. } => s }
+            continue
+        }
+        w.shards[i] = s
+        i += 1
+    }
+}
+
+fn Shard.box(s: Shard) -> nullblood.feel.Box2 { nullblood.feel.Box2 { x0: s.x - 0.22, y0: s.y - 0.22, x1: s.x + 0.22, y1: s.y + 0.22 } }
+
+/// The needle, or a shard that comes back, hits a foe. True if it was the last hit.
+fn World.strike_foe(mut w: World, i: u64, dx: f32, dy: f32) -> bool {
+    let f = w.foes[i]
+    let (hx, hy) = f.heart()
+    f.struck = w.hero.stroke
+    f.flash.start(FLASH)
+    // The blow throws it back, and it loses its attack. A bud has roots.
+    match f.kind {
+        .Cleft => f.vx = dx * 10.0
+        .Splint => { f.vx = dx * 13.0; f.vy = dy * 10.0 }
+        .Spall => {}
+    }
+    if f.state == .Ready || f.state == .Rush { f.turn(.Rest) } else if f.state == .Walk { f.t = 0 }
+    f.life -= std.num.min(f.life, w.needle())
+    f.gone = f.life == 0
+    if f.gone { f.fall.start(FALL); f.vx = dx * 12.0; f.vy = dy * 8.0 + 2.5 }
+    w.hero.gold += 1
+    if f.gone {
+        w.hero.gold += gold_of(f.kind)
+        w.emit(.Gold { x: hx, y: hy, n: gold_of(f.kind) })
+    }
+    w.emit(.Struck { x: hx - dx * 0.4, y: hy - dy * 0.3, dx, dy, last: f.gone })
+    w.foes[i] = f
+    f.gone
+}
+
+/// The damage of the needle. Gold in the seams of the giant makes it strong.
+fn World.needle(w: World) -> u32 { if w.hero.sewn >= SEAM_NEEDLE { NEEDLE + 1 } else { NEEDLE } }

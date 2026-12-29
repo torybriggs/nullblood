@@ -1,0 +1,146 @@
+/// `nullblood.box2d` is a port to Blood of parts of planck 1.5.1, a JavaScript form of Box2D. This is its license:
+///
+/// The MIT License
+/// Copyright (c) Erin Catto, Ali Shakiba
+///
+/// Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+/// documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+/// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+/// persons to whom the Software is furnished to do so, subject to the following conditions:
+///
+/// The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+/// Software.
+///
+/// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+/// WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+/// COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+/// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+///
+/// The order of the operations in each formula is the order of planck. A change of it changes the last bits, and then the ride.
+namespace nullblood.box2d
+
+const EPSILON: f64 = 1.0e-9
+const LINEAR_SLOP: f64 = 0.005
+const ANGULAR_SLOP: f64 = (2.0 / 180.0) * std.f64.PI
+const POLYGON_RADIUS: f64 = 2.0 * LINEAR_SLOP
+
+pub fn V2.add(a: V2, b: V2) -> V2 { V2 { x: a.x + b.x, y: a.y + b.y } }
+pub fn V2.sub(a: V2, b: V2) -> V2 { V2 { x: a.x - b.x, y: a.y - b.y } }
+pub fn V2.scale(v: V2, k: f64) -> V2 { V2 { x: k * v.x, y: k * v.y } }
+pub fn V2.neg(v: V2) -> V2 { V2 { x: -v.x, y: -v.y } }
+pub fn V2.dot(a: V2, b: V2) -> f64 { a.x * b.x + a.y * b.y }
+pub fn V2.cross(a: V2, b: V2) -> f64 { a.x * b.y - a.y * b.x }
+
+fn V2.len2(v: V2) -> f64 { v.x * v.x + v.y * v.y }
+fn V2.dist2(a: V2, b: V2) -> f64 { a.sub(b).len2() }
+/// `v x 1`: a quarter turn to the right.
+fn V2.right(v: V2) -> V2 { V2 { x: v.y, y: -v.x } }
+/// The velocity `w x r` of a point at `r`.
+fn spin(w: f64, r: V2) -> V2 { V2 { x: -w * r.y, y: w * r.x } }
+fn mix(j: f64, a: V2, k: f64, b: V2) -> V2 { V2 { x: j * a.x + k * b.x, y: j * a.y + k * b.y } }
+/// `normalizeVec2` of planck: only a zero stays.
+fn V2.unit(v: V2) -> V2 {
+    let n = v.len2().sqrt()
+    if n > 0.0 { v.scale(1.0 / n) } else { v }
+}
+/// `Vec2.normalize` of planck: a very short vector stays as it is.
+fn V2.unit_or_same(v: V2) -> V2 {
+    let n = v.len2().sqrt()
+    if n < EPSILON { v } else { v.scale(1.0 / n) }
+}
+fn clamp(x: f64, low: f64, high: f64) -> f64 {
+    if x < low { low } else if x > high { high } else { x }
+}
+fn less(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+fn more(a: f64, b: f64) -> f64 { if b > a { b } else { a } }
+
+@derive(Copy)
+struct Rot { s: f64 = 0.0, c: f64 = 1.0 }
+fn Rot.of(a: f64) -> Rot {
+    let (s, c) = std.f64.sin_cos(a)
+    Rot { s, c }
+}
+fn Rot.turn(q: Rot, v: V2) -> V2 { V2 { x: q.c * v.x - q.s * v.y, y: q.s * v.x + q.c * v.y } }
+fn Rot.back(q: Rot, v: V2) -> V2 { V2 { x: q.c * v.x + q.s * v.y, y: -q.s * v.x + q.c * v.y } }
+
+@derive(Copy)
+struct Xf { p: V2 = V2 {}, q: Rot = Rot {} }
+fn Xf.out(m: Xf, v: V2) -> V2 {
+    V2 { x: m.q.c * v.x - m.q.s * v.y + m.p.x, y: m.q.s * v.x + m.q.c * v.y + m.p.y }
+}
+fn Xf.into(m: Xf, v: V2) -> V2 { m.q.back(v.sub(m.p)) }
+/// The frame `b` as `a` sees it.
+fn Xf.see(a: Xf, b: Xf) -> Xf {
+    Xf {
+        p: a.q.back(b.p.sub(a.p)),
+        q: Rot { s: a.q.c * b.q.s - a.q.s * b.q.c, c: a.q.c * b.q.c + a.q.s * b.q.s },
+    }
+}
+/// The frame of a body from the place of its center of mass.
+fn Xf.at(center: V2, angle: f64, local_center: V2) -> Xf {
+    let q = Rot.of(angle)
+    Xf { p: center.sub(q.turn(local_center)), q }
+}
+
+/// The path of the center of mass in a step: from `c0`, `a0` at the part `alpha0` of the step, to `c`, `a` at its end.
+@derive(Copy)
+struct Sweep {
+    local_center: V2 = V2 {}
+    c0: V2 = V2 {}
+    c: V2 = V2 {}
+    a0: f64 = 0.0
+    a: f64 = 0.0
+    alpha0: f64 = 0.0
+}
+fn Sweep.xf(s: Sweep, beta: f64) -> Xf {
+    Xf.at(mix(1.0 - beta, s.c0, beta, s.c), (1.0 - beta) * s.a0 + beta * s.a, s.local_center)
+}
+fn Sweep.set_xf(mut s: Sweep, m: Xf) {
+    let c = s.local_center
+    s.set_local_center(c, m)
+    s.a = std.f64.atan2(m.q.s, m.q.c)
+    s.a0 = s.a
+}
+fn Sweep.set_local_center(mut s: Sweep, local: V2, m: Xf) {
+    s.local_center = local
+    s.c = m.out(local)
+    s.c0 = s.c
+}
+fn Sweep.advance(mut s: Sweep, alpha: f64) {
+    let beta = (alpha - s.alpha0) / (1.0 - s.alpha0)
+    s.c0 = mix(beta, s.c, 1.0 - beta, s.c0)
+    s.a0 = beta * s.a + (1.0 - beta) * s.a0
+    s.alpha0 = alpha
+}
+fn Sweep.normalize(mut s: Sweep) {
+    let part = (s.a0 + std.f64.PI) % (std.f64.PI + std.f64.PI)
+    let a0 = part + (if part < 0.0 { std.f64.PI } else { -std.f64.PI })
+    s.a -= s.a0 - a0
+    s.a0 = a0
+}
+fn Sweep.is_finite(s: Sweep) -> bool {
+    let sum = s.local_center.x + s.local_center.y + s.c0.x + s.c0.y + s.c.x + s.c.y + s.a0 + s.a + s.alpha0
+    sum.is_finite()
+}
+
+@derive(Copy)
+struct Aabb { lo: V2 = V2 {}, hi: V2 = V2 {} }
+fn Aabb.of(a: V2, b: V2) -> Aabb {
+    Aabb { lo: V2 { x: less(a.x, b.x), y: less(a.y, b.y) }, hi: V2 { x: more(a.x, b.x), y: more(a.y, b.y) } }
+}
+fn Aabb.join(a: Aabb, b: Aabb) -> Aabb {
+    Aabb {
+        lo: V2 { x: less(a.lo.x, b.lo.x), y: less(a.lo.y, b.lo.y) },
+        hi: V2 { x: more(a.hi.x, b.hi.x), y: more(a.hi.y, b.hi.y) },
+    }
+}
+fn Aabb.grow(a: Aabb, r: f64) -> Aabb {
+    Aabb { lo: V2 { x: a.lo.x - r, y: a.lo.y - r }, hi: V2 { x: a.hi.x + r, y: a.hi.y + r } }
+}
+fn Aabb.contains(a: Aabb, b: Aabb) -> bool {
+    a.lo.x <= b.lo.x && a.lo.y <= b.lo.y && b.hi.x <= a.hi.x && b.hi.y <= a.hi.y
+}
+fn Aabb.overlaps(a: Aabb, b: Aabb) -> bool {
+    !(b.lo.x - a.hi.x > 0.0 || b.lo.y - a.hi.y > 0.0 || a.lo.x - b.hi.x > 0.0 || a.lo.y - b.hi.y > 0.0)
+}
+fn Aabb.perimeter(a: Aabb) -> f64 { 2.0 * (a.hi.x - a.lo.x + a.hi.y - a.lo.y) }

@@ -1,0 +1,146 @@
+/// All particles of the game. They live on the CPU, because they fall on the real road. A few thousand cost little.
+namespace afterglow.fx
+
+@derive(Copy)
+pub struct Grain {
+    kind: f32
+    x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0
+    vx: f32 = 0.0, vy: f32 = 0.0, vz: f32 = 0.0
+    /// Below 0: it waits.
+    age: f32 = 0.0
+    life: f32 = 1.0
+    size: f32 = 0.05
+    /// Its size at the end, as a factor.
+    grow: f32 = 1.0
+    color: math.Vec3 = math.Vec3.ONE
+    /// Alpha of dust, chunks and drops. Power of light.
+    power: f32 = 1.0
+    gravity: f32 = 0.0
+    drag: f32 = 0.0
+    /// 0 is round, near 1 it lies flat on the ground.
+    flat: f32 = 0.0
+    /// Speed that stays after a bounce. 0: it goes through the ground.
+    bounce: f32 = 0.0
+    seed: f32 = 0.0
+}
+
+const MOST: u64 = 5000
+
+pub struct Pool {
+    all: Vec<Grain> = []
+    rand: nullblood.feel.Rand = nullblood.feel.Rand.stream(3, 41)
+    /// The part of the dust and the sparks that is born, 0 to 1. Rings and flashes always come: they are signs.
+    amount: f32 = 1.0
+    /// The power of the flashes. Less for a player who does not want them.
+    flash: f32 = 1.0
+}
+
+fn Pool.add(mut p: Pool, g: Grain) {
+    if p.all.len() >= MOST || (p.amount < 1.0 && (g.kind < RING || g.kind > FLASH) && !p.rand.chance(p.amount)) { return }
+    p.all.push(g)
+    let i = p.all.len() - 1
+    p.all[i].seed = p.rand.unit() * 0.999
+    if g.kind == FLASH { p.all[i].power = g.power * p.flash }
+}
+
+/// `hub` is where the charge goes, and it moves with `speed`.
+fn Pool.step(mut p: Pool, ground: Contour, hub: math.Vec3, speed: math.Vec3, dt: f32) {
+    let i: u64 = 0
+    while i < p.all.len() {
+        let g = p.all[i]
+        g.age += dt
+        if g.age >= g.life {
+            p.all[i] = p.all[p.all.len() - 1]
+            let _ = p.all.pop() ?? g
+            continue
+        }
+        if g.age > 0.0 { g.move_on(ground, hub, speed, dt) }
+        p.all[i] = g
+        i += 1
+    }
+}
+
+priv fn Grain.move_on(mut g: Grain, ground: Contour, hub: math.Vec3, speed: math.Vec3, dt: f32) {
+    if g.kind == HOME {
+        let u = g.age / g.life
+        let pull = std.f32.min(1.0, dt * (2.0 + 26.0 * u * u))
+        g.x += speed.x * dt + g.vx * dt * (1.0 - u) + (hub.x - g.x) * pull
+        g.y += speed.y * dt + g.vy * dt * (1.0 - u) + (hub.y - g.y) * pull
+        g.z += (hub.z - g.z) * pull
+        return
+    }
+    let keep = 1.0 / (1.0 + g.drag * dt)
+    g.vx = g.vx * keep
+    g.vy = (g.vy - g.gravity * dt) * keep
+    g.vz = g.vz * keep
+    let old = g.y
+    g.x += g.vx * dt
+    g.y += g.vy * dt
+    g.z += g.vz * dt
+    if g.bounce <= 0.0 || g.vy > 0.0 { return }
+    let floor = ground.under(g.x) + g.size * 0.6
+    // Only from above: under a roof the sample is the roof.
+    if g.y < floor && old > floor - 0.35 {
+        g.y = floor
+        g.vy = 0.0 - g.vy * g.bounce
+        g.vx = g.vx * 0.72
+        g.vz = g.vz * 0.72
+        if g.vy < 0.5 {
+            g.vy = 0.0
+            g.vx = g.vx * 0.5
+        }
+    }
+}
+
+/// How the cards look at the camera, and the light in the air.
+@derive(Copy)
+struct Eye { right: math.Vec3, up: math.Vec3 }
+
+fn Pool.write(p: Pool, mut out: [f32], from: u64, eye: Eye, air: AirLight) {
+    let at = from
+    for g in p.all {
+        g.write(mut out, at, eye, air)
+        at += 1
+    }
+}
+
+priv fn Grain.write(g: Grain, mut out: [f32], index: u64, eye: Eye, air: AirLight) {
+    let u = std.f32.max(g.age, 0.0) / g.life
+    let left = 1.0 - u
+    let size = if g.age < 0.0 { 0.0 } else { g.size * (1.0 + (g.grow - 1.0) * (1.0 - left * left)) }
+    let at = math.Vec3.new(g.x, g.y, g.z)
+    let color = g.color
+    // Half length along its way, and half width.
+    let (long, wide) = (size, size)
+    let (c, s): (f32, f32) = (1.0, 0.0)
+    if g.kind == DROP || g.kind == SPARK || g.kind == STREAK || g.kind == HOME {
+        let (dx, dy) = (g.vx, g.vy)
+        let fast = (dx * dx + dy * dy).sqrt()
+        if fast > 0.01 {
+            c = dx / fast
+            s = dy / fast
+        }
+        long = if g.kind == DROP { size + fast * 0.02 } else if g.kind == STREAK { 0.25 + fast * 0.05 } else { size + fast * 0.022 }
+    } else if g.kind != RING && g.kind != FLASH && g.kind != DOT {
+        let turn = g.seed * 6.28 + (g.seed - 0.5) * g.age * (if g.kind == CHUNK { 22.0 } else { 1.0 })
+        let (a, b) = std.f32.sin_cos(turn)
+        s = a
+        c = b
+        if g.kind == BOLT { wide = size * 0.4 }
+    }
+    if g.kind == DUST {
+        // A puff grows up from the ground, not into it.
+        at.y += (size - g.size) * (1.0 - g.flat) * 0.75
+        color = color.mul(air.at(g.x, g.y))
+    } else if g.kind < DOT { color = color.mul(air.at(g.x, g.y)) }
+    let x = eye.right.scale(c * long).add(eye.up.scale(s * long * (1.0 - g.flat)))
+    let y = eye.right.scale(-s * wide).add(eye.up.scale(c * wide * (1.0 - g.flat)))
+    let k = g.power
+    // The color has 8 bits and ends at 1, so the rest goes into the power of a light.
+    if g.kind >= DOT {
+        let most = std.f32.max(color.x, std.f32.max(color.y, color.z))
+        color = color.scale(1.0 / std.f32.max(most, 0.001))
+        k *= most
+    }
+    put_card(mut out, index, at, x, y, math.Vec4.new(g.kind + g.seed, u, packed(color), k))
+}

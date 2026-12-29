@@ -1,0 +1,117 @@
+/// The camera behind the drop. It follows with a delay, looks at the path ahead, and does not swing.
+namespace gilt
+
+pub struct Rig {
+    pub shake: nullblood.feel.Shake = nullblood.feel.Shake {}
+    eye: math.Vec3 = math.Vec3.ZERO
+    look: math.Vec3 = math.Vec3.ZERO
+    /// 0 is the title picture, 1 is the play camera.
+    pub start: f32 = 0.0
+    /// 0 to 1 after the win: the camera goes up and shows the golden island.
+    pub finish: f32 = 0.0
+    wide: f32 = 0.0
+    /// The camera leans into a curve, and its turn comes a little late.
+    yaw: nullblood.feel.SpringAngle = nullblood.feel.SpringAngle {}
+    fresh: bool = true
+}
+
+const BEHIND: f32 = 8.0
+const PATH_PULL: f32 = 0.6
+
+/// `along` of the world goes in steps. This gives the exact place, so that the camera does not shake.
+pub fn path_behind(w: World, drop: math.Vec3) -> math.Vec3 {
+    let mark = w.level.mark(w.along)
+    w.level.line(w.along + drop.sub(mark.at).dot(ahead(mark.heading)) - BEHIND)
+}
+
+/// What the rig needs from the world, between two ticks.
+@derive(Copy)
+pub struct Shot {
+    pub drop: math.Vec3
+    /// The place on the centre line of the path that is `BEHIND` metres back.
+    pub path: math.Vec3
+    pub speed: f32
+    pub yaw: f32
+    pub phase: Phase
+    /// Width divided by height of the picture.
+    pub aspect: f32
+    /// Seconds since the page opened.
+    pub time: f32
+}
+
+/// The next picture follows without a delay.
+pub fn Rig.cut(mut r: Rig) { r.fresh = true }
+
+pub fn Rig.step(mut r: Rig, shot: Shot, dt: f32, motion: f32 = 1.0) -> nullblood.r3d.Camera {
+    r.shake.step(dt)
+    // A tall picture sees less to the sides, so the camera goes back and up.
+    let tall = std.f32.clamp((1.25 - shot.aspect) / 0.7, 0.0, 1.0)
+    let fast = std.f32.clamp(shot.speed / 9.0, 0.0, 1.5)
+    r.wide += (fast - r.wide) * (1.0 - std.f32.exp(-2.5 * dt))
+    let back = 7.5 + 4.3 * tall + r.wide
+    let up = 4.2 + 3.3 * tall
+    if r.fresh { r.yaw = nullblood.feel.SpringAngle.at(shot.yaw) }
+    r.yaw.to = shot.yaw
+    r.yaw.step(nullblood.feel.Spring { hz: 1.7, damping: 1.0 }, dt)
+    let way = ahead(r.yaw.x)
+    let behind = shot.drop.sub(way.scale(back))
+    // The camera goes along the path, and not over the corner. So it goes through the middle of each arch.
+    // It takes only half of the height of a flight.
+    let on = shot.path.sub(shot.drop)
+    let far = std.f32.max(std.f32.hypot(on.x, on.z), 1.0)
+    let line = shot.drop.add(math.Vec3.new(on.x, 0.0, on.z).scale(back / far))
+    let place = behind.lerp(line, PATH_PULL)
+    let eye = math.Vec3.new(place.x, (shot.drop.y + shot.path.y + DROP_RADIUS) * 0.5 + up, place.z)
+    let look = shot.drop.add(way.scale(3.2 + r.wide * 1.2)).add(math.Vec3.new(0.0, 0.5, 0.0))
+    if r.fresh {
+        r.eye = eye
+        r.look = look
+        r.fresh = false
+    }
+    let k = 1.0 - std.f32.exp(-7.0 * dt)
+    let slow = 1.0 - std.f32.exp(-5.0 * dt)
+    r.eye = math.Vec3.new(r.eye.x + (eye.x - r.eye.x) * k, r.eye.y + (eye.y - r.eye.y) * slow, r.eye.z + (eye.z - r.eye.z) * k)
+    r.look = math.Vec3.new(r.look.x + (look.x - r.look.x) * k, r.look.y + (look.y - r.look.y) * slow, r.look.z + (look.z - r.look.z) * k)
+    let begun: f32 = if shot.phase == .Title { 0.0 } else { 1.0 }
+    r.start = if begun == 0.0 { 0.0 } else { std.f32.min(r.start + dt / 1.3, 1.0) }
+    r.finish = if shot.phase == .Won { std.f32.min(r.finish + dt / 10.0, 1.0) } else { 0.0 }
+
+    let c = nullblood.r3d.Camera { eye: r.eye, target: r.look, fov: 0.84 + 0.14 * r.wide + 0.12 * tall }
+    if r.start < 1.0 {
+        // The title: low and near, with a slow drift.
+        // The drop is in the middle of the low third. The moon stands to the right of the words, and in a tall
+        // picture it is outside.
+        let turn = -0.20 + 0.12 * tall + (shot.time * 0.11).sin() * 0.05
+        let far = 4.6 + 2.0 * tall
+        let way = ahead(shot.yaw + turn)
+        let eye = shot.drop.sub(way.scale(far)).add(math.Vec3.new(0.0, 1.0, 0.0))
+        let look = shot.drop.add(way.scale(3.0)).add(math.Vec3.new(0.0, 0.95, 0.0))
+        let t = ease(r.start)
+        c = nullblood.r3d.Camera { eye: eye.lerp(c.eye, t), target: look.lerp(c.target, t), fov: 0.78 + (c.fov - 0.78) * t }
+    }
+    if r.finish > 0.0 {
+        // The end: low behind the drop while the sun comes up in the ring, then around and up until the
+        // whole island is in the picture.
+        let low = ease(std.f32.clamp(r.finish / 0.12, 0.0, 1.0))
+        let way = ahead(shot.yaw)
+        c.eye = c.eye.lerp(shot.drop.sub(way.scale(8.6 + 3.0 * tall)).add(math.Vec3.new(0.0, 1.7, 0.0)), low)
+        c.target = c.target.lerp(shot.drop.add(way.scale(10.0)).add(math.Vec3.new(0.0, 3.4, 0.0)), low)
+        let t = ease(std.f32.clamp((r.finish - 0.36) / 0.64, 0.0, 1.0))
+        let a = shot.yaw + t * 1.9
+        // The card needs a place: beside the island in a wide picture, and below it in a tall one.
+        let room = right_of(a).scale(-22.0 * (1.0 - tall)).sub(ahead(a).scale(20.0 * tall))
+        let middle = shot.drop.lerp(room, t)
+        let eye = middle.sub(ahead(a).scale(9.6 + 40.0 * t)).add(math.Vec3.new(0.0, 2.0 + 74.0 * t + 34.0 * tall * t, 0.0))
+        let blend = std.f32.min(t * 5.0, 1.0)
+        c.eye = c.eye.lerp(eye, blend)
+        c.target = c.target.lerp(middle, blend)
+    }
+    let s = r.shake.turn3(motion)
+    let line = c.target.sub(c.eye)
+    let turned = math.Quat.from_rotation_y(s.x).mul(math.Quat.from_axis_angle(right_of(shot.yaw), s.y)).mul_vec3(line)
+    c.target = c.eye.add(turned)
+    c.roll = s.z + std.f32.clamp(wrap(shot.yaw - r.yaw.x) * 0.16, -0.05, 0.05) * r.start * (1.0 - r.finish)
+    c
+}
+
+pub fn ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }

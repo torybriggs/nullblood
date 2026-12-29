@@ -1,0 +1,91 @@
+namespace nullblood.post
+
+/// Project a finite ray, then walk the line in UV and reversed depth.
+/// Only the change from the filtered sky reflection is added to the scene.
+const REFLECTIONS: str = r"
+@group(0) @binding(3) var scene: texture_2d<f32>;
+@group(0) @binding(4) var normals: texture_2d<f32>;
+@group(0) @binding(5) var material: texture_2d<f32>;
+@group(0) @binding(6) var sky: texture_cube<f32>;
+@group(0) @binding(7) var linearSampler: sampler;
+
+fn receive(p: vec2i) -> bool {
+    return textureLoad(maskMap,p,0).a < 0.56;
+}
+
+fn project(world: vec3f) -> vec3f {
+    let q = frame.clip*vec4f(world,1);
+    return vec3f(q.xy*vec2f(0.5,-0.5)/q.w+0.5,q.z/q.w);
+}
+
+fn trace(a: vec3f, b: vec3f) -> vec3f {
+    let line = b-a;
+    // Stop at the first screen edge. This also bounds steps for rays toward the eye.
+    let edge = select(vec2f(0),vec2f(1),line.xy>=vec2f(0));
+    let span = abs(edge-a.xy)/max(abs(line.xy),vec2f(1e-6));
+    let extent = line*min(1.0,min(span.x,span.y));
+    let pixels = length(extent.xy*frame.size.xy);
+    if (pixels<3.0) { return vec3f(0); }
+    var lo = 0.0;
+    let size = frame.size.xy;
+    for (var i=1; i<=32; i++) {
+        let t = f32(i)/32.0;
+        var hi = t*(0.25+0.75*t);
+        let q = a+hi*extent;
+        if (any(q.xy<=vec2f(0)) || any(q.xy>=vec2f(1))) { break; }
+        let z = textureLoad(zmap,vec2i(q.xy*size),0);
+        if (z>q.z && hi*pixels>1.5) {
+            // Find the first depth crossing. Reject large jumps at silhouettes.
+            for (var j=0; j<5; j++) {
+                let mid = (lo+hi)*0.5;
+                let m = a+mid*extent;
+                if (textureLoad(zmap,vec2i(m.xy*size),0)>m.z) { hi=mid; }
+                else { lo=mid; }
+            }
+            let hit = a+hi*extent;
+            let surface = textureLoad(zmap,vec2i(hit.xy*size),0);
+            let diff = (surface-hit.z)/max(surface,1e-6);
+            let border = min(hit.xy,1.0-hit.xy);
+            let confidence = (1-smoothstep(0.008,0.05,diff))*smoothstep(0.0,0.07,min(border.x,border.y));
+            if (diff>=0 && diff<0.05 && hi*pixels>2.0) { return vec3f(hit.xy,confidence); }
+            break;
+        }
+        lo = hi;
+    }
+    return vec3f(0);
+}
+
+fn lookup(uv: vec2f) -> vec3f {
+    return textureSampleLevel(scene,linearSampler,clamp(uv,frame.size.zw,1-frame.size.zw),0).rgb;
+}
+
+@fragment fn gather_light(v: Pixel) -> @location(0) vec4f {
+    let p = fullPixel(v);
+    let z = textureLoad(zmap,p,0);
+    let empty = vec4f(vec3f(0),z);
+    let m = textureLoad(material,p,0);
+    if (z<=0.0 || m.a>=0.56 || max(m.r,max(m.g,m.b))<0.025) { return empty; }
+    let vn = octDecode(textureLoad(normals,p,0).rg);
+    let n = vn.x*frame.right.xyz + vn.y*frame.up.xyz - vn.z*frame.ahead.xyz;
+    let view = eyeRay(p);
+    let ray = reflect(normalize(view),n);
+    let distance = frame.eye.w/z;
+    let world = frame.eye.xyz+view*distance+n*max(0.028,0.002*distance);
+    let reach = min(48.0,(distance-1.5*frame.eye.w)/max(0.0001,-dot(ray,frame.ahead.xyz)));
+    if (reach<0.1) { return empty; }
+    let a = project(world);
+    if (any(a.xy<=vec2f(0)) || any(a.xy>=vec2f(1))) { return empty; }
+    let hit = trace(a,project(world+ray*reach));
+    if (hit.z<=0) { return empty; }
+    let radius = min(9.0,0.25*m.a*m.a*length((hit.xy-a.xy)*frame.size.xy));
+    let dx = frame.size.zw*vec2f(0.83,0.56)*radius;
+    let dy = frame.size.zw*vec2f(-0.56,0.83)*radius;
+    let local = 0.4*lookup(hit.xy)+0.15*(lookup(hit.xy+dx)+lookup(hit.xy-dx)+lookup(hit.xy+dy)+lookup(hit.xy-dy));
+    let bent = normalize(mix(ray,n,m.a*m.a*0.6));
+    let own = textureLoad(scene,p,0); // Alpha: the part of the sky that the surface reflects.
+    let fallback = textureSampleLevel(sky,linearSampler,bent,m.a*5).rgb*frame.tune.y*own.a;
+    let k = saturate(settings.x)*hit.z*(1-smoothstep(0.24,0.56,m.a));
+    let change = (min(local,vec3f(30))-fallback)*m.rgb;
+    return vec4f(max(change,-own.rgb)*k,z);
+}
+"

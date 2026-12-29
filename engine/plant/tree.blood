@@ -1,0 +1,230 @@
+/// The shapes of trees and bushes: branches that divide, and cards with leaves at their ends.
+namespace nullblood.plant
+
+@derive(Copy, Eq)
+pub enum TreeKind { Oak, Maple, Birch, Pine, Willow, Bush }
+
+/// A tree that this code grows. The same values give the same tree.
+@derive(Copy)
+pub struct Tree {
+    pub kind: TreeKind = .Oak
+    /// Meters. 0 is the usual height of the kind.
+    pub height: f32 = 0.0
+    pub seed: u32 = 1
+    /// The color goes from `leaf` to `other` from leaf to leaf. Black is the usual color of the kind.
+    pub leaf: math.Vec3 = math.Vec3.ZERO
+    pub other: math.Vec3 = math.Vec3.ZERO
+    pub bark: math.Vec3 = math.Vec3.ZERO
+    /// How many leaves: 1 is full, 0.4 is thin, 0 is a winter tree.
+    pub full: f32 = 1.0
+}
+
+/// The picture of leaves on a card: a layer of `LEAF_CODE`.
+fn TreeKind.layer(k: TreeKind) -> u32 { match k { .Oak => 0u32, .Maple => 4u32, .Birch => 1u32, .Pine => 2u32, .Willow => 3u32, .Bush => 0u32 } }
+
+fn Tree.tall(t: Tree) -> f32 {
+    if t.height > 0.0 { return t.height }
+    match t.kind { .Oak => 7.0f32, .Maple => 7.5f32, .Birch => 8.5f32, .Pine => 10.0f32, .Willow => 7.0f32, .Bush => 1.4f32 }
+}
+
+fn Tree.colors(t: Tree) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let (leaf, other, bark) = match t.kind {
+        .Oak => (0x55782Bu32, 0x9AA93Fu32, 0x5B4636u32), .Maple => (0xA8321Au32, 0xE08B2Cu32, 0x54443Au32), .Birch => (0x86A03Cu32, 0xD2BF4Eu32, 0xD9D3C6u32), .Pine => (0x22402Fu32, 0x4A6A44u32, 0x5A3F30u32)
+        .Willow => (0x7E9A42u32, 0xB3BD5Eu32, 0x64543Fu32), .Bush => (0x44692Fu32, 0x86A045u32, 0x4C3B2Eu32)
+    }
+    (pick(t.leaf, leaf), pick(t.other, other), pick(t.bark, bark))
+}
+
+priv fn pick(mine: math.Vec3, usual: u32) -> math.Vec3 { if mine.length_sq() > 0.0 { mine } else { nullblood.r3d.rgb(usual) } }
+
+/// Wood and leaves in object space. Leaves have `Shape.count` 4 for each card.
+struct Grown { wood: nullblood.r3d.Shape, leaves: nullblood.r3d.Shape }
+
+/// What the branches need while they grow. `skip` of each `skip` cards one stays, and it is larger.
+struct Growth { out: Grown, rand: nullblood.feel.Rand, sides: u32, skip: u32, cards: u32 = 0, crown: math.Vec3, full: f32 }
+
+/// A bush has few cards, so it keeps more of them: very large cards show outside it.
+/// `level` 0 is the full tree. Each level more has fewer sides and fewer, larger cards at the same places.
+fn grow(t: Tree, level: u32) -> Grown {
+    let tall = t.tall()
+    let g = Growth {
+        out: Grown { wood: nullblood.r3d.Shape.new(), leaves: nullblood.r3d.Shape.new() }, rand: nullblood.feel.Rand.stream(t.seed, 71)
+        sides: [9u32, 6, 4, 3][level.to_u64()], skip: if t.kind == .Bush { [1u32, 2, 3, 4][level.to_u64()] } else { [1u32, 2, 5, 12][level.to_u64()] }, crown: math.Vec3.new(0.0, tall * 0.62, 0.0), full: t.full
+    }
+    match t.kind {
+        .Oak => g.broad(tall, 0.42, 0.3)
+        .Maple => g.broad(tall, 0.31, 0.62)
+        .Birch => g.birch(tall)
+        .Pine => g.pine(tall)
+        .Willow => g.willow(tall)
+        .Bush => g.bush(tall)
+    }
+    g.out
+}
+
+/// A direction at a right angle to `v`.
+priv fn across(v: math.Vec3) -> math.Vec3 { v.cross(if v.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero() }
+
+/// A direction from the angle around the trunk and the rise above the ground.
+priv fn way(around: f32, rise: f32) -> math.Vec3 { math.Vec3.new(around.cos() * rise.cos(), rise.sin(), around.sin() * rise.cos()) }
+
+/// A crown of flat clusters with sky between them: branches leave the trunk from a third of its height, and each one carries three clusters.
+/// `wide` is the reach of the lowest branches as a part of the height, and `rise` their angle.
+priv fn Growth.broad(mut g: Growth, tall: f32, wide: f32, rise: f32) {
+    let low = g.limb(math.Vec3.ZERO, way(g.rand.range(0.0, 6.28), 1.52), tall * 0.3, tall * 0.03, tall * 0.022, 3, 0.0)
+    let high = g.limb(low, way(g.rand.range(0.0, 6.28), 1.4), tall * 0.5, tall * 0.021, tall * 0.004, 5, 0.1)
+    let turn = g.rand.range(0.0, 6.28)
+    let arms: u32 = 8
+    for i in 0..arms {
+        let k = i.to_f32() / (arms - 1).to_f32()
+        let around = turn + i.to_f32() * 2.4 + g.rand.spread() * 0.35
+        let start = low.lerp(high, k * 0.8 - 0.02)
+        let long = tall * wide * (1.0 - 0.6 * k) * g.rand.range(0.8, 1.15)
+        let end = g.limb(start, way(around, rise + 0.5 * k), long, tall * (0.013 - 0.006 * k), tall * 0.005, 4, 0.2)
+        for t in 0u32..3 {
+            let side = around + (t.to_f32() - 1.0) * 0.9 + g.rand.spread() * 0.3
+            let twig = g.limb(start.lerp(end, 0.55 + 0.22 * t.to_f32()), way(side, g.rand.range(0.15, 0.7)), long * g.rand.range(0.3, 0.5), tall * 0.005, tall * 0.002, 2, 0.1)
+            g.puff(twig, tall * g.rand.range(0.07, 0.1), 15, tall * 0.062, 0.55)
+        }
+    }
+    g.puff(high.add(math.Vec3.new(0.0, tall * 0.02, 0.0)), tall * 0.1, 22, tall * 0.062, 0.75)
+}
+
+priv fn Growth.birch(mut g: Growth, tall: f32) {
+    let lean = way(g.rand.range(0.0, 6.28), 1.48)
+    let up = math.Vec3.ZERO
+    for i in 0u32..5 {
+        let k = i.to_f32() / 5.0
+        let next = g.limb(up, lean.lerp(math.Vec3.Y, k).add(math.Vec3.new(g.rand.spread(), 0.0, g.rand.spread()).scale(0.05)), tall * 0.19, tall * (0.017 - 0.013 * k), tall * (0.0144 - 0.013 * k), 2, 0.0)
+        if i > 0 {
+            for j in 0u32..5 {
+                let from = up.lerp(next, j.to_f32() / 5.0)
+                let around = (i * 5 + j).to_f32() * 2.4 + g.rand.spread() * 0.4
+                let long = tall * (0.2 - 0.13 * k) * g.rand.range(0.8, 1.2)
+                let end = g.limb(from, way(around, 0.75), long, tall * 0.0045, tall * 0.0015, 3, -0.35)
+                g.puff(end, tall * 0.055, 6, tall * 0.085)
+                g.puff(from.lerp(end, 0.6), tall * 0.045, 4, tall * 0.08)
+            }
+        }
+        up = next
+    }
+    g.puff(up, tall * 0.05, 8, tall * 0.08)
+}
+
+priv fn Growth.pine(mut g: Growth, tall: f32) {
+    let _ = g.limb(math.Vec3.ZERO, math.Vec3.Y, tall * 0.95, tall * 0.02, tall * 0.002, 5, 0.0, 0.0)
+    let rings: u32 = 17
+    for i in 0..rings {
+        let k = i.to_f32() / rings.to_f32()
+        let y = tall * (0.13 + 0.83 * k)
+        let long = tall * 0.25 * (1.0 - k).pow(0.85) + tall * 0.022
+        let arms: u32 = 8 - i / 4
+        for j in 0..arms {
+            let around = j.to_f32() / arms.to_f32() * 6.2832 + i.to_f32() * 0.7 + g.rand.spread() * 0.2
+            // A low branch hangs, and a high one looks up.
+            let out = way(around, -0.34 + 0.75 * k)
+            let start = math.Vec3.new(0.0, y + g.rand.spread() * tall * 0.014, 0.0)
+            let reach = long * g.rand.range(0.8, 1.12)
+            let side = out.cross(math.Vec3.Y).normalize_or_zero()
+            let light = 0.35 + 0.6 * k + g.rand.spread() * 0.08
+            // Two fans of needles that hang on each side, like a roof, and one that stands on the branch.
+            for s in [1.0f32, -1.0f32] {
+                let across = side.scale(s).add(math.Vec3.new(0.0, -0.55, 0.0)).normalize_or_zero()
+                g.card(start.add(out.scale(reach * 0.5)).add(across.scale(reach * 0.17)), out.scale(reach * 0.54), across.scale(reach * 0.22 * s), out.scale(0.8).add(side.scale(0.5 * s)).add(math.Vec3.Y.scale(0.7)), light, false)
+            }
+            g.card(start.add(out.scale(reach * 0.42)), out.scale(reach * 0.5), side.cross(out).scale(reach * 0.17), out.add(math.Vec3.Y.scale(0.5)), light * 0.8, false)
+        }
+    }
+    for j in 0u32..2 { g.card(math.Vec3.new(0.0, tall * 0.96, 0.0), math.Vec3.Y.scale(tall * 0.06), way(j.to_f32() * 1.57, 0.0).scale(tall * 0.01), way(j.to_f32() * 1.57 + 1.57, 0.4), 1.0, false) }
+}
+
+priv fn Growth.willow(mut g: Growth, tall: f32) {
+    let top = g.limb(math.Vec3.ZERO, way(g.rand.range(0.0, 6.28), 1.42), tall * 0.4, tall * 0.045, tall * 0.03, 4, 0.0)
+    for i in 0u32..8 {
+        let around = i.to_f32() * 2.4 + g.rand.spread() * 0.2
+        let end = g.limb(top, way(around, g.rand.range(0.6, 1.25)), tall * g.rand.range(0.34, 0.46), tall * 0.02, tall * 0.006, 5, -0.2)
+        for k in 0u32..15 {
+            // Strands that hang from the outer half of the branch.
+            let from = top.lerp(end, g.rand.range(0.45, 1.05)).add(math.Vec3.new(g.rand.spread(), g.rand.spread() * 0.4, g.rand.spread()).scale(tall * 0.1))
+            let long = std.f32.min(tall * g.rand.range(0.2, 0.34), from.y * 0.42)
+            let face = way(around + g.rand.spread() * 1.4, 0.25)
+            let across = math.Vec3.Y.cross(face).normalize_or_zero()
+            g.card(from.sub(math.Vec3.Y.scale(long * 0.92)), math.Vec3.new(0.0, 0.0 - long, 0.0), across.scale(tall * 0.055), face, if k < 5 { 0.6 } else { 1.0 }, false)
+        }
+        g.puff(end, tall * 0.1, 5, tall * 0.09)
+    }
+}
+
+priv fn Growth.bush(mut g: Growth, tall: f32) {
+    g.crown = math.Vec3.new(0.0, tall * 0.15, 0.0)
+    for i in 0u32..11 {
+        let (around, away) = (i.to_f32() * 2.4, tall * 0.52 * (i.to_f32() / 11.0).sqrt())
+        let at = math.Vec3.new(around.cos() * away, tall * (0.62 - 0.34 * (away / (tall * 0.52)).pow(2.0)) * g.rand.range(0.85, 1.1), around.sin() * away)
+        let _ = g.limb(math.Vec3.new(at.x * 0.15, 0.0, at.z * 0.15), at.normalize_or_zero(), at.length() * 0.9, tall * 0.014, tall * 0.004, 2, 0.0)
+        g.puff(at, tall * 0.23, 12, tall * 0.26)
+    }
+}
+
+/// A round branch from `from`. It bends up (`rise` above 0) or down along its length, and `stray` makes it less straight. Gives its end.
+priv fn Growth.limb(mut g: Growth, from: math.Vec3, along: math.Vec3, long: f32, thick: f32, thin: f32, steps: u32, rise: f32, stray: f32 = 0.13) -> math.Vec3 {
+    let at = from
+    let to = along.normalize_or_zero()
+    // The two axes of each ring turn with the branch, so that it does not twist.
+    let side = across(to)
+    let first = g.out.wood.count()
+    let ring = g.sides + 1
+    let bark: f32 = 0.0
+    for i in 0..=steps {
+        let k = i.to_f32() / steps.to_f32()
+        let other = to.cross(side).normalize_or_zero()
+        side = other.cross(to).normalize_or_zero()
+        let r = thick + (thin - thick) * k
+        for j in 0..ring {
+            let (sn, cs) = (j.to_f32() / g.sides.to_f32() * 6.2831853).sin_cos()
+            let out = side.scale(cs).add(other.scale(sn))
+            // The foot of a trunk is wider.
+            let foot = if from.y == 0.0 && i == 0 { 1.5 } else { 1.0 }
+            let _ = g.out.wood.vertex(at.add(out.scale(r * foot)), out, j.to_f32() / g.sides.to_f32(), bark)
+        }
+        if i == steps { break }
+        let step = long / steps.to_f32()
+        bark += step
+        at = at.add(to.scale(step))
+        to = to.add(math.Vec3.new(g.rand.spread() * stray, rise / steps.to_f32() + g.rand.spread() * stray * 0.5, g.rand.spread() * stray)).normalize_or_zero()
+    }
+    for i in 0..steps { for j in 0..g.sides { let a = first + i * ring + j; g.out.wood.quad(a, a + 1, a + ring, a + ring + 1) } }
+    at
+}
+
+/// A ball of cards, lower with `flat` below 1. Their light comes from the direction out of the ball and of the crown, so the crown looks round and soft.
+priv fn Growth.puff(mut g: Growth, center: math.Vec3, radius: f32, count: u32, size: f32, flat: f32 = 1.0) {
+    for _ in 0..count {
+        let out = way(g.rand.range(0.0, 6.2832), std.f32.asin(g.rand.range(-0.75, 1.0)))
+        let deep = g.rand.range(0.35, 1.0)
+        let at = center.add(math.Vec3.new(out.x, out.y * flat, out.z).scale(radius * deep))
+        let away = at.sub(g.crown).normalize_or_zero()
+        let normal = out.scale(0.55).add(away).add(math.Vec3.Y.scale(0.25))
+        let face = out.add(math.Vec3.new(g.rand.spread(), g.rand.spread(), g.rand.spread()).scale(0.7)).normalize_or_zero()
+        let u = across(face)
+        let v = face.cross(u)
+        let (sn, cs) = g.rand.range(0.0, 6.2832).sin_cos()
+        let s = size * g.rand.range(0.8, 1.2)
+        g.card(at, u.scale(cs * s).add(v.scale(sn * s)), v.scale(cs * s).sub(u.scale(sn * s)), normal, 0.35 + 0.65 * deep * std.f32.clamp(0.75 + 0.5 * out.dot(away), 0.3, 1.0), true)
+    }
+}
+
+/// One card. The whole part of its UV has the number of the card and its light from 0 to 15. The rest is the place on the card.
+priv fn Growth.card(mut g: Growth, at: math.Vec3, right: math.Vec3, up: math.Vec3, normal: math.Vec3, light: f32, thin: bool) {
+    let keep = g.rand.unit() < g.full
+    if !keep { return }
+    g.cards += 1
+    // The first card stays in each level, so thin leaves do not go away at a distance.
+    if g.cards % g.skip != 1 % g.skip { return }
+    let wide = if thin { g.skip.to_f32().sqrt() } else { 1.0 + 0.3 * (g.skip.to_f32().sqrt() - 1.0) }
+    let (x, y) = ((g.cards % 512).to_f32(), std.f32.floor(std.f32.clamp(light, 0.0, 1.0) * 15.0))
+    let first = g.out.leaves.count()
+    for (a, b) in [(-1.0f32, -1.0f32), (1.0f32, -1.0f32), (-1.0f32, 1.0f32), (1.0f32, 1.0f32)] {
+        let _ = g.out.leaves.vertex(at.add(right.scale(a * wide)).add(up.scale(b * wide)), normal, x + 0.5 + a * 0.49, y + 0.5 + b * 0.49)
+    }
+    g.out.leaves.quad(first, first + 1, first + 2, first + 3)
+}

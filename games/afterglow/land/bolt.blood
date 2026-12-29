@@ -1,0 +1,88 @@
+/// Lightning bolts behind the last mountains. The meshes are made at load, and a bolt has an instance only while it burns.
+namespace afterglow.land
+
+pub struct Bolt { look: nullblood.r3d.Look, groups: Vec<nullblood.r3d.Group> = [], live: Option<u64> = .None, at: math.Vec3 = math.Vec3.ZERO, size: f32 = 1.0 }
+
+const BOLTS: u32 = 4
+/// Meters behind the camera target. The far mountains end before this.
+const BOLT_DEPTH: f32 = 430.0
+/// Seconds that a bolt stays.
+const BURN: f32 = 0.24
+
+fn Bolt.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) -> Bolt {
+    Bolt { look: s.look(mut gpu, "${UNFOG}${BOLT_WGSL}", true) }
+}
+
+fn Bolt.load(mut b: Bolt, mut s: nullblood.r3d.Scene, mut r: Rng) {
+    b.groups.clear()
+    b.live = .None
+    for i in 0..BOLTS {
+        let shape = nullblood.r3d.Shape.new()
+        run(mut shape, mut r, math.Vec3.new(0.0, 0.46, 0.0), 0.0, 0.5, 0.0105, true)
+        b.groups.push(s.group(s.mesh(shape), [], b.look, false))
+    }
+}
+
+/// A bolt starts at a new place in the sky.
+fn Bolt.strike(mut b: Bolt, mut s: nullblood.r3d.Scene, mut r: Rng) {
+    b.hide(mut s)
+    let eye = s.camera.eye
+    b.live = .Some((r.next() * 3.99).to_u64())
+    b.size = r.range(0.85, 1.15)
+    let side = r.range(-0.3, 0.45)
+    // The sky shader lights its clouds here.
+    s.params[3].y = side
+    b.at = math.Vec3.new(eye.x + side * BOLT_DEPTH, eye.y, eye.z - BOLT_DEPTH)
+}
+
+/// `age` in seconds since the strike, `flash` 0 to 1.
+fn Bolt.step(mut b: Bolt, mut s: nullblood.r3d.Scene, age: f32, flash: f32) {
+    let .Some(i) = b.live else { return }
+    if age >= BURN {
+        b.hide(mut s)
+        return
+    }
+    s.set(b.groups[i], [nullblood.r3d.Instance { at: b.at, scale: math.Vec3.new(BOLT_DEPTH * b.size, BOLT_DEPTH, 1.0), data: math.Vec4.new(0.35 + flash, 0.0, 0.0, 0.0) }])
+}
+
+priv fn Bolt.hide(mut b: Bolt, mut s: nullblood.r3d.Scene) {
+    if b.live is .Some(i) { s.set(b.groups[i], []) }
+    b.live = .None
+}
+
+/// A jagged ribbon that goes down from `from`. All sizes are for a distance of 1. `lean` is the drift to the side.
+priv fn run(mut shape: nullblood.r3d.Shape, mut r: Rng, from: math.Vec3, lean: f32, length: f32, width: f32, trunk: bool) {
+    let (p, end) = (from, from.y - length)
+    let below = rung(mut shape, p, width, 0.0)
+    while p.y > end {
+        let drop = r.range(0.014, 0.036)
+        p = math.Vec3.new(p.x + r.range(-0.024, 0.024) + lean * drop, p.y - drop, 0.0)
+        let k = std.f32.clamp((from.y - p.y) / length, 0.0, 1.0)
+        let above = below
+        below = rung(mut shape, p, width * (1.0 - (if trunk { 0.35 } else { 0.9 }) * k), k)
+        shape.quad(below, below + 1, above, above + 1)
+        if trunk && k < 0.8 && r.next() < 0.3 {
+            let side: f32 = if r.next() < 0.5 { -1.0 } else { 1.0 }
+            let (lean, length) = (side * r.range(0.5, 1.3), r.range(0.07, 0.17))
+            run(mut shape, mut r, p, lean, length, width * 0.5, false)
+        }
+    }
+}
+
+/// The left and the right point of a ribbon.
+priv fn rung(mut shape: nullblood.r3d.Shape, p: math.Vec3, width: f32, k: f32) -> u32 {
+    let left = shape.vertex(math.Vec3.new(p.x - width, p.y, 0.0), math.Vec3.Z, -1.0, k)
+    let _ = shape.vertex(math.Vec3.new(p.x + width, p.y, 0.0), math.Vec3.Z, 1.0, k)
+    left
+}
+
+/// A white core in a blue glow. `data`: power.
+const BOLT_WGSL: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+  let x = abs(in.uv.x);
+  let core = smoothstep(0.24, 0.12, x);
+  let halo = (1.0 - x) * (1.0 - x);
+  let c = (vec3f(3.6, 3.9, 5.2) * core + vec3f(0.35, 0.42, 1.0) * halo) * in.data.x;
+  return vec4f(unfogged(c * 128.0, in), 1.0 / 128.0);
+}
+"

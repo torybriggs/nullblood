@@ -1,0 +1,176 @@
+/// The line of the road, and the height of the land beside it.
+namespace afterglow.land
+
+/// The front edge of all that the bike rides on.
+pub const LIP: f32 = 1.2
+/// Wide slabs of the city are roofs of whole buildings.
+pub const ROOF_BACK: f32 = -8.0
+
+@derive(Copy)
+pub struct P { pub x: f32, pub y: f32 }
+
+pub fn is_roof(level: afterglow.ride.Level, g: afterglow.ride.Ground) -> bool {
+    let n = g.points.len()
+    level.theme == .City && g.kind == .Slab && g.thickness >= 0.6 && n > 1 && g.points[n - 1].x - g.points[0].x > 5.0
+}
+
+/// The heights of the level at equal steps: the road, and a sum for a mean over any width.
+pub struct Line {
+    pub x0: f32 = 0.0
+    pub x1: f32 = 0.0
+    city: bool = false
+    /// Highest solid ground at each step. `GAP` over a gap.
+    top: Vec<f32> = []
+    /// The same for land only.
+    land: Vec<f32> = []
+    /// The same for land of soil or rock: there things grow.
+    soil: Vec<f32> = []
+    sum: Vec<f32> = []
+    base: f32 = 0.0
+}
+
+pub const GAP: f32 = -9999.0
+const STEP: f32 = 0.25
+
+pub fn Line.open(level: afterglow.ride.Level) -> Line {
+    let l = Line { x0: 1.0e9, x1: -1.0e9, city: level.theme == .City }
+    for g in level.grounds {
+        for p in g.points {
+            l.x0 = std.f32.min(l.x0, p.x.to_f32())
+            l.x1 = std.f32.max(l.x1, p.x.to_f32())
+        }
+    }
+    let n = ((l.x1 - l.x0) / STEP).to_u64() + 2
+    for _ in 0..n {
+        l.top.push(GAP)
+        l.land.push(GAP)
+        l.soil.push(GAP)
+    }
+    for g in level.grounds {
+        if g.kind == .Rail { continue }
+        let points = tidy(g)
+        for i in 1..points.len() {
+            let (a, b) = (points[i - 1], points[i])
+            if b.x <= a.x { continue }
+            let k = std.f32.max(((a.x - l.x0) / STEP).ceil(), 0.0).to_u64()
+            while k < n && l.x0 + k.to_f32() * STEP <= b.x {
+                let y = a.y + (b.y - a.y) * (l.x0 + k.to_f32() * STEP - a.x) / (b.x - a.x)
+                l.top[k] = std.f32.max(l.top[k], y)
+                if g.kind == .Open {
+                    l.land[k] = std.f32.max(l.land[k], y)
+                    if g.stuff == .Dirt || g.stuff == .Rock { l.soil[k] = std.f32.max(l.soil[k], y) }
+                }
+                k += 1
+            }
+        }
+    }
+    let last = level.start.y.to_f32()
+    let total: f32 = 0.0
+    l.sum.push(0.0)
+    for k in 0..n {
+        if l.top[k] > GAP { last = l.top[k] }
+        total += last - level.start.y.to_f32()
+        l.sum.push(total)
+    }
+    l.base = level.start.y.to_f32()
+    l
+}
+
+priv fn read(list: [f32], at: f32) -> f32 {
+    if at < 0.0 { return GAP }
+    let k = at.to_u64()
+    if k + 1 >= list.len() { return GAP }
+    let (a, b) = (list[k], list[k + 1])
+    if a <= GAP || b <= GAP { return GAP }
+    a + (b - a) * (at - k.to_f32())
+}
+
+/// Height of the highest road, or `GAP`.
+pub fn Line.any(l: Line, x: f32) -> f32 { read(l.top, (x - l.x0) / STEP) }
+/// Height of the open ground, or `GAP`.
+pub fn Line.open_ground(l: Line, x: f32) -> f32 { read(l.land, (x - l.x0) / STEP) }
+
+/// Height of the ground where grass and stones can be, or `GAP`.
+pub fn Line.soil_at(l: Line, x: f32) -> f32 { read(l.soil, (x - l.x0) / STEP) }
+
+/// Mean height over a width, so the land behind follows the road and not each bump.
+pub fn Line.mean(l: Line, x: f32, width: f32) -> f32 {
+    let last = (l.sum.len() - 1).to_f32()
+    let c = (x - l.x0) / STEP
+    let w = std.f32.max(width / STEP, 1.0) * 0.5
+    let a = std.f32.clamp((c - w).floor(), 0.0, last - 1.0)
+    let b = std.f32.clamp((c + w).ceil(), a + 1.0, last)
+    l.base + (l.sum[b.to_u64()] - l.sum[a.to_u64()]) / (b - a)
+}
+
+/// Height of the land at depth `z`, where the ride line has the height `y`.
+pub fn Line.back(l: Line, x: f32, y: f32, z: f32) -> f32 {
+    if z >= -1.1 { return y }
+    if l.city { return if z > ROOF_BACK { y } else { y - 40.0 } }
+    let d = 0.0 - z - 1.1
+    let t = std.f32.min(1.0, d / 5.0)
+    let base = y + (std.f32.min(l.mean(x, 6.0 + d * 2.2), y + 0.4) - y) * t
+    base - 0.1 * d - 0.012 * d * d + (fbm(x * 0.16 + 40.0, z * 0.21) * 0.75 + fbm(x * 0.5, z * 0.6) * 0.22) * std.f32.min(1.0, d / 2.5)
+}
+
+/// Removes the thin walls that levels put at their ends.
+pub fn tidy(g: afterglow.ride.Ground) -> Vec<P> {
+    let n = g.points.len()
+    let p: Vec<P> = []
+    for q in g.points { p.push(P { x: q.x.to_f32(), y: q.y.to_f32() }) }
+    if n < 3 { return p }
+    let first: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n && p[i].x - p[0].x < 3.0 {
+        if steep(p[i], p[i + 1]) { first = i + 1 }
+        i += 1
+    }
+    let end = n
+    i = n - 1
+    while i > first + 1 && p[n - 1].x - p[i].x < 3.0 {
+        if steep(p[i - 1], p[i]) { end = i }
+        i -= 1
+    }
+    let out: Vec<P> = []
+    for k in first..end { out.push(p[k]) }
+    out
+}
+
+priv fn steep(a: P, b: P) -> bool { (b.y - a.y).abs() > 2.5 && (b.x - a.x).abs() < 0.2 }
+
+/// The top line of open ground. It goes on past the end walls: as a bank, or as one more house.
+pub fn land_line(l: Line, g: afterglow.ride.Ground) -> Vec<P> {
+    let p = tidy(g)
+    let n = p.len()
+    if n < 2 { return p }
+    let out: Vec<P> = []
+    if p[0].x < l.x0 + 0.1 {
+        if l.city { out.push(P { x: p[0].x - 26.0, y: p[0].y }) }
+        else { for i in 0..60 { out.push(bank(p[0], -1.0, 90.0 - i.to_f32() * 1.5)) } }
+    }
+    for q in p { out.push(q) }
+    if p[n - 1].x > l.x1 - 1.5 {
+        if l.city { out.push(P { x: p[n - 1].x + 26.0, y: p[n - 1].y }) }
+        else { for i in 1..=60 { out.push(bank(p[n - 1], 1.0, i.to_f32() * 1.5)) } }
+    }
+    out
+}
+
+priv fn bank(from: P, side: f32, d: f32) -> P {
+    let t = d / 4.5
+    P { x: from.x + side * d, y: from.y + 3.2 * (1.0 - (0.0 - t * t).exp()) + (noise(from.x + d * 0.09) - 0.5) * 3.0 * std.f32.min(1.0, d / 12.0) }
+}
+
+/// More points on long parts, so the shape has enough of them.
+pub fn resample(points: [P], step: f32) -> Vec<P> {
+    let out: Vec<P> = [points[0]]
+    for i in 1..points.len() {
+        let (a, b) = (points[i - 1], points[i])
+        let n = std.num.max((((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt() / step).ceil().to_u32(), 1)
+        for k in 1..=n {
+            let t = k.to_f32() / n.to_f32()
+            out.push(P { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+        }
+    }
+    out
+}

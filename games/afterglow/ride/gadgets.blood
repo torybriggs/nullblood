@@ -1,0 +1,135 @@
+/// All machines of a level: which body each one has, when it has power, and one step of each.
+namespace afterglow.ride
+
+/// A machine that runs. `time` counts the steps with power.
+struct Live {
+    needs: i32
+    time: f64 = 0.0
+    bodies: Vec<nullblood.box2d.BodyId> = []
+    on: bool = true
+    warm: f64 = 0.0
+    /// Faller: seconds since the first touch, -1 before it.
+    touched: f64 = -1.0
+    /// Swell and net: height of the joints between the slats.
+    joints: Vec<f64> = []
+    net: Net = Net {}
+    swing: Swing = Swing {}
+    floor: Floor = Floor {}
+    /// Boards that still stand.
+    whole: Vec<bool> = []
+}
+
+struct Gadgets { items: Vec<Live> = [] }
+
+fn Gadgets.open(mut w: nullblood.box2d.World, level: Level) -> Gadgets {
+    let g = Gadgets {}
+    let anchor = w.create_body(nullblood.box2d.BodyDef {})
+    for i in 0..level.gadgets.len() {
+        let live = Live { needs: level.gadgets[i].relay }
+        live.build(mut w, level.gadgets[i].what, i.to_u32(), anchor)
+        g.items.push(move live)
+    }
+    g
+}
+
+fn Live.build(mut live: Live, mut w: nullblood.box2d.World, what: Machine, id: u32, anchor: nullblood.box2d.BodyId) {
+    match what {
+        .Seesaw { pivot, length, thickness, angle, max_angle } => live.seesaw(mut w, id, anchor, pivot, length, thickness, angle, max_angle)
+        .Bridge { a, b, planks, sag } => live.bridge(mut w, id, anchor, a, b, planks, sag)
+        .Platform { path, w: wide, h, speed: _, pause: _, once: _ } => {
+            let b = w.create_body(nullblood.box2d.BodyDef { kind: .Kinematic, position: p2(path[0].x, path[0].y - h / 2.0) })
+            let _ = w.create_fixture(b, solid(nullblood.box2d.Shape.rect(wide / 2.0, h / 2.0), 1.0, .Metal, id))
+            live.bodies.push(b)
+        }
+        .Rotor { center, radius, arms, thickness, speed: _ } => {
+            let b = w.create_body(nullblood.box2d.BodyDef { kind: .Kinematic, position: center.p2() })
+            for i in 0u32..arms {
+                let a = (i.to_f64() * 2.0 * std.f64.PI) / arms.to_f64()
+                let _ = w.create_fixture(b, solid(nullblood.box2d.Shape.rect_at(radius / 2.0, thickness / 2.0, rot(p2(radius / 2.0, 0.0), a), a), 1.0, .Metal, id))
+            }
+            live.bodies.push(b)
+        }
+        .Crate { at, w: wide, h, mass } => {
+            let b = w.create_body(nullblood.box2d.BodyDef { kind: .Dynamic, position: at.p2() })
+            let _ = w.create_fixture(b, loose(nullblood.box2d.Shape.rect(wide / 2.0, h / 2.0), mass / (wide * h), .Wood, id))
+            live.bodies.push(b)
+        }
+        .Barrel { at, r, mass } => {
+            let b = w.create_body(nullblood.box2d.BodyDef { kind: .Dynamic, position: at.p2(), angular_damping: 0.4 })
+            let _ = w.create_fixture(b, loose(nullblood.box2d.Shape.circle(r), mass / (std.f64.PI * r * r), .Metal, id))
+            live.bodies.push(b)
+        }
+        .Faller { at, w: wide, h, delay: _ } => {
+            let b = w.create_body(nullblood.box2d.BodyDef { position: p2(at.x, at.y - h / 2.0) })
+            let _ = w.create_fixture(b, solid(nullblood.box2d.Shape.rect(wide / 2.0, h / 2.0), 60.0 / (wide * h), .Metal, id))
+            live.bodies.push(b)
+        }
+        .Swing { pivot, length, w: wide, h, amplitude } => live.build_swing(mut w, id, pivot, length, wide, h, amplitude)
+        .Swell { at, length, height: _, wave: _, speed: _ } => live.build_slats(mut w, id, at, length, .Metal)
+        .Net { at, length } => {
+            live.build_slats(mut w, id, at, length, .Wood)
+            live.net.mid = length / 2.0
+        }
+        .Boards { at, rows } => live.build_boards(mut w, id, at, rows)
+        .LiveFloor { at: _, length: _, period: _, on: _, phase: _ } => { live.on = false }
+        .Booster { at: _, length: _, angle: _, accel: _ } => {}
+        .Launcher { at: _, length: _, angle: _, speed: _ } => {}
+        .Wind { at: _, w: _, h: _, force: _, period: _ } => {}
+    }
+}
+
+/// One step of all machines that have power.
+fn Gadgets.step(mut g: Gadgets, mut w: nullblood.box2d.World, bike: Bike, mut battery: Battery, level: Level, relay: i32, mut facts: Vec<Fact>) {
+    for i in 0..g.items.len() {
+        if relay < g.items[i].needs { continue }
+        g.items[i].time += STEP
+        g.items[i].run(mut w, bike, mut battery, level.gadgets[i].what, i.to_u32(), mut facts)
+    }
+}
+
+fn Live.run(mut live: Live, mut w: nullblood.box2d.World, bike: Bike, mut battery: Battery, what: Machine, id: u32, mut facts: Vec<Fact>) {
+    match what {
+        .Platform { path, w: _, h, speed, pause, once } => live.ride_path(mut w, path, h, speed, pause, once)
+        .Rotor { center: _, radius: _, arms: _, thickness: _, speed } => w.set_angular_velocity(live.bodies[0], speed)
+        .Faller { at, w: wide, h: _, delay } => live.shake(mut w, bike, id, at, wide, delay, mut facts)
+        .Booster { at, length, angle, accel } => {
+            let rear = w.position(bike.rear.body)
+            let front = w.position(bike.front.body)
+            if on_strip(at, length, angle, rear) || on_strip(at, length, angle, front) {
+                let dir = rot(p2(1.0, 0.0), angle)
+                bike.push(mut w, dir.x * accel, dir.y * accel)
+            }
+        }
+        .Launcher { at, length, angle, speed } => live.launch(mut w, bike, id, at, length, angle, speed, mut facts)
+        .Wind { at, w: wide, h, force, period } => {
+            live.on = period == 0.0 || live.time % period < period / 2.0
+            let p = w.position(bike.chassis)
+            if live.on && (p.x - at.x).abs() <= wide / 2.0 && (p.y - at.y).abs() <= h / 2.0 { bike.push(mut w, force.x, force.y) }
+        }
+        .Swing { pivot, length, w: wide, h, amplitude } => live.sway(mut w, bike, id, pivot, length, wide, h, amplitude)
+        .Swell { at, length, height, wave, speed } => live.roll(mut w, at, length, height, wave, speed)
+        .Net { at, length } => live.bounce(mut w, bike, id, at, length)
+        .Boards { at, rows: _ } => live.smash(mut w, bike, battery.surging, at, mut facts)
+        .LiveFloor { at, length, period, on, phase } => live.glow(w, bike, mut battery, id, at, length, period, on, phase, mut facts)
+        _ => {}
+    }
+}
+
+/// Copies the poses to the state. No allocation after the first time.
+fn Gadgets.show(g: Gadgets, w: nullblood.box2d.World, relay: i32, mut out: Vec<GadgetState>) {
+    while out.len() < g.items.len() { out.push(GadgetState {}) }
+    for i in 0..g.items.len() {
+        let powered = relay >= g.items[i].needs
+        out[i].powered = powered
+        out[i].on = powered && g.items[i].on
+        out[i].t = g.items[i].warm
+        out[i].poses.clear()
+        for b in g.items[i].bodies { out[i].poses.push(pose_of(w, b)) }
+    }
+}
+
+/// A wheel stands on the strip with the center `at`.
+fn on_strip(at: Vec2, length: f64, angle: f64, p: nullblood.box2d.V2) -> bool {
+    let q = rot(p2(p.x - at.x, p.y - at.y), -angle)
+    q.x.abs() < length / 2.0 + 0.2 && q.y > -0.2 && q.y < 0.65
+}

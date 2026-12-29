@@ -1,0 +1,793 @@
+/// The kernel. One vector holds one bit of 128 cells, so each operation works on 128 cells.
+///
+/// The kinds have other codes here, so that a rule is some bit operations and not a table:
+///
+///     0000 air    0001 oil   0010 ash    0011 water   0100 sand   0101 ichor     the code is the weight
+///     1001 fire   1010 smoke 1011 steam                                          a gas, as light as air
+///     1100 earth  1101 gold  1110 stone  1111 marble  0110 powder                never moves
+///
+/// `matter.blood` has the rules as tables, and a test compares each formula here with its table.
+/// All motion is a swap of two cells with a fixed offset, and no two swaps of one call touch the same cell.
+/// `bench/scenes/s7_fast.js` has the same planes in JavaScript.
+namespace smelt
+
+/// 128 cells of one row. Planes 0 to 3 are the kind, 4 to 7 the shade and 8 to 15 the heat.
+@derive(Copy)
+struct Word {
+    p: [simd<u8, 16>; 16]
+    /// The cells that can have heat. The kernel skips the heat planes of a word that has none.
+    hot: simd<u8, 16>
+}
+
+/// Cells in a word.
+const SPAN: u64 = 128
+
+@inline(always) priv fn all(x: u8) -> simd<u8, 16> { std.simd.u8x16.splat(x) }
+@inline(always) priv fn some(v: simd<u8, 16>) -> bool { std.simd.boolx16.any(v != all(0)) }
+@inline(always) priv fn mux(m: simd<u8, 16>, a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { b ^ ((a ^ b) & m) }
+@inline(always) priv fn not(v: simd<u8, 16>) -> simd<u8, 16> { v ^ all(255) }
+/// Each cell gets the cell to its right. `next` is the word to the right.
+@inline(always) priv fn left(v: simd<u8, 16>, next: simd<u8, 16>) -> simd<u8, 16> { (v >> 1) | (std.simd.u8x16.alignr(v, next, 1) << 7) }
+/// Each cell gets the cell to its left. `carry` has the cell that goes to the next word.
+@inline(always) priv fn right(v: simd<u8, 16>) -> simd<u8, 16> { (v << 1) | (std.simd.u8x16.alignr(all(0), v, 15) >> 7) }
+@inline(always) priv fn carry(v: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.alignr(v, all(0), 15) >> 7 }
+@inline(always)
+priv fn trade(mut a: simd<u8, 16>, mut b: simd<u8, 16>, m: simd<u8, 16>) {
+    let x = (a ^ b) & m
+    a = a ^ x
+    b = b ^ x
+}
+@inline(always) priv fn kinds(a: Word) -> [simd<u8, 16>; 4] { [a.p[0], a.p[1], a.p[2], a.p[3]] }
+
+/// Where the heavier cell `b` above goes into the cell `a` below.
+@inline(always)
+fn over(a: [simd<u8, 16>; 4], b: [simd<u8, 16>; 4]) -> simd<u8, 16> {
+    let t = ((a[1] ^ a[2]) & a[3]) ^ a[1]
+    let same2 = not(b[2] ^ a[2])
+    let same1 = not(b[1] ^ t)
+    not(b[3]) & not(b[2] & b[1]) & ((b[2] & not(a[2])) | (same2 & ((b[1] & not(t)) | (same1 & b[0] & (a[3] | not(a[0]))))))
+}
+
+/// The most heat that a cell gives, in four planes.
+@inline(always)
+fn leads(k: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let powder = not(k[3]) & k[2] & k[1]
+    let three = (k[0] & not(k[2] & k[1])) | powder
+    let one = (not(k[3]) & (k[2] | (k[1] & k[0]))) | (k[3] & not(k[2] | k[0]))
+    [not(three | one), one, (k[0] & (k[1] ^ k[3])) | powder, three]
+}
+
+/// The heat that a cell loses, in four planes.
+@inline(always)
+fn cools(k: [simd<u8, 16>; 4]) -> [simd<u8, 16>; 4] {
+    let (light, cold) = (k[3] & not(k[2]), not(k[3] | k[2]))
+    let air = cold & not(k[1] | k[0])
+    [
+        (k[0] & (k[3] | k[2])) | (k[2] & k[1]) | (cold & k[1] & not(k[0]))
+        (not(k[2]) & k[1]) | (k[2] & not(k[1] | k[0])) | (cold & not(k[1]) & k[0])
+        air | (light & not(k[0]))
+        air | (light & not(k[1]))
+    ]
+}
+
+/// Takes the smaller of a quarter of the difference and both leads, in `d`. It gives the cells where `a` is colder.
+@inline(always)
+priv fn share(a: [simd<u8, 16>; 8], b: [simd<u8, 16>; 8], l: [simd<u8, 16>; 4], r: [simd<u8, 16>; 4], mut d: [simd<u8, 16>; 4]) -> simd<u8, 16> {
+    let s = a
+    let c = all(0)
+    for i in 0..8 {
+        let x = a[i] ^ b[i]
+        s[i] = x ^ c
+        c = (not(a[i]) & b[i]) | (not(x) & c)
+    }
+    let less = c
+    c = less & not(s[0] | s[1])
+    let q: [simd<u8, 16>; 6] = [all(0); 6]
+    for i in 0..6 {
+        let x = s[i + 2] ^ less
+        q[i] = x ^ c
+        c = c & x
+    }
+    let z = all(0)
+    for i in 0..4 { z = (not(l[i]) & r[i]) | (not(l[i] ^ r[i]) & z) }
+    c = all(0)
+    for i in 0..4 {
+        d[i] = mux(z, l[i], r[i])
+        c = (not(q[i]) & d[i]) | (not(q[i] ^ d[i]) & c)
+    }
+    c = c & not(q[4] | q[5])
+    for i in 0..4 { d[i] = mux(c, q[i], d[i]) }
+    less
+}
+
+/// Adds `d` where `add` is set, and subtracts it from the other cells.
+@inline(always)
+priv fn change(mut a: [simd<u8, 16>; 8], d: [simd<u8, 16>; 4], add: simd<u8, 16>) {
+    let c = all(0)
+    let n = not(add)
+    for i in 0..4 {
+        let (x, y) = (a[i] ^ d[i], a[i] ^ n)
+        a[i] = x ^ c
+        c = (y & d[i]) | (c & (y ^ d[i]))
+    }
+    for i in 4..8 {
+        let y = a[i] ^ n
+        a[i] = a[i] ^ c
+        c = c & y
+    }
+}
+
+@inline(always)
+priv fn heats(a: Word) -> [simd<u8, 16>; 8] { [a.p[8], a.p[9], a.p[10], a.p[11], a.p[12], a.p[13], a.p[14], a.p[15]] }
+@inline(always)
+priv fn put_heats(mut a: Word, h: [simd<u8, 16>; 8]) { for i in 0..8 { a.p[i + 8] = h[i] } }
+
+/// Cells of the mask at word i change places with the cells at word j.
+/// These functions read and write the planes in place: a copy of a word is a slow `memory.copy` in WebAssembly.
+@inline(always)
+priv fn swap(mut ws: [Word], i: u64, j: u64, m: simd<u8, 16>) {
+    for k in 0..8 {
+        let x = (ws[i].p[k] ^ ws[j].p[k]) & m
+        ws[i].p[k] = ws[i].p[k] ^ x
+        ws[j].p[k] = ws[j].p[k] ^ x
+    }
+    if some(ws[i].hot | ws[j].hot) {
+        let x = (ws[i].hot ^ ws[j].hot) & m
+        ws[i].hot = ws[i].hot ^ x
+        ws[j].hot = ws[j].hot ^ x
+        for k in 8..16 {
+            let x = (ws[i].p[k] ^ ws[j].p[k]) & m
+            ws[i].p[k] = ws[i].p[k] ^ x
+            ws[j].p[k] = ws[j].p[k] ^ x
+        }
+    }
+}
+
+@inline(always)
+priv fn slant(mut ws: [Word], i: u64, j: u64, k: u64, m: simd<u8, 16>) {
+    let (b, c) = (ws[j].p[k], ws[j + 1].p[k])
+    let x = (ws[i].p[k] ^ left(b, c)) & m
+    ws[i].p[k] = ws[i].p[k] ^ x
+    ws[j].p[k] = b ^ right(x)
+    ws[j + 1].p[k] = c ^ carry(x)
+}
+
+/// Cell c of word i changes places with cell c + 1 of the row at word j.
+priv fn cross(mut ws: [Word], i: u64, j: u64, m: simd<u8, 16>) {
+    for k in 0..8 {
+        slant(mut ws, i, j, k, m)
+    }
+    if some(ws[i].hot | ws[j].hot | ws[j + 1].hot) {
+        let (b, c) = (ws[j].hot, ws[j + 1].hot)
+        let x = (ws[i].hot ^ left(b, c)) & m
+        ws[i].hot = ws[i].hot ^ x
+        ws[j].hot = b ^ right(x)
+        ws[j + 1].hot = c ^ carry(x)
+        for k in 8..16 {
+            slant(mut ws, i, j, k, m)
+        }
+    }
+}
+
+@inline(always)
+priv fn pair(mut a: simd<u8, 16>, mut next: simd<u8, 16>, m: simd<u8, 16>) {
+    let x = (a ^ left(a, next)) & m
+    a = a ^ x ^ right(x)
+    next = next ^ carry(x)
+}
+
+@inline(always)
+priv fn shift(mut ws: [Word], i: u64, k: u64, m: simd<u8, 16>) {
+    let (a, b) = (ws[i].p[k], ws[i + 1].p[k])
+    let x = (a ^ left(a, b)) & m
+    ws[i].p[k] = a ^ x ^ right(x)
+    ws[i + 1].p[k] = b ^ carry(x)
+}
+
+/// The pairs of an even start are inside a byte.
+@inline(always)
+priv fn inside(mut ws: [Word], i: u64, k: u64, m: simd<u8, 16>) {
+    let a = ws[i].p[k]
+    let x = (a ^ (a >> 1)) & m
+    ws[i].p[k] = a ^ x ^ (x << 1)
+}
+
+/// Cell c changes places with cell c + 1 of the same row. `even` says that each c is even.
+priv fn beside(mut ws: [Word], i: u64, m: simd<u8, 16>, even: bool) {
+    if even {
+        for k in 0..8 {
+            inside(mut ws, i, k, m)
+        }
+        let a = ws[i].hot
+        if some(a) {
+            let x = (a ^ (a >> 1)) & m
+            ws[i].hot = a ^ x ^ (x << 1)
+            for k in 8..16 {
+                inside(mut ws, i, k, m)
+            }
+        }
+        return
+    }
+    for k in 0..8 {
+        shift(mut ws, i, k, m)
+    }
+    let (a, b) = (ws[i].hot, ws[i + 1].hot)
+    if some(a | b) {
+        pair(mut a, mut b, m)
+        ws[i].hot = a
+        ws[i + 1].hot = b
+        for k in 8..16 {
+            shift(mut ws, i, k, m)
+        }
+    }
+}
+
+/// The limits of the noise: four for a slope, one for water, and three for a gas.
+const LIMITS: [u8; 8] = [SLIDE[ASH], SLIDE[SAND], SLIDE[ICHOR], SLIDE[OIL], SLIDE[WATER], RISE[SMOKE], RISE[FIRE], RISE[STEAM]]
+/// Bytes of one table of answers.
+priv const LINE: u64 = 560
+
+/// For each limit and each of 8 shifts, the bits of "the noise is less than the limit".
+fn answers(noise: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(8 * 8 * LINE, 0)
+    let one: u8 = 1
+    for t in 0..8 {
+        for r in 0..8 {
+            for i in 0..(NOISE + SEG - r) {
+                if noise[i + r] < LIMITS[t] { out[(t * 8 + r) * LINE + i / 8] |= one << (i % 8).to_u8() }
+            }
+        }
+    }
+    out
+}
+
+/// The answers for 128 cells. The second half starts again at 0 after the end of the noise, as each segment does.
+@inline(always)
+priv fn dice(table: [u8], t: u64, from: u64) -> simd<u8, 16> {
+    let o = from & (NOISE - 1)
+    let base = (t * 8 + (o & 7)) * LINE
+    let v = std.simd.u8x16.load_slice(table, base + (o >> 3))
+    if o + SEG < NOISE { return v }
+    let high = std.simd.u8x16.load_slice(table, base + ((o + SEG - NOISE) >> 3))
+    std.simd.u8x16.alignr(std.simd.u8x16.alignr(v, v, 8), high, 8)
+}
+
+/// What wakes a chunk. `m` has the cells that changed, and a word has two chunks.
+@inline(always)
+priv fn rouse(mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], m: simd<u8, 16>, s: u64, cy: u64, cw: u64, ch: u64, light: bool) {
+    let c = cy * cw + s * 2
+    let level: u8 = if light { 2 } else { 1 }
+    if marked[c] >= level && marked[c + 1] >= level { return }
+    let b = std.simd.boolx16.bitmask(m != all(0))
+    if b & 255 != 0 { mark(mut wake, mut band, mut marked, mut gas, s * 2, cy, cw, ch, light) }
+    if b >> 8 != 0 { mark(mut wake, mut band, mut marked, mut gas, s * 2 + 1, cy, cw, ch, light) }
+}
+
+@inline(always) priv fn count(m: simd<u8, 16>) -> u32 { std.simd.u8x16.reduce_add(std.simd.u8x16.popcount(m)).to_u32() }
+
+/// One fall at row y.
+priv fn fall(mut ws: [Word], mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], y: u64, n: u64, ch: u64) -> u32 {
+    let out: u32 = 0
+    let (cy, cw) = (y / SEG, n * 2)
+    for s in 0..n {
+        if (wake[cy * cw + s * 2] | wake[cy * cw + s * 2 + 1]) == 0 { continue }
+        let i = y * n + s
+        let m = over(kinds(ws[i]), kinds(ws[i + n]))
+        if !some(m) { continue }
+        swap(mut ws, i, i + n, m)
+        out += count(m)
+        rouse(mut wake, mut band, mut marked, mut gas, m, s, cy, cw, ch, false)
+    }
+    out
+}
+
+/// The three falls of one plane.
+@inline(always)
+priv fn drop3(mut ws: [Word], i: u64, e: u64, f: u64, g: u64, k: u64, one: simd<u8, 16>, two: simd<u8, 16>, three: simd<u8, 16>) {
+    let (a, b, c, d) = (ws[i].p[k], ws[e].p[k], ws[f].p[k], ws[g].p[k])
+    trade(mut c, mut d, one)
+    trade(mut b, mut c, two)
+    trade(mut a, mut b, three)
+    ws[i].p[k] = a
+    ws[e].p[k] = b
+    ws[f].p[k] = c
+    ws[g].p[k] = d
+}
+
+/// The first fall at row y + 2, the second at y + 1 and the third at y. It counts the third.
+priv fn falls(mut ws: [Word], mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], y: u64, n: u64, ch: u64) -> u32 {
+    let out: u32 = 0
+    let cw = n * 2
+    let (c0, c1, c2) = (y / SEG, (y + 1) / SEG, (y + 2) / SEG)
+    for s in 0..n {
+        let t = s * 2
+        if (wake[c0 * cw + t] | wake[c0 * cw + t + 1] | wake[c1 * cw + t] | wake[c1 * cw + t + 1] | wake[c2 * cw + t] | wake[c2 * cw + t + 1]) == 0 { continue }
+        let i = y * n + s
+        let (e, f, g) = (i + n, i + 2 * n, i + 3 * n)
+        let (a, b, c, d) = (kinds(ws[i]), kinds(ws[e]), kinds(ws[f]), kinds(ws[g]))
+        let one = over(c, d)
+        for k in 0..4 { trade(mut c[k], mut d[k], one) }
+        let two = over(b, c)
+        for k in 0..4 { trade(mut b[k], mut c[k], two) }
+        let three = over(a, b)
+        if !some(one | two | three) { continue }
+        for k in 0..4 {
+            trade(mut a[k], mut b[k], three)
+            ws[i].p[k] = a[k]
+            ws[e].p[k] = b[k]
+            ws[f].p[k] = c[k]
+            ws[g].p[k] = d[k]
+        }
+        for k in 4..8 { drop3(mut ws, i, e, f, g, k, one, two, three) }
+        let (p, q, r, t) = (ws[i].hot, ws[e].hot, ws[f].hot, ws[g].hot)
+        if some(p | q | r | t) {
+            trade(mut r, mut t, one)
+            trade(mut q, mut r, two)
+            trade(mut p, mut q, three)
+            ws[i].hot = p
+            ws[e].hot = q
+            ws[f].hot = r
+            ws[g].hot = t
+            for k in 8..16 { drop3(mut ws, i, e, f, g, k, one, two, three) }
+        }
+        out += count(three)
+        rouse(mut wake, mut band, mut marked, mut gas, one, s, c2, cw, ch, false)
+        rouse(mut wake, mut band, mut marked, mut gas, two, s, c1, cw, ch, false)
+        rouse(mut wake, mut band, mut marked, mut gas, three, s, c0, cw, ch, false)
+    }
+    out
+}
+
+/// Down a slope, with a chance for each material. `lean` 0 goes to the left, and 1 to the right.
+priv fn slide(mut ws: [Word], mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], table: [u8], y: u64, n: u64, ch: u64, lean: u64, from: u64) -> u32 {
+    let out: u32 = 0
+    let (cy, cw) = (y / SEG, n * 2)
+    for s in 0..n {
+        if (wake[cy * cw + s * 2] | wake[cy * cw + s * 2 + 1]) == 0 { continue }
+        let i = y * n + s
+        let (a, b) = (kinds(ws[i]), kinds(ws[i + n]))
+        if lean == 0 {
+            let next = kinds(ws[i + n + 1])
+            for k in 0..4 { b[k] = left(b[k], next[k]) }
+        } else {
+            let next = kinds(ws[i + 1])
+            for k in 0..4 { a[k] = left(a[k], next[k]) }
+        }
+        let can = over(a, b)
+        if !some(can) { continue }
+        rouse(mut wake, mut band, mut marked, mut gas, can, s, cy, cw, ch, false)
+        let o = from + s * SPAN
+        let deep = mux(b[0], dice(table, 2, o), dice(table, 1, o))
+        let wet = mux(b[0], dice(table, 4, o), dice(table, 0, o))
+        let m = can & mux(b[2], deep, mux(b[1], wet, dice(table, 3, o)))
+        if !some(m) { continue }
+        out += count(m)
+        if lean == 0 { cross(mut ws, i, i + n, m) } else { cross(mut ws, i + n, i, m) }
+    }
+    out
+}
+
+/// The liquids of one row, for the five passes of `flow`.
+@derive(Copy)
+struct Wet { liquid: simd<u8, 16>, water: simd<u8, 16>, open: simd<u8, 16>, floor: simd<u8, 16> }
+
+/// Liquids that stand on something flow into the open cell beside them. The pairs start at an even or an odd
+/// cell, in turn, so that a drop goes on in its direction until it hits something.
+priv fn flow(mut ws: [Word], mut wet: [Wet], mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], y: u64, n: u64, ch: u64, tick: u64) {
+    let any = all(0)
+    let (cy, cw) = (y / SEG, n * 2)
+    for s in 0..n {
+        let i = y * n + s
+        let (k, u) = (kinds(ws[i]), kinds(ws[i - n]))
+        let liquid = k[0] & not(k[3])
+        any = any | liquid
+        wet[s] = Wet {
+            liquid, water: liquid & k[1], open: (k[3] & not(k[2])) | not(k[0] | k[1] | k[2] | k[3])
+            floor: (u[3] & u[2]) | (not(u[3]) & (u[0] | u[1] | u[2]))
+        }
+    }
+    if !some(any) { return }
+    for pass in 0..FLOWS {
+        let turn = if (tick + pass) & 1 == 0 { all(0x55) } else { all(0xaa) }
+        for s in 0..n {
+            let (a, b) = (wet[s], wet[s + 1])
+            let (g, h) = if pass < 3 { (a.liquid & a.floor, b.liquid & b.floor) } else { (a.water & a.floor, b.water & b.floor) }
+            let m = ((g & left(a.open, b.open)) | (left(g, h) & a.open)) & turn
+            if !some(m) || (wake[cy * cw + s * 2] | wake[cy * cw + s * 2 + 1]) == 0 { continue }
+            pair(mut a.liquid, mut b.liquid, m)
+            pair(mut a.water, mut b.water, m)
+            pair(mut a.open, mut b.open, m)
+            wet[s] = a
+            wet[s + 1] = b
+            beside(mut ws, y * n + s, m, (tick + pass) & 1 == 0)
+            rouse(mut wake, mut band, mut marked, mut gas, m, s, cy, cw, ch, false)
+        }
+    }
+}
+
+/// Heat between each cell of the mask at word i and the cell above it at word j.
+@inline(always)
+priv fn upward(mut ws: [Word], i: u64, j: u64, mask: simd<u8, 16>) {
+    let (x, z) = (heats(ws[i]), heats(ws[j]))
+    let d: [simd<u8, 16>; 4] = [all(0); 4]
+    let less = share(x, z, leads(kinds(ws[i])), leads(kinds(ws[j])), mut d)
+    for k in 0..4 { d[k] = d[k] & mask }
+    if !some(d[0] | d[1] | d[2] | d[3]) { return }
+    change(mut x, d, less)
+    change(mut z, d, not(less))
+    put_heats(mut ws[i], x)
+    put_heats(mut ws[j], z)
+    ws[j].hot = ws[j].hot | ws[i].hot
+}
+
+/// The first cell of a word.
+const FIRST: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+/// Each 16th cell but the first.
+const LATE: [u8; 16] = [0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]
+
+/// Heat between the cells of each pair. With `odd` the pairs start at cell 1, and the last one is in two words.
+@inline(always)
+priv fn sideways(mut ws: [Word], i: u64, odd: bool) {
+    let (v, l) = (heats(ws[i]), leads(kinds(ws[i])))
+    if odd {
+        let (h, r) = (heats(ws[i + 1]), leads(kinds(ws[i + 1])))
+        for k in 0..8 { v[k] = left(v[k], h[k]) }
+        for k in 0..4 { l[k] = left(l[k], r[k]) }
+    }
+    let (b, r) = (v, l)
+    for k in 0..8 { b[k] = v[k] >> 1 }
+    for k in 0..4 { r[k] = l[k] >> 1 }
+    let d: [simd<u8, 16>; 4] = [all(0); 4]
+    let even = all(0x55)
+    let less = share(v, b, l, r, mut d) & even
+    for k in 0..4 {
+        let x = d[k] & even
+        d[k] = x | (x << 1)
+    }
+    if !some(d[0] | d[1] | d[2] | d[3]) { return }
+    change(mut v, d, less | ((not(less) & even) << 1))
+    if !odd {
+        put_heats(mut ws[i], v)
+        return
+    }
+    let first = std.simd.u8x16.from_array(FIRST)
+    for k in 0..8 {
+        ws[i].p[k + 8] = (ws[i].p[k + 8] & first) | right(v[k])
+        ws[i + 1].p[k + 8] = (ws[i + 1].p[k + 8] & not(first)) | carry(v[k])
+    }
+    ws[i + 1].hot = ws[i + 1].hot | first
+}
+
+/// Each cell compares its heat with its limits, and can become another material. It gives the cells that did.
+@inline(always)
+fn turn(mut k: [simd<u8, 16>; 4], mut h: [simd<u8, 16>; 8]) -> simd<u8, 16> {
+    let (wet, wall, light) = (k[0] & not(k[3]), k[3] & k[2] & not(k[1]), k[3] & not(k[2]))
+    let over120 = h[7] | (h[6] & h[5] & h[4] & h[3] & (h[2] | h[1] | h[0]))
+    let boil = wet & k[1] & (h[7] | (h[6] & h[5] & (h[4] | (h[3] & h[2] & h[1] & h[0]))))
+    let burn = wet & not(k[2] | k[1]) & over120
+    let flash = not(k[3]) & k[2] & k[1] & over120
+    let melt = wall & k[0] & h[7] & (h[6] | h[5] | h[4] | (h[3] & h[2] & (h[1] | h[0])))
+    let gone = wall & not(k[0]) & h[7] & h[6] & (h[5] | (h[4] & h[3]))
+    let set = wet & k[2] & not(h[7] | (h[6] & (h[5] | (h[4] & h[3] & (h[2] | h[1])))))
+    let rain = light & k[1] & k[0] & not(h[7] | h[6] | (h[5] & (h[4] | h[3])))
+    let thin = light & not(k[0]) & not(h[7] | h[6] | h[5] | (h[4] & h[3] & h[2] & h[1]))
+    let out = light & not(k[1]) & not(h[7] | h[6] | (h[5] & h[4] & h[3] & h[2]))
+    let new = boil | burn | flash | melt | gone | set | rain | thin | out
+    if some(new) {
+        k[3] = k[3] ^ (boil | burn | flash | melt | set | rain | thin)
+        k[2] = k[2] ^ (gone | flash)
+        k[1] = k[1] ^ (thin | out | flash)
+        k[0] = k[0] ^ (out | gone | flash)
+        // Oil burns with a heat of 250 or more, and powder with 255.
+        let z = burn & not(h[7] & h[6] & h[5] & h[4] & h[3] & (h[2] | h[1]))
+        for j in 0..8 { h[j] = h[j] | z | flash }
+        h[2] = h[2] & not(z)
+        h[0] = h[0] & not(z)
+    }
+    new
+}
+
+/// Heat moves. Then `turn` changes the cells that are too hot or too cold, and each fourth step cools.
+priv fn warm(mut ws: [Word], mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], y: u64, n: u64, ch: u64, odd: bool, cool: bool) {
+    let (cy, cw) = (y / SEG, n * 2)
+    let first = std.simd.u8x16.from_array(FIRST)
+    // In an odd row each 16th cell gives heat to the side before it gives heat up. The word before did it for cell 0.
+    let late = std.simd.u8x16.from_array(LATE)
+    for s in 0..n {
+        let i = y * n + s
+        let k = kinds(ws[i])
+        let own = ws[i].hot
+        let above = ws[i + n].hot
+        let edge = if odd { ws[i + 1].hot & first } else { all(0) }
+        if !some(own | above | edge | (k[3] & not(k[2])) | (not(k[3]) & k[2] & k[0])) { continue }
+        if (wake[cy * cw + s * 2] | wake[cy * cw + s * 2 + 1]) == 0 { continue }
+        if some(own | above | edge) {
+            upward(mut ws, i, i + n, if odd { not(late) } else { all(255) })
+            sideways(mut ws, i, odd)
+            if odd { upward(mut ws, i, i + n, late) }
+        }
+        let h = heats(ws[i])
+        let new = turn(mut k, mut h)
+        if some(new) { for j in 0..4 { ws[i].p[j] = k[j] } }
+        let hot = h[0] | h[1] | h[2] | h[3] | h[4] | h[5] | h[6] | h[7]
+        let vapor = k[3] & not(k[2])
+        rouse(mut wake, mut band, mut marked, mut gas, hot | new, s, cy, cw, ch, false)
+        if some(vapor) { rouse(mut wake, mut band, mut marked, mut gas, vapor, s, cy, cw, ch, true) }
+        if cool {
+            let c = cools(k)
+            let b = all(0)
+            for j in 0..8 {
+                let d = if j < 4 { c[j] } else { all(0) }
+                let x = h[j] ^ d
+                let now = x ^ b
+                b = (not(h[j]) & d) | (not(x) & b)
+                h[j] = now
+            }
+            for j in 0..8 { h[j] = h[j] & not(b) }
+            hot = h[0] | h[1] | h[2] | h[3] | h[4] | h[5] | h[6] | h[7]
+        }
+        put_heats(mut ws[i], h)
+        ws[i].hot = hot
+    }
+}
+
+@inline(always)
+priv fn chance(k0: simd<u8, 16>, k1: simd<u8, 16>, table: [u8], o: u64) -> simd<u8, 16> {
+    mux(k0, mux(k1, dice(table, 7, o), dice(table, 6, o)), dice(table, 5, o))
+}
+@inline(always) priv fn solid(a: Word) -> simd<u8, 16> { a.p[0] | a.p[1] | a.p[2] | a.p[3] }
+@inline(always) priv fn vapor(a: Word) -> simd<u8, 16> { a.p[3] & not(a.p[2]) }
+
+/// A gas goes up into the air, then up a slope, then to the side. Rows run from the top to the bottom.
+priv fn drift(mut ws: [Word], gas: [u8], table: [u8], y: u64, n: u64, tick: u32) {
+    let any = all(0)
+    for s in 0..n { any = any | vapor(ws[y * n + s]) }
+    if !some(any) { return }
+    let (row, near) = (y * n, y / SEG * n * 2)
+    let lean = (tick.to_u64() + y) & 1
+    let (one, two, three) = (roll(tick, y, 2), roll(tick, y, 3), roll(tick, y, 4))
+    for s in 0..n {
+        let i = row + s
+        let a = ws[i]
+        let g = vapor(a)
+        if !some(g) || (gas[near + s * 2] | gas[near + s * 2 + 1]) == 0 { continue }
+        let m = g & chance(a.p[0], a.p[1], table, one + s * SPAN) & not(solid(ws[i + n]))
+        if some(m) { swap(mut ws, i, i + n, m) }
+    }
+    for s in 0..n {
+        let i = row + s
+        let a = ws[i]
+        if (gas[near + s * 2] | gas[near + s * 2 + 1]) == 0 { continue }
+        if lean == 0 {
+            let g = vapor(a)
+            if !some(g) { continue }
+            let m = g & chance(a.p[0], a.p[1], table, two + s * SPAN) & not(left(solid(ws[i + n]), solid(ws[i + n + 1])))
+            if some(m) { cross(mut ws, i, i + n, m) }
+        } else {
+            let next = ws[i + 1]
+            let g = left(vapor(a), vapor(next))
+            if !some(g) { continue }
+            let m = g & chance(left(a.p[0], next.p[0]), left(a.p[1], next.p[1]), table, two + s * SPAN) & not(solid(ws[i + n]))
+            if some(m) { cross(mut ws, i + n, i, m) }
+        }
+    }
+    for s in 0..n {
+        let i = row + s
+        let (a, next) = (ws[i], ws[i + 1])
+        if (gas[near + s * 2] | gas[near + s * 2 + 1]) == 0 { continue }
+        let even = all(0x55)
+        if tick & 1 == 0 {
+            let g = vapor(a)
+            if !some(g) { continue }
+            let go = g & chance(a.p[0], a.p[1], table, three + s * SPAN)
+            let air = not(solid(a))
+            let m = ((go & (air >> 1)) | ((go >> 1) & air)) & even
+            if some(m) { beside(mut ws, i, m, true) }
+        } else {
+            let g = left(vapor(a), vapor(next))
+            if !some(g) { continue }
+            let go = g & chance(left(a.p[0], next.p[0]), left(a.p[1], next.p[1]), table, three + s * SPAN)
+            let air = not(left(solid(a), solid(next)))
+            let m = ((go & (air >> 1)) | ((go >> 1) & air)) & even
+            // A left cell is at an odd place of the row, so the shift loses nothing.
+            if some(m) { beside(mut ws, i, right(m), false) }
+        }
+    }
+}
+
+/// One step of all cells. It gives the number of cells that went down.
+fn sweep(mut ws: [Word], mut wet: [Wet], table: [u8], mut wake: [u8], mut band: [u8], mut marked: [u8], mut gas: [u8], w: u64, h: u64, tick: u32) -> u32 {
+    let (n, ch, t) = (w / SPAN, h / SEG, tick.to_u64())
+    let _ = fall(mut ws, mut wake, mut band, mut marked, mut gas, 0, n, ch)
+    let _ = fall(mut ws, mut wake, mut band, mut marked, mut gas, 1, n, ch)
+    let _ = fall(mut ws, mut wake, mut band, mut marked, mut gas, 0, n, ch)
+    let out: u32 = 0
+    for y in 0..h - 1 {
+        if y + 3 < h {
+            out += falls(mut ws, mut wake, mut band, mut marked, mut gas, y, n, ch)
+        } else {
+            if y + 2 < h { let _ = fall(mut ws, mut wake, mut band, mut marked, mut gas, y + 1, n, ch) }
+            out += fall(mut ws, mut wake, mut band, mut marked, mut gas, y, n, ch)
+        }
+        if band[y / SEG] == 0 { continue }
+        // The slope changes its side in each row and in each step.
+        let lean = (t + y) & 1
+        out += slide(mut ws, mut wake, mut band, mut marked, mut gas, table, y, n, ch, lean, roll(tick, y, 1))
+        if y > 0 { flow(mut ws, mut wet, mut wake, mut band, mut marked, mut gas, y, n, ch, t) }
+        warm(mut ws, mut wake, mut band, mut marked, mut gas, y, n, ch, lean == 1, (t + y) % 4 == 0)
+    }
+    for i in 1..h {
+        let y = h - 1 - i
+        if band[y / SEG] > 0 { drift(mut ws, gas, table, y, n, tick) }
+    }
+    out
+}
+
+/// The code of each kind, and the kind of each code.
+const CODE: [u8; 16] = [0, 14, 12, 4, 3, 1, 10, 9, 5, 13, 11, 15, 2, 6, 0, 0]
+const KIND: [u8; 16] = [0, 5, 12, 4, 3, 8, 13, 0, 0, 7, 6, 10, 2, 9, 1, 11]
+const VALUE: [u64; 4] = [1, 2, 4, 8]
+const DEAL: [u8; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15]
+const GATHER: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
+
+const BY_TWO: [u64; 4] = [0, 1, 4, 5]
+const BY_ONE: [u64; 4] = [0, 2, 4, 6]
+
+/// 16 bits of 8 vectors change places over the diagonal. It is its own inverse.
+@inline(always)
+priv fn turn_lanes(mut v: [simd<u8, 16>; 8]) {
+    let half = std.simd.u8x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0])
+    let four = std.simd.u8x16.from_array([255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0])
+    let two = std.simd.u8x16.from_array([255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0])
+    for i in 0..4 {
+        let (a, b) = (v[i], v[i + 4])
+        v[i] = mux(half, a, std.simd.u8x16.alignr(b, b, 8))
+        v[i + 4] = mux(half, std.simd.u8x16.alignr(a, a, 8), b)
+    }
+    for i in BY_TWO {
+        let (a, b) = (v[i], v[i + 2])
+        v[i] = mux(four, a, std.simd.u8x16.alignr(b, b, 12))
+        v[i + 2] = mux(four, std.simd.u8x16.alignr(a, a, 4), b)
+    }
+    for i in BY_ONE {
+        let (a, b) = (v[i], v[i + 1])
+        v[i] = mux(two, a, std.simd.u8x16.alignr(b, b, 14))
+        v[i + 1] = mux(two, std.simd.u8x16.alignr(a, a, 2), b)
+    }
+}
+
+/// The bits of 8 vectors change places over the diagonal in each lane. It is its own inverse.
+@inline(always)
+priv fn turn_bits(mut v: [simd<u8, 16>; 8]) {
+    for i in 0..4 {
+        let x = ((v[i] >> 4) ^ v[i + 4]) & all(0x0f)
+        v[i + 4] = v[i + 4] ^ x
+        v[i] = v[i] ^ (x << 4)
+    }
+    for i in BY_TWO {
+        let x = ((v[i] >> 2) ^ v[i + 2]) & all(0x33)
+        v[i + 2] = v[i + 2] ^ x
+        v[i] = v[i] ^ (x << 2)
+    }
+    for i in BY_ONE {
+        let x = ((v[i] >> 1) ^ v[i + 1]) & all(0x55)
+        v[i + 1] = v[i + 1] ^ x
+        v[i] = v[i] ^ (x << 1)
+    }
+}
+
+/// 128 bytes to 8 planes.
+@inline(always)
+priv fn slice_up(mut v: [simd<u8, 16>; 8]) {
+    let deal = std.simd.u8x16.from_array(DEAL)
+    for i in 0..8 { v[i] = std.simd.u8x16.swizzle(v[i], deal) }
+    turn_lanes(mut v)
+    turn_bits(mut v)
+}
+
+/// 8 planes to 128 bytes.
+@inline(always)
+priv fn put_together(mut v: [simd<u8, 16>; 8]) {
+    turn_bits(mut v)
+    turn_lanes(mut v)
+    let gather = std.simd.u8x16.from_array(GATHER)
+    for i in 0..8 { v[i] = std.simd.u8x16.swizzle(v[i], gather) }
+}
+
+/// 128 cells from their bytes.
+fn Word.of(cell: [u8], heat: [u8], at: u64) -> Word {
+    let code = std.simd.u8x16.from_array(CODE)
+    let (k, t): ([simd<u8, 16>; 8], [simd<u8, 16>; 8]) = ([all(0); 8], [all(0); 8])
+    for i in 0..8 {
+        let v = std.simd.u8x16.load_slice(cell, at + i * 16)
+        k[i] = (v & all(240)) | std.simd.u8x16.swizzle(code, v & all(15))
+        t[i] = std.simd.u8x16.load_slice(heat, at + i * 16)
+    }
+    slice_up(mut k)
+    slice_up(mut t)
+    let a = Word { p: [all(0); 16], hot: t[0] | t[1] | t[2] | t[3] | t[4] | t[5] | t[6] | t[7] }
+    for i in 0..8 {
+        a.p[i] = k[i]
+        a.p[i + 8] = t[i]
+    }
+    a
+}
+
+/// The bytes of 128 cells: the kind and the shade of each one.
+fn Word.cells(a: Word, mut out: [u8]) {
+    let kind = std.simd.u8x16.from_array(KIND)
+    let k = [a.p[0], a.p[1], a.p[2], a.p[3], a.p[4], a.p[5], a.p[6], a.p[7]]
+    put_together(mut k)
+    for i in 0..8 { std.simd.u8x16.store_slice((k[i] & all(240)) | std.simd.u8x16.swizzle(kind, k[i] & all(15)), mut out, i * 16) }
+}
+
+/// The bytes of 128 cells: the heat of each one.
+fn Word.heats(a: Word, mut out: [u8]) {
+    let t = heats(a)
+    if some(a.hot) { put_together(mut t) }
+    for i in 0..8 { std.simd.u8x16.store_slice(t[i], mut out, i * 16) }
+}
+
+/// The bit of one cell of a word.
+priv fn bit(x: u64) -> simd<u8, 16> {
+    let one: u8 = 1
+    let a: [u8; 16] = [0; 16]
+    a[x % SPAN / 8] = one << (x % 8).to_u8()
+    std.simd.u8x16.from_array(a)
+}
+
+fn Word.kind(a: Word, x: u64) -> u8 {
+    let m = bit(x)
+    let code: u64 = 0
+    for k in 0..4 { if some(a.p[k] & m) { code += VALUE[k] } }
+    KIND[code]
+}
+
+fn Word.heat(a: Word, x: u64) -> u8 {
+    let m = bit(x)
+    let (h, one): (u8, u8) = (0, 1)
+    for k in 0..8 { if some(a.p[k + 8] & m) { h = h | (one << k.to_u8()) } }
+    h
+}
+
+/// Writes planes `from` to `from` + `count` of one cell.
+priv fn Word.write(mut a: Word, x: u64, from: u64, count: u64, v: u8) {
+    let m = bit(x)
+    let one: u8 = 1
+    for k in 0..count {
+        let p = a.p[from + k]
+        a.p[from + k] = if v & (one << k.to_u8()) != 0 { p | m } else { p & not(m) }
+    }
+}
+fn Word.set_kind(mut a: Word, x: u64, kind: u8) { a.write(x, 0, 4, CODE[(kind & 15).to_u64()]) }
+fn Word.set_heat(mut a: Word, x: u64, heat: u8) {
+    a.write(x, 8, 8, heat)
+    a.hot = a.hot | bit(x)
+}
+
+/// How many cells of a kind are at x0 to x1 of the word.
+fn Word.count(a: Word, kind: u8, x0: u64, x1: u64) -> u32 {
+    let code = CODE[(kind & 15).to_u64()]
+    let one: u8 = 1
+    let m = all(255)
+    for k in 0..4 { m = m & if code & (one << k.to_u8()) != 0 { a.p[k] } else { not(a.p[k]) } }
+    if x0 > 0 || x1 < SPAN {
+        let keep: [u8; 16] = [0; 16]
+        for x in x0..x1 { keep[x / 8] = keep[x / 8] | (one << (x % 8).to_u8()) }
+        m = m & std.simd.u8x16.from_array(keep)
+    }
+    count(m)
+}
+
+/// Word i goes to word j, and word j to word i. Gold that comes to j is hot. The border stays.
+fn lift(mut ws: [Word], i: u64, j: u64, first: bool, last: bool) {
+    let m = all(255)
+    if first { m = m & not(bit(0)) }
+    if last { m = m & not(bit(SPAN - 1)) }
+    swap(mut ws, i, j, m)
+    let k = kinds(ws[j])
+    let gold = k[0] & not(k[1]) & k[2] & m
+    ws[j].p[3] = k[3] & not(gold)
+    for p in 8..16 { ws[j].p[p] = ws[j].p[p] | gold }
+    ws[j].hot = ws[j].hot | gold
+}

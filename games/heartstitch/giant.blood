@@ -1,0 +1,146 @@
+/// The body of the Sleeper: all rooms in one place, with no load and no cut between them. One unit is one tile, y is up.
+/// A room is a text in `levels/`. Its places count from its lower left corner.
+namespace heartstitch
+
+/// Solid stone. The corners are flat pairs of x and y, counterclockwise.
+struct Rock { corners: Vec<f32>, box: nullblood.feel.Box2 }
+
+/// You can jump through it from below.
+@derive(Copy)
+struct Plank { x0: f32, x1: f32, y: f32 }
+
+/// Bone thorns. `up` is false when they hang.
+@derive(Copy)
+struct Thorn { box: nullblood.feel.Box2, up: bool }
+
+/// Which picture and which air a room has.
+@derive(Copy, Eq)
+enum Air { Ribs, Wells, Heart }
+
+/// `rocks`, `planks` and `thorns` of a room are one part of each list.
+struct Room { name: str, box: nullblood.feel.Box2, mood: Air, rocks: Span, planks: Span, thorns: Span }
+
+@derive(Copy)
+struct Span { from: u64 = 0, to: u64 = 0 }
+
+/// `near` has the numbers of the rocks and planks in each square of `SQUARE` tiles, so a question looks at few of them.
+struct Giant { rooms: Vec<Room>, rocks: Vec<Rock>, planks: Vec<Plank>, thorns: Vec<Thorn>, near: Vec<Vec<u32>>, wide: u64 }
+
+const SQUARE: f32 = 2.0
+/// The numbers of planks in `near` start here.
+const PLANKS: u32 = 100000
+
+fn Giant.empty() -> Giant { Giant { rooms: [], rocks: [], planks: [], thorns: [], near: [], wide: 0 } }
+
+/// Makes `near` when all rooms are there.
+fn Giant.index(mut g: Giant) {
+    let (right, top): (f32, f32) = (0.0, 0.0)
+    for r in g.rooms {
+        right = std.f32.max(right, r.box.x1)
+        top = std.f32.max(top, r.box.y1)
+    }
+    g.wide = (right / SQUARE).to_u64() + 1
+    g.near = []
+    for j in 0..(top / SQUARE).to_u64() + 1 {
+        for i in 0..g.wide {
+            let (x, y) = (i.to_f32() * SQUARE, j.to_f32() * SQUARE)
+            let cell = nullblood.feel.Box2 { x0: x, y0: y, x1: x + SQUARE, y1: y + SQUARE }
+            let list: Vec<u32> = []
+            for k in 0..g.rocks.len() { if g.rocks[k].box.touches(cell) { list.push(k.to_u32()) } }
+            for k in 0..g.planks.len() {
+                let t = g.planks[k]
+                if cell.touches(nullblood.feel.Box2 { x0: t.x0, y0: t.y - THICK, x1: t.x1, y1: t.y + 0.01 }) { list.push(k.to_u32() + PLANKS) }
+            }
+            g.near.push(move list)
+        }
+    }
+}
+
+/// The number of the room at this place.
+fn Giant.room_at(g: Giant, x: f32, y: f32) -> Option<u64> {
+    for i in 0..g.rooms.len() {
+        let b = g.rooms[i].box
+        if x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 { return .Some(i) }
+    }
+    .None
+}
+
+/// The answer to `Runner`: does this box touch stone? A plank stops only a body that comes from above.
+fn Giant.solid(g: Giant, p: nullblood.feel.Probe) -> bool {
+    // The feet stand on the edge itself, so a box is a little smaller than it says.
+    let b = nullblood.feel.Box2 { x0: p.to.x0 + SKIN, y0: p.to.y0 + SKIN, x1: p.to.x1 - SKIN, y1: p.to.y1 - SKIN }
+    if b.x1 < 0.0 || b.y1 < 0.0 { return false }
+    let (i0, j0) = ((std.f32.max(b.x0, 0.0) / SQUARE).to_u64(), (std.f32.max(b.y0, 0.0) / SQUARE).to_u64())
+    for j in j0..=(b.y1 / SQUARE).to_u64() {
+        for i in i0..=(b.x1 / SQUARE).to_u64() {
+            let cell = j * g.wide + i
+            if i >= g.wide || cell >= g.near.len() { continue }
+            for n in g.near[cell] {
+                if n < PLANKS {
+                    if g.rocks[n].box.touches(b) && g.rocks[n].crosses(b) { return true }
+                } else {
+                    let k = g.planks[n - PLANKS]
+                    if p.from.y0 >= k.y - SKIN && b.y0 < k.y && b.y1 > k.y - THICK && b.x0 < k.x1 && b.x1 > k.x0 { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True if a point is in stone.
+fn Giant.stone_at(g: Giant, x: f32, y: f32) -> bool {
+    let b = nullblood.feel.Box2 { x0: x - 0.02, y0: y - 0.02, x1: x + 0.02, y1: y + 0.02 }
+    g.solid(nullblood.feel.Probe { to: b, from: nullblood.feel.Box2 { y0: -1000.0, ..b } })
+}
+
+/// Thorns that this box touches.
+fn Giant.thorn_at(g: Giant, b: nullblood.feel.Box2) -> bool {
+    for r in 0..g.rooms.len() {
+        if !g.rooms[r].box.touches(b) { continue }
+        for i in g.rooms[r].thorns.from..g.rooms[r].thorns.to { if g.thorns[i].box.touches(b) { return true } }
+    }
+    false
+}
+
+const SKIN: f32 = 0.001
+const THICK: f32 = 0.3
+
+fn Rock.new(at: math.Vec2, line: Vec<math.Vec2>) -> Rock {
+    let twice: f32 = 0.0
+    for i in 0..line.len() {
+        let (a, b) = (line[i], line[(i + 1) % line.len()])
+        twice += a.x * b.y - b.x * a.y
+    }
+    let r = Rock { corners: Vec.with_capacity<f32>(line.len() * 2), box: nullblood.feel.Box2 { x0: 100000.0, y0: 100000.0, x1: -100000.0, y1: -100000.0 } }
+    for i in 0..line.len() {
+        let c = at.add(if twice > 0.0 { line[i] } else { line[line.len() - 1 - i] })
+        r.corners.push(c.x)
+        r.corners.push(c.y)
+        r.box = nullblood.feel.Box2 { x0: std.f32.min(r.box.x0, c.x), y0: std.f32.min(r.box.y0, c.y), x1: std.f32.max(r.box.x1, c.x), y1: std.f32.max(r.box.y1, c.y) }
+    }
+    r
+}
+
+/// Exact for each shape without a crossing: an edge goes through the box, or the box is inside.
+fn Rock.crosses(r: Rock, b: nullblood.feel.Box2) -> bool {
+    let n = r.corners.len() / 2
+    let (cx, cy) = ((b.x0 + b.x1) * 0.5, (b.y0 + b.y1) * 0.5)
+    let inside = false
+    for i in 0..n {
+        let j = (i + 1) % n
+        let (ax, ay, bx, by) = (r.corners[i * 2], r.corners[i * 2 + 1], r.corners[j * 2], r.corners[j * 2 + 1])
+        if edge_in(ax, ay, bx, by, b) { return true }
+        if (ay > cy) != (by > cy) && cx < ax + (bx - ax) * (cy - ay) / (by - ay) { inside = !inside }
+    }
+    inside
+}
+
+/// Cuts the edge at the four sides of the box. True if a part stays.
+fn edge_in(ax: f32, ay: f32, bx: f32, by: f32, b: nullblood.feel.Box2) -> bool {
+    if std.f32.max(ax, bx) < b.x0 || std.f32.min(ax, bx) > b.x1 || std.f32.max(ay, by) < b.y0 || std.f32.min(ay, by) > b.y1 { return false }
+    let (dx, dy) = (bx - ax, by - ay)
+    // The box is on both sides of the line, or it is not on it.
+    let (cx, cy) = ((b.x0 + b.x1) * 0.5 - ax, (b.y0 + b.y1) * 0.5 - ay)
+    (dx * cy - dy * cx).abs() <= dx.abs() * (b.y1 - b.y0) * 0.5 + dy.abs() * (b.x1 - b.x0) * 0.5
+}

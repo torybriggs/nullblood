@@ -1,0 +1,76 @@
+/// The inputs of one ride, short enough to save, and a second ride that follows them: the ghost.
+namespace afterglow
+
+/// Change it when the same inputs give another ride. A ghost of other rules would crash for no reason.
+const RULES: u32 = 3
+/// The most steps that a ghost takes in one step of the player, to pass its waits at the start and at the relays.
+const CATCH_UP: u32 = 300
+
+/// Runs of equal inputs: the number of steps times `ONE`, plus the hands as bits.
+pub struct Tape { pub rows: Vec<u32> = Vec.with_capacity<u32>(8192) }
+
+/// One step in a row. The 17 bits below it have the hands.
+const ONE: u32 = 131072
+/// The bits of `drop` and `respawn`, which alone do not move the bike.
+const ONCE: u32 = 98304
+/// A trigger or a stick has this many places. Its end is exact, so a key gives the same ride as before.
+const PLACES: f64 = 15.0
+
+priv fn bit(on: bool, b: u32) -> u32 { if on { b } else { 0 } }
+priv fn place(x: f64) -> u32 { std.f64.round(std.f64.clamp(x, 0.0, 1.0) * PLACES).to_u32() }
+priv fn part(c: u32) -> f64 { (c & 15).to_f64() / PLACES }
+
+fn code(h: afterglow.ride.Hands) -> u32 {
+    let lean = place(h.lean.abs())
+    place(h.throttle) + place(h.brake) * 16 + lean * 256 + bit(h.lean < 0.0 && lean > 0, 4096) + bit(h.surge, 8192) + bit(h.hop, 16384) + bit(h.drop, 32768) + bit(h.respawn, 65536)
+}
+
+fn decode(c: u32) -> afterglow.ride.Hands {
+    afterglow.ride.Hands {
+        throttle: part(c), brake: part(c >> 4), lean: if c & 4096 != 0 { -part(c >> 8) } else { part(c >> 8) }
+        surge: c & 8192 != 0, hop: c & 16384 != 0, drop: c & 32768 != 0, respawn: c & 65536 != 0
+    }
+}
+
+pub fn Tape.add(mut t: Tape, h: afterglow.ride.Hands) {
+    let c = code(h)
+    let n = t.rows.len()
+    if n > 0 && t.rows[n - 1] % ONE == c && t.rows[n - 1] < 0xfffe0000 { t.rows[n - 1] += ONE } else { t.rows.push(ONE + c) }
+}
+
+pub struct Ghost {
+    /// False: there is no best ride, or the player does not want to see it.
+    pub on: bool = false
+    pub run: afterglow.ride.Run = afterglow.ride.Run.empty()
+    rows: Vec<u32> = []
+    row: u64 = 0
+    used: u32 = 0
+}
+
+fn Ghost.open(level: afterglow.ride.Level, rows: Vec<u32>) -> Ghost { Ghost { on: true, run: afterglow.ride.Run.open(level), rows: rows.clone() } }
+
+priv fn Ghost.done(g: Ghost) -> bool { g.row >= g.rows.len() }
+
+priv fn Ghost.step(mut g: Ghost, level: afterglow.ride.Level) {
+    let r = g.rows[g.row]
+    g.run.step(level, decode(r % ONE))
+    g.used += 1
+    if g.used >= r / ONE {
+        g.row += 1
+        g.used = 0
+    }
+}
+
+/// Keeps the ghost at the run time of the player. Its waits cost no run time, so it passes them.
+fn Ghost.follow(mut g: Ghost, level: afterglow.ride.Level, time: f64) {
+    if time == 0.0 {
+        // Both stand on the start line, and the machines turn for both.
+        if g.row == 0 && !g.done() && g.rows[0] % ONE == 0 { g.step(level) }
+        return
+    }
+    let left = CATCH_UP
+    while left > 0 && !g.done() && g.run.state.time < time {
+        g.step(level)
+        left -= 1
+    }
+}

@@ -1,0 +1,153 @@
+/// The rules: a slab slides over the tower, a tap drops it, the part over the edge falls.
+namespace spire
+
+pub const SIZE: f32 = 2.2
+pub const HEIGHT: f32 = 0.42
+/// The slider goes this far to each side of the top slab.
+pub const REACH: f32 = 2.6
+pub const PERFECT: f32 = 0.09
+/// Ticks in which the next slab gains speed after a perfect drop.
+pub const SLOW: u32 = 36
+
+@derive(Copy, std.Json)
+pub struct Slab { pub x: f32, pub z: f32, pub w: f32, pub d: f32, pub gold: bool = false }
+
+/// The part that fell. `dir` is the side on which it hangs: -1 or 1.
+@derive(Copy, std.Json)
+pub struct Cut { pub part: Slab, pub level: u32, pub along_x: bool, pub dir: f32, pub born: u32 }
+
+@derive(std.Json)
+pub struct World {
+    pub seed: u32
+    pub t: u32 = 0
+    pub slabs: Vec<Slab> = []
+    pub cuts: Vec<Cut> = []
+    pub started: bool = false
+    pub over: bool = false
+    pub score: u32 = 0
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub streak: u32 = 0
+    /// Ticks of slider motion since the slab appeared.
+    pub phase: f32 = 0.0
+    /// Ticks until the slider has its full speed again.
+    pub slow: u32 = 0
+    pub land_t: u32 = 0
+    pub end_t: u32 = 0
+    /// The height that the camera looks at, in meters.
+    pub rise: f32 = 0.0
+}
+
+/// Ticks for one pass of the slider.
+pub fn pass_ticks(score: u32) -> u32 { if score < 24 { 80 - score } else { 56 } }
+
+/// The slab from the left moves along x. The slab from the front moves along z.
+pub fn World.along_x(w: World) -> bool { w.score % 2 == 0 }
+
+/// Signed distance of the slider from the top slab, along its axis.
+pub fn World.offset(w: World) -> f32 {
+    let u = (w.phase / pass_ticks(w.score).to_f32()) % 2.0
+    let k = if u < 1.0 { u } else { 2.0 - u }
+    let at = REACH * (2.0 * k - 1.0)
+    if w.along_x() { at } else { 0.0 - at }
+}
+
+pub fn World.top(w: World) -> Slab { w.slabs[w.slabs.len() - 1] }
+
+/// The sliding slab at this time.
+pub fn World.slider(w: World) -> Slab {
+    let s = w.top()
+    s.gold = false
+    if w.along_x() { s.x += w.offset() } else { s.z += w.offset() }
+    s
+}
+
+priv fn fresh(seed: u32, best: u32) -> World {
+    let w = World { seed, best, slabs: Vec.with_capacity<Slab>(256) }
+    w.slabs.push(Slab { x: 0.0, z: 0.0, w: SIZE, d: SIZE })
+    w
+}
+
+priv fn World.drop_slab(mut w: World) {
+    let base = w.top()
+    let along_x = w.along_x()
+    let off = w.offset()
+    let size = if along_x { base.w } else { base.d }
+    let hang = off.abs()
+    let level = w.slabs.len().to_u32()
+    w.land_t = w.t
+    w.phase = 0.0
+    if hang >= size {
+        w.add_cut(Cut { part: w.slider(), level, along_x, dir: off.signum(), born: w.t })
+        w.over = true
+        w.end_t = w.t
+        w.streak = 0
+        w.record = nullblood.keep_most(mut w.best, w.score)
+        return
+    }
+    let slab = base
+    slab.gold = hang <= PERFECT
+    if slab.gold {
+        w.streak += 1
+        w.slow = SLOW
+    } else {
+        w.streak = 0
+        let keep = size - hang
+        let part = base
+        if along_x {
+            slab.x = base.x + off * 0.5
+            slab.w = keep
+            part.x = base.x + off.signum() * (size + hang) * 0.5
+            part.w = hang
+        } else {
+            slab.z = base.z + off * 0.5
+            slab.d = keep
+            part.z = base.z + off.signum() * (size + hang) * 0.5
+            part.d = hang
+        }
+        w.add_cut(Cut { part, level, along_x, dir: off.signum(), born: w.t })
+    }
+    w.slabs.push(slab)
+    w.score += 1
+}
+
+priv fn World.add_cut(mut w: World, c: Cut) {
+    if w.cuts.len() >= 4 { let _ = w.cuts.remove(0) ?? c }
+    w.cuts.push(c)
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { fresh(seed, 0) }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.t += 1
+        let press = input.action("drop", .Space, nullblood.Region {}).pressed
+        if w.over {
+            if w.t - w.end_t >= 45 && press {
+                w.again()
+            }
+        } else if !w.started {
+            if press { w.started = true }
+        } else {
+            // After a perfect drop, the next slab starts from rest. It must move in each tick, or it looks like lost frames.
+            if w.slow > 0 { w.slow -= 1 }
+            let speed = 1.0 - w.slow.to_f32() / SLOW.to_f32()
+            w.phase += speed * speed
+            if press { w.drop_slab() }
+        }
+        let goal = w.slabs.len().to_f32() * HEIGHT
+        w.rise += (goal - w.rise) * 0.06
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.started && !w.over { .Play } else { .Title } } }
+    fn again(mut w: World) { 
+        let t = w.t
+        w = fresh(w.seed ^ 1, w.best)
+        w.t = t
+        w.started = true
+     }
+
+    fn state(w: World) -> str { std.json.encode(w) }
+}

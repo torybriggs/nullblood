@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+// Make the stills of a built game: tools/still [game...]. Default: each game of the gallery.
+// A still is the first picture of the game. The page shows it at once and the live picture comes over it, so a first
+// start has a picture while the shaders compile. Run it again when the first picture of a game changes, then build.
+// There are three shapes. The page takes the nearest one. A game that starts from black gets none.
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { underGPU } from './harness/run.mjs'
+import { DEVICES, root } from './lib/files.mjs'
+
+const SHAPES = { wide: DEVICES.laptop, square: DEVICES['phone-large'], tall: DEVICES.phone }
+const SCALE = 1.5 // Canvas pixels for each CSS pixel. The still is on the screen for a second or two.
+
+const list = JSON.parse(readFileSync(join(root, 'site/games.json')))
+const games = process.argv.length > 2 ? process.argv.slice(2) : [...list.show.filter((g) => g.ready), ...list.games, ...list.made, ...list.lab].map((g) => g.id)
+await underGPU([], true)
+const { openGame } = await import('./lib/browser.mjs')
+let bad = 0
+await Promise.all([1, 2, 3].map(async () => {
+  for (let game; (game = games.shift());) {
+    const { browser, page, errors } = await openGame(game, { device: 'laptop', query: `paused&quality=high&scale=${SCALE}` })
+    try {
+      const dir = join(root, 'games', game, 'stills')
+      rmSync(dir, { recursive: true, force: true })
+      mkdirSync(dir)
+      const sizes = []
+      for (const [name, [width, height]] of Object.entries(SHAPES)) {
+        await page.setViewportSize({ width, height })
+        const url = await page.evaluate(async () => {
+          await nullblood.capture() // It takes the new size.
+          nullblood.reset(1)
+          for (let i = 0; i < 8; i++) { nullblood.draw(); await nullblood.idle(); await new Promise((r) => setTimeout(r, 20)) } // Files and TAA.
+          return nullblood.capture()
+        })
+        const png = join(root, '.build', `still-${game}-${name}.png`), webp = join(dir, `${name}.webp`)
+        writeFileSync(png, Buffer.from(url.split(',')[1], 'base64'))
+        execFileSync('cwebp', ['-quiet', '-q', '62', png, '-o', webp])
+        sizes.push(statSync(webp).size)
+      }
+      if (Math.max(...sizes) < 4000) rmSync(dir, { recursive: true }) // An empty picture is this small.
+      console.log(`${game}: ${Math.max(...sizes) < 4000 ? 'starts from black, no still' : `${sizes.map((n) => Math.round(n / 1000)).join(', ')} kB`}`)
+      if (errors.length) { bad = 1; console.error(`${game}: ${errors.join('\n')}`) }
+    } finally { await browser.close() }
+  }
+}))
+process.exit(bad)

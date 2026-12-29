@@ -1,0 +1,121 @@
+/// Two strips of cloth behind the neck. They make speed and rotation visible.
+namespace afterglow.bike
+
+const NODES: u64 = 14
+const LINK: f32 = 0.064
+/// Pieces of cloth between two nodes in the picture.
+const FINE: u64 = 5
+const PIECES: u64 = 65
+
+struct Scarf {
+    /// Depth where it starts, its own beat, and its length.
+    z: f32, phase: f32, long: f32
+    x: [f32; 14] = [0.0; 14], y: [f32; 14] = [0.0; 14]
+    vx: [f32; 14] = [0.0; 14], vy: [f32; 14] = [0.0; 14]
+    time: f32 = 0.0
+}
+
+fn Scarf.rest(mut q: Scarf, at: math.Vec3) {
+    for i in 0..NODES {
+        let back = i.to_f32() * LINK * 0.6
+        q.x[i] = at.x - back
+        q.y[i] = at.y - back
+        q.vx[i] = 0.0
+        q.vy[i] = 0.0
+    }
+}
+
+/// `front`: where the chest looks. `vx`, `vy`: speed of the rider through the air.
+fn Scarf.step(mut q: Scarf, at: math.Vec3, front: math.Vec2, vx: f32, vy: f32, dt: f32) {
+    if dt <= 0.0 { return }
+    let steps = std.num.max(1u32, (dt * 121.0).to_u32())
+    let h = dt / steps.to_f32()
+    let speed = std.f32.hypot(vx, vy)
+    let (nx, ny) = (-vy / (speed + 0.01), vx / (speed + 0.01))
+    let (from_x, from_y) = (q.x[0], q.y[0])
+    for step in 1..=steps {
+        q.time += h
+        let t = step.to_f32() / steps.to_f32()
+        let (ax, ay) = (mixf(from_x, at.x, t), mixf(from_y, at.y, t))
+        let before_x = q.x
+        let before_y = q.y
+        for i in 1..NODES {
+            let part = i.to_f32() / NODES.to_f32()
+            // The flutter grows with speed and runs along the cloth.
+            let flap = ((q.time * (8.0 + speed * 0.55) - i.to_f32() * 0.8 + q.phase).sin() + 0.4 * (q.time * 13.7 - i.to_f32() * 1.7).sin()) * std.f32.min(speed, 16.0) * 3.4 * part
+            q.x[i] += (q.vx[i] + (nx * flap - q.vx[i] * 7.0) * h) * h
+            q.y[i] += (q.vy[i] + (ny * flap - 19.0 - q.vy[i] * 7.0) * h) * h
+        }
+        for _ in 0u32..6 {
+            q.x[0] = ax
+            q.y[0] = ay
+            for i in 1..NODES {
+                let (dx, dy) = (q.x[i] - q.x[i - 1], q.y[i] - q.y[i - 1])
+                let l = std.f32.max(std.f32.hypot(dx, dy), 0.0001)
+                let e = (l - LINK * q.long) / l
+                let a: f32 = if i == 1 { 0.0 } else { 0.5 }
+                q.x[i - 1] += dx * e * a
+                q.y[i - 1] += dy * e * a
+                q.x[i] -= dx * e * (1.0 - a)
+                q.y[i] -= dy * e * (1.0 - a)
+                // It lies on the back and on the pack, it does not go through the rider.
+                let ahead = (q.x[i] - ax) * front.x + (q.y[i] - ay) * front.y + std.f32.min(0.26, i.to_f32() * 0.045)
+                let below = (q.x[i] - ax) * front.y - (q.y[i] - ay) * front.x
+                if ahead > 0.0 && below > -0.03 && below < 0.5 { q.x[i] -= ahead * front.x; q.y[i] -= ahead * front.y }
+            }
+        }
+        for i in 0..NODES {
+            q.vx[i] = clamp((q.x[i] - before_x[i]) / h, -90.0, 90.0)
+            q.vy[i] = clamp((q.y[i] - before_y[i]) / h, -90.0, 90.0)
+        }
+    }
+}
+
+priv fn Scarf.node(q: Scarf, i: u64, at_z: f32) -> math.Vec3 {
+    let part = i.to_f32() / NODES.to_f32()
+    v3(q.x[i], q.y[i], at_z + q.z + (i.to_f32() * 0.9 + q.time * 6.0 + q.phase).sin() * 0.05 * part)
+}
+
+priv fn Scarf.point(q: Scarf, k: u64, z: f32) -> math.Vec3 {
+    let i = std.num.min(k / FINE, NODES - 2)
+    let t = (k - i * FINE).to_f32() / FINE.to_f32()
+    catmull(q.node(if i > 0 { i - 1 } else { 0 }, z), q.node(i, z), q.node(i + 1, z), q.node(std.num.min(i + 2, NODES - 1), z), t)
+}
+
+/// Lays thin sheets along the line. The cloth twists, so that light runs over it. `data` is the change of the
+/// normal from one end of a sheet to the other: the look bends the light with it, so no joint shows.
+fn Scarf.draw(q: Scarf, z: f32, outer: Place, material: nullblood.r3d.MaterialId, mut out: Vec<nullblood.r3d.Instance>) {
+    let a = q.point(0, z)
+    let b = q.point(1, z)
+    let last = q.turn(0, a, b)
+    for k in 0..PIECES {
+        let c = q.point(std.num.min(k + 2, PIECES), z)
+        let next = if k + 1 < PIECES { q.turn(k + 1, b, c) } else { last }
+        let now = q.turn(k, a, b)
+        let bend = outer.turn.mul_vec3(next.mul_vec3(math.Vec3.Z).sub(last.mul_vec3(math.Vec3.Z)).scale(0.5))
+        let part = (k.to_f32() + 0.5) / PIECES.to_f32()
+        let wide = 0.05 + 0.055 * (part * 2.5).sin()
+        let place = outer.mul(Place { at: a.add(b).scale(0.5), turn: now })
+        // Two dark bands near the end.
+        let band = (part > 0.86 && part < 0.89) || (part > 0.92 && part < 0.95)
+        out.push(nullblood.r3d.Instance {
+            at: place.at, turn: place.turn, scale: v3(b.sub(a).length() * 1.25, wide, 0.004)
+            tint: if band { v3(0.5, 0.22, 0.2) } else { math.Vec3.ONE }, data: math.Vec4.new(bend.x, bend.y, bend.z, 0.0), material
+        })
+        a = b
+        b = c
+        last = now
+    }
+}
+
+/// How the sheet from `a` to `b` lies. Its width lies in the plane of the ride, so that the cloth reads from the side.
+priv fn Scarf.turn(q: Scarf, k: u64, a: math.Vec3, b: math.Vec3) -> math.Quat {
+    let part = (k.to_f32() + 0.5) / PIECES.to_f32()
+    let along = b.sub(a)
+    let x = along.scale(1.0 / std.f32.max(along.length(), 0.001))
+    let twist = (part * 9.0 - q.time * 5.0 + q.phase).sin() * 0.75 * part
+    let up = v3(-x.y, x.x, 0.0).normalize_or_zero()
+    let flat = math.Quat.from_rotation_arc(math.Vec3.X, x)
+    let now = flat.mul_vec3(math.Vec3.Y)
+    about(x, std.f32.atan2(now.cross(up).dot(x), now.dot(up)) + twist).mul(flat)
+}

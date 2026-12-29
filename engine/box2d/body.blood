@@ -1,0 +1,262 @@
+namespace nullblood.box2d
+
+/// A place in a list of a body or of the world: the newest is first, as in planck.
+@derive(Copy)
+struct Link { prev: u32 = NONE, next: u32 = NONE, other: u32 = NONE }
+fn attach(mut links: [Link], mut head: u32, i: u32, other: u32) {
+    links[i] = Link { next: head, other }
+    if head != NONE { links[head].prev = i }
+    head = i
+}
+fn detach(mut links: [Link], mut head: u32, i: u32) {
+    let l = links[i]
+    if l.prev != NONE { links[l.prev].next = l.next }
+    if l.next != NONE { links[l.next].prev = l.prev }
+    if head == i { head = l.next }
+}
+
+@derive(Copy)
+struct Body {
+    kind: BodyKind = .Static
+    dead: bool = false
+    awake: bool = true
+    can_sleep: bool = true
+    bullet: bool = false
+    fixed_rotation: bool = false
+    island: bool = false
+    xf: Xf = Xf {}
+    sweep: Sweep = Sweep {}
+    v: V2 = V2 {}
+    w: f64 = 0.0
+    force: V2 = V2 {}
+    torque: f64 = 0.0
+    mass: f64 = 0.0
+    inv_mass: f64 = 0.0
+    inertia: f64 = 0.0
+    inv_inertia: f64 = 0.0
+    linear_damping: f64 = 0.0
+    angular_damping: f64 = 0.0
+    gravity_scale: f64 = 1.0
+    sleep_time: f64 = 0.0
+    /// The newest of each list.
+    fixtures: u32 = NONE
+    contacts: u32 = NONE
+    joints: u32 = NONE
+}
+
+fn Body.is_active(b: Body) -> bool { b.awake && b.kind != .Static }
+fn Body.wake(mut b: Body) {
+    b.awake = true
+    b.sleep_time = 0.0
+}
+fn Body.sleep(mut b: Body) {
+    b.awake = false
+    b.sleep_time = 0.0
+    b.v = V2 {}
+    b.w = 0.0
+    b.force = V2 {}
+    b.torque = 0.0
+}
+fn Body.place_at_end(mut b: Body) { b.xf = b.sweep.xf(1.0) }
+/// Goes to the part `alpha` of the step and stops there.
+fn Body.advance(mut b: Body, alpha: f64) {
+    b.sweep.advance(alpha)
+    b.sweep.c = b.sweep.c0
+    b.sweep.a = b.sweep.a0
+    b.place_at_end()
+}
+fn Body.move_center(mut b: Body, local: V2) {
+    let old = b.sweep.c
+    b.sweep.set_local_center(local, b.xf)
+    b.v = b.v.add(spin(b.w, b.sweep.c.sub(old)))
+}
+
+pub fn World.create_body(mut w: World, def: BodyDef) -> BodyId {
+    let b = Body {
+        kind: def.kind, can_sleep: def.allow_sleep, bullet: def.bullet, fixed_rotation: def.fixed_rotation,
+        xf: Xf { p: def.position, q: Rot.of(def.angle) },
+        v: def.linear_velocity, w: def.angular_velocity,
+        linear_damping: def.linear_damping, angular_damping: def.angular_damping, gravity_scale: def.gravity_scale,
+    }
+    if def.kind == .Dynamic {
+        b.mass = 1.0
+        b.inv_mass = 1.0
+    }
+    b.sweep.set_xf(b.xf)
+    w.bodies.push(b)
+    w.states.push(State {})
+    BodyId { index: (w.bodies.len() - 1).to_u32() }
+}
+/// Also destroys its fixtures, its contacts and its joints.
+pub fn World.destroy_body(mut w: World, b: BodyId) {
+    let i = b.index
+    if w.bodies[i].dead { return }
+    while w.bodies[i].joints != NONE { w.destroy_joint(w.bodies[i].joints >> 1) }
+    w.destroy_contacts(i)
+    let f = w.bodies[i].fixtures
+    while f != NONE {
+        let first = w.fixtures[f].first_proxy
+        for k in 0..w.fixtures[f].proxies { w.tree.remove_proxy(w.proxies[first + k]) }
+        w.fixtures[f].proxies = 0
+        f = w.fixtures[f].next
+    }
+    w.bodies[i].fixtures = NONE
+    w.bodies[i].dead = true
+}
+
+pub fn World.position(w: World, b: BodyId) -> V2 { w.bodies[b.index].xf.p }
+pub fn World.angle(w: World, b: BodyId) -> f64 { w.bodies[b.index].sweep.a }
+pub fn World.world_center(w: World, b: BodyId) -> V2 { w.bodies[b.index].sweep.c }
+pub fn World.linear_velocity(w: World, b: BodyId) -> V2 { w.bodies[b.index].v }
+pub fn World.angular_velocity(w: World, b: BodyId) -> f64 { w.bodies[b.index].w }
+pub fn World.linear_velocity_from_world_point(w: World, b: BodyId, p: V2) -> V2 {
+    let o = w.bodies[b.index]
+    o.v.add(spin(o.w, p.sub(o.sweep.c)))
+}
+pub fn World.mass(w: World, b: BodyId) -> f64 { w.bodies[b.index].mass }
+/// About the origin of the body, not about its center of mass.
+pub fn World.inertia(w: World, b: BodyId) -> f64 {
+    let o = w.bodies[b.index]
+    o.inertia + o.mass * o.sweep.local_center.len2()
+}
+pub fn World.kind(w: World, b: BodyId) -> BodyKind { w.bodies[b.index].kind }
+pub fn World.is_static(w: World, b: BodyId) -> bool { w.bodies[b.index].kind == .Static }
+pub fn World.is_awake(w: World, b: BodyId) -> bool { w.bodies[b.index].awake }
+pub fn World.world_point(w: World, b: BodyId, local: V2) -> V2 { w.bodies[b.index].xf.out(local) }
+pub fn World.world_vector(w: World, b: BodyId, local: V2) -> V2 { w.bodies[b.index].xf.q.turn(local) }
+pub fn World.local_point(w: World, b: BodyId, p: V2) -> V2 { w.bodies[b.index].xf.into(p) }
+pub fn World.local_vector(w: World, b: BodyId, v: V2) -> V2 { w.bodies[b.index].xf.q.back(v) }
+
+pub fn World.set_transform(mut w: World, b: BodyId, position: V2, angle: f64) {
+    let m = Xf { p: position, q: Rot.of(angle) }
+    w.bodies[b.index].xf = m
+    w.bodies[b.index].sweep.set_xf(m)
+    w.move_proxies(b.index, m)
+    w.bodies[b.index].wake()
+}
+pub fn World.set_linear_velocity(mut w: World, b: BodyId, v: V2) {
+    if w.is_static(b) { return }
+    if v.dot(v) > 0.0 { w.bodies[b.index].wake() }
+    w.bodies[b.index].v = v
+}
+pub fn World.set_angular_velocity(mut w: World, b: BodyId, v: f64) {
+    if w.is_static(b) { return }
+    if v * v > 0.0 { w.bodies[b.index].wake() }
+    w.bodies[b.index].w = v
+}
+pub fn World.set_linear_damping(mut w: World, b: BodyId, k: f64) { w.bodies[b.index].linear_damping = k }
+pub fn World.set_angular_damping(mut w: World, b: BodyId, k: f64) { w.bodies[b.index].angular_damping = k }
+
+/// A new fixture with a density, and a new kind, replace these values with those of the fixtures.
+pub fn World.set_mass_data(mut w: World, b: BodyId, m: MassData) {
+    let o = w.bodies[b.index]
+    if o.kind != .Dynamic { return }
+    o.mass = if m.mass <= 0.0 { 1.0 } else { m.mass }
+    o.inv_mass = 1.0 / o.mass
+    o.inertia = 0.0
+    o.inv_inertia = 0.0
+    if m.inertia > 0.0 && !o.fixed_rotation {
+        o.inertia = m.inertia - o.mass * m.center.dot(m.center)
+        o.inv_inertia = 1.0 / o.inertia
+    }
+    o.move_center(m.center)
+    w.bodies[b.index] = o
+}
+/// Mass, center and inertia from the fixtures.
+fn World.reset_mass(mut w: World, i: u32) {
+    let o = w.bodies[i]
+    o.mass = 0.0
+    o.inv_mass = 0.0
+    o.inertia = 0.0
+    o.inv_inertia = 0.0
+    o.sweep.local_center = V2 {}
+    if o.kind != .Dynamic {
+        o.sweep.c0 = o.xf.p
+        o.sweep.c = o.xf.p
+        o.sweep.a0 = o.sweep.a
+        w.bodies[i] = o
+        return
+    }
+    let center = V2 {}
+    let f = o.fixtures
+    while f != NONE {
+        let density = w.fixtures[f].density
+        if density != 0.0 {
+            let m = w.fixtures[f].shape.mass(density)
+            o.mass += m.mass
+            center = center.add(m.center.scale(m.mass))
+            o.inertia += m.inertia
+        }
+        f = w.fixtures[f].next
+    }
+    if o.mass > 0.0 {
+        o.inv_mass = 1.0 / o.mass
+        center = center.scale(o.inv_mass)
+    } else {
+        o.mass = 1.0
+        o.inv_mass = 1.0
+    }
+    if o.inertia > 0.0 && !o.fixed_rotation {
+        o.inertia -= o.mass * center.dot(center)
+        o.inv_inertia = 1.0 / o.inertia
+    } else {
+        o.inertia = 0.0
+    }
+    o.move_center(center)
+    w.bodies[i] = o
+}
+
+pub fn World.set_kind(mut w: World, b: BodyId, kind: BodyKind) {
+    let i = b.index
+    if w.bodies[i].kind == kind { return }
+    w.bodies[i].kind = kind
+    w.reset_mass(i)
+    if kind == .Static {
+        w.bodies[i].v = V2 {}
+        w.bodies[i].w = 0.0
+        w.bodies[i].sweep.a0 = w.bodies[i].sweep.a
+        w.bodies[i].sweep.c0 = w.bodies[i].sweep.c
+        w.sweep_proxies(i)
+    }
+    w.bodies[i].wake()
+    w.bodies[i].force = V2 {}
+    w.bodies[i].torque = 0.0
+    w.destroy_contacts(i)
+    let f = w.bodies[i].fixtures
+    while f != NONE {
+        w.touch_proxies(f)
+        f = w.fixtures[f].next
+    }
+}
+pub fn World.set_dynamic(mut w: World, b: BodyId) { w.set_kind(b, .Dynamic) }
+pub fn World.set_awake(mut w: World, b: BodyId, on: bool) {
+    if on { w.bodies[b.index].wake() } else { w.bodies[b.index].sleep() }
+}
+
+/// Wakes the body for a push. False: the body does not move from pushes.
+fn World.can_push(mut w: World, b: BodyId) -> bool {
+    if w.bodies[b.index].kind != .Dynamic { return false }
+    if !w.bodies[b.index].awake { w.bodies[b.index].wake() }
+    true
+}
+pub fn World.apply_force(mut w: World, b: BodyId, f: V2, point: V2) {
+    if !w.can_push(b) { return }
+    let i = b.index
+    w.bodies[i].force = w.bodies[i].force.add(f)
+    w.bodies[i].torque += point.sub(w.bodies[i].sweep.c).cross(f)
+}
+pub fn World.apply_force_to_center(mut w: World, b: BodyId, f: V2) {
+    if w.can_push(b) { w.bodies[b.index].force = w.bodies[b.index].force.add(f) }
+}
+pub fn World.apply_torque(mut w: World, b: BodyId, t: f64) {
+    if w.can_push(b) { w.bodies[b.index].torque += t }
+}
+pub fn World.apply_linear_impulse(mut w: World, b: BodyId, i: V2, point: V2) {
+    if !w.can_push(b) { return }
+    let o = w.bodies[b.index]
+    w.bodies[b.index].v = o.v.add(i.scale(o.inv_mass))
+    w.bodies[b.index].w = o.w + o.inv_inertia * point.sub(o.sweep.c).cross(i)
+}
+pub fn World.apply_angular_impulse(mut w: World, b: BodyId, i: f64) {
+    if w.can_push(b) { w.bodies[b.index].w += w.bodies[b.index].inv_inertia * i }
+}

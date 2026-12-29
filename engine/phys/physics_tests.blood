@@ -1,0 +1,117 @@
+namespace nullblood.phys
+
+test "A circle cannot cross a thin segment in one tick" (seed: u64) {
+    let w = World.new(math.Vec3.ZERO,2)
+    let _ = w.add(segment(xy(-10.0,0.0),xy(10.0,0.0)),math.Vec3.ZERO,0.0)
+    let r = 0.05 + (seed%17).to_f32()*0.04
+    let ball = w.add(circle(r),xy(0.0,3.0),1.0)
+    w.bodies[ball].velocity.y = -300.0 - (seed%101).to_f32()*40.0
+    w.step(nullblood.DT)
+    assert w.events.len() == 1
+    assert w.events[0].impulse > 290.0
+    assert (w.bodies[ball].position.y-r).abs() < 0.0002
+    assert w.bodies[ball].velocity.y >= -0.001
+}
+
+test "Two fast circles conserve or lose energy without external forces" (seed: u64) {
+    let w = World.new(math.Vec3.ZERO,2)
+    let a = w.add(circle(0.5),xy(-1.5,0.0),1.0)
+    let b = w.add(circle(0.5),xy(1.5,0.0),2.0)
+    let v = 90.0+(seed%30).to_f32()
+    w.bodies[a].velocity = xy(v,0.0)
+    w.bodies[b].velocity = xy(-v,0.0)
+    w.bodies[b].bounce = (seed%8).to_f32()/7.0
+    w.step(nullblood.DT)
+    assert w.events.len() == 1
+    let energy = w.bodies[a].velocity.length_sq()+2.0*w.bodies[b].velocity.length_sq()
+    assert energy <= 3.00001*v*v
+    assert w.bodies[a].position.x < w.bodies[b].position.x
+}
+
+test "Sensors report fast motion without stopping it. Queries use current poses." {
+    let w = World.new(math.Vec3.ZERO,3)
+    let id = w.add(box2(0.1,2.0,0.0),math.Vec3.ZERO,0.0)
+    w.bodies[id].sensor = true
+    let hit = w.ray(xy(-3.0,0.0),xy(2.0,0.0))
+    assert hit is .Some(h) && h.id == id && (h.fraction-0.58).abs() < 0.0001
+    assert w.overlap(capsule2(xy(0.0,-1.0),xy(0.0,1.0),0.4),xy(0.49,0.0)) is .Some(_)
+    assert w.overlap(circle(0.1),xy(0.21,0.0)) is .None
+    let ball = w.add(circle(0.2),xy(-2.0,0.0),1.0)
+    w.bodies[ball].velocity = xy(240.0,0.0)
+    w.step(nullblood.DT)
+    assert w.events.len() == 1 && w.events[0].sensor && w.events[0].impulse == 0.0
+    assert (w.bodies[ball].position.x-2.0).abs() < 0.001
+    w.bodies[id].enabled = false
+    assert w.ray(xy(-3.0,0.0),xy(1.0,0.0)) is .None
+}
+
+test "A query far from the origin does not lose a touch" {
+    let w = World.new(math.Vec3.ZERO, 1)
+    let _ = w.add(capsule2(xy(-0.505, 0.0), xy(0.505, 0.0), 0.255), xy(65536.0, 0.0), 0.0)
+    assert w.overlap(capsule2(xy(-0.503, 0.0), xy(0.503, 0.0), 0.253), xy(65537.515625, 0.0)) is .Some(_)
+}
+
+test "An impulse turns a polygon unless rotation is locked" {
+    let w = World.new(math.Vec3.ZERO,1)
+    let id = w.add(polygon([xy(-1.0,-1.0),xy(1.0,-1.0),xy(0.0,2.0)]),math.Vec3.ZERO,2.0)
+    impulse_at(mut w.bodies[id],xy(2.0,0.0),xy(0.0,1.0))
+    w.step(nullblood.DT)
+    assert w.bodies[id].velocity.x == 1.0 && w.bodies[id].angle() < 0.0
+    w.bodies[id].lock_rotation = true
+    w.step(nullblood.DT)
+    assert w.bodies[id].angular_velocity.z == 0.0
+}
+
+test "A face contact has two points. A stack stays up without heap growth." {
+    let w = World.new(xy(0.0,-10.0),9)
+    let _ = w.add(box2(8.0,0.5,0.0),xy(0.0,-0.5),0.0)
+    for i in 0..8 {
+        let _ = w.add(box2(0.5,0.5,0.0),xy(0.0,i.to_f32()+0.5),1.0)
+    }
+    w.step(nullblood.DT)
+    assert w.events.len() == 8 && w.events[0].points == 2
+    let before = std.perf.heap_allocs()
+    for _ in 0..300 { w.step(nullblood.DT) }
+    assert std.perf.heap_allocs() == before
+    assert w.bodies[8].position.y > 7.4
+    assert w.bodies[8].position.x.abs() < 0.15
+}
+
+@overflow(wrap)
+priv fn replay(seed: u64) -> u64 {
+    let w = World.new(xy(0.0,-9.8),3)
+    let _ = w.add(segment(xy(-5.0,0.0),xy(5.0,0.0)),math.Vec3.ZERO,0.0)
+    let _ = w.add(box2(0.5,0.4,0.2),xy(0.0,1.0),1.0)
+    let _ = w.add(circle(0.3),xy((seed%19).to_f32()*0.04,2.5),0.8)
+    let hash = seed
+    for _ in 0..60 {
+        w.step(nullblood.DT)
+        for b in w.bodies {
+            hash = hash*16777619 ^ b.position.x.to_bits().to_u64()
+            hash = hash*16777619 ^ b.position.y.to_bits().to_u64()
+            hash = hash*16777619 ^ b.rotation.z.to_bits().to_u64()
+        }
+    }
+    hash
+}
+
+test "Replay gives the same pose hash" (seed: u64) {
+    assert replay(seed) == replay(seed)
+}
+
+test "Rope, spring and hinge hold under gravity" {
+    let w = World.new(xy(0.0,-10.0),6)
+    for i in 0..3 {
+        let x = i.to_f32()*5.0
+        let _ = w.add(circle(0.05),xy(x,0.0),0.0)
+        let _ = w.add(circle(0.1),xy(x,-1.0),1.0)
+    }
+    let _ = w.rope(0,1,1.2)
+    let _ = w.spring(2,3,1.0,100.0,16.0)
+    let _ = w.hinge(4,5,xy(10.0,0.0))
+    w.bodies[5].velocity.x = 1.0
+    for _ in 0..180 { w.step(nullblood.DT) }
+    assert (w.bodies[1].position.y+1.2).abs() < 0.001
+    assert (w.bodies[3].position.y+1.1).abs() < 0.001
+    assert (w.bodies[5].position.distance(w.bodies[4].position)-1.0).abs() < 0.002
+}

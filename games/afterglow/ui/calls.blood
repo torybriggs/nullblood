@@ -1,0 +1,152 @@
+/// The calls for a trick: "TABLETOP BACKFLIP", "CLEAN", "+13". They stay in the upper third, away from the bike.
+namespace afterglow.ui
+
+/// Seconds.
+const LIFE: f32 = 1.05
+const OUT: f32 = 0.26
+const MOST: u64 = 3
+const BIG_AIR: f64 = 1.2
+const CLEAN_AIR: f64 = 0.6
+const LONG_WHEELIE: f64 = 1.0
+
+@derive(Copy, Eq)
+priv enum Kind { Trick, Flip, Close, Wheelie, Air, Clean, Charge, Crash }
+
+priv struct Call {
+    kind: Kind
+    text: str
+    /// Small words after it: "1.4 s", "x2".
+    more: str = ""
+    /// The sum of a charge, 0 to 1.
+    amount: f64 = 0.0
+    age: f32 = 0.0
+}
+
+pub struct Calls {
+    live: Vec<Call> = []
+    /// Seconds since the rider came down in a trick.
+    slip: f32 = 9.0
+}
+
+fn call_of(t: afterglow.ride.TrickName) -> str { match t { .Superman => "SUPERMAN", .NoHander => "NO-HANDER", .Tabletop => "TABLETOP", .Kiss => "KISS OF DEATH" } }
+
+priv fn tenths(seconds: f64) -> str {
+    let n = (seconds * 10.0 + 0.5).to_u32()
+    "${n / 10}.${n % 10} s"
+}
+
+pub fn Calls.clear(mut c: Calls) { c.live.clear() }
+
+/// Reads the facts of one picture. A landing gives its tricks and its flip together: they become one call.
+pub fn Calls.read(mut c: Calls, facts: [afterglow.ride.Fact], dt: f32) {
+    for q in mut c.live { q.age += dt }
+    c.slip += dt
+    c.live.retain { q => q.age < LIFE }
+    let trick = ""
+    let flip = ""
+    let turns: u32 = 0
+    let long: f64 = 0.0
+    let plain_only = true
+    for f in facts {
+        match f {
+            .Trick { trick: name, seconds, .. } => {
+                if trick != "" { trick.push(" + ") }
+                trick.push(call_of(name))
+                long += seconds
+                plain_only = plain_only && name == .NoHander
+            }
+            .Flip { back, count, .. } => {
+                flip = if back { "BACKFLIP" } else { "FRONTFLIP" }
+                turns = count
+            }
+            _ => {}
+        }
+    }
+    let times = if turns > 1 { "x$turns" } else { "" }
+    if trick != "" {
+        if flip != "" {
+            trick.push(" ")
+            trick.push(flip)
+        }
+        c.show(.Trick, trick, if flip != "" { times } else if plain_only { "" } else { tenths(long) })
+    } else if flip != "" { c.show(.Flip, flip, times) }
+    for f in facts {
+        match f {
+            .Close(_) => c.show(.Close, "CLOSE CALL", "")
+            .Wheelie { seconds } => if seconds >= LONG_WHEELIE { c.show(.Wheelie, "WHEELIE", tenths(seconds)) }
+            .Land { clean, air, .. } => {
+                if trick != "" { continue }
+                if air >= BIG_AIR { c.show(.Air, "BIG AIR", if clean { "${tenths(air)}, clean" } else { tenths(air) }) } else if clean && air >= CLEAN_AIR { c.show(.Clean, "CLEAN", "") }
+            }
+            .Charge { amount, why } => if why != .Relay { c.charge(amount) }
+            .Slip(_) => { c.slip = 0.0 }
+            // The reason, so that the next try is different.
+            .Crash { head, .. } => {
+                c.clear()
+                c.show(.Crash, if !head { "LONG DROP" } else if c.slip < 0.5 { "STILL IN THE TRICK" } else { "HEAD FIRST" }, "")
+            }
+            .Respawn(_) => c.clear()
+            _ => {}
+        }
+    }
+}
+
+/// A call of the same kind replaces the old one: a double flip comes after the single one.
+priv fn Calls.show(mut c: Calls, kind: Kind, text: str, more: str) {
+    for q in mut c.live {
+        if q.kind == kind {
+            q.text = text.clone()
+            q.more = more.clone()
+            q.age = std.f32.min(q.age, 0.2)
+            return
+        }
+    }
+    if c.live.len() >= MOST { let _ = c.live.remove(0) catch { NotFound { .. } => Call { kind, text: "" } } }
+    c.live.push(Call { kind, text: text.clone(), more: more.clone() })
+}
+
+priv fn Calls.charge(mut c: Calls, amount: f64) {
+    let sum = amount
+    for q in c.live { if q.kind == .Charge { sum += q.amount } }
+    if sum < 0.01 { return }
+    c.show(.Charge, "+${(sum * 100.0 + 0.5).to_u32()}", "charge")
+    for q in mut c.live { if q.kind == .Charge { q.amount = sum } }
+}
+
+/// (x, y) is the left top corner of the first call. `size` is the height of a small call, `room` the width for a call.
+pub fn Calls.draw(c: Calls, mut to: nullblood.r2d.Canvas, x: f32, y: f32, size: f32, room: f32) {
+    let pen = y
+    for q in c.live {
+        let (ink, k): (nullblood.r2d.Color, f32) = match q.kind { .Trick | .Flip => (nullblood.r2d.Color.hex(0xffdc82), 2.9), .Charge => (VERDIGRIS, 1.7), .Close => (nullblood.r2d.Color.hex(0xff9a5c), 2.3), .Crash => (SIGNAL, 2.3), _ => (HOT, 2.3) }
+        // A long combo gets smaller letters.
+        let long = poster_width(to, q.text, 1.08) + poster_width(to, q.more, 0.68) + 0.3
+        let high = std.f32.min(size * k, room / long)
+        // It lands: large, a little too small, then right.
+        let t = std.f32.clamp(q.age / (if q.kind == .Trick || q.kind == .Close { 0.34 } else { 0.16 }), 0.0, 1.0)
+        let over = if t < 0.45 { 1.6 - 0.66 * t / 0.45 } else { 0.94 + 0.06 * (t - 0.45) / 0.55 }
+        // A large text takes a high line, so no text lies on another. A text fades in its place, and then its line closes.
+        let left = 2.0 * (LIFE - q.age) / OUT
+        let end = std.f32.clamp(left, 0.0, 1.0)
+        pen += high * 1.12 * std.f32.max(over, 1.0) * end
+        let show = std.f32.min(std.f32.clamp(t * 2.4, 0.0, 1.0), std.f32.clamp(left - 1.0, 0.0, 1.0))
+        to.push(x, pen, 0.0, over, over)
+        let w = shout(mut to, q.text, 0.0, 0.0, high, ink.alpha(show))
+        if q.more != "" { let _ = shout(mut to, q.more, w + high * 0.25, 0.0, high * 0.62, ink.alpha(show)) }
+        to.pop()
+        pen += high * 0.2 * end
+    }
+}
+
+test "a crash tells its reason" {
+    let c = Calls {}
+    let at = afterglow.ride.Vec2 {}
+    c.read([.Slip { at }], 0.016)
+    c.read([.Crash { at, impact: 5.0, head: true }], 0.016)
+    assert c.live.len() == 1 && c.live[0].text == "STILL IN THE TRICK"
+    c.read([.Respawn { at }], 1.0)
+    assert c.live.is_empty()
+    c.read([.Crash { at, impact: 5.0, head: true }], 0.016)
+    assert c.live[0].text == "HEAD FIRST"
+    c.read([.Crash { at, impact: 5.0, head: false }], 0.016)
+    assert c.live[0].text == "LONG DROP"
+}

@@ -1,0 +1,142 @@
+/// The Lamplighter: walk through a dark temple and light its seven lamps. Nothing can fail.
+namespace lamplighter
+
+pub const LAMPS: u64 = 7
+pub const LAMP_GAP: f32 = 320.0
+pub const LAMP_X: f32 = 192.0
+/// The two ends of the building.
+pub const WEST: f32 = -128.0
+pub const EAST: f32 = 2432.0
+
+/// Seconds of the gesture: the staff goes up, the drop flies, the lamp takes fire, and the walker is free.
+const DROP_LEAVES: f32 = 0.7
+const DROP_LANDS: f32 = 1.05
+const GESTURE_ENDS: f32 = 1.55
+
+/// Facts of one tick, for the sound.
+@derive(Copy)
+pub struct Heard {
+    pub step: bool = false
+    pub lift: bool = false
+    pub lamp: i32 = -1
+    pub dawn: bool = false
+    /// The flame stood a gust.
+    pub stood: bool = false
+}
+
+pub struct World {
+    pub time: f32 = 0.0
+    /// The ticks from the first step to the last lamp.
+    pub ticks: u32 = 0
+    /// The shortest walk in ticks, or 0.
+    pub best: u32 = 0
+    /// The last run is better than all runs before it.
+    pub record: bool = false
+    pub walker: Walker = Walker {}
+    pub wind: Wind = Wind {}
+    /// Seconds since each lamp took fire, or -1.
+    pub lit: [f32; 7] = [-1.0; 7]
+    /// The lamp that the walker lights now, or -1, and the seconds of the gesture.
+    pub busy: i32 = -1
+    pub reach: f32 = 0.0
+    /// The camera follows with a delay and looks ahead.
+    pub look: nullblood.feel.Spring1 = nullblood.feel.Spring1.at(32.0)
+    /// Seconds since the last lamp took fire, or -1.
+    pub ended: f32 = -1.0
+    /// The transition: 1 hides the hall.
+    pub cover: f32 = 1.0
+    pub leaving: bool = false
+    pub heard: Heard = Heard {}
+}
+
+pub fn lamp_x(i: u64) -> f32 { LAMP_X + LAMP_GAP * i.to_f32() }
+
+pub fn World.count(w: World) -> u64 {
+    let n: u64 = 0
+    for t in w.lit { if t >= 0.0 { n += 1 } }
+    n
+}
+
+/// Seconds after the last lamp: the full hall stays alone for a time, and then the card comes.
+const CARD_COMES: f32 = 12.0
+
+/// How much of the camera move at the end is done, 0 to 1.
+fn World.wide(w: World) -> f32 { std.f32.smoothstep(1.6, 9.5, w.ended) }
+
+/// -1 or 1 for the direction of the thumb or the keys, and 0 for rest.
+priv fn direction(input: nullblood.Input) -> f32 {
+    let thumb: f32 = 0.0
+    for p in input.pointers { if p.held { thumb = if p.at.x < 0.33 { -1.0 } else { 1.0 } } }
+    input.axis("move", .ArrowLeft, .ArrowRight, thumb)
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        let dt = nullblood.DT
+        w.time += dt
+        w.heard = Heard {}
+        for i in 0..LAMPS { if w.lit[i] >= 0.0 { w.lit[i] += dt } }
+        let push = direction(input)
+
+        if w.ended >= 0.0 {
+            w.ended += dt
+            // Only a new touch or key counts. A thumb that still holds from the walk must not skip the card.
+            let again = input.action("again", .Space, nullblood.Region {}).pressed || input.pressed(.ArrowRight) || input.pressed(.ArrowLeft)
+            if w.ended > CARD_COMES + 0.7 && again { w.leaving = true }
+            push = 0.0
+        }
+        w.cover = std.num.clamp(w.cover + if w.leaving { dt / 1.3 } else { -dt / 1.6 }, 0.0, 1.0)
+        if w.leaving && w.cover == 1.0 {
+            w = World { time: w.time, best: w.best }
+            return
+        }
+
+        if w.walker.walked > 0.0 && w.ended < 0.0 { w.ticks += 1 }
+        w.heard.stood = w.wind.tick(w.walker.x, w.count(), push == 0.0)
+        // Against the wind each step is short.
+        let goal = push * WALK_SPEED * (1.0 - 0.6 * w.wind.force)
+        if w.busy < 0 {
+            for i in 0..LAMPS {
+                if w.lit[i] < 0.0 && (w.walker.x - lamp_x(i)).abs() < 20.0 {
+                    w.busy = i.to_i32()
+                    w.reach = 0.0
+                    w.heard.lift = true
+                }
+            }
+        }
+        if w.busy >= 0 {
+            let lamp = w.busy.to_u64()
+            // The walker stops beside the lamp, on the side that they came from.
+            let stand = lamp_x(lamp) - LANTERN_REACH * w.walker.side
+            goal = std.num.clamp((stand - w.walker.x) * 5.0, -WALK_SPEED, WALK_SPEED)
+            let before = w.reach
+            w.reach += dt
+            if before < DROP_LANDS && w.reach >= DROP_LANDS {
+                w.lit[lamp] = 0.0
+                w.heard.lamp = lamp.to_i32()
+                if w.count() == LAMPS {
+                    w.ended = 0.0
+                    // A walk that the player gave up does not count.
+                    if !w.leaving { w.record = nullblood.keep_least(mut w.best, w.ticks) }
+                }
+            }
+            if w.reach >= GESTURE_ENDS { w.busy = -1 }
+        }
+        let raised = w.busy >= 0 && w.reach < DROP_LANDS + 0.1
+        w.heard.step = w.walker.tick(goal, w.busy >= 0, raised, w.wind.force)
+        if w.ended >= 5.0 && w.ended - dt < 5.0 { w.heard.dawn = true }
+
+        w.look.to = w.walker.x + w.walker.facing * 34.0
+        w.look.step(nullblood.feel.Spring { hz: 0.55 }, dt)
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.count("best", mut w.best) }
+    fn asks(w: World) -> nullblood.Asks { nullblood.Asks { pause: if w.walker.walked > 0.0 && w.ended < 0.0 { .Play } else { .Title } } }
+    fn again(mut w: World) { w.leaving = true }
+
+    fn state(w: World) -> str {
+        "{\"time\":${w.time},\"x\":${w.walker.x},\"speed\":${w.walker.v},\"lamps\":${w.count()},\"busy\":${w.busy},\"ended\":${w.ended},\"best\":${w.best},\"cover\":${w.cover},\"gust\":${w.wind.age},\"kept\":${w.wind.kept},\"flame\":${w.wind.flame}}"
+    }
+}

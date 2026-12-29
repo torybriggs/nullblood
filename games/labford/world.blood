@@ -1,0 +1,112 @@
+/// A camera that turns around a point on the river. The river itself is the same formula here and in the shader (`RIVER`).
+namespace labford
+
+pub struct World {
+    seconds: f32 = 0.0
+    yaw: f32 = 0.5
+    pitch: f32 = 0.27
+    turn: math.Vec2 = math.Vec2.ZERO
+    /// The day moves on with a tap: morning, noon, evening.
+    hour: u32 = 0
+    moved: f32 = 0.0
+    held: bool = false
+    look: nullblood.r3d.WaterLook = LOOK
+    away: f32 = 9.5
+    /// 0 is one view, 1 has a map from above in the corner, 2 is a split screen with a camera on the bridge.
+    views: u32 = 1
+    /// Above 0: the water has a real mirror.
+    planar: u32 = 0
+}
+const VIEWS: u32 = 3
+/// The place that changes the view. The map is in it.
+const CORNER: nullblood.Region = nullblood.Region { left: 0.68, bottom: 0.42 }
+const SIDE: f32 = 66.0
+const LOOK: nullblood.r3d.WaterLook = nullblood.r3d.WaterLook {
+    clear: 1.7, flow: math.Vec2 { x: 0.0, y: 0.9 }, waves: 0.06, foam: 0.75
+    from: math.Vec2 { x: 0.0 - SIDE, y: 0.0 - SIDE }, to: math.Vec2 { x: SIDE, y: SIDE }
+}
+const HOURS: u32 = 3
+
+/// The middle of the river, x at z.
+fn middle(z: f32) -> f32 { 2.6 * (z * 0.13).sin() + 1.1 * (z * 0.29 + 1.0).sin() }
+/// Half of its width. It is narrow and fast at z = -6.
+fn width(z: f32) -> f32 { 3.3 - 1.5 * (0.0 - (z + 6.0) * (z + 6.0) * 0.07).exp() + 0.4 * (z * 0.41).sin() }
+/// Height of the ground. The water is at 0.
+fn land(x: f32, z: f32) -> f32 {
+    let far = (x - middle(z)).abs() - width(z)
+    let bed = 0.0 - 1.35 * std.f32.smoothstep(0.0, 2.4, 0.0 - far)
+    let bank = std.f32.max(far, 0.0)
+    let hills = std.f32.smoothstep(2.0, 16.0, bank) * (3.4 + 1.5 * (x * 0.21 + z * 0.13).sin() + 1.2 * (z * 0.23 - x * 0.09).sin())
+    bed + 0.36 * bank / (1.0 + bank * 0.5) + hills + 0.05 * (x * 1.7).sin() * (z * 1.9).sin()
+}
+const RIVER: str = r"
+fn middle(z: f32) -> f32 { return 2.6 * sin(z * 0.13) + 1.1 * sin(z * 0.29 + 1.0); }
+fn half_width(z: f32) -> f32 { return 3.3 - 1.5 * exp(-(z + 6.0) * (z + 6.0) * 0.07) + 0.4 * sin(z * 0.41); }
+fn water_bed(p: vec2f) -> f32 {
+    let far = abs(p.x - middle(p.y)) - half_width(p.y);
+    let bank = max(far, 0.0);
+    let hills = smoothstep(2.0, 16.0, bank) * (3.4 + 1.5 * sin(p.x * 0.21 + p.y * 0.13) + 1.2 * sin(p.y * 0.23 - p.x * 0.09));
+    return -1.35 * smoothstep(0.0, 2.4, -far) + 0.36 * bank / (1.0 + bank * 0.5) + hills + 0.05 * sin(p.x * 1.7) * sin(p.y * 1.9);
+}
+// The banks in the mirror of the water. At quality 2 and 3 the screen gives the near things, and this gives the rest.
+fn water_land(start: vec3f, way: vec3f) -> vec4f {
+    var s = 0.4;
+    for (var i = 0; i < 16; i++) {
+        let p = start + way * s;
+        let high = p.y - water_bed(p.xz);
+        if (high < 0) {
+            let grass = mix(vec3f(0.17, 0.14, 0.10), vec3f(0.12, 0.15, 0.04), smoothstep(0.1, 0.5, p.y));
+            let light = frame.sunlight.rgb * saturate(frame.sun.y) / PI + sky_diffuse(vec3f(0, 1, 0));
+            return vec4f(fogged(grass * light, way, s), smoothstep(0.0, 0.25, -high));
+        }
+        s = max(s * 1.2, s + high * 0.8);
+    }
+    return vec4f(0);
+}
+fn water_flow(p: vec2f) -> vec2f {
+    // The same water goes through each place, so it is fast where the river is narrow, and slow at the side.
+    let wide = half_width(p.y);
+    let side = (p.x - middle(p.y)) / wide;
+    let way = normalize(vec2f(2.6 * 0.13 * cos(p.y * 0.13) + 1.1 * 0.29 * cos(p.y * 0.29 + 1.0), 1.0));
+    return way * length(water.flow.xy) * pow(3.3 / wide, 1.6) * (1.0 - 0.75 * saturate(side * side));
+}
+"
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.seconds += nullblood.DT
+        let slide = input.drag(nullblood.Region {})
+        let keys = math.Vec2.new(input.axis("side", .ArrowLeft, .ArrowRight, 0.0), input.axis("up", .ArrowDown, .ArrowUp, 0.0))
+        let touch = input.action("hour", .Space, nullblood.Region {})
+        let view = input.action("view", .KeyV, CORNER)
+        if view.pressed { w.views = (w.views + 1) % VIEWS }
+        if touch.pressed { w.moved = 0.0 }
+        w.moved += slide.length()
+        if view.held || view.released { w.moved = 100.0 }
+        if touch.released && w.moved < 10.0 { w.hour = (w.hour + 1) % HOURS }
+        let push = slide.scale(0.0009).add(keys.scale(0.0012))
+        if push.length() > 0.0 { w.held = true }
+        w.turn = w.turn.add(push).scale(0.93)
+        w.yaw -= w.turn.x + if w.held { 0.0 } else { 0.0009 }
+        w.pitch = std.f32.clamp(w.pitch + w.turn.y, 0.08, 1.3)
+    }
+    fn state(w: World) -> str { "{\"seconds\":${w.seconds},\"yaw\":${w.yaw},\"pitch\":${w.pitch},\"hour\":${w.hour}}" }
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.count("hour", mut w.hour, 0, 2)
+        k.count("views", mut w.views, 0, 2)
+        k.count("planar", mut w.planar, 0, 1)
+        k.number("yaw", mut w.yaw, -7.0, 7.0)
+        k.number("pitch", mut w.pitch, 0.05, 1.4)
+        k.number("away", mut w.away, 2.0, 30.0)
+        k.number("clear", mut w.look.clear, 0.1, 10.0)
+        k.number("waves", mut w.look.waves, 0.0, 0.5)
+        k.number("length", mut w.look.length, 0.5, 20.0)
+        k.number("ripple", mut w.look.ripple, 0.0, 1.0)
+        k.number("flow", mut w.look.flow.y, 0.0, 4.0)
+        k.number("foam", mut w.look.foam, 0.0, 1.0)
+        k.number("shore", mut w.look.shore, 0.01, 1.0)
+        k.number("caustics", mut w.look.caustics, 0.0, 1.0)
+        k.number("mirror", mut w.look.mirror, 0.0, 1.0)
+    }
+}

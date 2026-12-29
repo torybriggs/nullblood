@@ -1,0 +1,65 @@
+/// Depth, view normal and motion before the lights, for ambient occlusion and TAA.
+namespace nullblood.r3d
+
+struct PrePass { pipeline: nullblood.gfx.RenderPipeline, sky: nullblood.gfx.RenderPipeline }
+
+fn PrePass.open(mut gpu: nullblood.gfx.Gpu, world: nullblood.gfx.BindLayout) -> PrePass {
+    let module = gpu.shader("prepass", shader_text([WGSL_FRAME, WGSL_WORLD, PREPASS_SHADER]))
+    let far = gpu.shader("sky motion", shader_text([WGSL_FRAME, WGSL_SCREEN, SKY_MOTION_SHADER]))
+    PrePass {
+        pipeline: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "prepass"
+            layout: gpu.pipeline_layout([world])
+            vertex: nullblood.gfx.VertexState { module, buffers: [vertex_layout(), number_layout()] }
+            fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rg16float" }, nullblood.gfx.Target { format: "rg16float" }] })
+            primitive: nullblood.gfx.Primitive { cull_mode: "back" }
+            depth_stencil: .Some(nullblood.gfx.DepthState {})
+        })
+        sky: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "sky motion"
+            layout: gpu.pipeline_layout([world])
+            vertex: nullblood.gfx.VertexState { module: far }
+            fragment: .Some(nullblood.gfx.FragmentState { module: far, targets: [nullblood.gfx.Target { format: "rg16float", write_mask: 0 }, nullblood.gfx.Target { format: "rg16float" }] })
+            depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: "equal", depth_write_enabled: false })
+        })
+    }
+}
+
+/// The sky moves on the screen when the camera turns.
+const SKY_MOTION_SHADER: str = r"
+struct Out { @location(0) normal: vec2f, @location(1) motion: vec2f }
+@fragment fn fs(v: Screen) -> Out {
+    let p = v.uv * vec2f(2, -2) + vec2f(-1, 1);
+    let d = frame.ahead.xyz + frame.right.xyz * p.x * frame.right.w + frame.up.xyz * p.y * frame.up.w;
+    let before = frame.previous * vec4f(d, 0);
+    return Out(vec2f(0), (p - before.xy / before.w) * vec2f(0.5, -0.5));
+}
+"
+
+const PREPASS_SHADER: str = r"
+struct Varying {
+    @builtin(position) @invariant clip: vec4f,
+    @location(0) normal: vec3f, @location(1) now: vec3f, @location(2) before: vec3f,
+}
+@vertex fn vs(@location(0) position: vec3f, @location(1) normal: vec4f, @location(3) id: u32, @builtin(vertex_index) index: u32) -> Varying {
+    let i = instances[id];
+    let world = to_world(i, position);
+    let n = bend_normal(i, normal.xyz);
+    let now = frame.clean * vec4f(world, 1);
+    let skin = skin_of(i);
+    var old = position;
+    if (skin > 0) { old = place_of(index + skin); }
+    let before = frame.previous * vec4f(to_world(befores[id], old), 1);
+    let view = vec3f(dot(n, frame.right.xyz), dot(n, frame.up.xyz), -dot(n, frame.ahead.xyz));
+    return Varying(frame.clip * vec4f(world, 1), view, now.xyw, before.xyw);
+}
+fn oct_encode(n: vec3f) -> vec2f {
+    let p = n.xy / dot(abs(n), vec3f(1));
+    return select(p, (1 - abs(p.yx)) * select(vec2f(-1), vec2f(1), p >= vec2f(0)), n.z < 0);
+}
+struct Out { @location(0) normal: vec2f, @location(1) motion: vec2f }
+@fragment fn fs(v: Varying) -> Out {
+    let move_by = (v.now.xy / v.now.z - v.before.xy / v.before.z) * vec2f(0.5, -0.5);
+    return Out(oct_encode(normalize(v.normal)), move_by);
+}
+"

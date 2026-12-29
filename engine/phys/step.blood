@@ -1,0 +1,91 @@
+namespace nullblood.phys
+
+/// The start of a large level is in no order, and the insertion sort needs a long time for that. This gives the same order.
+priv fn first_order(mut w: World) {
+    w.loose.clear()
+    for id in w.order {
+        // The bits of a number, so that they have the order of the numbers. `+ 0.0` makes one zero of the two.
+        let bits = (w.hulls[id].low.x + 0.0).to_bits()
+        let key = if bits >> 31 == 1 { bits ^ 0xffffffff } else { bits | (1 << 31) }
+        w.loose.push((key.to_u64() << 32) | id)
+    }
+    // No two are equal, and this sort asks for no memory.
+    std.slice.sort_unstable(mut w.loose)
+    for k in 0..w.order.len() { w.order[k] = w.loose[k] & 0xffffffff }
+}
+
+// Insertion sort reuses the last order. Sweep along X and test the other
+// bounds before we pay for the exact shape test. Use ID order in the solver.
+priv fn pairs(mut w: World, dt: f32) {
+    if w.tick == 1 { first_order(mut w) }
+    for k in 1..w.order.len() {
+        let id = w.order[k]
+        let x = w.hulls[id].low.x
+        let at = k
+        while at > 0 {
+            let other = w.order[at-1]
+            if w.hulls[other].low.x <= x { break }
+            w.order[at] = other
+            at -= 1
+        }
+        w.order[at] = id
+    }
+    w.loose.clear()
+    for k in 0..w.order.len() {
+        let id = w.order[k]
+        if w.bodies[id].enabled && !w.bodies[id].fixed() { w.loose.push(k) }
+    }
+    // Two fixed bodies are never a pair, so a level of 10,000 triangles costs only its loose things.
+    let next: u64 = 0
+    for k in 0..w.order.len() {
+        let i = w.order[k]
+        while next < w.loose.len() && w.loose[next] <= k { next += 1 }
+        if !w.bodies[i].enabled { continue }
+        let lo = w.hulls[i].low
+        let hi = w.hulls[i].high
+        let fixed = w.bodies[i].fixed()
+        let end = if fixed { w.loose.len() } else { w.order.len() }
+        for m in (if fixed { next } else { k+1 })..end {
+            let j = w.order[if fixed { w.loose[m] } else { m }]
+            if w.hulls[j].low.x > hi.x { break }
+            if !w.bodies[j].enabled || w.hulls[j].low.y > hi.y || w.hulls[j].high.y < lo.y ||
+                w.hulls[j].low.z > hi.z || w.hulls[j].high.z < lo.z { continue }
+            if i < j { add_pair(mut w,i,j,dt) } else { add_pair(mut w,j,i,dt) }
+        }
+    }
+}
+
+/// It does not feel other bodies of this kind.
+@inline
+priv fn Body.fixed(b: Body) -> bool { b.inv_mass == 0.0 && !b.sensor }
+
+/// Run one fixed tick. Read events before the next tick. There is one event
+/// per touching or swept pair. Sensors report contact but apply no impulse.
+pub fn World.step(mut w: World, dt: f32) {
+    assert dt > 0.0
+    w.events.clear()
+    w.contacts.clear()
+    for i in 0..w.bodies.len() {
+        if !w.bodies[i].enabled { continue }
+        if w.bodies[i].inv_mass > 0.0 {
+            let v = w.bodies[i].velocity.add(w.gravity.scale(dt))
+            w.bodies[i].velocity = v
+            let spin = w.bodies[i].angular_velocity.scale(1.0/(1.0+dt*w.bodies[i].angular_damping))
+            w.bodies[i].angular_velocity = if w.bodies[i].lock_rotation { math.Vec3.ZERO } else { spin }
+        }
+        let b = w.bodies[i]
+        let still = b.inv_mass == 0.0 && b.velocity == math.Vec3.ZERO
+        let old = w.posed[i]
+        if still && old.ready && old.position == b.position && old.rotation == b.rotation { continue }
+        w.posed[i] = Posed { ready: still, position: b.position, rotation: b.rotation }
+        pose(mut w.hulls[i], w.shapes[i], b.position, b.rotation, b.velocity.scale(dt))
+    }
+    pairs(mut w,dt)
+    for c in w.contacts { apply_pair(mut w.bodies,c,accumulated(c)) }
+    for j in mut w.joints { j.total = 0.0 }
+    for _ in 0..w.iterations {
+        solve(mut w.bodies,mut w.contacts)
+        for j in mut w.joints { solve_joint(mut w.bodies,mut j,w.shapes[j.a].spatial,dt) }
+    }
+    finish(mut w,dt)
+}

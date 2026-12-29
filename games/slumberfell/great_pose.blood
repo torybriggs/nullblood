@@ -1,0 +1,232 @@
+/// The Warden from picture to picture: the poses of its stones, with the weight of 6 m. No rule reads it.
+namespace slumberfell
+
+/// Where the stones lie after it falls.
+const RUIN: [math.Vec3; 8] = [
+    math.Vec3 { x: -0.1, y: 1.0, z: -1.5 }, math.Vec3 { x: 1.1, y: 0.1, z: 2.5 }, math.Vec3 { x: 0.0, y: 0.5, z: 0.6 }
+    math.Vec3 { x: 1.4, y: 0.7, z: -1.6 }, math.Vec3 { x: -1.7, y: 0.7, z: -1.0 }, math.Vec3 { x: 2.6, y: 0.5, z: -1.6 }, math.Vec3 { x: -2.3, y: 0.5, z: 0.4 }
+    math.Vec3 { x: 2.9, y: 0.95, z: 0.6 }
+]
+/// How each of them lies: the turn around the spine, and then to the front.
+const LIES: [math.Vec2; 8] = [
+    math.Vec2 { x: 0.12, y: 1.38 }, math.Vec2 { x: 0.75, y: -0.42 }, math.Vec2 { x: 0.0, y: 0.0 }, math.Vec2 { x: 2.4, y: 1.2 }
+    math.Vec2 { x: 0.5, y: 0.35 }, math.Vec2 { x: 0.6, y: -1.5 }, math.Vec2 { x: -0.75, y: -1.52 }, math.Vec2 { x: 0.35, y: -1.45 }
+]
+
+/// Ticks from the start of the fall until the knee meets the ground.
+pub const KNEE_AT: u32 = 17
+
+pub struct GreatPose {
+    /// The body gives way along the last blow, and comes back with its weight.
+    give: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    blow: math.Vec3 = math.Vec3.ZERO
+    /// The last pose, and the pose in which its stand began: each one can come out of each other one.
+    shown: Pose = Pose {}
+    from: Pose = Pose {}
+    stand: Stand = .Sit
+    t: f32 = 0.0
+    tread: Tread = Tread {}
+    /// 1: the feet stand on the ground. 0: the body carries them, as when it sits or kneels.
+    steps: f32 = 0.0
+}
+
+/// The stones in the space of the body. `pivots` in the order of `GREAT`.
+fn GreatPose.step(mut g: GreatPose, w: Warden, pivots: [math.Vec3; 8], part: f32, time: f32) -> [Piece; 8] {
+    let t = w.since.to_f32() + part
+    let turned = w.stand != g.stand || t < g.t
+    let ticks = std.f32.clamp(if turned { t } else { t - g.t }, 0.0, 4.0)
+    if turned { g.from = g.shown }
+    g.stand = w.stand
+    g.t = t
+    let p = pose(w, t, g.from)
+    g.shown = p
+    p.takes(math.Quat.from_rotation_y(-w.facing).mul_vec3(g.blow), g.give.x)
+    let speed = w.velocity.length()
+    let phase = w.walked / STEP * std.f32.PI
+    let go = std.f32.min(speed * 0.6, 1.0)
+    let legs = g.legs(w, p, pivots, part, ticks, turned && w.stand == .Open)
+    let bend = math.Quat.from_rotation_y(p.twist).mul(math.Quat.from_rotation_x(p.bow + 0.03 * speed)).mul(math.Quat.from_rotation_z(0.07 * g.tread.weight() * g.steps))
+    let hips = math.Vec3.new(0.0, 1.9, 0.0)
+    // The elbow follows the arm of stones, which is before it in the list.
+    let (upper, elbow) = (math.Quat.IDENTITY, math.Vec3.ZERO)
+    let ruin: f32 = if w.stand == .Broken { 1.0 } else { 0.0 }
+    let out = [Piece {}; 8]
+    for i in 0..8 {
+        let k = i.to_f32()
+        let place = pivots[i]
+        let turn = math.Quat.IDENTITY
+        if i == 7 {
+            place = elbow
+            turn = upper.mul(math.Quat.from_rotation_x(-p.elbow - 0.10 * go * (phase - 0.6).sin()))
+        } else if i != 3 && i != 4 {
+            place = hips.add(bend.mul_vec3(place.sub(hips)))
+            place.y += 0.05 * (time * 1.4 + k).sin() + 0.10 * phase.sin().abs() * go - p.low
+            place.z += p.ahead
+            turn = bend
+            if i == 1 { turn = turn.mul(math.Quat.from_rotation_x(p.nod - 0.5 * g.give.x)) }
+            if i == 5 { turn = turn.mul(math.Quat.from_rotation_x(-p.left.x - 0.25 * go * phase.sin())).mul(math.Quat.from_rotation_z(p.left.y)); upper = turn; elbow = place.add(turn.mul_vec3(pivots[7].sub(pivots[5]))) }
+            if i == 6 { turn = turn.mul(math.Quat.from_rotation_x(-p.right.x + 0.2 * go * phase.sin())).mul(math.Quat.from_rotation_z(-p.right.y)) }
+        } else {
+            let (place_of, turn_of) = (legs[i - 3].at, legs[i - 3].turn)
+            place = place_of
+            turn = turn_of
+        }
+        if ruin > 0.0 {
+            // Each stone falls at its own time, with weight.
+            let f = std.f32.clamp((t - 10.0 - k * 5.0) / 34.0, 0.0, 1.0)
+            let lie = math.Quat.from_rotation_y(LIES[i].x).mul(math.Quat.from_rotation_x(LIES[i].y))
+            place = place.lerp(RUIN[i], f * f)
+            turn = turn.slerp(lie, f * f)
+        }
+        out[i] = Piece { at: place, turn }
+    }
+    out
+}
+
+/// How long a leg is, from its pivot to the ground.
+const LEG: f32 = 1.95
+
+/// The angle of a leg `long` whose foot is `out` away from below its hip.
+priv fn reach(out: f32, long: f32) -> f32 { std.f32.asin(std.f32.clamp(out / long, -0.85, 0.85)) }
+
+/// The two legs. `lands`: this is the tick of the contact. Each one is a stiff group of stones that turns at the hip, so it points at its foot.
+priv fn GreatPose.legs(mut g: GreatPose, w: Warden, p: Pose, pivots: [math.Vec3; 8], part: f32, ticks: f32, lands: bool) -> [Piece; 2] {
+    let speed = w.velocity.length()
+    // A foot of the pose, and the leg as the pose has it.
+    let homes = [math.Vec3.ZERO; 2]
+    let own = [Piece {}; 2]
+    for i in 0u64..2 {
+        let (leg, out): (math.Vec3, f32) = if i == 0 { (p.leg_left, 1.0) } else { (p.leg_right, -1.0) }
+        let foot = if i == 1 { p.foot } else { 0.0 }
+        let pivot = pivots[3 + i]
+        // The foot stays on the ground, so the top of a leg that leans is lower.
+        own[i] = Piece { at: math.Vec3.new(pivot.x + leg.z * out, pivot.y * std.f32.max(leg.x.cos(), 0.40) - p.sit * 0.42 + foot * 0.95, p.sit * 0.45 + p.ahead + leg.y), turn: math.Quat.from_rotation_x(-0.5 * p.sit - leg.x - 0.35 * foot) }
+        homes[i] = math.Vec3.new(own[i].at.x, 0.0, own[i].at.z + LEG * leg.x.sin())
+    }
+    let going = Going { at: w.at.sub(w.velocity.scale(nullblood.DT * (1.0 - part))), yaw: w.facing, velocity: w.velocity, walked: (w.walked - speed * nullblood.DT * (1.0 - part)) / (STEP * 2.0) }
+    let stands = match w.stand { .Walk | .Wind | .Blow | .Open => true, _ => false }
+    if stands && g.steps == 0.0 { g.tread.carry(going, homes) }
+    g.steps = std.f32.clamp(g.steps + ticks * (if stands { 1.0 } else { -0.1 }), 0.0, 1.0)
+    if g.steps == 0.0 { return own }
+    if lands { g.tread.land(going, homes) }
+    if p.foot > 0.0 { g.tread.hold(1, going, homes[1], std.f32.min(p.foot * 4.0, 1.0)) }
+    let t = w.since.to_f32() + part
+    // In a blow a foot comes down with the fist. In the stamp only the right foot moves, and the pose does that. Else a step of so much stone takes its time.
+    let pace = match w.stand {
+        .Blow => Pace { long: STEP, high: 0.45, slow: 100.0, far: if w.blow == 2 { 100.0 } else { 0.20 }, ticks: 1.0, leaps: true, left: std.f32.max(BLOWS[w.blow].hit.to_f32() - t + ticks, 0.1) }
+        .Open => Pace { long: STEP, high: 0.55, slow: 0.7, far: if w.blow == 2 && t < 26.0 { 100.0 } else { 0.35 }, ticks: 20.0 }
+        .Wind => Pace { long: STEP, high: 0.50, slow: 100.0, far: 0.35, ticks: 17.0 }
+        _ => Pace { long: STEP, high: 0.55, slow: 0.7, far: 0.35, ticks: 20.0 }
+    }
+    let feet = g.tread.step(going, homes, pace, ticks)
+    for i in 0u64..2 {
+        let foot = if i == 1 { p.foot } else { 0.0 }
+        let hip = math.Vec3.new(homes[i].x * 0.6 + feet[i].x * 0.4, 0.0, p.ahead)
+        let side = reach(feet[i].x - hip.x, LEG)
+        let front = reach(feet[i].z - hip.z, LEG * side.cos())
+        let to = Piece { at: math.Vec3.new(hip.x, LEG * front.cos() * side.cos() + feet[i].y + foot * 0.95, hip.z), turn: math.Quat.from_rotation_x(-front - 0.35 * foot).mul(math.Quat.from_rotation_z(side)) }
+        own[i] = Piece { at: own[i].at.lerp(to.at, g.steps), turn: own[i].turn.slerp(to.turn, g.steps) }
+    }
+    own
+}
+
+/// Angles of a pose. `bow` is to the front, `twist` is around the spine, `low` is how far the hips go down, and `ahead` how far they go to the front.
+@derive(Copy)
+struct Pose {
+    bow: f32 = 0.18
+    twist: f32 = 0.0
+    low: f32 = 0.10
+    ahead: f32 = 0.0
+    /// The head to the front, after the chest.
+    nod: f32 = 0.12
+    /// Each arm: up to the front, and out to the side.
+    left: math.Vec2 = math.Vec2 { x: 0.24, y: 0.12 }
+    right: math.Vec2 = math.Vec2 { x: 0.24, y: 0.12 }
+    /// Each leg: its angle to the front, and then meters to the front and to its side.
+    leg_left: math.Vec3 = math.Vec3 { x: 0.07, y: 0.0, z: 0.0 }
+    leg_right: math.Vec3 = math.Vec3 { x: -0.07, y: 0.0, z: 0.0 }
+    /// How far the elbow of the fist bends.
+    elbow: f32 = 0.35
+    /// The right foot is up.
+    foot: f32 = 0.0
+    /// It sits on its legs.
+    sit: f32 = 0.0
+    light: f32 = 1.0
+}
+/// `t` below 0 goes away from `b`: a body does this before and after a large move.
+priv fn Pose.mix(a: Pose, b: Pose, t: f32) -> Pose {
+    let k = std.f32.clamp(t, -0.4, 1.2)
+    let m = Mix { k }
+    Pose {
+        bow: m.of(a.bow, b.bow), twist: m.of(a.twist, b.twist), low: m.of(a.low, b.low), ahead: m.of(a.ahead, b.ahead), nod: m.of(a.nod, b.nod), sit: m.of(a.sit, b.sit)
+        left: a.left.lerp(b.left, k), right: a.right.lerp(b.right, k), leg_left: a.leg_left.lerp(b.leg_left, k), leg_right: a.leg_right.lerp(b.leg_right, k), elbow: m.of(a.elbow, b.elbow)
+        foot: std.f32.max(m.of(a.foot, b.foot), 0.0), light: std.f32.max(m.of(a.light, b.light), 0.0)
+    }
+}
+@derive(Copy)
+priv struct Mix { k: f32 }
+priv fn Mix.of(m: Mix, a: f32, b: f32) -> f32 { a + (b - a) * m.k }
+
+const SITS: Pose = Pose { bow: 0.62, low: 1.25, sit: 1.25, nod: 0.0, left: math.Vec2 { x: 0.75, y: 0.1 }, right: math.Vec2 { x: 0.85, y: 0.1 }, elbow: 0.7, light: 0.12 }
+const STANDS: Pose = Pose {}
+/// A leg gives way, and the chest jerks up.
+const GIVES: Pose = Pose { bow: -0.22, low: 0.45, ahead: -0.35, nod: -0.30, left: math.Vec2 { x: 0.5, y: 0.75 }, right: math.Vec2 { x: 0.4, y: 0.65 }, leg_left: math.Vec3 { x: 0.25, y: 0.0, z: 0.1 }, leg_right: math.Vec3 { x: -0.45, y: 0.0, z: 0.0 }, elbow: 0.6, light: 1.5 }
+/// One knee is on the ground, and both arms hold the body. The chest and the head are in reach, between the arms.
+const KNEELS: Pose = Pose { bow: 0.50, low: 1.52, ahead: -0.75, nod: -0.42, left: math.Vec2 { x: 1.05, y: 0.42 }, right: math.Vec2 { x: 1.60, y: 0.42 }, leg_left: math.Vec3 { x: 0.10, y: 1.05, z: 0.62 }, leg_right: math.Vec3 { x: -1.25, y: 0.1, z: 0.1 }, elbow: 0.45, light: 4.2 }
+/// The three blows: the arm is up, and the arm is down. A foot goes back in the lift, and it goes to the front with the blow.
+const LIFTS: [Pose; 3] = [
+    Pose { bow: -0.04, twist: 0.80, low: 0.42, ahead: -0.35, nod: 0.05, left: math.Vec2 { x: -0.35, y: 1.95 }, right: math.Vec2 { x: -0.25, y: 0.55 }, leg_left: math.Vec3 { x: -0.5, y: 0.0, z: 0.12 }, leg_right: math.Vec3 { x: 0.42, y: 0.0, z: 0.12 }, elbow: 0.9, light: 3.0 }
+    Pose { bow: -0.36, twist: -0.30, low: 0.12, ahead: -0.40, nod: 0.36, left: math.Vec2 { x: 1.0, y: 0.35 }, right: math.Vec2 { x: 3.0, y: 0.05 }, leg_left: math.Vec3 { x: 0.4, y: 0.0, z: 0.1 }, leg_right: math.Vec3 { x: -0.42, y: 0.0, z: 0.1 }, elbow: 0.5, light: 3.6 }
+    Pose { bow: -0.26, low: 0.02, ahead: -0.10, nod: 0.40, left: math.Vec2 { x: 0.5, y: 1.25 }, right: math.Vec2 { x: 0.5, y: 1.05 }, leg_left: math.Vec3 { x: 0.0, y: 0.0, z: 0.05 }, foot: 1.35, light: 3.2 }
+]
+const FALLS: [Pose; 3] = [
+    Pose { bow: 0.44, twist: -1.20, low: 0.66, ahead: 0.55, nod: -0.25, left: math.Vec2 { x: 1.05, y: 0.62 }, right: math.Vec2 { x: -0.2, y: 0.55 }, leg_left: math.Vec3 { x: 0.5, y: 0.0, z: 0.1 }, leg_right: math.Vec3 { x: -0.6, y: 0.0, z: 0.1 }, elbow: 0.05, light: 3.0 }
+    Pose { bow: 0.80, twist: 0.32, low: 0.92, ahead: 0.55, nod: -0.45, left: math.Vec2 { x: 0.2, y: 0.75 }, right: math.Vec2 { x: 1.83, y: -0.06 }, leg_left: math.Vec3 { x: -0.6, y: 0.0, z: 0.1 }, leg_right: math.Vec3 { x: 0.5, y: 0.0, z: 0.1 }, elbow: 0.3, light: 3.6 }
+    Pose { bow: 0.50, low: 0.72, ahead: 0.10, nod: 0.0, left: math.Vec2 { x: 0.4, y: 0.35 }, right: math.Vec2 { x: 0.4, y: 0.35 }, leg_left: math.Vec3 { x: -0.2, y: 0.0, z: 0.25 }, leg_right: math.Vec3 { x: 0.2, y: 0.0, z: 0.25 }, light: 3.2 }
+]
+
+/// A heavy thing that stops goes a little too far, and comes to rest. It is 0 at the start.
+priv fn settle(t: f32) -> f32 { (t * 0.42).sin() * (-t * 0.13).exp() }
+
+/// `from` is the last pose of the stand before.
+priv fn pose(w: Warden, t: f32, from: Pose) -> Pose {
+    match w.stand {
+        .Sit => SITS
+        .Rise => SITS.mix(STANDS, std.f32.smoothstep(20.0, 112.0, t) + 0.06 * settle(t - 112.0) * (if t > 112.0 { 1.0f32 } else { 0.0 }))
+        // An angry Warden leaves its rest before it stands straight.
+        .Walk => from.mix(STANDS, std.f32.smoothstep(0.0, 16.0, t))
+        .Wind => {
+            // First a little to the other side, then the long lift, slow at its end, and in the last ticks it draws back and trembles.
+            let last = BLOWS[w.blow].wind.to_f32()
+            let k = std.f32.clamp((t - 7.0) / (last * 0.78 - 7.0), 0.0, 1.0)
+            let less = std.f32.max((std.f32.min(t, 11.0) / 11.0 * std.f32.PI).sin(), 0.0)
+            let pull = std.f32.smoothstep(last - 11.0, last - 1.0, t)
+            STANDS.mix(LIFTS[w.blow], 1.0 - (1.0 - k) * (1.0 - k) - 0.14 * less + 0.09 * pull + 0.006 * pull * (t * 2.7).sin())
+        }
+        .Blow => { let k = std.f32.clamp(t / BLOWS[w.blow].hit.to_f32(), 0.0, 1.0); LIFTS[w.blow].mix(FALLS[w.blow], k * k - 0.09 * (1.0 - k)) }
+        // The fist of the sweep goes on through the air. The other two stop at the ground.
+        .Open => FALLS[w.blow].mix(STANDS, std.f32.smoothstep(BLOWS[w.blow].rest.to_f32() * 0.42, BLOWS[w.blow].rest.to_f32() * 0.98, t) - (if w.blow == 0 { 0.32f32 } else { 0.14 }) * settle(t))
+        .Kneel => {
+            let land = KNEE_AT.to_f32()
+            let k = std.f32.clamp((t - 6.0) / (land - 6.0), 0.0, 1.0)
+            let down = from.mix(GIVES, std.f32.smoothstep(0.0, 6.0, t)).mix(KNEELS, k * k + (if t > land { 0.07 * settle(t - land) } else { 0.0 }))
+            // It breathes hard, and then it pushes itself up.
+            down.bow += 0.035 * (t * 0.13).sin() * k
+            down.mix(STANDS, std.f32.smoothstep(116.0, 149.0, t))
+        }
+        .Broken => from.mix(KNEELS, std.f32.smoothstep(0.0, 14.0, t))
+    }
+}
+
+/// A blow goes through the body: the chest goes with it, the head comes after, and the arms swing out. `blow` is in the space of the body.
+/// `give` is 0.1 to 0.3 at its most, and it swings back.
+priv fn Pose.takes(mut p: Pose, blow: math.Vec3, give: f32) {
+    p.bow += 0.75 * give * blow.z
+    p.twist += 0.95 * give * blow.x
+    p.ahead += 0.9 * give * blow.z
+    p.low += 0.5 * give.abs()
+    p.nod -= 1.1 * give * blow.z
+    p.left.y += 0.9 * give
+    p.right.y += 0.7 * give
+}
+

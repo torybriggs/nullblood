@@ -1,0 +1,115 @@
+/// Simple solid parts with few triangles: far things need form, not detail. Origin of a part: the middle of its foot.
+/// Each vertex has a paint: `uv.y` is the code, `uv.x` the haze, `edge` the tone of a body or the delay of a light.
+namespace afterglow.far
+
+@derive(Copy, Eq)
+enum Paint { Body, Snow, Lamp, Accent, Rim, Blink, Water }
+
+struct Kit {
+    shape: nullblood.r3d.Shape
+    paint: Paint = .Body
+    /// A body: 0.5 is the color of the layer, 1 is two times as bright. A light: its delay, 0 to 1.
+    tone: f32 = 0.5
+    /// Haze at the height `base` and none at `base + rise`.
+    haze: f32 = 0.0
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn Kit.new() -> Kit { Kit { shape: nullblood.r3d.Shape.new() } }
+
+fn Paint.code(p: Paint) -> f32 { match p { .Body => 0.0, .Snow => 1.0, .Lamp => 2.0, .Accent => 3.0, .Rim => 4.0, .Blink => 5.0, .Water => 6.0 } }
+
+fn Kit.point(mut k: Kit, at: math.Vec3, normal: math.Vec3) -> u32 { k.shape.vertex(at, normal, k.haze, k.paint.code(), k.tone) }
+
+/// Counterclockwise from the front.
+fn Kit.quad(mut k: Kit, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3) {
+    let n = b.sub(a).cross(d.sub(a))
+    let (i, j, l, m) = (k.point(a, n), k.point(b, n), k.point(c, n), k.point(d, n))
+    k.shape.triangle(i, j, l)
+    k.shape.triangle(i, l, m)
+}
+
+fn Kit.triangle(mut k: Kit, a: math.Vec3, b: math.Vec3, c: math.Vec3) {
+    let n = b.sub(a).cross(c.sub(a))
+    let (i, j, l) = (k.point(a, n), k.point(b, n), k.point(c, n))
+    k.shape.triangle(i, j, l)
+}
+
+fn Kit.face(mut k: Kit, x: f32, y: f32, w: f32, h: f32, z: f32) { k.quad(v3(x, y, z), v3(x + w, y, z), v3(x + w, y + h, z), v3(x, y + h, z)) }
+
+/// No bottom: the camera never sees it.
+fn Kit.box(mut k: Kit, x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) {
+    let (l, r, t, f, b) = (x - w * 0.5, x + w * 0.5, y + h, z + d * 0.5, z - d * 0.5)
+    k.quad(v3(l, y, f), v3(r, y, f), v3(r, t, f), v3(l, t, f))
+    k.quad(v3(l, t, f), v3(r, t, f), v3(r, t, b), v3(l, t, b))
+    k.quad(v3(r, y, f), v3(r, y, b), v3(r, t, b), v3(r, t, f))
+    k.quad(v3(l, y, b), v3(l, y, f), v3(l, t, f), v3(l, t, b))
+}
+
+/// A square bar between two points. The width can change from one end to the other.
+fn Kit.bar(mut k: Kit, a: math.Vec3, b: math.Vec3, w: f32, end: f32 = -1.0) {
+    let along = b.sub(a).normalize_or_zero()
+    let side = if along.z.abs() > 0.9 { math.Vec3.X } else { along.cross(math.Vec3.Z).normalize_or_zero() }
+    let out = side.cross(along)
+    let (p, q) = (w * 0.5, if end < 0.0 { w * 0.5 } else { end * 0.5 })
+    // Four sides: right, front, left, back.
+    let ring = [side.add(out), side.scale(-1.0).add(out), side.scale(-1.0).sub(out), side.sub(out)]
+    for i in 0..4 {
+        let (c, d) = (ring[i], ring[(i + 3) % 4])
+        k.quad(a.add(c.scale(p)), a.add(d.scale(p)), b.add(d.scale(q)), b.add(c.scale(q)))
+    }
+}
+
+/// A wire that hangs. Two flat sides are enough.
+fn Kit.wire(mut k: Kit, a: math.Vec3, b: math.Vec3, sag: f32, w: f32, steps: u32 = 10) {
+    let last = a
+    for i in 1..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let p = a.lerp(b, t).sub(v3(0.0, sag * 4.0 * t * (1.0 - t), 0.0))
+        k.quad(last.sub(v3(0.0, w * 0.5, 0.0)), p.sub(v3(0.0, w * 0.5, 0.0)), p.add(v3(0.0, w * 0.5, 0.0)), last.add(v3(0.0, w * 0.5, 0.0)))
+        last = p
+    }
+}
+
+/// An upright round body, a cone if `top` is small. Its lid is there when `top` is above 0.
+fn Kit.drum(mut k: Kit, x: f32, y: f32, z: f32, r: f32, top: f32, h: f32, sides: u32 = 12) {
+    let lean = (r - top) / std.f32.max(h, 0.01)
+    let first = k.shape.count()
+    for i in 0..=sides {
+        let (s, c) = (i.to_f32() / sides.to_f32() * std.f32.TAU).sin_cos()
+        let n = v3(c, lean, 0.0 - s)
+        let _ = k.point(v3(x + c * r, y, z - s * r), n)
+        let _ = k.point(v3(x + c * top, y + h, z - s * top), n)
+    }
+    for i in 0..sides {
+        let a = first + i * 2
+        k.shape.triangle(a, a + 2, a + 3)
+        k.shape.triangle(a, a + 3, a + 1)
+    }
+    if top <= 0.02 { return }
+    let middle = k.point(v3(x, y + h, z), math.Vec3.Y)
+    for i in 0..=sides {
+        let (s, c) = (i.to_f32() / sides.to_f32() * std.f32.TAU).sin_cos()
+        let _ = k.point(v3(x + c * top, y + h, z - s * top), math.Vec3.Y)
+    }
+    for i in 1..=sides { k.shape.triangle(middle, middle + i, middle + i + 1) }
+}
+
+/// A round plate that looks to the camera, with an edge.
+fn Kit.disc(mut k: Kit, x: f32, y: f32, z: f32, r: f32, depth: f32, sides: u32 = 12) {
+    let middle = k.point(v3(x, y, z), math.Vec3.Z)
+    let first = k.shape.count()
+    for i in 0..=sides {
+        let (s, c) = (i.to_f32() / sides.to_f32() * std.f32.TAU).sin_cos()
+        let _ = k.point(v3(x + c * r, y + s * r, z), math.Vec3.Z)
+        let _ = k.point(v3(x + c * r, y + s * r, z), v3(c, s, 0.0))
+        let _ = k.point(v3(x + c * r, y + s * r, z - depth), v3(c, s, 0.0))
+    }
+    for i in 0..sides {
+        let a = first + i * 3
+        k.shape.triangle(middle, a, a + 3)
+        k.shape.triangle(a + 1, a + 2, a + 5)
+        k.shape.triangle(a + 1, a + 5, a + 4)
+    }
+}

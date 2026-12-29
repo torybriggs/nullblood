@@ -1,0 +1,66 @@
+/// Rings on the water of the land: each one is a small group of waves that goes out from a place, breaks up and fades. It turns the
+/// mirror of the water, so it is bright only where it looks at the sky.
+///
+///     ripples.add(at, 1.0, seconds)          // one time, with the seconds of `Vale.prepare`
+///     vale.ripples = ripples
+namespace nullblood.land
+
+const RIPPLES: u64 = 8
+/// Seconds that a ring lives, and how fast it goes out, in meters for each second. `ripples_at` has the same numbers.
+const RIPPLE_LIFE: f32 = 2.8
+const RIPPLE_SPEED: f32 = 0.62
+
+@derive(Copy)
+pub struct Ripples {
+    /// x, z, the second of its start, and its strength. A new ring takes the place of the oldest one.
+    all: [math.Vec4; 8] = [math.Vec4 { x: 0.0, y: 0.0, z: -100.0, w: 0.0 }; 8]
+    next: u64 = 0
+}
+
+pub fn Ripples.add(mut r: Ripples, at: math.Vec3, size: f32, now: f32) {
+    r.all[r.next] = math.Vec4.new(at.x, at.z, now, size)
+    r.next = (r.next + 1) % RIPPLES
+}
+
+/// A circle around all rings that live: x, z and the square of its radius. With no ring the radius is below 0, and a pixel of the water does only one comparison.
+fn Ripples.reach(r: Ripples, now: f32) -> math.Vec4 {
+    let (low, high, live) = (math.Vec2.new(1.0e9, 1.0e9), math.Vec2.new(-1.0e9, -1.0e9), false)
+    for one in r.all {
+        // A new game starts the time again.
+        if now < one.z || now - one.z > RIPPLE_LIFE { continue }
+        let wide = 1.0 + RIPPLE_SPEED * (now - one.z)
+        live = true
+        low = math.Vec2.new(std.f32.min(low.x, one.x - wide), std.f32.min(low.y, one.y - wide))
+        high = math.Vec2.new(std.f32.max(high.x, one.x + wide), std.f32.max(high.y, one.y + wide))
+    }
+    if !live { return math.Vec4.new(0.0, 0.0, -1.0, 0.0) }
+    let half = high.sub(low).scale(0.5)
+    math.Vec4.new(low.x + half.x, low.y + half.y, half.x * half.x + half.y * half.y, 0.0)
+}
+
+/// The slope that the rings add to the water at `p`. `wide` is the size of a pixel there.
+const RIPPLE_CODE: str = r"
+fn ripples_at(p: vec2f, wide: f32) -> vec2f {
+    let away = p - vale.ripple_reach.xy;
+    if (dot(away, away) > vale.ripple_reach.z) { return vec2f(0); }
+    var sum = vec2f(0);
+    for (var i = 0; i < 8; i++) {
+        let one = vale.ripples[i];
+        let age = vale.drift.w - one.z;
+        if (age < 0 || age > 2.8) { continue; }
+        let d = p - one.xy;
+        let far = max(length(d), 0.02);
+        let way = d / far;
+        // The group of waves is behind its front, and it gets wider.
+        let x = far - 0.30 - 0.62 * age;
+        let band = 0.13 + 0.13 * age;
+        if (abs(x) > 2.4 * band) { continue; }
+        // Two slow patterns around the ring open it in some places.
+        let turn = one.xy * 5.0;
+        let part = saturate(0.52 + 0.40 * sin(dot(way, vec2f(3.1, 2.3)) + turn.x) + 0.38 * sin(dot(way, vec2f(-4.3, 5.1)) + turn.y + age));
+        let fade = 1 - age / 2.8;
+        sum += way * (cos(x * (24 - 4 * age)) * exp(-x * x / (band * band)) * part * fade * fade * one.w);
+    }
+    return sum * (0.50 * (1 - smoothstep(0.03, 0.12, wide)));
+}
+"

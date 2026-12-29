@@ -1,0 +1,204 @@
+#!/usr/bin/env node
+// See one motion of a figure as a strip of pictures, with numbers: tools/motion slumberfell.run
+// No GPU: the game runs its real rules and its real pose code in Node, and the tool draws round parts. The first run builds (13 s on an M3 Max, more on a busy one),
+// the next runs use `--built` and take a second. The stage of a game is `games/<game>/motions.blood` (see `nullblood.act.Film`).
+// The rows: from the side, from the front, and in the last cell the path of the hips, the hands, the feet and the tip of a staff, one dot for each tick.
+// Orange is right, blue is left, violet is a held thing. The red line falls from the centre of the body, and the black bar is the foot that carries.
+// A cycle shows one round, from the tick in which the left foot lands.
+// --list: all motions. --frames 14: how many pictures. A strike gets more pictures near its hit. --at 0,3,5,6,7,8,10,14: these ticks.
+// --ref FILE@1.20-1.85: the same moments of a clip (seconds), or a folder of pictures, in a row above. With --at and as many pictures, one for each tick. --flip: it looks to the left, so turn it.
+// Only free footage: read skills/nullblood/references/motion.md
+// --before [FILE]: a row of the last result that was different, or of a saved one. Each run saves .build/motion/<name>.json
+// --slow: also a clip, .build/motion/<name>.mp4: one time at the real speed, then at a quarter of it.
+// --real: rows with the real figure of the game, from the GPU (about 10 s more). The game needs `pub struct Real` in its stage.
+// --pair: with --ref and --real, only these two rows from the side: the picture for a person who decides.
+// --built: no new build. --out FILE: another name for the picture.
+// --page FILE.svg: only the figures from the side, in the colors of the site. That of the skills on the gallery is
+//   tools/motion slumberfell.run --frames 4 --page site/media/skill-motion.svg
+import { spawn, spawnSync } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, extname, join } from 'node:path'
+import { args } from './lib/args.mjs'
+import { build, film, filmGames, hasReal, LOW, realPictures, takesOf } from './lib/film.mjs'
+import { root } from './lib/files.mjs'
+import { hold } from './lib/hold.mjs'
+import { underGPU } from './harness/run.mjs'
+import { arcs, choose, extent, figure, grid, joins, landing, numbers, period, tips, toView } from './lib/strip.mjs'
+
+const before = process.argv.indexOf('--before')
+// The run behind the GPU lock gets the word `last` again.
+if (before > 0 && process.argv[before + 1] !== 'last' && (!process.argv[before + 1] || !/\.json$/.test(process.argv[before + 1]))) process.argv.splice(before + 1, 0, 'last')
+const { values: o, positionals: names } = args(import.meta.url, {
+  allowPositionals: true,
+  options: {
+    list: { type: 'boolean', default: false }, frames: { type: 'string', default: '14' }, at: { type: 'string' }, ref: { type: 'string' }, flip: { type: 'boolean', default: false }, before: { type: 'string' },
+    real: { type: 'boolean', default: false }, pair: { type: 'boolean', default: false }, slow: { type: 'boolean', default: false }, built: { type: 'boolean', default: false }, out: { type: 'string' }, page: { type: 'string' },
+  },
+})
+const fail = text => { console.error(`tools/motion: ${text}`); process.exit(2) }
+const games = filmGames(), asked = [...new Set(names.map(n => n.split('.')[0]))]
+if (o.list && !names.length) { for (const g of games) console.log([...readFileSync(join(root, 'games', g, 'motions.blood'), 'utf8').matchAll(/Take \{ name: "(\w+)"/g)].map(m => `${g}.${m[1]}`).join('\n')); process.exit(0) }
+if (!names.length || asked.some(g => !games.includes(g)) || names.some(n => !n.includes('.'))) fail(`Usage: tools/motion <game>.<motion> [...]. Games: ${games.join(', ') || 'none'}. Motions: tools/motion --list`)
+if (o.pair && !(o.ref && o.real)) fail('--pair needs --ref and --real')
+const count = Number(o.frames)
+if (!(count >= 2 && count <= 40)) fail('--frames is 2 to 40')
+const dir = join(root, '.build/motion')
+mkdirSync(dir, { recursive: true })
+if (o.real && asked.some(g => !hasReal(g))) fail('--real needs `pub struct Real` in games/<game>/motions.blood: see nullblood.act.Stage')
+if (!o.built) { const end = hold('motion'); for (const g of asked) build(g, o.real); end() }
+if (o.real) await underGPU(['--built'], true)
+
+const resvg = (svg, png) => new Promise((ok, no) => {
+  const p = spawn('resvg', ['--sans-serif-family', 'Helvetica', '-', png], { stdio: ['pipe', 'ignore', 'pipe'] })
+  let text = ''
+  p.stderr.on('data', d => { text += d })
+  p.on('error', () => no(Error('resvg is not installed: brew install resvg')))
+  p.on('close', c => c === 0 ? ok() : no(Error(text)))
+  p.stdin.end(svg)
+})
+const word = (x, y, text, more = '') => `<text x="${x}" y="${y}" ${more}>${String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</text>`
+const page = (w, h, body) => `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(w)}" height="${Math.round(h)}" font-family="Helvetica" font-size="13" fill="#24211d"><rect width="100%" height="100%" fill="#f1ede3"/>${body}</svg>`
+
+/** One round of a cycle, and the ticks of the pictures. */
+function plan(saved) {
+  let v = toView(saved)
+  const round = v.cycle ? period(v.frames) : null
+  const first = round ? landing(v.frames, Math.round(round)) : 0
+  v = { ...v, frames: v.frames.slice(first) }
+  const ticks = round ? Math.round(round) : v.frames.length, hit = v.marks.find(m => m[1] === 'hit')?.[0]
+  const all = round ? { ...v, frames: v.frames.slice(0, ticks + 1) } : v
+  const at = o.at ? o.at.split(',').map(Number) : choose(count, ticks, hit, !!round)
+  if (at.some(t => !(t >= 0 && t < v.frames.length))) fail(`--at: ${v.name} has the ticks 0 to ${v.frames.length - 1}`)
+  return { v, round, all, ticks, at, first }
+}
+
+/** The pictures of a reference at the same parts of the time, as data for the SVG. */
+function reference(text, parts, cycle) {
+  const [, file, a, b] = /^(.*?)(?:@([\d.]+)-([\d.]+))?$/.exec(text)
+  if (!existsSync(file)) fail(`no file ${file}`)
+  const data = f => `data:image/${extname(f).toLowerCase() === '.png' ? 'png' : 'jpeg'};base64,${readFileSync(f).toString('base64')}`
+  if (statSync(file).isDirectory()) {
+    const all = readdirSync(file).filter(f => /\.(png|jpe?g)$/i.test(f)).sort((x, y) => x.localeCompare(y, 'en', { numeric: true }))
+    if (!all.length) fail(`no pictures in ${file}`)
+    // As many pictures as cells: the person selected them, one for each cell.
+    if (all.length === parts.length) return all.map(f => data(join(file, f)))
+    return parts.map(p => data(join(file, all[cycle ? Math.round(p * all.length) % all.length : Math.round(p * (all.length - 1))])))
+  }
+  if (!a) fail('--ref of a clip needs the seconds: --ref clip.webm@1.20-1.85')
+  const temp = mkdtempSync(join(dir, 'ref-'))
+  try {
+    return parts.map((p, i) => {
+      const out = join(temp, `${i}.jpg`)
+      const r = spawnSync('ffmpeg', ['-v', 'error', '-ss', (Number(a) + p * (Number(b) - Number(a))).toFixed(4), '-i', file, '-frames:v', '1', '-vf', 'scale=-2:480', '-q:v', '4', '-y', out], { encoding: 'utf8' })
+      if (r.status !== 0 || !existsSync(out)) fail(`ffmpeg gave no picture of ${file}: ${r.stderr}`)
+      return data(out)
+    })
+  } finally { rmSync(temp, { recursive: true, force: true }) }
+}
+
+function report(p) {
+  const n = numbers(p.all), cm = x => x.toFixed(1), lines = []
+  const slip = n.slips.slice().sort((a, b) => b.cm - a.cm)[0]
+  lines.push(`${p.ticks} ticks, ${Math.round(p.ticks * 1000 / 60)} ms${p.round ? `, one round ${(p.round / 60).toFixed(3)} s, ${(n.speed * p.round / 60).toFixed(2)} m` : ''}, ${n.speed.toFixed(1)} m/s${n.hips === undefined ? '' : `, hips up and down ${n.hips} cm`}`)
+  lines.push(slip ? `foot slip: worst ${cm(slip.cm)} cm (${slip.foot}, ${slip.from}-${slip.to} ms), all ${cm(n.slips.reduce((s, x) => s + x.cm, 0))} cm in ${n.slips.length} contacts` : 'foot slip: no foot stands')
+  lines.push('bend: ' + n.knees.map(k => `${k.name} ${k.least.toFixed(0)}-${k.most.toFixed(0)}°${k.straight ? ` STRAIGHT ${k.straight} ticks` : ''}${k.back ? ` REVERSED ${k.back} ticks` : ''}`).join(', '))
+  lines.push('largest change of speed in one tick: ' + n.jumps.slice(0, 4).map(j => `${j.name} ${cm(j.cm)} cm (${j.at} ms)`).join(', '))
+  const hit = new Set(p.v.marks.filter(m => m[1] === 'hit').map(m => m[0]))
+  // `[ ]` holds the ticks of the hit. The number at a tick is the way from the tick before it.
+  if (!p.round) for (const t of n.tips) lines.push(`speed of ${t.name}, m/s for each tick from 1: ` + t.speeds.map((v, i) => `${hit.has(i + 1) && !hit.has(i) ? '[' : ''}${v.toFixed(0)}${hit.has(i + 1) && !hit.has(i + 2) ? ']' : ''}`).join(' '))
+  for (const j of joins(p.all)) lines.push(`tick ${j.at} to ${j.act}${j.wait === null ? '' : `, ${j.wait} ticks after the button`}: ` + (j.parts.slice(0, 6).map(q => `${q.name} ${cm(q.cm)} cm (${q.at < 0 ? '' : '+'}${q.at})`).join(', ') || 'smooth'))
+  if (n.balance) lines.push(`centre of the body: at most ${cm(n.balance.ahead)} cm ahead of the foot that carries, ${cm(n.balance.behind)} cm behind it${n.balance.air ? `, ${n.balance.air} ticks in the air` : ''}`)
+  return lines
+}
+
+/** The colors of the site for those of `figure` and `grid`: the near side is gold and the far side is darker. */
+const PAGE = { '#d9772b': '#FFC24A', '#3f78b5': '#B06A1C', '#8d8a83': '#FFF1E8', '#6b4d9c': '#A8877D', '#c23b4e': '#C4122F', '#24211d': '#1E0509', '#4f7a57': '#E5C9BF', '#c4beb1': '#3B1A20', '#dfdace': '#3B1A20', '#7d776a': '#FFF1E8' }
+
+/** The figures in one row on one floor. */
+function forPage(p, file) {
+  const size = extent(p.all), k = 100, low = 14, w = Math.round(size.side * k), high = Math.round(size.high * k + 6), n = p.at.length
+  const cells = p.at.map((t, i) => `<svg x="${i * w}" width="${w}" height="${high + low}" viewBox="${-w / 2} ${-high} ${w} ${high + low}">${grid(p.v.frames[t], 'side', k, w, high, low)}${figure(p.v.frames[t], 'side', k)}</svg>`)
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n * w} ${high + low}">${cells.join('')}</svg>\n`
+  writeFileSync(file, svg.replace(/#[0-9a-f]{6}/g, (c) => PAGE[c] ?? c))
+  console.log(`  ${file}: ${n * w} x ${high + low}`)
+}
+
+async function strip(name) {
+  const game = name.split('.')[0], saved = film(game, name.slice(game.length + 1))
+  if (!saved) fail(`${game} has no ${name}. It has: ${takesOf(game).map(t => t.name).join(' ')}`)
+  const json = join(dir, `${name}.json`), last = join(dir, `${name}.last.json`), text = JSON.stringify(saved)
+  if (existsSync(json) && readFileSync(json, 'utf8') !== text) copyFileSync(json, last)
+  writeFileSync(json, text)
+  const now = plan(saved), rows = [{ name: 'now', p: now }]
+  if (o.page) return forPage(now, o.page)
+  if (o.before) {
+    const file = o.before === 'last' ? last : o.before
+    if (!existsSync(file)) fail(`no earlier result ${file}`)
+    rows.push({ name: 'before', p: plan(JSON.parse(readFileSync(file, 'utf8'))) })
+  }
+  const size = extent(now.all), k = 118, views = now.v.flat ? ['side'] : ['side', 'front'], low = LOW * k, n = now.at.length
+  const w = Math.round(Math.max(size.side, views[1] ? size.front : 0) * k), high = size.high * k, tall = Math.round(high + low)
+  const picture = (data, fit, flip) => (x, y, h) => `<image ${flip ? `transform="translate(${2 * x + w} 0) scale(-1 1)" ` : ''}x="${x}" y="${y}" width="${w}" height="${h}" preserveAspectRatio="${fit}" href="${data}"/>`
+  // Each line of the strip: a name, a height, and a drawing for each picture and for the last cell.
+  const lines = []
+  if (o.ref) {
+    const end = Math.max(1, now.ticks - (now.round ? 0 : 1))
+    lines.push({ label: 'reference', h: Math.round(Math.min(tall, w * 1.5)), cells: reference(o.ref, now.at.map(t => t / end), !!now.round).map(d => picture(d, 'xMidYMid slice', o.flip)) })
+  }
+  for (const { name: row, p } of rows) for (const view of views) {
+    const held = tips(p.v), box = (color, inner) => (x, y) => `<rect x="${x}" y="${y}" width="${w}" height="${tall}" fill="${color}"/><svg x="${x}" y="${y}" width="${w}" height="${tall}" viewBox="${-w / 2} ${-high} ${w} ${tall}">${inner}</svg>`
+    const cells = p.at.map(t => {
+      const f = p.v.frames[t], mark = p.v.marks.find(m => m[0] === t)
+      const draw = box(mark ? '#f7dcc0' : '#faf8f2', grid(f, view, k, w, high, low) + figure(f, view, k, p.v.frames.slice(Math.max(0, t - 6), t), held))
+      return (x, y) => draw(x, y) + word(x + 5, y + 15, `${Math.round(t * 1000 / 60)} ms`, 'font-weight="bold"') + (mark ? word(x + 5, y + 31, mark[1].toUpperCase(), 'font-weight="bold" fill="#c23b4e"') : '')
+    })
+    const paths = box('#fff', grid({ at: [0, 0, 0] }, view, k, w, high, low) + arcs(p.all, view, k))
+    cells[n] = (x, y) => paths(x, y) + word(x + 5, y + 15, 'paths', 'font-weight="bold"')
+    lines.push({ label: rows.length > 1 ? `${row}, ${view}` : view, h: tall, cells })
+  }
+  if (o.pair) lines.splice(1)
+  if (o.real) for (const [v, view] of views.slice(0, o.pair ? 1 : 2).entries()) lines.push({ label: `real, ${view}`, h: tall, cells: (await realPictures(game, name.slice(game.length + 1), now.at.map(t => t + now.first), v, size.high, [w, tall])).map(d => picture(d, 'none')) })
+  // A wide strip goes on in a second block, so that a reader sees all of it at full size.
+  const each = Math.ceil((n + 1) / Math.ceil((n + 1) * (w + 4) / 2560))
+  let y = 46, body = word(12, 20, name, 'font-size="17" font-weight="bold"')
+  body += word(12, 37, 'grid 0.5 m · orange: right · blue: left · violet: held · red line: centre of the body · black bar: the foot that carries', 'fill="#6d675b"')
+  for (let from = 0; from <= n; from += each) {
+    for (const l of lines) {
+      body += `<text transform="translate(18 ${y + l.h / 2}) rotate(-90)" text-anchor="middle" font-weight="bold">${l.label}</text>`
+      for (let i = from; i < Math.min(n + 1, from + each); i++) if (l.cells[i]) body += l.cells[i](30 + (i - from) * (w + 4), y, l.h)
+      y += l.h + 4
+    }
+    y += 14
+  }
+  const wide = 30 + each * (w + 4) + 8
+  const facts = rows.flatMap(r => report(r.p).map(l => (rows.length > 1 ? `${r.name}: ` : '') + l))
+  for (const l of facts) { body += word(12, y, l); y += 17 }
+  const out = o.out && names.length === 1 ? o.out : join(dir, `${name}.png`)
+  mkdirSync(dirname(out), { recursive: true })
+  await resvg(page(wide, y, body), out)
+  console.log([name, ...facts, out].join('\n  '))
+  if (o.slow) console.log('  ' + await slow(name, now))
+}
+
+/** The clip: each tick is a picture. One time at 60 pictures a second, then at 15. A cycle goes round three times first. */
+async function slow(name, p) {
+  const W = 960, H = 540, temp = mkdtempSync(join(dir, 'slow-')), size = extent(p.all), held = tips(p.v), views = p.v.flat ? ['side'] : ['side', 'front'], w = W / views.length
+  const k = Math.min((H - 60) / size.high, w / Math.max(size.side, views[1] ? size.front : 0)), low = 34, frames = p.round ? p.v.frames.slice(0, p.ticks) : p.v.frames
+  try {
+    const draw = async i => {
+      const f = frames[i], mark = p.v.marks.find(m => m[0] === i)
+      const body = views.map((view, j) => `<svg x="${j * w}" y="0" width="${w - 2}" height="${H}" viewBox="${-w / 2} ${low - H} ${w} ${H}">${grid(f, view, k, w, H - low, low)}${figure(f, view, k, frames.slice(Math.max(0, i - 6), i), held)}</svg>`).join('')
+      await resvg(page(W, H, body + word(14, 26, `${name}   ${Math.round(i * 1000 / 60)} ms${mark ? '   ' + mark[1].toUpperCase() : ''}`, 'font-size="18" font-weight="bold"')), join(temp, `${i}.png`))
+    }
+    let next = 0
+    await Promise.all(Array.from({ length: 4 }, async () => { while (next < frames.length) await draw(next++) }))
+    const order = [...Array(p.round ? 3 : 1).fill(0).flatMap(() => frames.map((_, i) => [i, 1])), ...Array(p.round ? 0 : 20).fill([frames.length - 1, 1]), ...frames.map((_, i) => [i, 4])]
+    writeFileSync(join(temp, 'list.txt'), order.map(([i, n]) => `file '${i}.png'\nduration ${(n / 60).toFixed(5)}`).join('\n') + `\nfile '${order.at(-1)[0]}.png'\n`)
+    const out = join(dir, `${name}.mp4`)
+    const r = spawnSync(join(root, 'tools/cpu'), ['ffmpeg', '-v', 'error', '-f', 'concat', '-i', join(temp, 'list.txt'), '-vf', 'fps=60', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '20', '-threads', '2', '-y', out], { encoding: 'utf8' })
+    if (r.status !== 0) throw Error(r.stderr)
+    return out
+  } finally { rmSync(temp, { recursive: true, force: true }) }
+}
+
+for (const name of names) await strip(name)

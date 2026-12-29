@@ -1,0 +1,166 @@
+/// A player with two real thumbs: the pilot decides, and each thumb has a place and a speed. A thumb has a speed, and the right one does all buttons.
+namespace slumberfell
+
+priv struct Thumbs {
+    pilot: Pilot = Pilot {}
+    hands: nullblood.Input
+    wide: f32
+    high: f32
+    left: math.Vec2
+    right: math.Vec2
+    /// The button below the right thumb, or 9.
+    on: u64 = 9
+    since: u32 = 0
+    wish: [bool; 5] = [false; 5]
+    waits: [u32; 5] = [0; 5]
+    worst: u32 = 0
+    lost: u32 = 0
+    presses: u32 = 0
+    late: u32 = 0
+}
+const NAMES: [str; 5] = ["jump", "strike", "step", "act", "sip"]
+const THUMB: f32 = 16.0
+
+priv fn go_to(a: math.Vec2, b: math.Vec2, most: f32) -> math.Vec2 {
+    let d = b.sub(a)
+    let l = d.length()
+    if l <= most { b } else { a.add(d.scale(most / l)) }
+}
+
+impl nullblood.Bot<World> for Thumbs {
+    fn input(mut t: Self, w: World, tick: u32, mut c: nullblood.Input) {
+        t.pilot.input(w, tick, mut t.hands)
+        let (x, y, sprint): (f32, f32, bool) = (0.0, 0.0, false)
+        let held: [bool; 5] = [false; 5]
+        for s in t.hands.named {
+            if s.name == "walkX" { x = s.value }
+            if s.name == "walkY" { y = s.value }
+            if s.name == "sprint" { sprint = s.value > 0.0 }
+            for i in 0..5u64 { if s.name == NAMES[i] { held[i] = s.value > 0.0; if s.pressed && s.value > 0.0 { t.wish[i] = true; t.presses += 1 } } }
+        }
+        t.hands.end_tick()
+        // The left thumb stays on the glass. It cannot leave the screen.
+        let from = math.Vec2.new(76.0, t.high - 110.0)
+        let far: f32 = if sprint { 84.0 } else { 52.0 }
+        let to = math.Vec2.new(std.f32.clamp(from.x + x * far, 4.0, t.wide - 4.0), std.f32.clamp(from.y + y * far, 4.0, t.high - 4.0))
+        t.left = if tick == 0 { from } else { go_to(t.left, to, THUMB) }
+        c.pointer(1, t.left.x / t.wide, t.left.y / t.high, t.wide, t.high, true)
+        // The right thumb does one button at a time.
+        let p = pads(t.wide, t.high)
+        let places: [Pad; 5] = [p.jump, p.strike, p.step, p.act, p.sip]
+        t.since += 1
+        let next: u64 = 9
+        for i in 0..5u64 { if t.wish[i] { t.waits[i] += 1; if t.waits[i] > t.worst { t.worst = t.waits[i] } } else { t.waits[i] = 0 } }
+        // A step is first, because it is the way out of a blow. Then comes the oldest wish.
+        for i in 0..5u64 { if t.wish[i] && (next == 9 || t.waits[i] > t.waits[next]) { next = i } }
+        if t.wish[2] { next = 2 }
+        if t.on != 9 {
+            if t.since >= 3 && (!held[t.on] || next != 9) {
+                c.pointer(2, t.right.x / t.wide, t.right.y / t.high, t.wide, t.high, false)
+                t.on = 9
+                t.since = 0
+            }
+        } else if next != 9 {
+            let goal = math.Vec2.new(places[next].x, places[next].y)
+            t.right = go_to(t.right, goal, THUMB)
+            if t.since >= 2 && t.right.sub(goal).length() < places[next].r * 0.6 {
+                c.pointer(2, t.right.x / t.wide, t.right.y / t.high, t.wide, t.high, true)
+                if t.waits[next] > 6 { t.late += 1 }
+                t.wish[next] = false
+                t.on = next
+                t.since = 0
+            }
+        }
+    }
+    fn done(t: Self, w: World) -> bool { nullblood.Bot.done<Pilot>(t.pilot, w) }
+}
+
+/// `aside`: how far beside the line it puts the lamp down in the shrine.
+priv fn thumbs(name: str, wide: f32, high: f32, aside: f32 = 0.0) -> bool {
+    let w = World.open(1)
+    let t = Thumbs { pilot: Pilot { aside }, hands: nullblood.Input.new(), wide, high, left: math.Vec2.ZERO, right: math.Vec2.new(wide - 100.0, high - 100.0) }
+    let c = nullblood.Input.new()
+    let (falls, hits, health): (u32, u32, f32) = (0, 0, 100.0)
+    let ticks: u32 = 0
+    let done = false
+    let leg: u64 = 0
+    // Steps at the last moment, and those with a strike while the staff is keen. Wicks that a strike put out.
+    let (keens, used, keen, swung): (u32, u32, bool, bool) = (0, 0, false, false)
+    while ticks < 30000 && !done {
+        nullblood.Bot.input<Thumbs>(mut t, w, ticks, mut c)
+        nullblood.Sim.tick<World>(mut w, c)
+        c.end_tick()
+        ticks += 1
+        if w.hero.health < health { hits += 1 }
+        if w.hero.keen.live() && !keen { keens += 1; swung = false }
+        keen = w.hero.keen.live()
+        if keen && w.hero.act == .Strike && !swung { swung = true; used += 1 }
+        health = w.hero.health
+        if w.phase == .Fallen && w.since == 1 { falls += 1; let _ = dbg("THUMB $name fell at $ticks x${w.hero.at().x} z${w.hero.at().z} great${w.warden.health}") }
+        if t.pilot.leg != leg { leg = t.pilot.leg; let _ = dbg("THUMB $name leg $leg at $ticks hits $hits hp$health") }
+        done = nullblood.Bot.done<Thumbs>(t, w)
+    }
+    let _ = dbg("THUMB $name done $done ticks $ticks falls $falls hits $hits keen $keens used $used presses ${t.presses} late ${t.late} longest wait ${t.worst} leg ${t.pilot.leg}/${t.pilot.next} at ${w.hero.at().x} ${w.hero.at().z} wells ${w.stage()}")
+    done && w.stage() == 3
+}
+test "two thumbs wake the Sleeper on a phone" { assert thumbs("small", 382.0, 580.0, 0.8) }
+test "two thumbs wake the Sleeper on a phone on its side" { assert thumbs("land", 594.0, 368.0, -0.8) }
+test "two thumbs wake the Sleeper on a large phone" { assert thumbs("large", 669.0, 743.0) }
+
+/// Open land for 24 m around, with no edge to fall from.
+priv fn World.open_land(w: World) -> math.Vec3 {
+    for k in 0..6400 {
+        let (x, z) = ((k % 80).to_f32() * 10.0 - 395.0, (k / 80).to_f32() * 10.0 - 395.0)
+        let y = w.valley.at(x, z).y
+        let flat = y > 3.0
+        for n in 0..24 {
+            if !flat { break }
+            let far = 8.0 * (n / 8 + 1).to_f32()
+            let at = math.Vec3.new(x, 0.0, z).add(nullblood.phys.way_of(n.to_f32() * 0.785).scale(far))
+            let s = w.valley.at(at.x, at.z)
+            flat = (s.y - y).abs() < 0.16 * far && s.y > 2.0 && s.gx * s.gx + s.gz * s.gz < 0.09 && w.woods.near(at) == 0
+        }
+        if flat { return math.Vec3.new(x, y + 0.05, z) }
+    }
+    assert false
+    w.wild.start
+}
+
+/// How far the view turns, in degrees, while the left thumb pushes `side` degrees from straight ahead. `keys` gives the same way without a thumb.
+priv fn turned(mut w: World, side: f32, ticks: u32, keys: bool = false) -> f32 {
+    let (wide, high): (f32, f32) = (382.0, 580.0)
+    let from = w.open_land()
+    w.hero.walk.place(mut w.room, w.feel.walk, from, 0.0)
+    w.aim = nullblood.phys.Aim.new(0.0, 0.2)
+    w.glass = false
+    let i = nullblood.Input.new()
+    let a = side * std.f32.PI / 180.0
+    let sum: f32 = 0.0
+    for t in 0..ticks {
+        if keys { i.signal("walkX", a.sin()); i.signal("walkY", -a.cos()) }
+        else {
+            let far: f32 = if t == 0 { 0.0 } else { 48.0 }
+            i.pointer(1, (76.0 + a.sin() * far) / wide, (high - 110.0 - a.cos() * far) / high, wide, high, true)
+        }
+        let was = w.aim.yaw
+        w.tick(i)
+        i.end_tick()
+        assert !w.hero.walk.gliding && w.target is .None
+        sum += nullblood.feel.wrap_angle(w.aim.yaw - was)
+    }
+    assert w.glass != keys
+    (sum * 180.0 / std.f32.PI).abs()
+}
+
+test "a thumb that is not exactly straight does not turn the view, and a thumb to the side does" {
+    let w = World.open(1)
+    w.shards.clear()
+    w.wicks.clear()
+    w.phase = .Play
+    let (near, wide, back) = (turned(mut w, 30.0, 240), turned(mut w, 90.0, 150), turned(mut w, 150.0, 240))
+    let (left, keys) = (turned(mut w, -30.0, 240), turned(mut w, 30.0, 240, true))
+    dbg("view: 30 degrees $near, to the left $left, 90 degrees in 2.5 s $wide, 150 degrees $back, keys at 30 degrees $keys")
+    assert near < 10.0 && left < 10.0 && back < 10.0
+    assert wide > 75.0 && wide < 150.0
+    assert keys > 60.0
+}

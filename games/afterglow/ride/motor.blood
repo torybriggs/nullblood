@@ -1,0 +1,333 @@
+/// The bike and the live mass of the rider. Forces only: charge, crash and score are in `run.blood`.
+namespace afterglow.ride
+
+struct Bike {
+    chassis: nullblood.box2d.BodyId
+    rear: Hub
+    front: Hub
+    /// Not there after a crash.
+    rider: nullblood.box2d.BodyId
+    /// A touch of the helmet ends the ride.
+    head: nullblood.box2d.FixtureId
+    tail: nullblood.box2d.FixtureId
+    belly: nullblood.box2d.FixtureId
+    /// 0 to 1: how much the brakes turn speed into charge. Zero in reverse and at rest on a machine that moves.
+    braking: f64 = 0.0
+    /// 0 to 1: the rider sinks before a hop.
+    crouch: f64 = 0.0
+    /// Strength of a hop in this step, else 0.
+    popped: f64 = 0.0
+    /// The rider is off the pegs: nobody steers the bike level.
+    loose: bool = false
+    lean: f64 = 0.0
+    still: f64 = 0.0
+    /// Time left in which the rider lifts the front wheel off an edge.
+    hung: f64 = 0.0
+    /// Time left in which the release of the button still counts.
+    late: f64 = 0.0
+    /// Seconds that the button is down, and time left in which a tap waits for the ground.
+    down: f64 = 0.0
+    tap: f64 = 0.0
+    /// Time after a hop in which the ground does not count: the tyres need a moment to leave it.
+    rest: f64 = 0.0
+}
+
+/// `ground` is the point on the road under the bike.
+fn Bike.open(mut w: nullblood.box2d.World, ground: Vec2) -> Bike {
+    let y = ground.y + WHEEL_RADIUS - REAR_AXLE.y - 0.08
+    let chassis = w.create_body(nullblood.box2d.BodyDef { kind: .Dynamic, position: p2(ground.x, y), bullet: true })
+    // A smooth skid plate: with a frame that drags, the motor cannot pull a bike off the lip of a ramp.
+    let belly = w.create_fixture(chassis, nullblood.box2d.FixtureDef {
+        shape: nullblood.box2d.Shape.polygon([p2(-0.32, -0.3), p2(0.28, -0.3), p2(0.42, 0.05), p2(-0.25, 0.1)])
+        density: 1.0, friction: 0.0, category: BIKE, mask: WORLD | PROP
+    })
+    // Tail and tank touch nothing while somebody rides: a fender on the ground would hold up a bike that must fall.
+    let tail = w.create_fixture(chassis, nullblood.box2d.FixtureDef {
+        shape: nullblood.box2d.Shape.polygon([p2(-0.75, 0.38), p2(0.4, 0.2), p2(0.42, 0.45), p2(-0.75, 0.46)])
+        density: 1.0, friction: 0.25, category: BIKE, mask: 0
+    })
+    let rear = Hub.open(mut w, chassis, REAR_AXLE, REAR_AXIS)
+    let front = Hub.open(mut w, chassis, FRONT_AXLE, FRONT_AXIS)
+    let seat = w.world_point(chassis, NEUTRAL.p2())
+    let rider = w.create_body(nullblood.box2d.BodyDef { kind: .Dynamic, position: seat, bullet: true })
+    let head = w.create_fixture(rider, nullblood.box2d.FixtureDef {
+        shape: nullblood.box2d.Shape.circle_at(HEAD_OFFSET.p2(), HEAD_RADIUS), density: 1.0, friction: 0.4, category: RIDER, mask: WORLD | PROP
+    })
+    let _ = w.create_fixture(rider, nullblood.box2d.FixtureDef {
+        shape: nullblood.box2d.Shape.rect_at(0.14, 0.2, p2(0.0, 0.0), -0.2), density: 1.0, friction: 0.4, category: RIDER, mask: WORLD | PROP
+    })
+    w.set_mass_data(chassis, nullblood.box2d.MassData { mass: MASS_CHASSIS, inertia: CHASSIS_INERTIA })
+    w.set_mass_data(rider, nullblood.box2d.MassData { mass: MASS_RIDER, inertia: 1.6 })
+    Bike { chassis, rear, front, rider, head, tail, belly }
+}
+
+/// The bodies of the bike: 4 with a rider, else 3.
+fn Bike.count(b: Bike) -> u64 { if b.rider.exists() { 4 } else { 3 } }
+fn Bike.part(b: Bike, i: u64) -> nullblood.box2d.BodyId {
+    match i { 0 => b.chassis, 1 => b.rear.body, 2 => b.front.body, _ => b.rider }
+}
+/// 0 is the rear wheel, 1 is the front wheel.
+fn Bike.hub(b: Bike, i: u64) -> Hub { if i == 0 { b.rear } else { b.front } }
+
+fn Bike.airborne(b: Bike) -> bool { !b.rear.grounded && !b.front.grounded }
+
+/// Adds a velocity to all parts at once.
+fn Bike.kick(b: Bike, mut w: nullblood.box2d.World, dv: nullblood.box2d.V2) {
+    for i in 0u64..b.count() {
+        let m = b.part(i)
+        let mass = w.mass(m)
+        let at = w.position(m)
+        w.apply_linear_impulse(m, p2(dv.x * mass, dv.y * mass), at)
+    }
+}
+/// Accelerates all parts in this step.
+fn Bike.push(b: Bike, mut w: nullblood.box2d.World, x: f64, y: f64) {
+    for i in 0u64..b.count() {
+        let m = b.part(i)
+        let mass = w.mass(m)
+        w.apply_force_to_center(m, p2(x * mass, y * mass))
+    }
+}
+
+/// A machine that pinches the bike must not shoot it away. Falls and cannons stay below this speed.
+fn Bike.limit(b: Bike, mut w: nullblood.box2d.World) {
+    for i in 0u64..b.count() {
+        let vel = w.linear_velocity(b.part(i))
+        let k = std.f64.hypot(vel.x, vel.y) / MAX_SPEED
+        if k > 1.0 { w.set_linear_velocity(b.part(i), p2(vel.x / k, vel.y / k)) }
+    }
+}
+
+/// The frame touches something.
+fn Bike.lying(b: Bike, w: nullblood.box2d.World) -> bool {
+    let e = w.contact_list(b.chassis)
+    while e.exists() {
+        if w.touch(e).touching { return true }
+        e = w.next_contact(e)
+    }
+    false
+}
+
+fn Bike.sense(mut b: Bike, w: nullblood.box2d.World) {
+    b.rear.sense(w)
+    b.front.sense(w)
+}
+
+/// Applies all forces for the next step.
+fn Bike.drive(mut b: Bike, mut w: nullblood.box2d.World, input: Hands, surging: bool) {
+    let fwd = rot(p2(1.0, 0.0), w.angle(b.chassis))
+    let vel = w.linear_velocity(b.chassis)
+    let airborne = b.airborne()
+    let base = if b.rear.grounded { b.rear } else { b.front }
+    let g = if airborne { p2(0.0, 0.0) } else { base.ground_v }
+    // Speed over the thing that the bike stands on, so brakes work the same on a machine that moves.
+    let speed = (vel.x - g.x) * fwd.x + (vel.y - g.y) * fwd.y
+    let wheel_speed = (-w.angular_velocity(b.rear.body)) * WHEEL_RADIUS
+    b.rear.suspend(mut w)
+    b.front.suspend(mut w)
+    b.rear.pull(mut w, b.chassis)
+    b.front.pull(mut w, b.chassis)
+
+    // Motor: full torque from standstill, constant power later, zero at top speed. The frame takes the reaction.
+    if input.throttle > 0.0 {
+        let s = most(0.0, wheel_speed)
+        let top = TOP_SPEED * (if surging { 1.25 } else { 1.0 })
+        let curve = if s < POWER_SPEED { 1.0 } else { (POWER_SPEED / s) * clamp((top - s) / (top - POWER_SPEED), 0.0, 1.0) }
+        let torque = input.throttle * DRIVE * (if surging { SURGE_DRIVE } else { 1.0 }) * curve * WHEEL_RADIUS
+        // In the air the motor only spins the wheel. The effect stays small enough to be a nudge.
+        let k = if airborne { 0.12 } else { 1.0 }
+        w.apply_torque(b.rear.body, (-torque) * k)
+        w.apply_torque(b.chassis, torque * k)
+    }
+    if surging { w.apply_force_to_center(b.chassis, p2(fwd.x * SURGE_THRUST * MASS_ALL, fwd.y * SURGE_THRUST * MASS_ALL)) }
+
+    b.braking = 0.0
+    if input.brake > 0.0 {
+        b.still = if speed.abs() < 0.4 { b.still + STEP } else { 0.0 }
+        let reversing = b.still > REVERSE_DELAY || (speed < -0.4 && !airborne)
+        if reversing && fwd.y < 0.35 && !base.on_gadget {
+            b.still = 1.0
+            if wheel_speed > -REVERSE_SPEED { w.apply_torque(b.rear.body, input.brake * REVERSE_FORCE * WHEEL_RADIUS) }
+        } else {
+            let k = if airborne { 0.25 } else { 1.0 }
+            if !airborne { b.braking = input.brake * clamp((speed.abs() - 1.0) / 8.0, 0.0, 1.0) }
+            b.rear.brake(mut w, b.chassis, input.brake * BRAKE_REAR * k)
+            let lifted = if b.front.grounded && !b.rear.grounded { clamp((-b.pitch(w, b.front)) / 0.4, 0.0, 1.0) * (1.0 - most(0.0, b.lean)) } else { 0.0 }
+            b.front.brake(mut w, b.chassis, input.brake * BRAKE_FRONT * k * (1.0 - 0.8 * lifted))
+        }
+    } else {
+        b.still = 0.0
+        if input.throttle == 0.0 && speed.abs() < PARK_SPEED {
+            b.rear.brake(mut w, b.chassis, PARK_TORQUE)
+            b.front.brake(mut w, b.chassis, PARK_TORQUE)
+        }
+    }
+
+    // Drag. The rolling loss stops a creep on flat ground when nobody touches the controls.
+    let sp = std.f64.hypot(vel.x, vel.y)
+    w.apply_force_to_center(b.chassis, p2((-vel.x) * sp * AIR_DRAG, (-vel.y) * sp * AIR_DRAG))
+    w.set_angular_damping(b.rear.body, ROLLING)
+    w.set_angular_damping(b.front.body, ROLLING)
+
+    // Hung on the lip of a ramp: the frame lies on the edge and the front wheel hooks behind it. With any key the rider lifts the bars until the wheel is free.
+    let hook = if b.front.grounded && speed.abs() < 1.2 { b.front.normal.x * fwd.x + b.front.normal.y * fwd.y } else { 0.0 }
+    b.hung = if hook > 0.5 && b.rider.exists() && b.lying(w) { 0.6 } else { most(0.0, b.hung - STEP) }
+    if b.hung != 0.0 && hook > 0.1 && (input.throttle != 0.0 || input.brake != 0.0 || input.lean != 0.0) {
+        let at = w.position(b.front.body)
+        w.apply_force(b.front.body, p2(0.0, UNHOOK), at)
+    }
+    b.balance(mut w, input.lean)
+    b.hop(mut w, input.hop, input.drop)
+}
+
+/// The mass of the rider on a spring, and the torque of the body.
+fn Bike.balance(mut b: Bike, mut w: nullblood.box2d.World, want: f64) {
+    if !b.rider.exists() { return }
+    b.lean = approach(b.lean, clamp(want, -1.0, 1.0), LEAN_RATE * STEP)
+    let l = b.lean
+    let to = if l < 0.0 { BACK } else { FORWARD }
+    let k = l.abs()
+    let target = w.world_point(b.chassis, p2(NEUTRAL.x + (to.x - NEUTRAL.x) * k, NEUTRAL.y + (to.y - NEUTRAL.y) * k))
+    b.spring(mut w, target)
+    // The torso follows the frame. Its inertia is small, so this torque hardly moves the bike.
+    let wa = 2.0 * std.f64.PI * 7.0
+    let inertia = w.inertia(b.rider)
+    let torque = (w.angle(b.chassis) - l * 0.25 - w.angle(b.rider)) * inertia * wa * wa - (w.angular_velocity(b.rider) - w.angular_velocity(b.chassis)) * 2.0 * wa * inertia
+    w.apply_torque(b.rider, torque)
+    w.apply_torque(b.chassis, -torque)
+
+    let (rear, front) = (b.rear.grounded, b.front.grounded)
+    if b.airborne() {
+        let spin = w.angular_velocity(b.chassis)
+        let whole = b.spin_inertia(w)
+        let vel = w.linear_velocity(b.chassis)
+        let turn = wrap(w.angle(b.chassis) - std.f64.atan2(vel.y, vel.x.abs() + 3.0))
+        let trim = if turn.abs() < 1.3 { clamp((-turn) * AIR_TRIM, -AIR_TRIM_MAX, AIR_TRIM_MAX) } else { 0.0 }
+        // A flip goes on by itself while the rider does a trick. A thumb can then leave the lean pad.
+        let ask = clamp(want, -1.0, 1.0)
+        let steer = ask.abs() > 0.05
+        let wish = if steer { (-ask) * AIR_SPIN } else if b.loose && spin.abs() > 2.5 { spin } else { trim }
+        let rate = if !steer { AIR_SETTLE } else if spin * wish < 0.0 { AIR_COUNTER } else { AIR_ACCEL }
+        // Never slow down a spin that already goes the way the player asks for.
+        let next = if steer && sign(spin) == sign(wish) && spin.abs() > wish.abs() { spin } else { approach(spin, wish, rate * STEP) }
+        w.apply_torque(b.chassis, ((next - spin) / STEP) * whole)
+    } else if !(b.rear.on_mag() && b.front.on_mag()) {
+        w.apply_torque(b.chassis, (-l) * GROUND_LEAN)
+        if rear != front {
+            let spin = w.angular_velocity(b.chassis)
+            w.apply_torque(b.chassis, (-spin) * BALANCE_DAMPING)
+        }
+        // Far over on one wheel, a lean against the fall is a rescue: it moves the balance point.
+        let over = if rear == front { 0.0 } else { b.pitch(w, if rear { b.rear } else { b.front }) }
+        if over * l > 0.0 { w.apply_torque(b.chassis, (-l) * RESCUE * clamp((over.abs() - 0.4) / 0.4, 0.0, 1.0)) }
+        if rear && !front { b.level(mut w, b.rear, WHEELIE_AID, least(1.0, 1.0 + l), 1.0) }
+        if front && !rear { b.level(mut w, b.front, STOPPIE_AID, least(1.0, 1.0 - l), -1.0) }
+    }
+}
+
+/// Pitch of the frame over the ground under a wheel.
+fn Bike.pitch(b: Bike, w: nullblood.box2d.World, h: Hub) -> f64 { wrap(w.angle(b.chassis) - std.f64.atan2(-h.normal.x, h.normal.y)) }
+
+/// Rider aid: a torque that brings the lifted wheel down. `side` is the sign of the pitch that it works against.
+fn Bike.level(b: Bike, mut w: nullblood.box2d.World, h: Hub, aid: Aid, share: f64, side: f64) {
+    let over = b.pitch(w, h) * side - aid.from
+    let rate = w.angular_velocity(b.chassis) * side
+    w.apply_torque(b.chassis, (-side) * share * clamp(over * aid.gain + rate * aid.gain * 0.12, 0.0, aid.max))
+}
+
+/// Hold: the legs load the springs. Release: they push the bike off the ground. One wheel is enough, because gas makes the front wheel light.
+fn Bike.hop(mut b: Bike, mut w: nullblood.box2d.World, held: bool, drop: bool) {
+    b.rest = most(0.0, b.rest - STEP)
+    // Only ground under the bike carries a hop. A wall does not, or the bike climbs it.
+    let carries = (b.rear.grounded && b.rear.normal.y > HOP_FLOOR) || (b.front.grounded && b.front.normal.y > HOP_FLOOR)
+    let grounded = b.rest == 0.0 && carries
+    let up = rot(p2(0.0, 1.0), w.angle(b.chassis))
+    b.popped = 0.0
+    if drop {
+        b.crouch = 0.0
+        b.down = 0.0
+        b.tap = 0.0
+    }
+    // A tap can be over before the tyres touch: it waits a moment for the ground.
+    b.tap = if !held && b.down > 0.0 && b.down <= HOP_TAP && b.crouch == 0.0 { HOP_KEEP } else { most(0.0, b.tap - STEP) }
+    b.down = if held { b.down + STEP } else { 0.0 }
+    b.late = if grounded { HOP_LATE } else { most(0.0, b.late - STEP) }
+    // A magnet holds the bike: no push off a wall or a ceiling.
+    if b.rear.on_mag() && b.front.on_mag() && up.y < 0.5 {
+        b.crouch = 0.0
+        return
+    }
+    if held && grounded {
+        b.crouch = least(1.0, b.crouch + STEP / HOP_LOAD)
+        let f = (-HOP_PRESS) * MASS_ALL * GRAVITY * b.crouch
+        w.apply_force_to_center(b.chassis, p2(up.x * f, up.y * f))
+        return
+    }
+    if held && b.late > 0.0 { return }
+    if !held && ((b.crouch > 0.0 && b.late > 0.0) || (b.tap > 0.0 && grounded)) {
+        let rise = w.linear_velocity(b.chassis).y
+        let dv = (HOP_MIN + (HOP_MAX - HOP_MIN) * b.crouch) * clamp(1.0 - rise / HOP_FADE, 0.15, 1.0)
+        for i in 0u64..b.count() {
+            let m = b.part(i)
+            let mass = w.mass(m)
+            let at = w.position(m)
+            w.apply_linear_impulse(m, p2(up.x * dv * mass * 0.3, most(0.5, up.y) * dv * mass), at)
+        }
+        let whole = b.spin_inertia(w)
+        w.apply_angular_impulse(b.chassis, HOP_KICK * b.crouch * whole)
+        b.popped = most(0.2, b.crouch)
+        b.late = 0.0
+        b.tap = 0.0
+        b.rest = HOP_REST
+    }
+    b.crouch = 0.0
+}
+
+/// A soft joint between rider and frame, solved implicitly as in the mouse joint of Box2D.
+/// A plain spring force is not stable here: seen from 0.9 m above its center, the frame is very light.
+fn Bike.spring(b: Bike, mut w: nullblood.box2d.World, target: nullblood.box2d.V2) {
+    let p = w.position(b.rider)
+    let vel = w.linear_velocity(b.rider)
+    let c = w.position(b.chassis)
+    let wr = 2.0 * std.f64.PI * RIDER_HZ
+    let k = MASS_RIDER * wr * wr
+    let d = 2.0 * RIDER_DAMPING * wr * MASS_RIDER
+    let gamma = 1.0 / (STEP * (d + STEP * k))
+    let beta = STEP * k * gamma
+    let (rx, ry) = (p.x - c.x, p.y - c.y)
+    let im = 1.0 / MASS_RIDER + 1.0 / MASS_CHASSIS + gamma
+    let ii = 1.0 / w.inertia(b.chassis)
+    let m11 = im + ii * ry * ry
+    let m12 = (-ii) * rx * ry
+    let m22 = im + ii * rx * rx
+    let det = 1.0 / (m11 * m22 - m12 * m12)
+    let cv = w.linear_velocity_from_world_point(b.chassis, p)
+    let ex = vel.x - cv.x + beta * (p.x - target.x)
+    let ey = vel.y - cv.y + beta * (p.y - target.y)
+    let ix = (-(m22 * ex - m12 * ey)) * det
+    let iy = (-(m11 * ey - m12 * ex)) * det
+    w.apply_linear_impulse(b.rider, p2(ix, iy), p)
+    w.apply_linear_impulse(b.chassis, p2(-ix, -iy), p)
+    // In the air a weight throw would first turn the bike the wrong way. That is real, but it feels like lag: cancel it.
+    if b.airborne() { w.apply_angular_impulse(b.chassis, rx * iy - ry * ix) }
+}
+
+/// Inertia of the frame with its wheels. The mass of the rider does not load the frame in the air, see `spring`.
+fn Bike.spin_inertia(b: Bike, w: nullblood.box2d.World) -> f64 {
+    let c = w.position(b.chassis)
+    let sum = w.inertia(b.chassis)
+    for i in 0u64..2 {
+        let m = b.part(i + 1)
+        let p = w.position(m)
+        sum += w.mass(m) * ((p.x - c.x) * (p.x - c.x) + (p.y - c.y) * (p.y - c.y))
+    }
+    sum
+}
+
+/// After a crash: the whole frame is solid, and the rider is a ragdoll.
+fn Bike.drop_rider(mut b: Bike, mut w: nullblood.box2d.World) {
+    w.set_filter(b.tail, 0, BIKE, WORLD | PROP)
+    w.set_friction(b.belly, 0.25)
+    if b.rider.exists() { w.destroy_body(b.rider) }
+    b.rider = nullblood.box2d.BodyId.none()
+}

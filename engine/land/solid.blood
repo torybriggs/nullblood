@@ -1,0 +1,205 @@
+/// Pipelines for geometry that a vertex shader makes: land, forest, grass. A `Scene` draws them in three stages: the
+/// shadow maps, the prepass (depth, normal and motion: TAA, dark corners and mist need them) and the light. Thus this
+/// geometry is equal to a mesh of the scene in all passes.
+///
+/// `Form` has the WGSL of a thing: the code of its shape, the code of its light and the names of its entries.
+namespace nullblood.land
+
+@derive(Copy)
+pub struct Solid {
+    pub light: nullblood.gfx.RenderPipeline
+    /// Only in a scene with a prepass.
+    pub depth: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    /// Only for a thing that `casts`.
+    pub shadow: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    /// Only the depth, in the pass of the light. A thing with holes and no prepass draws this first, so `light` runs one time for a pixel.
+    pub holes: Option<nullblood.gfx.RenderPipeline> = .None
+}
+
+/// `shape` is in all stages. `dark` has `vs_depth(..) -> Deep` and `vs_shadow(..) -> Shade`. `light` has `vs` and `fs`: its
+/// position is `@invariant` and comes from the same formula. `fs` calls `aired(light, world)` at its end. With `holes`, `shape` also has
+/// `fn hole(uv: vec4f, dx: vec4f, dy: vec4f) -> bool`. `groups` start at group 2.
+/// `light` can add `color * lamps_at(world, normal, wrap, pixel)` for the lamps of the scene. For the shadows of lamps, call
+/// `lamp_shadows` one time before this. Water adds `lamps_on_water`. `shade` is the WGSL of `lamp_shade(k: u32, world: vec3f) -> f32`:
+/// a shadow on water that is a formula. The map of the lamp then does nothing on water. The first picture waits for it if it is `first`.
+/// A thing that `casts` draws in the shadow maps. Safari needs up to 0.5 s for a pipeline, so there is none without a use.
+pub fn solid(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, label: str, shape: str, dark: str, light: str, buffers: [nullblood.gfx.VertexBuffer], groups: [nullblood.gfx.BindLayout], holes: bool = false, cull: str = "none", shade: str = "", first: bool = true, casts: bool = true) -> Solid {
+    // It makes the images of the screen passes, and the format of the scene depends on them.
+    let _ = s.inputs(mut gpu)
+    let format = s.format()
+    let lit = gpu.shader(label.clone(), join([
+        "diagnostic(off, derivative_uniformity);", nullblood.r3d.WGSL_FRAME, nullblood.r3d.WGSL_NOISE, nullblood.r3d.WGSL_SKY_LIGHT, nullblood.r3d.WGSL_LIGHT, nullblood.r3d.SOFT_NOISE
+        nullblood.r3d.WGSL_SUN, match format.softness { 0 => nullblood.r3d.SUN_HARD, 1 => nullblood.r3d.SUN_SMOOTH, _ => nullblood.r3d.SUN_SOFT }
+        if format.mirror { nullblood.r3d.OCCLUSION } else { nullblood.r3d.NO_OCCLUSION }, nullblood.r3d.WGSL_LIGHTS, if shade.is_empty() { NO_SHADE } else { shade.clone() }, lamp_loop(s, gpu.graphics.lamp_shadows, !shade.is_empty()), shape.clone(), air_code(format), light.clone()
+    ]))
+    let deep = gpu.shader("${label} depth", join([
+        "diagnostic(off, derivative_uniformity);", nullblood.r3d.WGSL_FRAME, nullblood.r3d.WGSL_NOISE, nullblood.r3d.WGSL_CASCADE, DEEP, shape.clone(), dark.clone(), if holes { DEEP_HOLES } else { DEEP_FULL }
+    ]))
+    let one: Vec<nullblood.gfx.BindLayout> = [s.world_layout, s.light_layout]
+    let two: Vec<nullblood.gfx.BindLayout> = [s.world_layout, s.shadow_pass.layout]
+    for g in groups {
+        one.push(g)
+        two.push(g)
+    }
+    let dark_layout = gpu.pipeline_layout(move two)
+    let light_layout = gpu.pipeline_layout(move one)
+    // The depth of the picture comes before the light.
+    let after = format.equal_depth || holes
+    let targets: Vec<nullblood.gfx.Target> = [nullblood.gfx.Target { format: "rgba16float" }]
+    if format.mirror { targets.push(nullblood.gfx.Target { format: "rgba8unorm", write_mask: 0 }) }
+    let pipes = Solid {
+        light: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: label.clone(), layout: light_layout
+            vertex: nullblood.gfx.VertexState { module: lit, buffers: buffers.to_vec() }
+            fragment: .Some(nullblood.gfx.FragmentState { module: lit, targets: move targets })
+            primitive: nullblood.gfx.Primitive { cull_mode: cull.clone() }
+            depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: if after { "equal" } else { "greater" }, depth_write_enabled: !after })
+            multisample: nullblood.gfx.Multisample { count: format.samples }
+        })
+        depth: if !format.equal_depth { nullblood.gfx.RenderPipeline { id: 0 } } else { gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "${label} depth", layout: dark_layout
+            vertex: nullblood.gfx.VertexState { module: deep, entry_point: "vs_depth", buffers: buffers.to_vec() }
+            fragment: .Some(nullblood.gfx.FragmentState { module: deep, entry_point: "fs_depth", targets: [nullblood.gfx.Target { format: "rg16float" }, nullblood.gfx.Target { format: "rg16float" }] })
+            primitive: nullblood.gfx.Primitive { cull_mode: cull.clone() }
+            depth_stencil: .Some(nullblood.gfx.DepthState {})
+        }) }
+        holes: if format.equal_depth || !holes { .None } else {
+            .Some(gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+                label: "${label} holes", layout: light_layout
+                vertex: nullblood.gfx.VertexState { module: deep, entry_point: "vs_depth", buffers: buffers.to_vec() }
+                fragment: .Some(nullblood.gfx.FragmentState { module: deep, entry_point: "fs_holes", targets: [nullblood.gfx.Target { format: "rgba16float", write_mask: 0 }] })
+                primitive: nullblood.gfx.Primitive { cull_mode: cull.clone() }
+                depth_stencil: .Some(nullblood.gfx.DepthState {}), multisample: nullblood.gfx.Multisample { count: format.samples }
+            }))
+        }
+        shadow: if !casts { nullblood.gfx.RenderPipeline { id: 0 } } else { gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+            label: "${label} shadow", layout: dark_layout
+            vertex: nullblood.gfx.VertexState { module: deep, entry_point: "vs_shadow", buffers: buffers.to_vec() }
+            fragment: if holes { .Some(nullblood.gfx.FragmentState { module: deep, entry_point: "fs_shadow", targets: [] }) } else { .None }
+            depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: "less", depth_bias: 2, depth_bias_slope_scale: 1.6 })
+        }) }
+    }
+    if first {
+        gpu.need(pipes.light)
+        if pipes.holes is .Some(p) { gpu.need(p) }
+    }
+    pipes
+}
+
+/// `lamps_at` for the light of the lamps on a surface. A phone tests the first four lamps of the scene and has no shadow of a
+/// lamp. So put the lamps near the camera first. `shade`: the shadow on water is a formula, and no map.
+priv fn lamp_loop(s: nullblood.r3d.Scene, full: bool, shade: bool) -> str {
+    let sum = if full { ALL_LAMPS } else { FIRST_LAMPS }
+    let shadow = if full { s.lamps.text.soft.clone() } else { "" }
+    join([
+        if shadow.is_empty() { "fn lamp_shadow(_k: u32, _world: vec3f, _normal: vec3f, _pixel: vec2f) -> f32 { return 1; }" } else { shadow }, ONE_LAMP
+        sum.replace("LAMPS", "lamps_at(world: vec3f, n: vec3f, wrap: f32, pixel: vec2f)").replace("ONE", "lamp_at(k, world, n, wrap)")
+        (if shade { sum.replace("light *= lamp_shadow(k, world, n, pixel);", "") } else { sum.clone() }).replace("LAMPS", "lamps_on_water(world: vec3f, n: vec3f, view: vec3f, body: vec3f, pixel: vec2f)").replace("ONE", "lamp_on_water(k, world, n, view, body)")
+    ])
+}
+
+/// `wrap` 0 is a hard surface. More is for blades and leaves: they stand in all directions, and light comes through them.
+const ONE_LAMP: str = r"
+fn lamp_at(k: u32, world: vec3f, n: vec3f, wrap: f32) -> vec3f {
+    let lamp = lights[k];
+    let d = lamp.at - world;
+    let d2 = dot(d, d);
+    let q = d2 / (lamp.range * lamp.range);
+    if (q >= 1) { return vec3f(0); }
+    let l = d / sqrt(max(d2, 1e-6));
+    var face = saturate(dot(n, l) * (1 - wrap) + wrap) / PI;
+    if (lamp.cone > -1.5) { face *= smoothstep(lamp.cone, lamp.soft, dot(-l, lamp.aim)); }
+    return lamp.color * (face * (1 - q * q) * (1 - q * q) / (d2 + lamp.radius * lamp.radius + 0.01));
+}
+/// Small waves turn to the lamp, and each one is a mirror for a moment. `body` is the color of the water itself.
+fn lamp_on_water(k: u32, world: vec3f, n: vec3f, view: vec3f, body: vec3f) -> vec3f {
+    let lamp = lights[k];
+    let d = lamp.at - world;
+    let d2 = dot(d, d);
+    let q = d2 / (lamp.range * lamp.range);
+    // A lamp below the water does not light it.
+    if (q >= 1 || d.y <= 0.001) { return vec3f(0); }
+    let l = d / sqrt(d2);
+    let h = normalize(l - view + vec3f(0, 1e-4, 0));
+    let up = saturate(dot(n, h));
+    let s = up * up * (WAVE_ROUGH - 1) + 1;
+    let mirror = 0.02 + 0.98 * pow(1 - saturate(dot(l, h)), 5);
+    let glint = WAVE_ROUGH / (PI * s * s) * mirror / max(4 * saturate(dot(l, h)), 0.2);
+    // Far away, more waves are in one pixel, and all of them glitter. So this light falls more slowly than on a solid.
+    let far = min(1 + d2 * 0.08, 14.0);
+    // A person who looks down sees into the water, not the lamp in it. With all of its mirror there, the lamp is a gold stain far from the body.
+    let road = glint * mix(1.6, 0.22, smoothstep(0.15, 0.50, -view.y));
+    // The water itself has a small warm pool below the lamp.
+    let pool = body * (0.42 / (1 + d2 * 0.3) + 0.02);
+    // The side of each wave that looks to the lamp has a line of light, also where the mirror of the lamp is far to the side.
+    let crest = smoothstep(0.05, 0.36, dot(n.xz, l.xz)) * (0.25 + 0.75 * pow(1 - saturate(dot(n, -view)), 2));
+    var aim = saturate(l.y * 8);
+    if (lamp.cone > -1.5) { aim *= smoothstep(lamp.cone, lamp.soft, dot(-l, lamp.aim)); }
+    return lamp.color * ((pool + far * (crest * crest * 0.40 + road)) * aim * lamp_shade(k, world) * (1 - q * q) * (1 - q * q) / (d2 + lamp.radius * lamp.radius + 0.01));
+}
+const WAVE_ROUGH: f32 = 0.02;
+"
+/// `LAMPS` is the name and the values of the function, and `ONE` is the light of one lamp.
+const FIRST_LAMPS: str = r"
+fn LAMPS -> vec3f {
+    var sum = vec3f(0);
+    for (var k = 0u; k < min(u32(frame.time.z), 4u); k++) { sum += ONE; }
+    return sum;
+}
+"
+const ALL_LAMPS: str = r"
+fn LAMPS -> vec3f {
+    var sum = vec3f(0);
+    var mask = masks[cluster_at(pixel, dot(world - frame.eye.xyz, frame.ahead.xyz))];
+    while (any(mask != vec2u(0))) {
+        let w = select(1u, 0u, mask.x != 0);
+        let k = w * 32 + firstTrailingBit(mask[w]);
+        mask[w] &= mask[w] - 1;
+        var light = ONE;
+        if (any(light > vec3f(0))) { light *= lamp_shadow(k, world, n, pixel); }
+        sum += light;
+    }
+    return sum;
+}
+"
+
+fn join(parts: [str]) -> str {
+    let out: str = ""
+    for p in parts {
+        out.push(p)
+        out.push("\n")
+    }
+    out
+}
+
+const NO_SHADE: str = "fn lamp_shade(_k: u32, _world: vec3f) -> f32 { return 1; }"
+
+const DEEP: str = r"
+struct Deep { @builtin(position) @invariant clip: vec4f, @location(0) normal: vec3f, @location(1) now: vec3f, @location(2) before: vec3f, @location(3) uv: vec4f }
+struct Shade { @builtin(position) clip: vec4f, @location(0) uv: vec4f }
+/// `old` is the place in the frame before.
+fn deep(world: vec3f, old: vec3f, n: vec3f, uv: vec4f) -> Deep {
+    let now = frame.clean * vec4f(world, 1);
+    let before = frame.previous * vec4f(old, 1);
+    return Deep(frame.clip * vec4f(world, 1), vec3f(dot(n, frame.right.xyz), dot(n, frame.up.xyz), -dot(n, frame.ahead.xyz)), now.xyw, before.xyw, uv);
+}
+struct DeepOut { @location(0) normal: vec2f, @location(1) motion: vec2f }
+fn deep_out(v: Deep) -> DeepOut {
+    let n = normalize(v.normal);
+    let p = n.xy / dot(abs(n), vec3f(1));
+    let oct = select(p, (1 - abs(p.yx)) * select(vec2f(-1), vec2f(1), p >= vec2f(0)), n.z < 0);
+    return DeepOut(oct, (v.now.xy / v.now.z - v.before.xy / v.before.z) * vec2f(0.5, -0.5));
+}
+"
+const DEEP_FULL: str = "@fragment fn fs_depth(v: Deep) -> DeepOut { return deep_out(v); }"
+const DEEP_HOLES: str = r"
+@fragment fn fs_depth(v: Deep) -> DeepOut {
+    if (hole(v.uv, dpdx(v.uv), dpdy(v.uv))) { discard; }
+    return deep_out(v);
+}
+@fragment fn fs_holes(v: Deep) -> @location(0) vec4f {
+    if (hole(v.uv, dpdx(v.uv), dpdy(v.uv))) { discard; }
+    return vec4f(0);
+}
+@fragment fn fs_shadow(v: Shade) { if (hole(v.uv, dpdx(v.uv), dpdy(v.uv))) { discard; } }
+"

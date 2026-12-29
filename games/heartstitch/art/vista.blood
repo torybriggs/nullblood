@@ -1,0 +1,264 @@
+/// What stands behind the play and in front of it, for one room at a time: a painting that is far away, forms in the middle, clouds of
+/// mist, beams of light in the layer of the play, and dark corners that are very near. All of it is made when the hero comes in,
+/// and the old room goes over into the new one.
+///
+///     layer      0         1      2      (4 the ground, 7 the hero)   10
+///     parallax   0.14      0.32   0.55   1                            the corners of the view
+///     shows      painting  middle near
+///
+/// The painting is light and the ground is dark, so the dark hero always has light air behind them.
+namespace heartstitch
+
+/// How far a layer goes with the camera.
+const DEPTH: [f32; 3] = [0.14, 0.32, 0.55]
+
+/// The paintings in `assets/`, 1280 x 720 texels each.
+const PLATES: [str; 6] = ["far-eye.webp", "far-ribs.webp", "far-wells.webp", "far-heart.webp", "far-spine.webp", "far-lung.webp"]
+
+const DUSK: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x0f2c36)
+const HAZE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x74cbbf)
+
+/// How one room looks.
+@derive(Copy)
+struct Look {
+    plate: u64 = 1
+    /// The painting looks to the other side.
+    turned: bool = false
+    /// It multiplies the painting.
+    tint: nullblood.r2d.Color = nullblood.r2d.WHITE
+    mist: nullblood.r2d.Color = HAZE
+    /// The dark of the high air.
+    dark: nullblood.r2d.Color = DUSK
+    /// The part of the painting that a narrow screen shows: 0 is its left side, and 1 is its right side.
+    aim: f32 = 0.5
+}
+
+fn look_of(room: str) -> Look {
+    match room {
+        "eye" => Look { plate: 0, aim: 0.63 }
+        "ribs" => Look {}
+        "sternum" => Look { turned: true, tint: rgb(0xfff0dc) }
+        "lung" => Look { plate: 5, mist: rgb(0x9adfca) }
+        "barb" => Look { plate: 1, turned: true, tint: rgb(0xe8d8d8), mist: rgb(0x7fb7b4) }
+        "spine" => Look { plate: 4 }
+        "valve" => Look { plate: 3, turned: true, tint: rgb(0xe0d0e0), mist: rgb(0x9a6a6c), dark: rgb(0x28122c) }
+        "heart" => Look { plate: 3, mist: rgb(0xa8705e), dark: rgb(0x28122c) }
+        "throat" => Look { plate: 2, turned: true, tint: rgb(0xd8f0f0), mist: rgb(0x58aeb8), dark: rgb(0x0a2238) }
+        _ => Look { plate: 2, tint: rgb(0xd8ecff), mist: rgb(0x4fa0b4), dark: rgb(0x0a2238) }
+    }
+}
+
+/// What a room paints: the layers 1 and 2, and the light that falls through the room. All in tiles from the middle of the room.
+struct Sheets { middle: nullblood.r2d.Shape, near: nullblood.r2d.Shape, beam: nullblood.r2d.Shape, pools: Vec<Pool> = [] }
+
+/// Warm light on the ground. `glow` is how much of it stands in the air, for a way out.
+@derive(Copy)
+struct Pool { x: f32, y: f32, wide: f32, power: f32, glow: f32 = 0.0 }
+
+/// The far part of one room.
+struct Backdrop {
+    room: u32
+    look: Look
+    box: nullblood.feel.Box2
+    middle: Option<nullblood.r2d.Mesh>
+    near: Option<nullblood.r2d.Mesh>
+    beam: Option<nullblood.r2d.Mesh>
+    pools: Vec<Pool>
+}
+
+struct Vista {
+    plates: Vec<nullblood.r2d.Plate> = []
+    /// The last one is the room of now. The one before it goes away.
+    scenes: Vec<Backdrop> = []
+    /// How much the last scene shows.
+    show: f32 = 1.0
+    frame: Frame
+    /// How far the corners moved against the camera. It goes slowly to a new room.
+    lean_x: f32 = 0.0
+    lean_y: f32 = 0.0
+    /// The middle of the pale air behind the hero. It comes a little late.
+    glow_x: f32 = 0.0
+    glow_y: f32 = 0.0
+}
+
+/// Seconds for one room to go over into the next.
+const FADE: f32 = 0.6
+
+fn Vista.open(mut c: nullblood.r2d.Canvas, mut gpu: nullblood.gfx.Gpu, art: Art) -> Vista {
+    let v = Vista { frame: Frame.paint(mut c, mut gpu, art.roots) }
+    for name in PLATES { v.plates.push(c.load_plate(mut gpu, name, 1280, 720)) }
+    v
+}
+
+/// A mesh of the forms, if there are some.
+priv fn formed(mut c: nullblood.r2d.Canvas, mut gpu: nullblood.gfx.Gpu, s: nullblood.r2d.Shape, skin: Option<nullblood.r2d.Sprite>) -> Option<nullblood.r2d.Mesh> {
+    if s.triangles() == 0 { return .None }
+    .Some(nullblood.r2d.Mesh { rough: 0.16, grain: 0.9, skin, skin_size: 7.0, skin_power: 0.7, ..c.bake(mut gpu, s) })
+}
+
+priv fn Backdrop.of(r: Room, n: u32, art: Art, mut c: nullblood.r2d.Canvas, mut gpu: nullblood.gfx.Gpu) -> Backdrop {
+    let s = Sheets { middle: nullblood.r2d.Shape.new(), near: nullblood.r2d.Shape.new(), beam: nullblood.r2d.Shape.new() }
+    paint_room(mut s, r.name)
+    paint_below(mut s, look_of(r.name), (r.box.x1 - r.box.x0) * 0.5, (r.box.y0 - r.box.y1) * 0.5)
+    Backdrop {
+        room: n, look: look_of(r.name), box: r.box, pools: s.pools.clone(), beam: formed(mut c, mut gpu, s.beam, .None)
+        middle: formed(mut c, mut gpu, s.middle, .Some(art.bone)), near: formed(mut c, mut gpu, s.near, .Some(art.bone))
+    }
+}
+
+/// Forgets all scenes, for a level that changed.
+fn Vista.clear(mut v: Vista, mut gpu: nullblood.gfx.Gpu) { while v.scenes.len() > 0 { v.drop_first(mut gpu) } }
+
+priv fn Vista.drop_first(mut v: Vista, mut gpu: nullblood.gfx.Gpu) {
+    let .Ok(old) = try v.scenes.remove(0) else { return }
+    for m in [old.middle, old.near, old.beam] { if m is .Some(k) { k.free(mut gpu) } }
+}
+
+fn Vista.step(mut v: Vista, w: World, art: Art, mut c: nullblood.r2d.Canvas, mut gpu: nullblood.gfx.Gpu, dt: f32) {
+    v.show = std.f32.min(v.show + dt / FADE, 1.0)
+    let n = v.scenes.len()
+    if n == 0 || v.scenes[n - 1].room != w.room {
+        v.show = if n == 0 { 1.0 } else { 0.0 }
+        v.scenes.push(Backdrop.of(w.giant.rooms[w.room], w.room, art, mut c, mut gpu))
+    }
+    while v.scenes.len() > if v.show < 1.0 { 2 } else { 1 } { v.drop_first(mut gpu) }
+}
+
+/// How much scene `i` shows.
+priv fn Vista.power(v: Vista, i: u64) -> f32 {
+    let t = std.f32.smoothstep(0.0, 1.0, v.show)
+    if i + 1 == v.scenes.len() { t } else { 1.0 - t }
+}
+
+/// The middle of its room.
+priv fn Backdrop.mid(s: Backdrop) -> (f32, f32) { ((s.box.x0 + s.box.x1) * 0.5, (s.box.y0 + s.box.y1) * 0.5) }
+
+/// Draws the layers 0 to 3. Call it after `begin` and before the ground.
+fn Vista.draw(v: Vista, mut c: nullblood.r2d.Canvas, art: Art, time: f32) {
+    for i in 0u64..3 { c.parallax[i] = DEPTH[i] }
+    let last = v.scenes.len() - 1
+    let t = v.power(last)
+    let mist = v.scenes[last].look.mist
+    if last > 0 { mist = v.scenes[0].look.mist.mix(mist, t) }
+    c.on(0)
+    let (left, down, right, up) = c.bounds()
+    let deep = (up - down) * 0.68
+    for i in 0..=last {
+        // The new painting comes over the old one, so nothing is clear between them.
+        let show = if i == 0 { 1.0 } else { t }
+        let s = v.scenes[i]
+        s.painting(mut c, v.plates[s.look.plate], show)
+        // The high air is dark: so the beam shows, and the eyes stay low, where the way is.
+        c.rect((left + right) * 0.5, up - deep * 0.5 + 0.1, right - left + 0.2, deep, nullblood.r2d.Style { fill: s.look.dark.alpha(0.86 * show), to: s.look.dark.alpha(0.0), gradient: .Vertical })
+    }
+    clouds(mut c, art, mist, 0, time)
+    for i in 1u64..3 {
+        c.on(i)
+        for k in 0..=last {
+            let (x, y) = v.scenes[k].mid()
+            if (if i == 1 { v.scenes[k].middle } else { v.scenes[k].near }) is .Some(m) {
+                c.push(x * DEPTH[i], y * DEPTH[i])
+                c.mesh(m, nullblood.r2d.Style { fill: nullblood.r2d.WHITE.alpha(v.power(k)) })
+                c.pop()
+            }
+        }
+        clouds(mut c, art, mist, i, time)
+    }
+}
+
+/// The painting covers the view of each screen, and it goes to its border when the camera goes to the end of the room.
+priv fn Backdrop.painting(s: Backdrop, mut c: nullblood.r2d.Canvas, plate: nullblood.r2d.Plate, show: f32) {
+    let (x, y) = s.mid()
+    let (left, low, right, high) = c.bounds()
+    // Some more, for the shake.
+    let (wide, tall) = (right - left + 0.8, high - low + 0.8)
+    let (at_x, at_y) = ((left + right) * 0.5, (low + high) * 0.5)
+    let k = DEPTH[0]
+    let size = std.f32.max(tall + std.f32.max(s.box.y1 - s.box.y0 - tall, 0.0) * k, (wide + std.f32.max(s.box.x1 - s.box.x0 - wide, 0.0) * k) * 0.5625)
+    let (free_x, free_y) = ((size * 1.7778 - wide) * 0.5, (size - tall) * 0.5)
+    // A wide screen shows all of it, so only a narrow one looks at one part.
+    let part = std.f32.clamp((0.85 - wide / (size * 1.7778)) * 3.0, 0.0, 1.0)
+    let aim = if s.look.turned { s.look.aim - 0.5 } else { 0.5 - s.look.aim } * part
+    // On this layer the camera is at `k` times its place.
+    let to_x = std.f32.clamp(aim * size * 1.7778 + x * k - at_x, -free_x, free_x)
+    let to_y = std.f32.clamp(y * k - at_y, -free_y, free_y)
+    c.push(at_x + to_x, at_y + to_y, 0.0, if s.look.turned { -1.0 } else { 1.0 }, 1.0)
+    c.plate(plate, 0.0, 0.0, size * 1.7778, size, nullblood.r2d.Style.of(s.look.tint.alpha(show)), 2.0)
+    c.pop()
+}
+
+/// Mist that goes slowly to the side and back, low in the view.
+priv fn clouds(mut c: nullblood.r2d.Canvas, art: Art, color: nullblood.r2d.Color, i: u64, time: f32) {
+    let (_, low, _, high) = c.bounds()
+    let k = i.to_f32()
+    let field = nullblood.draw.Field { step_x: 5.0 + 2.0 * k, y: low + (high - low) * (0.22 - 0.05 * k), wide: 9.0, seed: 2 + i.to_i32() * 3 }
+    nullblood.draw.spots(mut c, field) { mut c, s =>
+        let x = s.x + (time * (1.0 + 0.4 * k) * (0.06 + s.b * 0.05) + s.a * TAU).sin() * field.step_x * 0.35
+        art.clouds[s.pick(2)].show(mut c, x, s.y, 0.0, s.side(), (0.8 + 0.3 * k) * (0.8 + s.b * 0.6), 0.0, nullblood.r2d.Style.of(color.mix(nullblood.r2d.WHITE, 0.04 + 0.04 * k).alpha((0.46 - 0.1 * k) * (0.6 + s.c * 0.4))))
+    }
+}
+
+/// Pale air behind the hero, who is at (x, y): the forms lose contrast there, so the darkest shape stands before the lightest place.
+/// Call it before the beam and the stone.
+fn Vista.halo(mut v: Vista, mut c: nullblood.r2d.Canvas, x: f32, y: f32, dt: f32) {
+    let far = (x - v.glow_x).abs() + (y - v.glow_y).abs() > 9.0
+    let near = if far { 1.0 } else { 1.0 - std.f32.exp(-16.0 * dt) }
+    v.glow_x += (x - v.glow_x) * near
+    v.glow_y += (y + 0.7 - v.glow_y) * near
+    let last = v.scenes.len() - 1
+    let mist = v.scenes[last].look.mist
+    if last > 0 { mist = v.scenes[0].look.mist.mix(mist, v.power(last)) }
+    let pale = mist.times(1.32).mix(rgb(0xf4fff0), 0.16)
+    c.ellipse(v.glow_x, v.glow_y, 5.2, 3.0, nullblood.r2d.Style { fill: pale.alpha(0.82), to: pale.alpha(0.0), gradient: .Radial })
+}
+
+/// The beam, in the layer of the play. Call it before the stone, so that it ends on the ground.
+fn Vista.shine(v: Vista, mut c: nullblood.r2d.Canvas, time: f32) {
+    for i in 0..v.scenes.len() {
+        let live = v.power(i) * (0.92 + 0.08 * (time * 0.7).sin())
+        let (x, y) = v.scenes[i].mid()
+        if v.scenes[i].beam is .Some(m) {
+            c.push(x, y)
+            c.mesh(m, nullblood.r2d.Style { fill: nullblood.r2d.WHITE.alpha(live) })
+            c.pop()
+        }
+        for p in v.scenes[i].pools {
+            if p.glow > 0.0 { c.circle(x + p.x, y + p.y + 1.8, p.wide, nullblood.r2d.Style { fill: rgb(0xffe2a0).alpha(p.glow * live), to: rgb(0xffb75a).alpha(0.0), gradient: .Radial }) }
+            c.light(nullblood.r2d.Light { x: x + p.x, y: y + p.y + 1.6, radius: p.wide * 1.5, color: rgb(0xffc873).times(p.power * live), size: 0.8, height: 2.6 })
+        }
+    }
+}
+
+/// What is nearer than the play. Call it after the hero, who is at (`hero_x`, `hero_y`). `x` and `y` are the camera.
+fn Vista.front(mut v: Vista, mut c: nullblood.r2d.Canvas, x: f32, y: f32, hero_x: f32, hero_y: f32, time: f32, dt: f32) {
+    let near = 1.0 - std.f32.exp(-6.0 * dt)
+    let (mid_x, mid_y) = v.scenes[v.scenes.len() - 1].mid()
+    v.lean_x += (std.f32.clamp((mid_x - x) * 0.09, -1.0, 1.0) - v.lean_x) * near
+    v.lean_y += (std.f32.clamp((mid_y - y) * 0.05, -0.6, 0.6) - v.lean_y) * near
+    v.frame.draw(mut c, v.lean_x, v.lean_y, hero_x, hero_y, time)
+}
+
+/// A beam from (x0, y0) to (x1, y1), as some rays side by side. `wide` is its width at the end.
+fn rays(mut s: Sheets, x0: f32, y0: f32, x1: f32, y1: f32, wide: f32, power: f32) {
+    let r = nullblood.feel.Rand.at(51, (x1.abs() * 8.0).to_u64(), 0)
+    for i in 0u32..22 {
+        // One wide ray, some soft ones, and many thin lines.
+        let at = if i == 0 { 0.0 } else { r.range(-0.46, 0.46) }
+        let size = if i == 0 { 1.15 } else if i < 6 { r.range(0.12, 0.34) } else { r.range(0.012, 0.05) }
+        let light = power * if i == 0 { 0.46 } else if i < 6 { r.range(0.14, 0.34) } else { r.range(0.22, 0.62) }
+        let line: Vec<f32> = []
+        for k in 0u32..13 {
+            let t = k.to_f32() / 12.0
+            let w = wide * (0.62 + 0.38 * t)
+            line.push(x0 + (x1 - x0) * t + at * w)
+            line.push(y0 + (y1 - y0) * t)
+            line.push(size * w)
+        }
+        s.beam.over()
+        band(mut s.beam, line) { _, y, side =>
+            let t = (y - y0) / (y1 - y0)
+            rgb(0xf4a844).mix(rgb(0xffdc92), 1.0 - side.abs()).alpha(light * (1.0 - side.abs()) * (1.0 - 0.40 * t) * std.f32.smoothstep(1.0, 0.86, t))
+        }
+    }
+    s.pools.push(Pool { x: x1, y: y1, wide, power: power * 1.6 })
+}

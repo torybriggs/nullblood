@@ -1,0 +1,101 @@
+/// What a player wants: from a finger, from the keys or from the bot.
+namespace claim
+
+/// CSS px from the first contact to a full stick, and the part of it that does nothing.
+const STICK: f32 = 44.0
+const DEAD: f32 = 0.2
+
+/// The thumb from the centre of the stick, in half px: bits 8 to 23 of a pad. No contact is 0.
+fn thumb_of(pad: u32) -> math.Vec2 {
+    let bits = pad >> 8
+    if bits == 0 { return math.Vec2.ZERO }
+    math.Vec2.new((bits & 255).to_f32() - 128.0, (bits >> 8 & 255).to_f32() - 128.0).scale(0.5)
+}
+
+fn with_thumb(at: math.Vec2) -> u32 { (at.x * 2.0 + 128.5).to_u32() << 8 | (at.y * 2.0 + 128.5).to_u32() << 16 }
+
+/// The centre follows the thumb, so a turn back is short after a long drag. The rules do not read this part of the pad.
+fn follow(last: u32, input: nullblood.Input) -> Option<math.Vec2> {
+    for p in input.pointers {
+        if !p.held { continue }
+        let from = if p.pressed { math.Vec2.ZERO } else { thumb_of(last) }
+        let at = from.add(math.Vec2.new(p.at.px - p.previous.px, p.at.py - p.previous.py))
+        return .Some(at.scale(STICK / std.num.max(STICK, at.length())))
+    }
+    .None
+}
+
+/// The pad of the person at this device. It stays the same while the finger is steady: near the border
+/// of two directions, the last one wins.
+fn read_pad(last: u32, input: nullblood.Input) -> u32 {
+    let thumb = follow(last, input)
+    let stick = (thumb ?? math.Vec2.ZERO).scale(1.0 / STICK)
+    let x = input.axis("move", .KeyA, .KeyD, input.axis("move", .ArrowLeft, .ArrowRight, stick.x))
+    let y = input.axis("rise", .KeyS, .KeyW, input.axis("rise", .ArrowDown, .ArrowUp, -stick.y))
+    let go = input.action("claim", .Space, nullblood.Region {})
+    let held = go.held || go.pressed || input.held(.Enter)
+    let pad: u32 = (if held { PRESS } else { 0 }) | (if thumb is .Some(at) { with_thumb(at) } else { 0 })
+    if x * x + y * y < DEAD * DEAD { return pad }
+    let step = y.atan2(x) * (64.0 / std.f32.TAU) + 64.0
+    if last & STEERS != 0 {
+        let old = (last & 63).to_f32()
+        let off = std.f32.rem_euclid(step - old + 32.0, 64.0) - 32.0
+        if off.abs() < 0.8 { return pad | STEERS | (last & 63) }
+    }
+    pad | STEERS | ((step + 0.5).to_u32() % 64)
+}
+
+/// A simple rival. It looks along 16 rays for metal to take, and it often makes a mistake.
+fn World.bot(w: World, seat: u32) -> u32 {
+    let old = w.last[seat.to_u64()] & 127
+    // Its hands are slow: it changes its mind each 20 ticks.
+    if (w.t + seat * 7) % 20 != 0 && old != 0 { return old }
+    let r = nullblood.feel.Rand.at(w.seed ^ 0x5eed, w.t.to_u64(), seat)
+    let g = w.idol
+    if g.age > 60 && (g.count + seat) % 2 != 0 { return w.toward(seat, g.x, g.y) }
+    w.greedy(seat, 2.4, mut r)
+}
+
+/// The pad that goes to a point: the best of the 64 directions.
+fn World.toward(w: World, seat: u32, x: f32, y: f32) -> u32 {
+    let d = w.drops[seat.to_u64()]
+    let (gx, gy) = (x - d.x, y - d.y)
+    let (best, most): (u32, f32) = (0, -1000.0)
+    for k in 0..64 {
+        let (hx, hy) = Drop { heading: (k * 1024).to_i32(), ..d }.ahead()
+        let along = hx * gx + hy * gy
+        if along > most {
+            most = along
+            best = k.to_u32()
+        }
+    }
+    STEERS | best
+}
+
+/// The pad with the most metal to take on a ray of 14 cells. `noise` is the size of a mistake.
+fn World.greedy(w: World, seat: u32, noise: f32, mut r: nullblood.feel.Rand) -> u32 {
+    let d = w.drops[seat.to_u64()]
+    let mine = (seat + 1).to_u8()
+    let (best, most): (u32, f32) = (0, -1000.0)
+    for k in 0..16 {
+        let heading = (k * 4096).to_i32()
+        let (hx, hy) = Drop { heading, ..d }.ahead()
+        let gain: f32 = r.unit() * noise - turn_to(d.heading, heading).abs().to_f32() / 24000.0
+        for s in 1..7 {
+            let far = 1.5 + s.to_f32() * 2.2
+            let (x, y) = (d.x + hx * far, d.y + hy * far)
+            let edge = SIDE.to_f32() - 1.0
+            if x < 1.0 || y < 1.0 || x > edge || y > edge {
+                gain -= 1.6
+                break
+            }
+            let c = w.owner(x, y)
+            gain += (if c == mine { 0.0f32 } else if c == 0 { 1.0 } else { 1.25 }) * (1.1 - s.to_f32() * 0.08)
+        }
+        if gain > most {
+            most = gain
+            best = (k * 4).to_u32()
+        }
+    }
+    STEERS | best
+}

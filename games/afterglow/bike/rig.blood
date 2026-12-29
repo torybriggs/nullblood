@@ -1,0 +1,234 @@
+/// Rig: all rigid parts of one bike and one rider, from a state to places in the scene. The player and the ghost each have one.
+namespace afterglow.bike
+
+/// Order of the meshes.
+const CHASSIS: u64 = 0
+const COCKPIT: u64 = 1
+const FORK: u64 = 2
+const SWINGARM: u64 = 3
+const COIL: u64 = 4
+const SHOCK: u64 = 5
+const ROD: u64 = 6
+const WHEELS: u64 = 7
+const SPOKES: u64 = 9
+const CHEST: u64 = 11
+const PELVIS: u64 = 12
+const HEAD: u64 = 13
+const LAMPION: u64 = 14
+const UPPER: u64 = 15
+/// Forearms: the hand opens in five steps.
+const PALM: u64 = 16
+const THIGHS: u64 = 21
+const SHINS: u64 = 22
+const FEET: u64 = 23
+const CLOTH: u64 = 24
+
+/// Parts that the ghost does not have.
+fn small(i: u64) -> bool { (i >= COIL && i <= ROD) || i == SPOKES || i == SPOKES + 1 || i == LAMPION }
+
+/// All parts in the order above. `detail`: 0 for a small size on the screen, 1 for a phone, 2 for a near picture.
+fn shapes(detail: u32) -> Vec<nullblood.r3d.Shape> {
+    [
+        chassis(detail), cockpit(detail), fork(detail), swingarm(detail), coil(detail), shock(detail), rod(detail)
+        wheel(FRONT, detail), wheel(REAR, detail), spokes(FRONT, detail), spokes(REAR, detail), torso(detail), pelvis(detail), head(detail), lantern(detail), upper_arm(detail)
+        fore_arm(0.0, detail), fore_arm(0.25, detail), fore_arm(0.5, detail), fore_arm(0.75, detail), fore_arm(1.0, detail), thigh(detail), shin(detail), foot(detail), cloth()
+    ]
+}
+
+/// Meters from the camera. The title, the finish and slow motion are nearer.
+const FAR: f32 = 12.0
+
+struct Rig {
+    /// The groups for a near camera, and those for the ride.
+    sets: [Vec<nullblood.r3d.Group>; 2] = [[], []]
+    set: u64 = 0
+    material: nullblood.r3d.MaterialId = nullblood.r3d.MaterialId { index: 0 }
+    rider: Rider = Rider {}
+    scarves: [Scarf; 2] = [Scarf { z: 0.05, phase: 0.0, long: 1.0 }, Scarf { z: -0.04, phase: 1.7, long: 0.78 }]
+    pieces: Vec<nullblood.r3d.Instance> = []
+    /// The frame rocks on its springs after a landing.
+    sag: Bob = Bob { hz: 3.4, damping: 0.32 }
+    rock: Bob = Bob { hz: 2.8, damping: 0.22 }
+    swing: Bob = Bob { hz: 1.7, damping: 0.16 }
+    hook: math.Vec3 = math.Vec3.ZERO, hook_v: f32 = 0.0
+    /// Places in the world, for the lamps.
+    outer: Place = Place {}, frame: Place = Place {}, bars: Place = Place {}, lantern: Place = Place {}
+    wheels: [Place; 2] = [Place {}; 2]
+    locals: Locals = Locals {}
+    shown: bool = false, fresh: bool = true
+    /// This frame does not go on from the last one.
+    cut: bool = false
+    /// Only the outline counts: small parts do not show.
+    bare: bool = false
+    /// Where the bike was in the last picture.
+    last_x: f32 = 0.0, fell: bool = false
+    melted: [f32; 2] = [0.0; 2]
+}
+
+/// Axles in the space of the chassis.
+@derive(Copy)
+struct Locals { front: math.Vec3 = math.Vec3.ZERO, rear: math.Vec3 = math.Vec3.ZERO, front_turn: f32 = 0.0, rear_turn: f32 = 0.0 }
+
+fn Rig.load(mut r: Rig, mut s: nullblood.r3d.Scene, near: [nullblood.r3d.Mesh], far: [nullblood.r3d.Mesh], look: nullblood.r3d.Look, material: nullblood.r3d.MaterialId, shadow: bool) {
+    r.material = material
+    r.bare = !shadow
+    r.set = 0
+    for k in 0u64..2 {
+        r.sets[k].clear()
+        let meshes = if k == 0 { near } else { far }
+        for i in 0..meshes.len() { r.sets[k].push(s.group(meshes[i], [], look, shadow && i != SPOKES && i != SPOKES + 1)) }
+    }
+    r.pieces.reserve(PIECES * 2)
+    r.shown = false
+    r.fresh = true
+}
+
+fn Rig.slam(mut r: Rig, size: f32) { r.sag.v -= 5.0 * size; r.rock.v += 2.4 * size }
+
+/// How much the spokes of each wheel melt together, front and rear.
+fn Rig.melt(mut r: Rig, s: afterglow.ride.State) -> [f32; 2] {
+    r.melted = [smooth(s.front.w.abs().to_f32(), 16.0, 46.0), smooth(s.rear.w.abs().to_f32(), 16.0, 46.0)]
+    r.melted
+}
+
+fn Rig.step(mut r: Rig, s: afterglow.ride.State, dt: f32, cut: bool) {
+    // A respawn can show one frame later than its fact: a jump in the place and the end of a crash are cuts too.
+    let jump = (s.chassis.x.to_f32() - r.last_x).abs() > 2.0 || (r.fell && !s.limp)
+    r.fell = s.limp
+    r.last_x = s.chassis.x.to_f32()
+    let cut = cut || r.fresh || jump
+    r.cut = cut
+    r.fresh = false
+    if cut { r.rider.rest(s); r.sag.rest(); r.rock.rest(); r.swing.rest() }
+    let c = s.chassis
+    c.y += std.f32.max(-0.17, r.sag.to(0.0, dt)).to_f64()
+    c.a += r.rock.to(0.0, dt).to_f64()
+    r.rider.step(s, c, dt)
+    let roll = r.rider.roll()
+    let y = floor_of(s)
+    r.outer = Place { at: v3(0.0, y - y * roll.cos(), -y * roll.sin()), turn: math.Quat.from_rotation_x(roll) }
+    let f = r.rider.space
+    let tilt = r.rider.tilt
+    r.frame = r.outer.mul(Place { at: v3(f.x, f.y, 0.0), turn: spin(f.a) }).mul(tilt.frame)
+    r.bars = r.frame.mul(tilt.bars)
+    let axle: (f64, f64) = (s.front.at.x - c.x, s.front.at.y - c.y)
+    let (sin, cos) = c.a.sin_cos()
+    let back: (f64, f64) = (s.rear.at.x - c.x, s.rear.at.y - c.y)
+    r.locals = Locals {
+        front: v3((axle.0 * cos + axle.1 * sin).to_f32(), (axle.1 * cos - axle.0 * sin).to_f32(), 0.0), front_turn: ((s.front.at.a - c.a) % 6.283185307179586).to_f32()
+        rear: v3((back.0 * cos + back.1 * sin).to_f32(), (back.1 * cos - back.0 * sin).to_f32(), 0.0), rear_turn: ((s.rear.at.a - c.a) % 6.283185307179586).to_f32()
+    }
+    r.wheels[0] = r.bars.mul(Place { at: r.locals.front, turn: spin(r.locals.front_turn) })
+    r.wheels[1] = r.frame.mul(Place { at: r.locals.rear, turn: spin(r.locals.rear_turn) })
+    r.hang(s, dt, cut)
+}
+
+/// Things that hang on the rider: lantern and scarf.
+priv fn Rig.hang(mut r: Rig, s: afterglow.ride.State, dt: f32, cut: bool) {
+    let k = r.rider.bones
+    let vx = s.vx.to_f32()
+    let hook = k.torso_turn.mul_vec3(HOOK).add(k.neck)
+    if cut { r.hook = hook; r.hook_v = vx }
+    if dt > 0.0 && !cut {
+        let v = (hook.x - r.hook.x) / dt
+        r.swing.v -= clamp(v - r.hook_v, -3.0, 3.0) * 2.2
+        r.hook_v = v
+    }
+    r.hook = hook
+    r.lantern = r.outer.mul(Place { at: hook, turn: spin(clamp(r.swing.to(-clamp(vx * 0.03, -0.5, 0.5), dt), -1.5, 1.5)) })
+    let front = k.torso_turn.mul_vec3(math.Vec3.X)
+    let flat = math.Vec2.new(front.x, front.y).normalize_or_zero()
+    let at = v3(k.neck.x - flat.x * 0.05 - flat.y * 0.03, k.neck.y - flat.y * 0.05 + flat.x * 0.03, k.neck.z)
+    for q in mut r.scarves {
+        if cut { q.rest(at) }
+        q.step(at, flat, vx, s.vy.to_f32(), dt)
+    }
+}
+
+fn Rig.hide(mut r: Rig, mut s: nullblood.r3d.Scene) {
+    if !r.shown { return }
+    r.shown = false
+    for g in r.sets[r.set] { s.set(g, []) }
+}
+
+/// `heat` is the glow of the brake discs. `depth` moves all to the back, so that the ghost never fights with the player for the same pixels.
+fn Rig.draw(mut r: Rig, mut s: nullblood.r3d.Scene, data: math.Vec4, heat: f32, depth: f32) {
+    // In the ride a phone draws the shape with no small triangles.
+    let set: u64 = if r.sets[1].len() > 0 && s.camera.eye.distance(r.frame.at) > FAR { 1 } else { 0 }
+    if set != r.set { r.hide(mut s); r.set = set }
+    r.shown = true
+    let away = Place { at: v3(0.0, 0.0, depth) }
+    let k = r.rider.bones
+    let rear = r.locals.rear
+    let front = r.locals.front
+    r.part(mut s, CHASSIS, away.mul(r.frame), data)
+    r.part(mut s, COCKPIT, away.mul(r.bars), data)
+    r.part(mut s, FORK, away.mul(r.bars.mul(Place { at: front, turn: spin(std.f32.atan2(AXIS_F.y, AXIS_F.x) - PI * 0.5) })), data)
+    // The ride moves the axle on a line, a real arm on an arc: the arm takes the difference in its length.
+    let a = std.f32.atan2(PIVOT.y - rear.y, PIVOT.x - rear.x)
+    let long = std.f32.hypot(PIVOT.x - rear.x, PIVOT.y - rear.y) / ARM
+    let arm = away.mul(r.frame.mul(Place { at: v3(PIVOT.x, PIVOT.y, 0.0), turn: spin(a) }))
+    r.sized(mut s, SWINGARM, arm, v3(long, 1.0, 1.0), data)
+    let eye = v3(PIVOT.x - a.cos() * 0.13 * long - a.sin() * 0.035, PIVOT.y - a.sin() * 0.13 * long + a.cos() * 0.035, 0.0)
+    let up = v3(-0.2, 0.2, 0.0).sub(eye)
+    let l = up.length()
+    let turn = spin(std.f32.atan2(-up.x, up.y))
+    r.part(mut s, SHOCK, away.mul(r.frame.mul(Place { at: v3(-0.2, 0.2, 0.0), turn })), data)
+    r.part(mut s, ROD, away.mul(r.frame.mul(Place { at: eye, turn })), data)
+    r.sized(mut s, COIL, away.mul(r.frame.mul(Place { at: eye.add(up.scale(0.045 / l)), turn })), v3(1.0, std.f32.max(0.2, (l - 0.11) / SPRING), 1.0), data)
+    let rolling = math.Vec4.new(data.x, data.y, heat, WHEEL_MARK)
+    for i in 0u64..2 {
+        r.part(mut s, WHEELS + i, away.mul(r.wheels[i]), rolling)
+        if r.melted[i] < 0.75 { r.part(mut s, SPOKES + i, away.mul(r.wheels[i]), rolling) } else { s.set(r.sets[r.set][SPOKES + i], []) }
+    }
+    let body = away.mul(r.outer)
+    r.part(mut s, CHEST, body.mul(Place { at: k.neck, turn: k.torso_turn }), data)
+    r.part(mut s, PELVIS, body.mul(Place { at: k.hip, turn: k.hip_turn }), data)
+    r.part(mut s, HEAD, body.mul(Place { at: k.head, turn: k.head_turn }), data)
+    r.part(mut s, LAMPION, away.mul(r.lantern), data)
+    r.limbs(mut s, body, data)
+    r.pieces.clear()
+    for q in r.scarves { q.draw(k.neck.z, body, r.material, mut r.pieces) }
+    s.set(r.sets[r.set][CLOTH], r.pieces)
+}
+
+priv fn Rig.part(r: Rig, mut s: nullblood.r3d.Scene, i: u64, at: Place, data: math.Vec4) { r.sized(mut s, i, at, math.Vec3.ONE, data) }
+priv fn Rig.sized(r: Rig, mut s: nullblood.r3d.Scene, i: u64, at: Place, scale: math.Vec3, data: math.Vec4) {
+    if r.bare && small(i) { return }
+    s.set(r.sets[r.set][i], [nullblood.r3d.Instance { at: at.at, turn: at.turn, scale, data, material: r.material }])
+}
+
+priv fn Rig.limbs(r: Rig, mut s: nullblood.r3d.Scene, body: Place, data: math.Vec4) {
+    let k = r.rider.bones
+    let thin = 1.0 / k.stretch.sqrt()
+    let scale = v3(thin, k.stretch, thin)
+    let at: [[nullblood.r3d.Instance; 2]; 5] = [[nullblood.r3d.Instance { data, material: r.material }; 2]; 5]
+    let hand: [u64; 2] = [0; 2]
+    let chest = k.torso_turn.mul_vec3(math.Vec3.X)
+    for i in 0u64..2 {
+        let (a, l) = (k.arms[i], k.legs[i])
+        // The palm holds the bar from behind. An open palm looks where the chest looks.
+        let wide = std.f32.min(1.0, k.open[i] * 1.6)
+        let palm = k.torso_turn.mul_vec3(v3(wide, 1.0 - wide, 0.0))
+        hand[i] = std.num.min(4, (clamp(k.open[i], 0.0, 1.0) * 5.0).round().to_u64())
+        let places = [
+            Place { at: a.root, turn: bone(a.root, a.mid, chest) }, Place { at: a.mid, turn: bone(a.mid, a.end, palm) }
+            Place { at: l.root, turn: bone(l.root, l.mid, k.hip_turn.mul_vec3(math.Vec3.X)) }, Place { at: l.mid, turn: bone(l.mid, l.end, k.feet[i].mul_vec3(math.Vec3.X)) }
+            Place { at: l.end, turn: k.feet[i] }
+        ]
+        for n in 0u64..5 {
+            let q = body.mul(places[n])
+            at[n][i].at = q.at
+            at[n][i].turn = q.turn
+            if n < 4 { at[n][i].scale = scale }
+        }
+    }
+    s.set(r.sets[r.set][UPPER], at[0])
+    s.set(r.sets[r.set][THIGHS], at[2])
+    s.set(r.sets[r.set][SHINS], at[3])
+    s.set(r.sets[r.set][FEET], at[4])
+    for n in 0u64..PALMS.to_u64() {
+        let both = hand[0] == n && hand[1] == n
+        if both { s.set(r.sets[r.set][PALM + n], at[1]) } else if hand[0] == n { s.set(r.sets[r.set][PALM + n], [at[1][0]]) } else if hand[1] == n { s.set(r.sets[r.set][PALM + n], [at[1][1]]) } else { s.set(r.sets[r.set][PALM + n], []) }
+    }
+}

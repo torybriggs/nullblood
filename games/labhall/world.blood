@@ -1,0 +1,125 @@
+/// The state of the lab is the tick and three switches. The camera is a pure function of them.
+namespace labhall
+
+pub struct World {
+    tick: u64 = 0
+    /// 0 is the flight. 1 to 5 are the fixed views.
+    view: u32 = 0
+    /// The tick at which the flight started.
+    start: u64 = 0
+    clusters: bool = false
+    /// The hint goes away for ever at the first tap.
+    tapped: bool = false
+    culling: bool = true
+    tune: Tune = Tune {}
+}
+
+/// Values for a comparison. `limit` multiplies the error that a pixel can have. `path` 0 is the dense mesh and 1 is a usual mesh with four levels.
+@derive(Copy)
+pub struct Tune { path: f32 = 0.0, count: f32 = 4096.0, limit: f32 = 1.0, shadow: f32 = 2.0, occlusion: bool = true, sun: bool = true, smooth: bool = true, log: bool = false }
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        if w.view == 0 && w.tick - w.start >= LOOP { w.start = w.tick }
+        if input.action("view1", .Digit1, NOWHERE).pressed { w.view = 1 }
+        if input.action("view2", .Digit2, NOWHERE).pressed { w.view = 2 }
+        if input.action("view3", .Digit3, NOWHERE).pressed { w.view = 3 }
+        if input.action("view4", .Digit4, NOWHERE).pressed { w.view = 4 }
+        if input.action("view5", .Digit5, NOWHERE).pressed { w.view = 5 }
+        if input.action("flight", .Digit0, NOWHERE).pressed {
+            w.view = 0
+            w.start = w.tick
+        }
+        if input.action("clusters", .KeyC, nullblood.Region {}).pressed {
+            w.clusters = !w.clusters
+            w.tapped = true
+        }
+        if input.action("culling", .KeyV, NOWHERE).pressed { w.culling = !w.culling }
+    }
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.number("path", mut w.tune.path, 0.0, 1.0)
+        k.number("count", mut w.tune.count, 1.0, 4096.0)
+        k.number("limit", mut w.tune.limit, 0.0, 16.0)
+        k.number("shadow", mut w.tune.shadow, 0.0, 16.0)
+        k.switch("occlusion", mut w.tune.occlusion)
+        k.switch("sun", mut w.tune.sun)
+        k.switch("smooth", mut w.tune.smooth)
+        k.switch("log", mut w.tune.log)
+    }
+    fn state(w: World) -> str { "{\"tick\":${w.tick},\"view\":${w.view},\"clusters\":${w.clusters},\"culling\":${w.culling}}" }
+}
+
+/// The views have keys only. A tap at any place shows the clusters.
+const NOWHERE: nullblood.Region = nullblood.Region { left: 0.0, right: 0.0 }
+
+/// The flight takes 13 seconds. After a second near the face the clusters show their colors, and it starts again.
+const LOOP: u64 = 17 * 60
+const COLORS_AT: u64 = 14 * 60
+
+pub fn World.shows_clusters(w: World) -> bool { w.clusters != (w.view == 0 && w.tick - w.start >= COLORS_AT) }
+
+/// A place on the flight: seconds, eye and target.
+@derive(Copy)
+struct Key { at: f32, eye: math.Vec3, target: math.Vec3 }
+
+/// The camera of a fixed view, or of the flight at this time.
+pub fn World.shot(w: World, alpha: f32) -> (math.Vec3, math.Vec3) {
+    let keys = flight()
+    if w.view > 0 {
+        let k = keys[FIXED[w.view.to_u64()]]
+        return (k.eye, k.target)
+    }
+    along_keys(keys, (w.tick - w.start).to_f32() / 60.0 + alpha * nullblood.DT)
+}
+
+priv fn vec(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// The key of each fixed view.
+const FIXED: [u64; 6] = [0, 0, 3, 5, 7, 8]
+const KEYS: u64 = 9
+
+priv fn flight() -> [Key; 9] {
+    let face = foot(HERO).add(FACE)
+    [
+        Key { at: 0.0, eye: vec(-30.0, 17.0, 124.0), target: vec(4.0, 2.5, 20.0) }
+        Key { at: 3.1, eye: vec(-11.0, 10.0, 104.0), target: vec(3.0, 2.0, 40.0) }
+        Key { at: 5.3, eye: vec(-0.6, 3.6, 72.0), target: vec(0.6, 2.4, 30.0) }
+        Key { at: 7.1, eye: vec(0.0, 2.1, 44.0), target: vec(1.6, 2.5, 8.0) }
+        Key { at: 8.7, eye: vec(0.6, 2.0, 19.0), target: vec(2.6, 2.3, -4.0) }
+        Key { at: 10.1, eye: face.add(vec(-1.05, -0.28, 2.80)), target: face.add(vec(0.0, -0.62, 0.0)) }
+        Key { at: 11.1, eye: face.add(vec(-0.42, -0.10, 1.15)), target: face.add(vec(0.0, -0.14, 0.0)) }
+        Key { at: 12.0, eye: face.add(vec(-0.17, -0.05, 0.48)), target: face.add(vec(0.0, -0.022, 0.0)) }
+        Key { at: 13.0, eye: face.add(vec(-0.058, -0.030, 0.118)), target: face.add(vec(-0.003, -0.034, 0.0)) }
+    ]
+}
+
+/// A smooth curve through the keys. The speed is 0 at both ends.
+priv fn along_keys(keys: [Key], seconds: f32) -> (math.Vec3, math.Vec3) {
+    let i: u64 = 0
+    while i + 2 < KEYS && seconds >= keys[i + 1].at { i += 1 }
+    let (a, b) = (keys[i], keys[i + 1])
+    let span = b.at - a.at
+    let t = std.f32.clamp((seconds - a.at) / span, 0.0, 1.0)
+    let (eye_a, target_a) = speed(keys, i)
+    let (eye_b, target_b) = speed(keys, i + 1)
+    (hermite(a.eye, eye_a.scale(span), b.eye, eye_b.scale(span), t), hermite(a.target, target_a.scale(span), b.target, target_b.scale(span), t))
+}
+
+/// The speed of the eye and of the target at a key.
+priv fn speed(keys: [Key], i: u64) -> (math.Vec3, math.Vec3) {
+    if i == 0 || i + 1 == KEYS { return (math.Vec3.ZERO, math.Vec3.ZERO) }
+    let (a, b) = (keys[i - 1], keys[i + 1])
+    let k = 1.0 / (b.at - a.at)
+    // The speed of the slower side keeps the curve from going past a key.
+    let slow = std.f32.min(1.0, 2.0 * std.f32.min(rate(a, keys[i]), rate(keys[i], b)) / std.f32.max(rate(a, b), 0.0001))
+    (b.eye.sub(a.eye).scale(k * slow), b.target.sub(a.target).scale(k * slow))
+}
+
+priv fn rate(a: Key, b: Key) -> f32 { b.eye.sub(a.eye).length() / (b.at - a.at) }
+
+priv fn hermite(a: math.Vec3, from: math.Vec3, b: math.Vec3, to: math.Vec3, t: f32) -> math.Vec3 {
+    let (t2, t3) = (t * t, t * t * t)
+    a.scale(2.0 * t3 - 3.0 * t2 + 1.0).add(from.scale(t3 - 2.0 * t2 + t)).add(b.scale(3.0 * t2 - 2.0 * t3)).add(to.scale(t3 - t2))
+}

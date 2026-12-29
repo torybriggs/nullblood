@@ -1,0 +1,186 @@
+/// The map of all places where the hero can stand, and all short moves of the real `Runner` between them. The pilot finds its way
+/// with it, and a test proves with it that nobody gets stuck.
+namespace heartstitch
+
+/// One short move: a direction, a jump, and a second direction later.
+@derive(Copy)
+struct Try { x: f32, jump: u32 = 0, turn_at: u32 = 200, then: f32 = 0.0, dash_at: u32 = 200, wall: bool = false }
+
+/// The controls of a move in its tick `t`. `hold` is the tick in which it lets the jump go.
+fn Try.input(m: Try, t: u32, mut hold: u32, sliding: bool) -> nullblood.feel.RunnerInput {
+    // A second press needs a release first.
+    let press = t == 0 && m.jump > 0 || m.wall && sliding && t > hold
+    if t == 0 { hold = m.jump } else if press { hold = t + 16 }
+    nullblood.feel.RunnerInput { move_x: if t < m.turn_at { m.x } else { m.then }, jump_pressed: press, jump_held: t < hold, dash_pressed: t == m.dash_at }
+}
+
+/// A way from one standing place to another one.
+@derive(Copy)
+struct Step { from: u32, to: u32, ticks: u32 }
+
+struct Atlas { left: f32, low: f32, wide: u64, cells: Vec<u32>, at: Vec<(f32, f32)>, steps: Vec<Step>, touched: Vec<bool> }
+
+const CELL: f32 = 0.5
+const LOST: u32 = 1000000
+
+fn tries(dash: bool, climb: bool) -> Vec<Try> {
+    let v: Vec<Try> = []
+    for x in [-1.0f32, 1.0] {
+        v.push(Try { x, turn_at: 4 })
+        v.push(Try { x, turn_at: 60 })
+        v.push(Try { x, jump: 7 })
+        v.push(Try { x, jump: 30 })
+        v.push(Try { x, jump: 30, turn_at: 10 })
+        v.push(Try { x, jump: 30, turn_at: 20 })
+        v.push(Try { x: 0.0, jump: 30, turn_at: 9, then: x })
+        v.push(Try { x: 0.0, jump: 30, turn_at: 18, then: x })
+        v.push(Try { x: -x, jump: 30, turn_at: 12, then: x })
+        if dash {
+            v.push(Try { x, turn_at: 11, dash_at: 1 })
+            v.push(Try { x, jump: 30, dash_at: 14 })
+            v.push(Try { x, jump: 30, dash_at: 20 })
+        }
+        if climb {
+            v.push(Try { x, jump: 30, wall: true })
+            v.push(Try { x: 0.0, jump: 30, turn_at: 9, then: x, wall: true })
+            v.push(Try { x, jump: 30, turn_at: 60, then: -x, wall: true })
+            v.push(Try { x, jump: 30, turn_at: 110, then: -x, wall: true })
+        }
+    }
+    v
+}
+
+priv fn Atlas.cell(a: Atlas, x: f32, y: f32) -> u64 {
+    ((y - a.low) / CELL).to_u64() * a.wide + ((x - a.left) / CELL).to_u64()
+}
+
+/// The number of a standing place. A new one goes in the list.
+fn Atlas.node(mut a: Atlas, x: f32, y: f32) -> u32 {
+    let c = a.cell(x, y + 0.1)
+    if a.cells[c] == 0 {
+        a.at.push((x, y))
+        a.cells[c] = a.at.len().to_u32()
+    }
+    a.cells[c] - 1
+}
+
+/// The number of a known standing place.
+fn Atlas.find(a: Atlas, x: f32, y: f32) -> Option<u32> {
+    let n = a.cells[a.cell(x, y + 0.1)]
+    if n == 0 { .None } else { .Some(n - 1) }
+}
+
+/// The x of the known place at this height that is nearest.
+fn Atlas.nearest(a: Atlas, x: f32, y: f32) -> f32 {
+    let best = x
+    let far: f32 = 1000.0
+    for (px, py) in a.at { if (py - y).abs() < 0.4 && (px - x).abs() < far { far = (px - x).abs(); best = px } }
+    best
+}
+
+/// Plays one move. `stand` gets each place where the hero stands, and `pass` each box on the way. Weak walls and gates are open.
+fn World.fly_through(w: World, from: nullblood.feel.Runner, config: nullblood.feel.RunnerConfig, m: Try, stand: (f32, f32, u32) -> (), pass: nullblood.feel.Box2 -> ()) {
+    let r = from
+    let hold: u32 = 0
+    let dash = config.dash_speed > 0.0
+    let slid = false
+    for t in 0u32..(if m.wall { 260 } else { 150 }) {
+        let i = m.input(t, mut hold, r.sliding)
+        slid = slid || r.sliding
+        // With no wall it is a move that another try makes too.
+        if m.wall && t == 45 && !slid { return }
+        let _ = r.tick(config, i) { p => w.giant.solid(p) || !dash && w.scarred(p) }
+        let box = nullblood.feel.Box2.at(r.x, r.y, 0.0, 0.0, WIDTH, HEIGHT)
+        if w.giant.thorn_at(box) || w.giant.room_at(r.x, r.y + 0.5) is .None { return }
+        if t % 4 == 0 { pass(box) }
+        if r.grounded && t > 2 && (m.jump > 0 || t % 6 == 5) {
+            stand(r.x, r.y, t + 1)
+            if m.jump > 0 { return }
+        }
+        if m.jump == 0 && t > m.turn_at + 6 && r.grounded { return }
+    }
+}
+
+priv fn World.scarred(w: World, p: nullblood.feel.Probe) -> bool {
+    for t in w.props { if t.kind == .Scar && t.box().touches(p.to) { return true } }
+    false
+}
+
+/// All places that the hero can reach from here with these skills.
+fn Atlas.of(w: World, x: f32, y: f32, dash: bool, climb: bool) -> Atlas {
+    let a = Atlas { left: -4.0, low: 0.0, wide: 400, cells: Vec.filled<u32>(400 * 300, 0), at: [], steps: [], touched: Vec.filled<bool>(w.props.len(), false) }
+    let moves = tries(dash, climb)
+    let config = Hero { can_dash: dash, can_climb: climb, ..Hero.new() }.config()
+    let _ = a.node(x, y)
+    let next: u64 = 0
+    while next < a.at.len() {
+        let (nx, ny) = a.at[next]
+        let found: Vec<(f32, f32, u32)> = []
+        for m in moves {
+            w.fly_through(nullblood.feel.Runner { x: nx, y: ny, grounded: true }, config, m, { x, y, t => found.push((x, y, t)) }, { b =>
+                let near = nullblood.feel.Box2 { x0: b.x0 - 0.9, y0: b.y0 - 0.2, x1: b.x1 + 0.9, y1: b.y1 + 0.9 }
+                for k in 0..w.props.len() { if !a.touched[k] && w.props[k].box().touches(near) { a.touched[k] = true } }
+            })
+        }
+        for (x, y, ticks) in found { let to = a.node(x, y); a.steps.push(Step { from: next.to_u32(), to, ticks }) }
+        next += 1
+    }
+    a
+}
+
+/// The ticks from each place to the nearest goal. `LOST`: there is no way.
+fn Atlas.ticks_to(a: Atlas, goals: Vec<u32>) -> Vec<u32> {
+    let far: Vec<u32> = Vec.filled<u32>(a.at.len(), LOST)
+    for g in goals { far[g] = 0 }
+    let more = true
+    while more {
+        more = false
+        for s in a.steps {
+            let t = far[s.to] + s.ticks
+            if far[s.to] < LOST && t < far[s.from] { far[s.from] = t; more = true }
+        }
+    }
+    far
+}
+
+priv fn Atlas.report(a: Atlas, w: World, name: str) -> str {
+    let out = "$name: ${a.at.len()} places. Rooms:"
+    for r in w.giant.rooms {
+        let n = 0u32
+        for (x, y) in a.at { if r.box.touches(nullblood.feel.Box2 { x0: x, y0: y + 0.2, x1: x + 0.01, y1: y + 0.3 }) { n += 1 } }
+        out.push(" ${r.name} $n")
+    }
+    out.push(". Not in reach:")
+    for i in 0..w.props.len() {
+        if a.touched[i] { continue }
+        let p = w.props[i]
+        out.push(" ${w.giant.rooms[p.room].name}@${p.x - w.giant.rooms[p.room].box.x0},${p.y - w.giant.rooms[p.room].box.y0}")
+    }
+    out
+}
+
+/// Explores with these skills. Fails if a place has no way back, or with all skills if a thing is not in reach.
+priv fn proves(dash: bool, climb: bool) -> bool {
+    let w = World.open(1)
+    let a = Atlas.of(w, 11.0, 63.2, dash, climb)
+    let _ = dbg(a.report(w, "dash $dash climb $climb"))
+    // A shrine is a way out too, because it gives the skill that the place needs.
+    let goals: Vec<u32> = [a.node(95.0, 62.8)]
+    for t in w.props {
+        if !(t.kind == .Dash && !dash || t.kind == .Climb && !climb) { continue }
+        for i in 0..a.at.len() { if t.box().touches(nullblood.feel.Box2 { x0: a.at[i].0 - 0.3, y0: a.at[i].1, x1: a.at[i].0 + 0.3, y1: a.at[i].1 + 1.3 }) { goals.push(i.to_u32()) } }
+    }
+    let far = a.ticks_to(goals)
+    let (stuck, text) = (0u32, "")
+    for i in 0..far.len() {
+        if far[i] < LOST { continue }
+        stuck += 1
+        if stuck < 12 { text.push(" ${a.at[i].0},${a.at[i].1}") }
+    }
+    let _ = dbg("stuck $stuck:$text")
+    stuck == 0 && (!climb || !a.touched.contains(false))
+}
+
+test "nobody gets stuck with no skill" { assert proves(false, false) }
+test "nobody gets stuck with the dash" { assert proves(true, false) }
+test "nobody gets stuck with the climb, and all things are in reach" { assert proves(true, true) }

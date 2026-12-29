@@ -1,0 +1,106 @@
+/// Which label is selected, and when its game opens. The host reads `open` in the state and starts that game.
+namespace shelf
+
+/// The ticks from the choice to the game: the picture goes dark.
+pub const GOING: u32 = 22
+const HOLD: u32 = 22
+const REPEAT: u32 = 7
+const TURN: nullblood.feel.Spring = nullblood.feel.Spring { hz: 3.6, damping: 0.74 }
+
+pub struct World {
+    pub t: u32 = 0
+    pub selected: u32 = 0
+    /// The same, but it goes on after the last label and below the first: the way that the ring takes.
+    pub turn: i32 = 0
+    /// The turn that a person sees. It has weight: it goes a little too far and comes back.
+    pub ring: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    /// Where the ring was at the last change.
+    from: f32 = 0.0
+    /// Ticks since the change.
+    pub since: u32 = 1000
+    /// Ticks since the player started the game, or 0.
+    pub going: u32 = 0
+    /// Ticks that a direction is down.
+    held: u32 = 0
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.t += 1
+        w.since += 1
+        if w.going > 0 { w.going += 1 } else {
+            w.steer(input)
+            w.point(input)
+            if input.pressed(.Enter) || input.pressed(.Space) || input.pressed(.PadA) || input.pressed(.PadStart) { w.going = 1 }
+        }
+        w.ring.to = w.turn.to_f32()
+        w.ring.step(TURN, nullblood.DT)
+    }
+
+    fn state(w: World) -> str {
+        let open = if w.going > GOING { ",\"open\":\"${game(w.selected)}\"" } else { "" }
+        "{\"selected\":${w.selected},\"game\":\"${game(w.selected)}\",\"going\":${w.going}$open}"
+    }
+
+    /// The last game stays selected.
+    fn saves(mut w: World, mut s: nullblood.Save) {
+        s.count("selected", mut w.selected, 0, COUNT - 1)
+        if label_at(w.turn) == w.selected { return }
+        w.turn = w.selected.to_i32()
+        w.ring = nullblood.feel.Spring1.at(w.turn.to_f32())
+    }
+}
+
+/// The label at the front of a ring with this turn.
+fn label_at(turn: i32) -> u32 {
+    let all = COUNT.to_i32()
+    ((turn % all + all) % all).to_u32()
+}
+
+/// The ring for the picture, `alpha` of a tick later. With `motion` 0 it stops at its place and does not go too far.
+fn World.seen(w: World, alpha: f32, motion: f32) -> f32 {
+    let at = w.ring.x + w.ring.v * alpha * nullblood.DT
+    let off = at - w.ring.to
+    if off * (w.from - w.ring.to) < 0.0 { w.ring.to + off * motion } else { at }
+}
+
+/// Turns the ring. After the last label comes the first.
+fn World.step(mut w: World, by: i32) {
+    if by == 0 { return }
+    w.turn += by
+    w.from = w.ring.x
+    w.selected = label_at(w.turn)
+    w.since = 0
+}
+
+fn World.steer(mut w: World, input: nullblood.Input) {
+    let right = input.held(.ArrowRight) || input.held(.KeyD) || input.held(.PadRight)
+    let left = input.held(.ArrowLeft) || input.held(.KeyA) || input.held(.PadLeft)
+    if right == left { w.held = 0 } else {
+        if w.held == 0 || (w.held >= HOLD && (w.held - HOLD) % REPEAT == 0) { w.step(if right { 1 } else { -1 }) }
+        w.held += 1
+    }
+    if input.pressed(.PadR) { w.step(1) }
+    if input.pressed(.PadL) { w.step(-1) }
+    let wheel = input.range("wheel")
+    if wheel != 0.0 && w.since > 5 { w.step(if wheel > 0.0 { 1 } else { -1 }) }
+}
+
+/// A click on a label selects it. A click on the selected label opens the game. A swipe turns the ring.
+fn World.point(mut w: World, input: nullblood.Input) {
+    if input.lost() { return } // The window took the finger away.
+    for p in input.pointers {
+        if p.held { continue }
+        let across = p.at.px - p.start.px
+        if across.abs() > 40.0 { w.step(if across < 0.0 { 1 } else { -1 }); return }
+        let l = Layout.at(input.width, input.height)
+        for n in 0u32..COUNT {
+            if l.box(place_of(n, w.ring.x)).has(p.at.px, p.at.py) {
+                if n == w.selected { w.going = 1 } else { w.step(place_of(n, w.turn.to_f32()).round().to_i32()) }
+                return
+            }
+        }
+    }
+}

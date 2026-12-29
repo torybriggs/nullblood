@@ -1,0 +1,133 @@
+namespace slumberfell
+
+@derive(Copy)
+/// `fist`: the most that the right fist moves or is above the ground while it carries, in meters. `gap`: the most ticks in which nothing is near the ground.
+priv struct Dodged { low: f32, high: f32, slip: f32, far: f32, turn: f32, fist: f32 = 0.0, gap: u32 = 0 }
+
+/// One dodge on a flat floor with the picture of each tick. `stick`: the way of the player. `foe`: an enemy.
+/// `turn`: the angle from the way of the hero to the enemy at the end.
+priv fn dodged(stick: math.Vec2, foe: Option<math.Vec3>) -> Dodged {
+    let feel = Feel {}
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 4)
+    let hero = Hero { walk: nullblood.phys.Walker.open(mut room, feel.walk, math.Vec3.ZERO) }
+    let gait = Gait.new()
+    let out = Dodged { low: 9.0, high: 0.0, slip: 0.0, far: 0.0, turn: 0.0 }
+    let (old, balls) = ([math.Vec3.ZERO; 2], [math.Vec3.ZERO; 2])
+    let start = math.Vec3.ZERO
+    let (wrist, air) = (math.Vec4.ZERO, 0u32)
+    for t in 0u32..80 {
+        if t == 30 { start = hero.at() }
+        let _ = hero.tick(mut room, feel, Wish { stick: if t >= 30 && t < 34 { stick } else { math.Vec2.ZERO }, step: t == 30 }, nullblood.phys.Aim.new(0.0), foe) { _, _ => nullblood.land.Spot { y: 0.0, gx: 0.0, gz: 0.0 } }
+        gait.step(hero, foe, .None, 1.0, nullblood.DT, t.to_f32() * nullblood.DT) { _, _ => 0.0 }
+        if t < 30 { continue }
+        for p in gait.pose.outline() { out.low = std.f32.min(out.low, p.y - p.w) }
+        for i in 0u64..2 {
+            let now = gait.feet[i].stand
+            // A foot can turn on its heel or on its ball. It slides when both go away.
+            let ball = now.add(nullblood.phys.way_of(gait.pose.yaw).scale(BALL))
+            if gait.feet[i].down && old[i] != math.Vec3.ZERO { out.slip = std.f32.max(out.slip, std.f32.min(now.distance(old[i]), ball.distance(balls[i]))) }
+            balls[i] = ball
+            old[i] = if gait.feet[i].down { now } else { math.Vec3.ZERO }
+        }
+        let body = gait.pose.outline()
+        let near = gait.feet[0].down || gait.feet[1].down
+        for p in body { near = near || p.y - p.w < 0.06 }
+        air = if near || t >= 60 { 0 } else { air + 1 }
+        out.gap = std.num.max(out.gap, air)
+        // The last foot leaves at tick 7 of a roll, and the elbow is down at tick 10.
+        if t == 39 { out.fist = body[11].y - body[11].w }
+        if t == 39 || t == 40 { out.fist = std.f32.max(out.fist, std.f32.hypot(body[11].x - wrist.x, body[11].z - wrist.z)) }
+        wrist = body[11]
+        if t == 42 { out.high = gait.pose.outline()[0].y }
+    }
+    out.far = hero.at().distance(start)
+    if foe is .Some(f) { out.turn = nullblood.feel.wrap_angle(std.f32.atan2(f.x - hero.at().x, f.z - hero.at().z) - hero.walk.facing) }
+    out
+}
+
+test "a roll is low, touches the ground and does not go through it, and the feet do not slide" {
+    for stick in [math.Vec2.new(0.0, -1.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(-1.0, 0.0), math.Vec2.new(0.0, 1.0)] {
+        let d = dodged(stick, .None)
+        assert d.low > -0.03 && d.low < 0.03
+        assert d.high < 0.75
+        assert d.slip < 0.01
+        assert d.far > 3.6 && d.far < 4.2
+    }
+}
+
+test "in a roll the fist is on the ground before the shoulder and stays there, and the body does not fly" {
+    for stick in [math.Vec2.new(0.0, -1.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(-1.0, 0.0)] {
+        let d = dodged(stick, .None)
+        let _ = dbg("the fist: ${d.fist} m, ticks in the air: ${d.gap}")
+        assert d.fist < 0.05
+        assert d.gap <= 1
+    }
+}
+
+test "after each dodge the hero looks at the enemy, and a hop goes away from it" {
+    let foe = math.Vec3.new(0.0, 0.0, 3.0)
+    let hop = dodged(math.Vec2.ZERO, .Some(foe))
+    assert hop.turn.abs() < 0.05 && hop.high > 1.0 && hop.slip < 0.01
+    for stick in [math.Vec2.new(0.0, 1.0), math.Vec2.new(1.0, 0.0), math.Vec2.new(-1.0, 0.0)] { assert dodged(stick, .Some(foe)).turn.abs() < 0.1 }
+    assert dodged(math.Vec2.new(0.0, -1.0), .Some(math.Vec3.new(0.0, 0.0, -9.0))).turn.abs() < 0.1
+}
+
+/// A roll of a hero that runs, over `far` meters of floor. `wall`: the height of a wall 1.2 m ahead. Gives the largest way of a foot in one of the first
+/// ticks, the highest place of the hero, and how far the picture of the body goes from the hero.
+priv fn run_and_roll(run: u32, wall: f32, far: f32) -> math.Vec3 {
+    let feel = Feel {}
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 4)
+    let hero = Hero { walk: nullblood.phys.Walker.open(mut room, feel.walk, math.Vec3.ZERO) }
+    let gait = Gait.new()
+    let out = math.Vec3.ZERO
+    let edge: f32 = 900.0
+    for t in 0u32..run + 50 {
+        if t == run {
+            edge = hero.at().z + far
+            if wall > 0.0 { let _ = room.add(nullblood.phys.box3(math.Vec3.new(2.0, wall, 0.5), math.Quat.IDENTITY), hero.at().add(math.Vec3.new(0.0, 0.0, 1.7)), 0.0) }
+        }
+        let old = [gait.feet[0].at, gait.feet[1].at]
+        let ground = edge
+        let _ = hero.tick(mut room, feel, Wish { stick: math.Vec2.new(0.0, -1.0), step: t == run }, nullblood.phys.Aim.new(0.0), .None) { _, z => nullblood.land.Spot { y: if z > ground { -9.0 } else { 0.0 }, gx: 0.0, gz: 0.0 } }
+        gait.step(hero, .None, .None, 1.0, nullblood.DT, t.to_f32() * nullblood.DT) { _, z => if z > ground { -9.0 } else { 0.0 } }
+        if t < run || t > run + 42 { continue }
+        if t < run + 4 { for i in 0u64..2 { out.x = std.f32.max(out.x, gait.feet[i].at.distance(old[i])) } }
+        out.y = std.f32.max(out.y, hero.at().y)
+        out.z = std.f32.max(out.z, gait.pose.hips.y.abs())
+    }
+    out
+}
+
+test "a roll out of a run has no foot that jumps, at each part of the stride" {
+    for run in 30u32..50 { assert run_and_roll(run, 0.0, 900.0).x < 0.62 }
+}
+
+test "a roll at a low wall does not climb it, and a roll over a ledge does not pull the body down before the fall" {
+    assert run_and_roll(2, 0.6, 900.0).y < 0.05
+    assert run_and_roll(30, 0.0, 1.0).z < 1.0
+}
+
+test "a dodge goes round a small enemy to the nearer side" {
+    for side in [-0.5f32, -0.01, 0.0, 0.3] {
+        let (at, way, least) = (math.Vec3.ZERO, math.Vec3.Z, 9.0f32)
+        let foe = math.Vec3.new(side, 0.0, 1.6)
+        for _ in 0u32..24 {
+            way = round(way, foe.sub(at))
+            at = at.add(way.scale(0.15))
+            least = std.f32.min(least, at.distance(foe))
+        }
+        assert least > CLEAR - 0.03 && at.z > 2.4 && (way.length() - 1.0).abs() < 0.001
+        assert at.x * (if side < 0.0 { 1.0f32 } else { -1.0 }) > 0.0
+    }
+}
+
+test "a roll over a cliff gives the cloak back when the feet would carry" {
+    let feel = Feel {}
+    let room = nullblood.phys.World.new(math.Vec3.new(0.0, -20.0, 0.0), 4)
+    let hero = Hero { walk: nullblood.phys.Walker.open(mut room, feel.walk, math.Vec3.ZERO) }
+    for t in 0u32..60 {
+        let _ = hero.tick(mut room, feel, Wish { stick: math.Vec2.new(0.0, -1.0), step: t == 2, jump_held: t > 6 }, nullblood.phys.Aim.new(0.0), .None) { _, z => nullblood.land.Spot { y: if z > 1.0 { -40.0 } else { 0.0 }, gx: 0.0, gz: 0.0 } }
+        assert (hero.act == .Step) == (t >= 2 && t < 2 + feel.roll.carries)
+    }
+    assert hero.walk.gliding
+}

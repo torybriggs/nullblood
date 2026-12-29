@@ -1,0 +1,130 @@
+#!/usr/bin/env node
+// Render sound without a speaker: a WAV, a spectrogram PNG and numbers.
+// tools/listen <sound> --out x.wav [--amount 0.5] [--times 3] [--gap 0.6] [--volume 1] [--pitch 1] [--pan 0] [--seconds 3]
+// tools/listen music --song 2 --intensity 0@0,1@12 --seconds 24 --out x.wav
+// tools/listen --script reel.txt --out x.wav      lines: <second> <sound> [amount volume pitch pan]  |  <second> music <song> <intensity>  |  <second> stop
+// tools/listen --game <game> --play '600 auto=1' --out x.wav      the sound of a real run, with a script of tools/play
+// ... --saved settings.music=0,best=9           starts it with a save: the volumes of a player
+// ... --net 1.5                                 the sound files come late, as with 1.5 Mbit/s
+// ... --each hit,step,wind --every 3 --from 12   a table: the loudness of each sound that a test place of the game plays alone (skills/nullblood/references/sound.md)
+// ... --tune level=4,auto=1                      sets knobs of that game (docs/feel.md)
+// tools/listen <sound or FILE.wav> --ref REF.wav --out x.png [--from 12.3] [--ref-from 0] [--seconds 1]
+//    our sound (left) beside a recording of the real thing (right): the wave, the spectrum, the level of low, mid and high, and a table
+// tools/listen all                                a table of all sounds
+// `load` (of a script or a game) is the work of the synth in percent of one core, in the median second. Other work on the computer makes it larger.
+// Songs: 0 silence, 1 calm, 2 drive, 3 dark. It uses dist/<game>; build it first with tools/build labaudio.
+import { mkdir, readFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { args } from './lib/args.mjs'
+import { loadGame } from '../host/wasm.js'
+import { script } from './harness/script.mjs'
+import { DEVICES, root } from './lib/files.mjs'
+import { clip, compare } from './lib/compare.mjs'
+import { each, measure, openSynth, RATE, writeSpectrogram, writeWav } from './lib/sound.mjs'
+
+const text = (value) => ({ type: 'string', ...(value === undefined ? {} : { default: value }) })
+const { values: o, positionals: [name] } = args(import.meta.url, {
+  allowPositionals: true,
+  options: {
+    out: text(), amount: text('0.5'), times: text('1'), gap: text('0.6'), volume: text('1'), pitch: text('1'), pan: text('0'), seconds: text(),
+    song: text('2'), intensity: text('0.6'), script: text(), game: text(), play: text('600 idle'), tune: text(''), saved: text(''), net: text('Infinity'), each: text(), every: text('3'), seed: text('1'), ref: text(), from: text('0'), 'ref-from': text('0'),
+  },
+})
+const SOUNDS = ['jump', 'land', 'step-grass', 'step-dirt', 'step-wood', 'step-stone', 'step-metal', 'step-snow', 'step-water',
+  'impact-wood', 'impact-metal', 'impact-stone', 'impact-glass', 'impact-body', 'impact-bell', 'pickup', 'whoosh', 'explosion',
+  'laser', 'zap', 'tick', 'confirm', 'win', 'fail', 'wind', 'room-tone',
+  'bell', 'bell-perfect', 'toll', 'toll-perfect', 'star-burst', 'thud', 'bell-crack', 'bell-break', 'mend', 'pulse', 'drone', 'pluck', 'brush', 'chord']
+
+/** Runs `events` ([second, function]) at their times and gives `seconds` of sound. */
+function perform(synth, events, seconds) {
+  const total = Math.round(seconds * RATE), left = new Float32Array(total), right = new Float32Array(total)
+  const busy = new Float64Array(Math.ceil(seconds)) // The milliseconds of work for each second of sound.
+  let at = 0
+  const until = (sample) => {
+    const n = Math.min(sample, total) - at
+    if (n <= 0) return
+    const from = performance.now(), part = synth.render(n)
+    busy[Math.floor(at / RATE)] += performance.now() - from
+    left.set(part.left, at); right.set(part.right, at)
+    at += n
+  }
+  for (const [second, run] of events.sort((a, b) => a[0] - b[0])) { until(Math.round(second * RATE)); run() }
+  until(total)
+  const load = +(busy.sort()[busy.length >> 1] / 10).toFixed(1)
+  return { left, right, layers: synth.most(), stolen: synth.stolen(), load }
+}
+
+async function sound() {
+  if (o.game) {
+    const synth = await openSynth(o.game, Number(o.seed), Number(o.net))
+    const game = await loadGame(await readFile(join(root, 'dist', o.game, 'game.wasm')), () => {}, (state, cues) => { synth.feed(state); synth.feed(cues) })
+    const log = script(o.play, undefined, o.game), events = [], [width, height, scale] = DEVICES[log.device]
+    game.open(Number(o.seed), 0, [width * scale, height * scale, scale, 0, 0, 0, 0])
+    if (o.saved) game.recall(o.saved.replaceAll(',', '\n') + '\n')
+    for (const pair of o.tune.split(',').filter(Boolean)) { const [knob, value] = pair.split('='); game.tune(knob, Number(value)) }
+    let next = 0 // Outside the loop: the calls below run later and share it.
+    for (let tick = 0; tick < log.ticks; tick++) {
+      events.push([tick / 60, () => {
+        for (; log.events[next]?.[0] <= tick; next++) {
+          const [, ...e] = log.events[next]
+          if (typeof e[0] === 'string') game.key(...e); else game.pointer(...e)
+        }
+        game.step(1)
+        // The ear of a 3D game is its camera, and most games move the camera when they draw.
+        if (tick % 2 === 0) game.draw()
+      }])
+    }
+    return perform(synth, events, log.ticks / 60)
+  }
+  const synth = await openSynth('labaudio', Number(o.seed))
+  if (o.script) {
+    const lines = (await readFile(o.script, 'utf8')).split('\n').map((l) => l.replace(/#.*/, '').trim().split(/\s+/)).filter((l) => l[0])
+    const events = lines.filter((l) => l[1] !== 'end').map(([second, what, ...rest]) =>
+      [Number(second), () => (what === 'stop' ? synth.stop() : what === 'music' ? synth.song(...rest.map(Number)) : synth.play(what, ...rest.map(Number)))])
+    const result = perform(synth, events, Number(lines.find((l) => l[1] === 'end')?.[0] ?? o.seconds ?? 30))
+    // The last sounds can still ring, so the end fades.
+    const fade = RATE / 2
+    for (const side of [result.left, result.right]) for (let i = 1; i <= fade; i++) side[side.length - i] *= i / fade
+    return result
+  }
+  if (name === 'music') {
+    const events = o.intensity.split(',').map((part) => {
+      const [value, second = 0] = part.split('@').map(Number)
+      return [second, () => synth.song(Number(o.song), value)]
+    })
+    return perform(synth, events, Number(o.seconds ?? 24))
+  }
+  return one(synth, name)
+}
+
+function one(synth, what) {
+  const times = Number(o.times), gap = Number(o.gap)
+  const events = Array.from({ length: times }, (_, i) => [0.02 + i * gap, () =>
+    synth.play(what, what === 'pickup' && times > 1 ? i : Number(o.amount), Number(o.volume), Number(o.pitch), Number(o.pan))])
+  return perform(synth, events, Number(o.seconds ?? times * gap + 2))
+}
+
+if (o.ref) {
+  const out = resolve(o.out ?? '.build/listen/compare.png'), seconds = Number(o.seconds ?? 1.5)
+  await mkdir(dirname(out), { recursive: true })
+  let ours
+  if (/\.\w{3,4}$/.test(name)) ours = clip(name, Number(o.from), seconds)
+  else { const r = one(await openSynth(), name); ours = r.left.map((v, i) => (v + r.right[i]) / 2) }
+  console.table(await compare(ours, clip(o.ref, Number(o['ref-from']), seconds), out))
+  console.log(out)
+} else if (name === 'all') {
+  const rows = {}
+  for (const s of SOUNDS) rows[s] = measure(one(await openSynth(), s))
+  console.table(rows)
+} else if (name || o.script || o.game) {
+  const out = resolve(o.out ?? `.build/listen/${name ?? 'run'}.wav`)
+  await mkdir(dirname(out), { recursive: true })
+  const result = await sound()
+  await writeWav(out, result)
+  await writeSpectrogram(out.replace(/(\.wav)?$/, '.png'), result)
+  if (o.each) console.table(each(result, o.each.split(','), Number(o.every), Number(o.from)))
+  console.log(JSON.stringify({ out, picture: out.replace(/(\.wav)?$/, '.png'), ...measure(result), layers: result.layers, stolen: result.stolen, load: result.load }))
+} else {
+  console.error(`Usage: tools/listen <sound|music|all> [--out x.wav]. Sounds: ${SOUNDS.join(', ')}`)
+  process.exit(2)
+}

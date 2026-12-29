@@ -1,0 +1,297 @@
+/// How people share a square. One tick: put them in cells of 2 m, let each walker choose a speed that passes the others, push apart the few
+/// that are still too near, and give the true motion to the `Actor`. So the feet know each push, and no body glides.
+namespace labcrowd
+
+/// The bodies touch at this distance, and nobody comes nearer.
+pub const TOUCH: f32 = 0.56
+/// A walker wants to pass at this distance, and it looks this many seconds ahead.
+const PASS: f32 = 0.85
+const AHEAD: f32 = 1.6
+const WAITS: u32 = 1500
+const SQUARE: f32 = 42.0
+const CELL: f32 = 2.0
+const SIDE: u64 = 48
+const TAU: f32 = 6.2831853
+
+/// Round things that do not move: x, z and radius. The first one is the fountain.
+const POSTS: [(f32, f32, f32); 9] = [
+    (0.0, 0.0, 4.3), (15.0, 15.0, 0.6), (-15.0, 15.0, 0.6), (15.0, -15.0, 0.6), (-15.0, -15.0, 0.6), (0.0, 25.0, 0.6), (0.0, -25.0, 0.6), (25.0, 0.0, 0.6), (-25.0, 0.0, 0.6)
+]
+
+/// A place to stand. Four of them make a group that looks at its middle.
+@derive(Copy)
+pub struct Place { x: f32, z: f32, facing: f32, taken: bool = false }
+
+@derive(Copy, Eq)
+pub enum Doing { Walk, Turn, Stand }
+
+pub struct Person {
+    actor: nullblood.act.Actor
+    doing: Doing = .Stand
+    speed: f32
+    place: u64
+    /// Ticks until it goes on, and ticks with almost no way made.
+    wait: u32
+    stuck: u32 = 0
+}
+
+pub struct People {
+    all: Vec<Person>
+    places: Vec<Place>
+    rand: nullblood.feel.Rand
+    // One column for each value that a neighbor reads.
+    x: Vec<f32>
+    z: Vec<f32>
+    vx: Vec<f32>
+    vz: Vec<f32>
+    next_x: Vec<f32>
+    next_z: Vec<f32>
+    /// The first person of each cell in `order`.
+    start: Vec<u32>
+    order: Vec<u32>
+}
+
+pub fn People.new(seed: u32, count: u64) -> People {
+    let r = nullblood.feel.Rand.stream(seed, 5)
+    let places: Vec<Place> = []
+    let ring: u32 = 0
+    // The groups are on a spiral, so they are equally far from each other.
+    while places.len() < 1240 {
+        let far = SQUARE * (ring.to_f32() / 330.0).sqrt()
+        let (sin, cos) = (ring.to_f32() * 2.3999632).sin_cos()
+        ring += 1
+        let (x, z) = (far * cos + r.spread() * 0.4, far * sin + r.spread() * 0.4)
+        let free = true
+        for (a, b, size) in POSTS { if std.f32.hypot(x - a, z - b) < size + 1.7 { free = false } }
+        if !free { continue }
+        let turn = r.range(0.0, TAU)
+        for k in 0u32..4 {
+            let (s, c) = (turn + k.to_f32() * TAU * 0.25 + r.spread() * 0.2).sin_cos()
+            let wide = r.range(0.66, 0.84)
+            places.push(Place { x: x + s * wide, z: z + c * wide, facing: std.f32.atan2(-s, -c) })
+        }
+    }
+    let p = People {
+        all: Vec.with_capacity<Person>(count), places: move places, rand: r
+        x: Vec.with_capacity<f32>(count), z: Vec.with_capacity<f32>(count), vx: Vec.filled<f32>(count, 0.0), vz: Vec.filled<f32>(count, 0.0)
+        next_x: Vec.filled<f32>(count, 0.0), next_z: Vec.filled<f32>(count, 0.0), start: Vec.filled<u32>(SIDE * SIDE + 1, 0), order: Vec.filled<u32>(count, 0)
+    }
+    for i in 0..count {
+        // 7 has no common part with the number of the places, so each person has another one.
+        let at = (i * 7) % p.places.len()
+        let place = p.places[at]
+        p.places[at].taken = true
+        let size = p.rand.range(0.82, 1.08)
+        let quick = p.rand.unit()
+        let speed = if quick > 0.96 { p.rand.range(2.6, 3.4) } else { p.rand.range(0.9, 1.7) }
+        p.all.push(Person { actor: nullblood.act.Actor.new(100 + i.to_u32(), v(place.x, 0.0, place.z), place.facing, nullblood.act.Build {}.sized(size)), speed, place: at, wait: p.rand.below(WAITS) })
+        p.x.push(place.x)
+        p.z.push(place.z)
+    }
+    p
+}
+
+priv fn cell_of(x: f32, z: f32) -> u64 {
+    let half = SIDE.to_f32() * 0.5
+    std.f32.clamp(x / CELL + half, 1.0, SIDE.to_f32() - 2.0).to_u64() + std.f32.clamp(z / CELL + half, 1.0, SIDE.to_f32() - 2.0).to_u64() * SIDE
+}
+
+/// A counting sort: `start` has the first place of each cell in `order`.
+priv fn People.sort(mut p: People) {
+    std.slice.fill(mut p.start, 0)
+    let n = p.all.len()
+    for i in 0..n { p.start[cell_of(p.x[i], p.z[i]) + 1] += 1 }
+    for c in 1..p.start.len() { p.start[c] += p.start[c - 1] }
+    for i in 0..n {
+        let c = cell_of(p.x[i], p.z[i])
+        p.order[p.start[c].to_u64()] = i.to_u32()
+        p.start[c] += 1
+    }
+    // Each start is now the end of its cell.
+    let c = p.start.len() - 1
+    while c > 0 { p.start[c] = p.start[c - 1]; c -= 1 }
+    p.start[0] = 0
+}
+
+/// `see(j)` for each person in the nine cells around a place.
+@inline(always)
+priv fn near(start: [u32], order: [u32], x: f32, z: f32, see: u64 -> ()) {
+    let c = cell_of(x, z)
+    for row in [c - SIDE, c, c + SIDE] { for k in start[row - 1]..start[row + 2] { see(order[k.to_u64()].to_u64()) } }
+}
+
+pub fn People.tick(mut p: People) {
+    p.sort()
+    let n = p.all.len()
+    for i in 0..n {
+        p.decide(i)
+        let (vx, vz) = if p.all[i].doing == .Walk { p.steer(i) } else { (0.0f32, 0.0f32) }
+        p.next_x[i] = vx
+        p.next_z[i] = vz
+    }
+    for i in 0..n {
+        // A body needs a moment for each change of speed.
+        let (ax, az) = (p.next_x[i] - p.vx[i], p.next_z[i] - p.vz[i])
+        let part = std.f32.min(1.0, 0.09 / std.f32.max(std.f32.hypot(ax, az), 0.0001))
+        p.next_x[i] = p.x[i] + (p.vx[i] + ax * part) * nullblood.DT
+        p.next_z[i] = p.z[i] + (p.vz[i] + az * part) * nullblood.DT
+    }
+    for i in 0..n { p.go(i) }
+}
+
+/// The next goal, and the turn on the spot.
+priv fn People.decide(mut p: People, i: u64) {
+    let place = p.places[p.all[i].place]
+    match p.all[i].doing {
+        .Stand => {
+            p.all[i].wait = p.all[i].wait.saturating_sub(1)
+            if p.all[i].wait > 0 { return }
+            // A free place, not too near.
+            for _ in 0..6 {
+                let next = p.rand.below(p.places.len().to_u32()).to_u64()
+                let far = std.f32.hypot(p.places[next].x - p.x[i], p.places[next].z - p.z[i])
+                if p.places[next].taken || far < 5.0 || far > 34.0 { continue }
+                p.places[p.all[i].place].taken = false
+                p.places[next].taken = true
+                p.all[i].place = next
+                p.all[i].doing = .Walk
+                p.all[i].stuck = 0
+                return
+            }
+            p.all[i].wait = 30
+        }
+        .Walk => if std.f32.hypot(place.x - p.x[i], place.z - p.z[i]) < 0.1 { p.all[i].doing = .Turn }
+        .Turn => if nullblood.feel.wrap_angle(place.facing - p.all[i].actor.now.facing).abs() < 0.05 {
+            p.all[i].doing = .Stand
+            p.all[i].wait = 240 + p.rand.below(900)
+        }
+    }
+}
+
+/// The speed that this walker wants: to its place, and around each person that it would meet in the next moments.
+priv fn People.steer(mut p: People, i: u64) -> (f32, f32) {
+    let place = p.places[p.all[i].place]
+    let (x, z) = (p.x[i], p.z[i])
+    let (gx, gz) = (place.x - x, place.z - z)
+    let far = std.f32.max(std.f32.hypot(gx, gz), 0.001)
+    let (dx, dz) = (gx / far, gz / far)
+    let speed = std.f32.min(p.all[i].speed, far * 2.0 + 0.12)
+    let (side, slow): (f32, f32) = (0.0, 1.0)
+    let (me_x, me_z) = (dx * speed, dz * speed)
+    let (xs, zs, vxs, vzs) = (p.x.view_of(), p.z.view_of(), p.vx.view_of(), p.vz.view_of())
+    // Near its place it squeezes in.
+    let pass = std.f32.min(PASS, TOUCH + 0.05 + far * 0.2)
+    near(p.start, p.order, x, z) { j =>
+        if j != i {
+            let (rx, rz) = (xs[j] - x, zs[j] - z)
+            let (s, k) = meet(rx, rz, me_x - vxs[j], me_z - vzs[j], dx, dz, pass)
+            side += s
+            slow = std.f32.min(slow, k)
+        }
+    }
+    for (a, b, size) in POSTS {
+        let (rx, rz) = (a - x, b - z)
+        let d = std.f32.hypot(rx, rz)
+        if d > size + 4.0 { continue }
+        // The nearest point of its edge.
+        let off = std.f32.max(d - size, 0.05) / d
+        let (s, _) = meet(rx * off, rz * off, me_x, me_z, dx, dz, 0.9)
+        // Around a wide thing it follows the edge, on the side of its goal.
+        let along = if rx * dz - rz * dx > 0.0 { 1.0f32 } else { -1.0 }
+        side += if s != 0.0 { along * (s.abs() + 0.8) } else { 0.0 }
+    }
+    side = std.f32.clamp(side, -1.6, 1.6)
+    // `side` goes to the left of the way: (dz, -dx).
+    let (wx, wz) = (dx * slow + dz * side, dz * slow - dx * side)
+    let long = std.f32.max(std.f32.hypot(wx, wz), 1.0)
+    (wx / long * speed, wz / long * speed)
+}
+
+/// One other body at (rx, rz), with the speed (vx, vz) of the walker against it. The answer: how much to the left, and how much of the speed stays.
+@inline(always)
+priv fn meet(rx: f32, rz: f32, vx: f32, vz: f32, dx: f32, dz: f32, pass: f32) -> (f32, f32) {
+    let fast = vx * vx + vz * vz
+    let when = if fast > 0.0001 { std.f32.clamp((rx * vx + rz * vz) / fast, 0.0, AHEAD) } else { 0.0 }
+    let (cx, cz) = (rx - vx * when, rz - vz * when)
+    let miss = std.f32.hypot(cx, cz)
+    if miss >= pass { return (0.0, 1.0) }
+    let need = (pass - miss) / pass * (1.0 - when / (AHEAD + 0.2)) * 2.4
+    // Away from the side where it passes. Two who meet head on both go to their right.
+    let across = cx * dz - cz * dx
+    let left: f32 = if across > 0.06 { -1.0 } else if across < -0.06 { 1.0 } else { -1.0 }
+    let front = rx * dx + rz * dz
+    let near = std.f32.hypot(rx, rz)
+    let slow = if front > 0.0 && near < 1.1 && front > near * 0.75 { std.f32.clamp((near - TOUCH) / 0.55, 0.0, 1.0) } else { 1.0 }
+    (left * need, slow)
+}
+
+/// Pushes one person out of the others, and gives its true motion to the figure.
+priv fn People.go(mut p: People, i: u64) {
+    let (x, z) = (p.next_x[i], p.next_z[i])
+    let walks = p.all[i].doing == .Walk
+    let (px, pz): (f32, f32) = (0.0, 0.0)
+    if walks {
+        let (xs, zs, all) = (p.next_x.view_of(), p.next_z.view_of(), p.all.view_of())
+        near(p.start, p.order, p.x[i], p.z[i]) { j =>
+            let (ax, az) = (x - xs[j], z - zs[j])
+            let d = ax * ax + az * az
+            if j != i && d < TOUCH * TOUCH {
+                let long = std.f32.max(d.sqrt(), 0.001)
+                // Two walkers share the way, and one who stands does not move.
+                let part = (TOUCH - long) / long * (if all[j].doing == .Walk { 0.55 } else { 1.05 })
+                px += ax * part
+                pz += az * part
+            }
+        }
+        for (a, b, size) in POSTS {
+            let (ax, az) = (x - a, z - b)
+            let long = std.f32.max(std.f32.hypot(ax, az), 0.001)
+            if long < size + 0.3 { px += ax * (size + 0.3 - long) / long; pz += az * (size + 0.3 - long) / long }
+        }
+        let push = std.f32.hypot(px, pz)
+        if push > 0.03 { px *= 0.03 / push; pz *= 0.03 / push }
+    }
+    // A push moves the body, and the walker does not keep its speed. It only stops to walk into the other one. The feet get a speed that
+    // changes slowly, so a body between two others does not step to and fro.
+    let was = p.all[i].actor.speed
+    let vx = nullblood.feel.approach(was.x, (x + px - p.x[i]) / nullblood.DT, 0.15)
+    let vz = nullblood.feel.approach(was.z, (z + pz - p.z[i]) / nullblood.DT, 0.15)
+    let (wx, wz) = ((x - p.x[i]) / nullblood.DT, (z - p.z[i]) / nullblood.DT)
+    let into = std.f32.min(wx * px + wz * pz, 0.0) / std.f32.max(px * px + pz * pz, 0.0000001)
+    p.vx[i] = wx - px * into
+    p.vz[i] = wz - pz * into
+    p.x[i] = x + px
+    p.z[i] = z + pz
+    let speed = std.f32.hypot(vx, vz)
+    let facing = p.all[i].actor.now.facing
+    let place = p.places[p.all[i].place]
+    let goal = match p.all[i].doing {
+        .Walk => if speed > 0.25 { std.f32.atan2(vx, vz) } else { facing }
+        _ => place.facing
+    }
+    facing += std.f32.clamp(nullblood.feel.wrap_angle(goal - facing) * 0.16, -0.075, 0.075)
+    if walks {
+        // Nobody waits for ever in a full place: it takes another way.
+        p.all[i].stuck = if speed < 0.2 { p.all[i].stuck + 1 } else { p.all[i].stuck / 2 }
+        if p.all[i].stuck > 90 { p.all[i].stuck = 0; p.all[i].doing = .Stand; p.all[i].wait = 1 }
+    }
+    let _ = p.all[i].actor.tick(nullblood.act.Motion { at: v(p.x[i], 0.0, p.z[i]), facing, velocity: v(vx, 0.0, vz) }) { _ => 0.0 }
+}
+
+/// How many walk, turn and stand.
+pub fn People.doing(p: People) -> (u32, u32, u32) {
+    let (a, b, c): (u32, u32, u32) = (0, 0, 0)
+    for one in p.all { match one.doing { .Walk => a += 1, .Turn => b += 1, .Stand => c += 1 } }
+    (a, b, c)
+}
+
+/// The smallest distance between two people.
+pub fn People.closest(mut p: People) -> f32 {
+    p.sort()
+    let best: f32 = 99.0
+    let (xs, zs) = (p.x.view_of(), p.z.view_of())
+    for i in 0..p.all.len() { near(p.start, p.order, xs[i], zs[i]) { j => if j != i { best = std.f32.min(best, std.f32.hypot(xs[i] - xs[j], zs[i] - zs[j])) } } }
+    best
+}
+
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }

@@ -1,0 +1,226 @@
+/// The wicks: five splinters of stone around a small fire, high in the air. A wick stays away and throws its stones, one by one.
+/// Then it sinks until the stones come back: that is the moment to be near. The staff can also send a stone back.
+namespace slumberfell
+
+@derive(Copy, Eq)
+pub enum Glow { Sleep, Rise, Float, Aim, Spent, Reel, Out }
+
+@derive(Copy)
+pub struct Wick {
+    /// On the ground below it.
+    pub at: math.Vec3
+    pub home: math.Vec3
+    pub glow: Glow = .Sleep
+    pub since: u32 = 0
+    pub health: f32 = WICK_HEALTH
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub facing: f32 = 0.0
+    /// The stones that it has.
+    pub stones: u32 = STONES
+    /// How high the fire is above the ground.
+    pub high: f32 = 0.3
+    side: f32 = 1.0
+    wait: u32 = 0
+    /// The ticks of this throw.
+    pub aims: u32 = AIM
+    pub blow: math.Vec3 = math.Vec3.ZERO
+    /// It is for practice, as `Shard.tame`: it stays low and throws nothing.
+    pub tame: bool = false
+    pub again: bool = false
+}
+
+pub const STONES: u32 = 5
+pub const WICK_HEALTH: f32 = 40.0
+const WICK_WAKES: f32 = 21.0
+const WICK_LEASH: f32 = 34.0
+/// Ticks of a throw: a stone goes back and gets bright, and then it flies.
+pub const AIM: u32 = 50
+/// The same when the person does not see it.
+const AIM_UNSEEN: u32 = 80
+/// Ticks from one throw to the next one: two throws come soon after each other.
+pub const AGAIN: u32 = 58
+pub const SOON: u32 = 16
+/// Ticks until the stones are back.
+pub const SPENT: u32 = 170
+const FLIES: f32 = 2.1
+const SINKS: f32 = 0.95
+
+/// A stone in the air. `back`: the staff hit it, and it flies to a wick.
+@derive(Copy)
+pub struct Shot {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub live: bool = false
+    pub back: bool = false
+    pub since: u32 = 0
+    from: u32 = 0
+}
+pub const MOST_SHOTS: u64 = 8
+pub const SHOT_FALLS: f32 = 9.0
+const SHOT_SPEED: f32 = 15.0
+const SHOT_DAMAGE: f32 = 15.0
+
+pub fn wicks(places: [math.Vec3]) -> Vec<Wick> {
+    let out = Vec.with_capacity<Wick>(places.len())
+    for i in 0..places.len() { out.push(Wick { at: places[i], home: places[i], side: if i % 2 == 0 { 1.0 } else { -1.0 } }) }
+    out
+}
+
+pub fn Wick.awake(k: Wick) -> bool { k.glow != .Sleep && k.glow != .Out }
+pub fn Wick.fire(k: Wick) -> math.Vec3 { k.at.add(math.Vec3.Y.scale(k.high)) }
+priv fn Wick.enter(mut k: Wick, glow: Glow) {
+    k.glow = glow
+    k.since = 0
+}
+
+/// It sleeps where it is, and it does not wake for `wait` ticks.
+fn Wick.lies_down(mut k: Wick, wait: u32) {
+    k.enter(.Sleep)
+    k.velocity = math.Vec3.ZERO
+    k.stones = STONES
+    k.wait = wait
+}
+
+@derive(Copy, Eq)
+pub enum WickDeed { None, Woke, Aimed, Threw }
+
+pub fn Wick.tick(mut k: Wick, v: Valley, hero: math.Vec3, seen: bool, shown: bool) -> WickDeed {
+    k.since += 1
+    if k.wait > 0 { k.wait -= 1 }
+    let to = math.Vec3.new(hero.x - k.at.x, 0.0, hero.z - k.at.z)
+    let far = to.length()
+    let ahead = to.normalize_or_zero()
+    let deed: WickDeed = .None
+    let (goal, high) = (math.Vec3.ZERO, FLIES)
+    match k.glow {
+        .Sleep => { high = 0.3; if seen && far < WICK_WAKES && k.wait == 0 { k.enter(.Rise); deed = .Woke } }
+        .Rise => if k.since >= 46 { k.enter(.Float); k.wait = 30 }
+        .Float => {
+            if k.tame { high = SINKS; goal = go_home(k.home, k.at) }
+            else if !seen || std.f32.hypot(hero.x - k.home.x, hero.z - k.home.z) > WICK_LEASH {
+                let back = k.home.sub(k.at)
+                back.y = 0.0
+                if back.length() < 1.0 { k.enter(.Sleep); k.health = WICK_HEALTH; k.stones = STONES } else { goal = back.normalize_or_zero().scale(3.0) }
+            } else if k.stones == 0 { k.enter(.Spent) }
+            else if k.wait == 0 && far < 24.0 { k.enter(.Aim); k.aims = if shown { AIM } else { AIM_UNSEEN }; deed = .Aimed }
+            else {
+                // It keeps its distance, but a person who runs is faster.
+                goal = ahead.scale(std.f32.clamp((far - 11.0) * 0.8, -2.8, 2.4)).add(math.Vec3.new(-ahead.z, 0.0, ahead.x).scale(1.3 * k.side))
+            }
+        }
+        .Aim => if k.since >= k.aims { k.stones -= 1; k.enter(.Float); k.wait = if k.stones % 2 == 0 { AGAIN } else { SOON }; k.side = -k.side; deed = .Threw }
+        .Spent => { high = SINKS; if k.since >= SPENT { k.stones = STONES; k.enter(.Float); k.wait = 40 } }
+        .Reel => { high = 1.3; if k.since >= 30 { k.enter(if k.stones == 0 { .Spent } else { .Float }); k.wait = 24 } }
+        .Out => { if k.again && k.since > 90 { k.health = WICK_HEALTH; k.at = k.home; k.enter(.Rise) }; return .None }
+    }
+    // It does not leave its ground, so nobody has to follow it into the river.
+    let out = k.at.add(goal.scale(0.4)).sub(k.home)
+    if std.f32.hypot(out.x, out.z) > 14.0 && goal.dot(out) > 0.0 { goal = math.Vec3.ZERO }
+    if ahead != math.Vec3.ZERO { k.facing = std.f32.atan2(ahead.x, ahead.z) }
+    k.velocity = k.velocity.lerp(goal, 0.06)
+    k.at = k.at.add(k.velocity.scale(nullblood.DT))
+    k.at.y = std.f32.max(v.height(k.at.x, k.at.z), -0.6)
+    k.high += (high - k.high) * 0.05
+    deed
+}
+
+/// True if this hit puts it out.
+pub fn Wick.hit(mut k: Wick, way: math.Vec3, damage: f32, throw: f32) -> bool {
+    k.health -= damage
+    k.blow = way
+    k.velocity = way.scale(throw)
+    k.at = k.at.add(k.velocity.scale(nullblood.DT))
+    k.enter(if k.health <= 0.0 { .Out } else { .Reel })
+    k.glow == .Out
+}
+
+/// The speed of a throw from `from` that comes down at the goal, which moves.
+priv fn throw_at(from: math.Vec3, goal: math.Vec3, moves: math.Vec3) -> math.Vec3 {
+    let time = std.f32.max(from.distance(goal) / SHOT_SPEED, 0.25)
+    let to = goal.add(moves.scale(time * 0.75)).sub(from).scale(1.0 / time)
+    math.Vec3.new(to.x, to.y + SHOT_FALLS * 0.5 * time, to.z)
+}
+
+/// One tick of all wicks and their stones.
+fn World.wicks_fight(mut w: World) {
+    let at = w.hero.at()
+    let chest = at.add(math.Vec3.Y.scale(1.05))
+    let seen = w.phase == .Play && w.hero.act != .Down
+    for i in 0..w.wicks.len() {
+        let k = w.wicks[i]
+        if k.glow == .Sleep && (k.at.x - at.x).abs() + (k.at.z - at.z).abs() > 60.0 || k.glow == .Out && k.since > 200 { continue }
+        if k.glow == .Out && !k.again { w.wicks[i].since += 1; continue }
+        let shown = math.Vec3.new(k.at.x - at.x, 0.0, k.at.z - at.z).normalize_or_zero().dot(nullblood.phys.way_of(w.aim.yaw)) > 0.6
+        match k.tick(w.valley, at, seen, shown) {
+            .Woke => w.emit(.Woke { at: k.at })
+            .Aimed => w.emit(.Aimed { at: k.fire() })
+            .Threw => {
+                let from = k.fire().add(math.Vec3.Y.scale(0.75))
+                let v = throw_at(from, chest, w.hero.walk.velocity)
+                if w.shots.find_index({ s => !s.live }) is .Some(free) { w.shots[free] = Shot { at: from, velocity: v, live: true, from: i.to_u32() } }
+                w.emit(.Threw { at: from })
+            }
+            .None => {}
+        }
+        w.wicks[i] = k
+    }
+    let ahead = nullblood.phys.way_of(w.hero.walk.facing)
+    let striking = w.hero.striking()
+    for i in 0..MOST_SHOTS {
+        let s = w.shots[i]
+        if !s.live { continue }
+        s.since += 1
+        let was = s.at
+        if s.back {
+            // It finds the wick that threw it.
+            let goal = w.wicks[s.from.to_u64()].fire().sub(s.at)
+            s.velocity = s.velocity.lerp(goal.normalize_or_zero().scale(27.0), 0.3)
+        } else { s.velocity.y -= SHOT_FALLS * nullblood.DT }
+        s.at = s.at.add(s.velocity.scale(nullblood.DT))
+        let to = s.at.sub(chest)
+        let far = to.length()
+        if !s.back && striking && far < 2.9 && (far < 1.0 || to.scale(1.0 / far).dot(ahead) > 0.1) {
+            s.back = true
+            s.since = 0
+            w.hero.lands(OTHER)
+            w.emit(.Hit { at: s.at, way: ahead, heavy: true, end: false })
+            w.clock.world.stop(6)
+        } else if s.back {
+            let k = w.wicks[s.from.to_u64()]
+            if k.fire().distance(s.at) < 0.9 { s.live = false; w.hurt_wick(s.from.to_u64(), s.velocity.normalize_or_zero(), 60.0, 6.0, 9) }
+            else if s.since > 120 { s.live = false }
+        } else if far < 0.75 {
+            s.live = false
+            let _ = w.harm(was, SHOT_DAMAGE)
+            w.emit(.Shattered { at: s.at })
+        } else if s.at.y < w.valley.height(s.at.x, s.at.z) + 0.1 || s.since > 240 || w.room.ray(was, s.at) is .Some(h) && h.id != w.hero.walk.body {
+            s.live = false
+            w.emit(.Shattered { at: s.at })
+        }
+        w.shots[i] = s
+    }
+    if !striking { return }
+    let swing = SWINGS[w.hero.swing]
+    for i in 0..w.wicks.len() {
+        let k = w.wicks[i]
+        // One strike hits one time: a hit makes it reel.
+        if !k.awake() || k.glow == .Reel && k.since < 12 { continue }
+        let to = k.at.sub(at)
+        let far = std.f32.hypot(to.x, to.z)
+        if far > 2.6 || (k.at.y + k.high - at.y - 1.0).abs() > 1.7 || (far > 0.7 && (to.x * ahead.x + to.z * ahead.z) / far < 0.2) { continue }
+        w.hero.lands(OTHER)
+        w.hurt_wick(i, w.hero.blow(), w.force(swing.damage), swing.throw, swing.stop)
+    }
+}
+
+priv fn World.hurt_wick(mut w: World, i: u64, way: math.Vec3, damage: f32, throw: f32, stop: u32) {
+    if !w.wicks[i].awake() { return }
+    let point = w.wicks[i].fire().sub(way.scale(0.45))
+    let end = w.wicks[i].hit(way, damage, throw)
+    w.emit(.Hit { at: point, way, heavy: damage > 30.0, end })
+    w.clock.world.stop(if end { stop + 3 } else { stop })
+    if end {
+        w.emit(.Broke { at: point })
+        if !w.yard { w.hero.gold += 18 }
+    }
+}

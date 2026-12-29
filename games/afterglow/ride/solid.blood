@@ -1,0 +1,73 @@
+/// Small tools for the physics: collision groups, tags and vector math.
+namespace afterglow.ride
+
+/// Collision groups. The bike never touches its rider or its ragdoll.
+const WORLD: u32 = 1
+const BIKE: u32 = 2
+const RIDER: u32 = 4
+const PROP: u32 = 8
+const ALL: u32 = 65535
+
+/// Loose things have low friction, so that a tyre pushes them and does not climb them.
+const PROP_FRICTION: f64 = 0.45
+
+/// The tag of a fixture: what it is made of, and its gadget. Ground has the gadget -1.
+fn tag_of(stuff: Stuff, gadget: i32) -> u32 {
+    let s: u32 = match stuff { .Dirt => 0, .Rock => 1, .Metal => 2, .Wood => 3, .Ice => 4, .Mag => 5 }
+    (gadget + 1).to_u32() * 8 + s
+}
+fn stuff_of(tag: u32) -> Stuff {
+    match tag % 8 { 1 => .Rock, 2 => .Metal, 3 => .Wood, 4 => .Ice, 5 => .Mag, _ => .Dirt }
+}
+fn gadget_of(tag: u32) -> i32 { (tag / 8).to_i32() - 1 }
+
+/// A fixture of a machine.
+fn solid(move shape: nullblood.box2d.Shape, density: f64, stuff: Stuff, gadget: u32) -> nullblood.box2d.FixtureDef {
+    nullblood.box2d.FixtureDef { shape: move shape, density, friction: stuff.friction(), tag: tag_of(stuff, gadget.to_i32()), category: WORLD, mask: ALL }
+}
+/// A fixture of a loose thing.
+fn loose(move shape: nullblood.box2d.Shape, density: f64, stuff: Stuff, gadget: u32) -> nullblood.box2d.FixtureDef {
+    nullblood.box2d.FixtureDef { shape: move shape, density, friction: PROP_FRICTION, tag: tag_of(stuff, gadget.to_i32()), category: PROP, mask: ALL }
+}
+
+@inline
+fn p2(x: f64, y: f64) -> nullblood.box2d.V2 { nullblood.box2d.V2 { x, y } }
+@inline
+fn Vec2.p2(p: Vec2) -> nullblood.box2d.V2 { nullblood.box2d.V2 { x: p.x, y: p.y } }
+@inline
+fn vec(p: nullblood.box2d.V2) -> Vec2 { Vec2 { x: p.x, y: p.y } }
+
+fn rot(p: nullblood.box2d.V2, a: f64) -> nullblood.box2d.V2 {
+    let (s, c) = (a.sin(), a.cos())
+    p2(p.x * c - p.y * s, p.x * s + p.y * c)
+}
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn most(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+fn least(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+/// -1, 0 or 1.
+fn sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+/// Moves `x` to `target`, at most by `step`.
+fn approach(x: f64, target: f64, step: f64) -> f64 { x + clamp(target - x, -step, step) }
+/// The same angle from -PI to PI.
+fn wrap(a: f64) -> f64 { std.f64.atan2(a.sin(), a.cos()) }
+
+fn pose_of(w: nullblood.box2d.World, b: nullblood.box2d.BodyId) -> Pose {
+    let p = w.position(b)
+    Pose { x: p.x, y: p.y, a: w.angle(b) }
+}
+
+/// Moves a kinematic body so that it is there at the end of this step.
+fn move_to(mut w: nullblood.box2d.World, b: nullblood.box2d.BodyId, x: f64, y: f64, a: f64) {
+    let p = w.position(b)
+    let now = w.angle(b)
+    w.set_linear_velocity(b, p2((x - p.x) / STEP, (y - p.y) / STEP))
+    w.set_angular_velocity(b, (a - now) / STEP)
+}
+
+/// Seconds that one thing goes on. A break shorter than `gap` does not end it, because a bike that rocks lifts off for a moment.
+struct Held { gap: f64, time: f64 = 0.0, off: f64 = 0.0 }
+fn Held.step(mut h: Held, on: bool) -> f64 {
+    h.off = if on { 0.0 } else { h.off + STEP }
+    h.time = if h.off >= h.gap { 0.0 } else if h.time > 0.0 || on { h.time + STEP } else { 0.0 }
+    h.time
+}

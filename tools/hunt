@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+// The fault search: tools/hunt <game> [--tries 400] [--ticks 120000] [--seed 1] [--device phone] [--rule 'lives >= 0']... [--stuck 1200] [--from FILE]... [--built]
+// It plays random input: the keys and names that the game reads, taps, holds and drags. It keeps each moment with a new kind of state and goes on from there.
+// It starts from the first tick and from moments along each stored play, or along the scripts of `--from`.
+// Faults: a trap in the rules or in the picture, a number in the state that is not finite, a broken `--rule`, a run that is different the second time,
+// a state that no input changes for `--stuck` ticks, and a player who is caught: 9 walks of 60 s stay near, when walks from other moments go far.
+// The last one needs `x` in the state (and `y`, `z`, `room`). A room that is closed on purpose is caught too: a person decides. games/<game>/rules.txt can hold rules too, one on each line.
+// A fault becomes the shortest script that it finds, in .build/<game>/hunt-<n>.play. Repair it, and move the script to games/<game>/plays/.
+// `--tune name=a,b,c` compares the values of one knob in place of the search: it plays each stored script with each value and shows the last state.
+// The same options give the same result. It uses no GPU. The exit code is 1 if there is a fault.
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+import { compareKnob, hunt, stored } from './harness/hunt.mjs'
+import { build, save } from './harness/run.mjs'
+import { uint } from './harness/script.mjs'
+
+const { values: o, positionals: [game] } = args(import.meta.url, { allowPositionals: true, options: {
+  tries: { type: 'string', default: '400' }, ticks: { type: 'string', default: '120000' }, seed: { type: 'string', default: '1' }, device: { type: 'string', default: 'phone' },
+  rule: { type: 'string', multiple: true, default: [] }, stuck: { type: 'string', default: '1200' }, from: { type: 'string', multiple: true, default: [] }, tune: { type: 'string' }, built: { type: 'boolean' },
+} })
+if (!game) { console.error("Usage: tools/hunt <game> [--tries 400] [--rule 'lives >= 0']"); process.exit(2) }
+build(game, o.built)
+const dir = join(root, 'games', game)
+const plays = existsSync(join(dir, 'plays')) ? readdirSync(join(dir, 'plays')).filter((f) => f.endsWith('.play')).map((f) => join(dir, 'plays', f)) : []
+if (o.tune) {
+  const [, knob, list] = /^(\w+)=(.+)$/.exec(o.tune) ?? []
+  if (!knob) { console.error('hunt: use --tune name=1,2,3'); process.exit(2) }
+  await compareKnob(game, plays, knob, list.split(',').map(Number))
+} else {
+  const file = join(dir, 'rules.txt')
+  const rules = [...o.rule, ...existsSync(file) ? readFileSync(file, 'utf8').replace(/#.*/g, '').split('\n').map((l) => l.trim()).filter(Boolean) : []]
+  const from = performance.now()
+  const { faults, ticks, cells, tries, places } = await hunt({ game, plays: (o.from.length ? o.from : plays).map(stored), rules, device: o.device, seed: uint(o.seed, 'seed'), tries: uint(o.tries, 'tries', 1), limit: uint(o.ticks, 'ticks', 1), stuck: uint(o.stuck, 'stuck', 60) })
+  faults.forEach(({ what, text }, i) => {
+    const out = `.build/${game}/hunt-${i + 1}.play`
+    save(join(root, out), `# tools/hunt: ${what.split('\n')[0]}\n${text}\n`)
+    console.log(`FAULT ${game}: ${what}\n  ${out} (${text.split('\n').length} lines)`)
+  })
+  console.log(`${game}: ${faults.length} faults, ${tries} tries, ${ticks} ticks, ${cells} kinds of state, ${places} places for walks, ${((performance.now() - from) / 1000).toFixed(1)} s`)
+  if (cells < 2) console.log('  No input changed the state. For a game with input, this proves nothing.')
+  process.exitCode = faults.length ? 1 : 0
+}

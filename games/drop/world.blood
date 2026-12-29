@@ -1,0 +1,156 @@
+namespace drop
+
+/// The opening ends at this tick. From here the drop is in its rest pose, which the still shows.
+pub const REST: u32 = 108
+/// Radians for each CSS pixel of a drag.
+const TURN: f32 = 0.0075
+/// The last way of a finger that leaves becomes speed: radians in a second for each radian.
+const FLICK: f32 = 6.0
+/// A contact is a tap if it is shorter and moves less than this.
+const TAP_TICKS: u32 = 18
+const TAP_PIXELS: f32 = 9.0
+/// The halves stay together for this number of ticks.
+const SHUT_TICKS: u32 = 22
+
+/// All that the picture needs. Each value of the opening goes from 0 to 1.
+@derive(Copy)
+pub struct Pose {
+    /// The point of light at the tip, from which the wire grows.
+    spark: f32 = 0.0
+    /// The wire, from the tip down.
+    grow: f32 = 1.0
+    /// The knife, from the upper right to the lower left.
+    cut: f32 = 1.0
+    /// The gold, from the bottom up.
+    fill: f32 = 1.0
+    /// The space between the halves. 0 is closed. It can go a little over 1.
+    gap: f32 = 1.0
+    yaw: f32 = 0.0
+    pitch: f32 = 0.0
+    /// Seconds since the halves met, and how strong the ripple is.
+    ripple_age: f32 = 0.0
+    ripple: f32 = 0.0
+    /// Where the light that travels is. 0 is its rest place.
+    light: f32 = 0.0
+    /// How much of the red is liquid gold. 0 is the sign.
+    gold: f32 = 0.0
+}
+
+/// The pose between two ticks.
+fn Pose.between(a: Pose, b: Pose, t: f32) -> Pose {
+    Pose {
+        spark: std.f32.lerp(a.spark, b.spark, t), grow: std.f32.lerp(a.grow, b.grow, t), cut: std.f32.lerp(a.cut, b.cut, t), fill: std.f32.lerp(a.fill, b.fill, t), gap: std.f32.lerp(a.gap, b.gap, t)
+        yaw: std.f32.lerp(a.yaw, b.yaw, t), pitch: std.f32.lerp(a.pitch, b.pitch, t), light: std.f32.lerp(a.light, b.light, t), gold: std.f32.lerp(a.gold, b.gold, t)
+        ripple_age: b.ripple_age, ripple: b.ripple
+    }
+}
+
+pub struct World {
+    gold: f32 = 0.0
+    tick: u32 = 0
+    before: Pose = Pose { grow: 0.0, cut: 0.0, fill: 0.0, gap: 0.0 }
+    now: Pose = Pose { grow: 0.0, cut: 0.0, fill: 0.0, gap: 0.0 }
+    yaw: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    pitch: nullblood.feel.Spring1 = nullblood.feel.Spring1 {}
+    gap: nullblood.feel.Spring1 = nullblood.feel.Spring1 { x: 1.0, to: 1.0 }
+    held: u32 = 0
+    far: f32 = 0.0
+    shut: u32 = 0
+    met: bool = false
+    ripple_age: f32 = 0.0
+    ripple: f32 = 0.0
+}
+
+/// The part of the time from `from` to `to` that has passed, in seconds of the opening.
+priv fn part(tick: u32, from: f32, to: f32) -> f32 { std.f32.clamp((tick.to_f32() * nullblood.DT - from) / (to - from), 0.0, 1.0) }
+
+impl nullblood.Sim for World {
+    /// The seed is the kind: 1 is the sign, with red in the bowl. 2 is full of gold.
+    fn open(seed: u32) -> World { World { gold: if seed == 2 { 1.0 } else { 0.0 } } }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        w.before = w.now
+        w.touch(input)
+        w.close()
+        w.now = w.pose()
+    }
+
+    fn state(w: World) -> str { "{\"tick\":${w.tick},\"yaw\":${w.now.yaw},\"pitch\":${w.now.pitch},\"gap\":${w.now.gap},\"ripple\":${w.ripple}}" }
+}
+
+/// A drag turns the drop. A short contact with no motion closes it.
+priv fn World.touch(mut w: World, input: nullblood.Input) {
+    let spring = nullblood.feel.Spring { hz: 0.6, damping: 0.42 }
+    if !input.pointers.is_empty() {
+        let p = input.pointers[0]
+        let (x, y) = (p.at.px - p.previous.px, p.at.py - p.previous.py)
+        if p.pressed {
+            w.held = 0
+            w.far = 0.0
+        }
+        w.held += 1
+        w.far += x.abs() + y.abs()
+        // A fast finger can press, move and leave in one tick: its way counts too.
+        let (yaw, pitch) = (x * TURN, std.f32.clamp(w.pitch.to + y * TURN, -0.6, 0.6))
+        if p.held {
+            spring = nullblood.feel.Spring { hz: 2.6 }
+            w.yaw.to += yaw
+            w.pitch.to = pitch
+        } else {
+            if !input.lost() {
+                w.yaw.v += yaw * FLICK
+                w.pitch.v += (pitch - w.pitch.to) * FLICK
+            }
+            if w.held <= TAP_TICKS && w.far < TAP_PIXELS && !input.lost() && w.tick > REST { w.shut = SHUT_TICKS }
+            // The short way back, so a drop that went around one time does not turn all the way.
+            let turns = (w.yaw.x / std.f32.TAU).round() * std.f32.TAU
+            w.yaw.x -= turns
+            w.before.yaw -= turns
+            w.yaw.to = 0.0
+            w.pitch.to = 0.0
+        }
+    }
+    w.yaw.step(spring, nullblood.DT)
+    w.pitch.step(spring, nullblood.DT)
+}
+
+/// The halves come together, touch, and open again. The touch starts the ripple.
+priv fn World.close(mut w: World) {
+    if w.shut > 0 {
+        w.shut -= 1
+        w.gap.to = 0.0
+        w.gap.step(nullblood.feel.Spring { hz: 3.0 }, nullblood.DT)
+        if w.gap.x < 0.12 && !w.met {
+            w.met = true
+            w.ripple = 1.0
+            w.ripple_age = 0.0
+        }
+    } else {
+        w.gap.to = 1.0
+        w.met = false
+        w.gap.step(nullblood.feel.Spring { hz: 0.9, damping: 0.55 }, nullblood.DT)
+    }
+    w.ripple_age += nullblood.DT
+    w.ripple *= 0.972
+    if w.ripple < 0.002 { w.ripple = 0.0 }
+}
+
+priv fn World.pose(w: World) -> Pose {
+    let open = nullblood.feel.Ease.CubicInOut.at(part(w.tick, 1.0, 1.8))
+    // Both start at 0 with no speed, so the first live frame after the rest is the still.
+    let idle = std.num.max(w.tick, REST).to_f32() - REST.to_f32()
+    let seconds = idle * nullblood.DT
+    let start = std.f32.smoothstep(0.0, 4.0, seconds)
+    Pose {
+        spark: part(w.tick, 0.0, 0.12) * (1.0 - part(w.tick, 0.30, 0.65))
+        grow: nullblood.feel.Ease.QuadInOut.at(part(w.tick, 0.10, 0.95))
+        cut: nullblood.feel.Ease.QuadInOut.at(part(w.tick, 0.76, 1.08))
+        fill: nullblood.feel.Ease.CubicInOut.at(part(w.tick, 0.90, 1.8))
+        gap: open * w.gap.x
+        yaw: w.yaw.x - 0.5 * (1.0 - nullblood.feel.Ease.CubicOut.at(part(w.tick, 0.0, 1.8))) + start * 0.10 * std.f32.sin(seconds * 0.42)
+        pitch: w.pitch.x + start * 0.02 * std.f32.sin(seconds * 0.31)
+        ripple_age: w.ripple_age, ripple: w.ripple
+        light: start * std.f32.sin(seconds * 0.55), gold: w.gold
+    }
+}

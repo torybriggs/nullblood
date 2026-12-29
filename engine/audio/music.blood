@@ -1,0 +1,336 @@
+/// Adaptive music. A score plays a song step by step, 16 steps in a bar. The intensity decides
+/// which instruments play and how busy they are. All notes come from the chord of the bar.
+namespace nullblood.audio
+
+@derive(Copy, Eq, bind.Pack)
+pub enum Scale { Minor, Major, Dorian, Phrygian, Lydian, HarmonicMinor }
+
+/// The instrument of the arpeggio.
+@derive(Copy, Eq, bind.Pack)
+pub enum Pluck {
+    Keys
+    Guitar
+    /// A low string and struck iron. The snare is iron too.
+    Iron
+    Saw
+    Glass
+}
+
+@derive(bind.Pack)
+pub struct Song {
+    /// The music changes when this number changes. 0 is silence.
+    pub id: u32
+    /// Beats for each minute.
+    pub tempo: f32 = 100.0
+    /// 0 is C, 2 is D, 11 is B.
+    pub root: u32 = 2
+    pub scale: Scale = .Minor
+    /// One chord for each bar, as a step of the scale (1 to 7).
+    pub chords: Vec<u8>
+    /// 0 is straight, 0.3 is a strong swing.
+    pub swing: f32 = 0.0
+    pub pluck: Pluck = .Keys
+    /// The level of each instrument.
+    pub pad: f32 = 1.0
+    pub bass: f32 = 1.0
+    pub arp: f32 = 1.0
+    pub lead: f32 = 1.0
+    pub drums: f32 = 1.0
+    /// Bars that one pad chord lasts.
+    pub hold: u32 = 1
+    /// How far the kick pushes the other instruments down.
+    pub pump: f32 = 1.0
+    /// Half time: one heavy beat in the middle of the bar, and an arpeggio in groups of three.
+    pub half: bool = false
+    /// A recorded song: see `Song.of`. With `chords` too, the instruments play over it.
+    pub file: u32 = 0
+}
+
+pub fn Song.silence() -> Song { Song { id: 0, chords: [] } }
+
+/// Quiet and open: for menus, building and exploration.
+pub fn Song.calm() -> Song {
+    Song { id: 1, tempo: 82.0, root: 5, scale: .Major, chords: [1, 5, 6, 4, 1, 3, 4, 5], swing: 0.12, drums: 0.7, lead: 1.1 }
+}
+
+/// Forward and hopeful: for a platform or a racing game.
+pub fn Song.drive() -> Song {
+    Song { id: 2, tempo: 122.0, root: 2, scale: .Minor, chords: [1, 6, 3, 7, 1, 6, 4, 5], arp: 1.1 }
+}
+
+/// Low and tense: for combat and night.
+pub fn Song.dark() -> Song {
+    Song { id: 3, tempo: 96.0, root: 0, scale: .HarmonicMinor, chords: [1, 1, 6, 6, 4, 4, 5, 5], hold: 2, half: true, pump: 0.25, bass: 1.15, arp: 0.6, lead: 0.9, drums: 0.85 }
+}
+
+/// The pitch factor from D to the root of this song, by the shorter way.
+pub fn Song.key_factor(song: Song) -> f32 {
+    let root = if song.scale == .Major || song.scale == .Lydian { song.root + 9 } else { song.root }
+    let up = ((root + 10) % 12).to_f32()
+    exp2((if up > 6.0 { up - 12.0 } else { up }) / 12.0)
+}
+
+/// Semitones above the root for a step that starts at 0. Steps above 6 go to the next octave.
+priv fn Scale.semitones(scale: Scale, step: u32) -> u32 {
+    let table: [u32; 7] = match scale {
+        .Minor => [0, 2, 3, 5, 7, 8, 10]
+        .Major => [0, 2, 4, 5, 7, 9, 11]
+        .Dorian => [0, 2, 3, 5, 7, 9, 10]
+        .Phrygian => [0, 1, 3, 5, 7, 8, 10]
+        .Lydian => [0, 2, 4, 6, 7, 9, 11]
+        .HarmonicMinor => [0, 2, 3, 5, 7, 8, 11]
+    }
+    table[(step % 7).to_u64()] + 12 * (step / 7)
+}
+
+priv const DRUMS: u32 = 1
+priv const NOTES: u32 = 2
+const TAPE: u32 = 3
+
+pub struct Score {
+    pub goal: f32 = 0.0
+    now: f32 = 0.0
+    song: Option<Song>
+    next: Option<Song>
+    /// Samples from the start of the song to the next block.
+    at: f64 = 0.0
+    /// The next step to play, and its sample.
+    step: u32 = 0
+    due: f64 = 0.0
+    /// 1 at each kick. It lets the kick through the other instruments.
+    pump: f32 = 0.0
+    motif: [u32; 16]
+    /// The file that plays now.
+    tape: u32 = 0
+    seed: u32
+}
+
+pub fn Score.new(seed: u32) -> Score { Score { song: .None, next: .None, motif: [0; 16], seed: seed | 1 } }
+
+pub fn Score.stop(mut s: Score) {
+    s.song = .None
+    s.next = .None
+    s.tape = 0
+    s.goal = 0.0
+    s.now = 0.0
+}
+
+/// The song starts now if there is no music, or at the next bar.
+pub fn Score.play(mut s: Score, move song: Song) {
+    // A song that still waits for its file does not have to end.
+    let free = match s.song { .Some(now) => now.tempo == 0.0 || now.file != 0 && now.file != s.tape, .None => true }
+    if free {
+        s.begin(move song)
+    } else {
+        s.next = .Some(move song)
+    }
+}
+
+priv fn Score.begin(mut s: Score, move song: Song) {
+    s.at = 0.0
+    s.due = 0.0
+    s.step = 0
+    s.now = s.goal
+    // The melody is one short figure that comes back, so the ear can learn it.
+    for i in 0..16 {
+        let strong = i % 4 == 0
+        let play = random01(mut s.seed) < (if strong { 0.75 } else if i % 2 == 0 { 0.4 } else { 0.12 })
+        s.motif[i] = if play { 1 + next_random(mut s.seed) % 5 } else { 0 }
+    }
+    s.song = if song.id == 0 || (song.chords.is_empty() && song.file == 0) { .None } else { .Some(move song) }
+}
+
+priv fn step_samples(tempo: f32) -> f64 { (RATE * 15.0 / limit(tempo, 30.0, 300.0)).to_f64() }
+
+/// Samples from the next block to the next step of the grid.
+pub fn Score.until(s: Score, grid: Grid) -> u32 {
+    let .Some(song) = s.song else { return 0 }
+    if song.tempo == 0.0 { return 0 }
+    let steps: f64 = match grid { .Bar => 16.0, .Beat => 4.0, .Eighth => 2.0, .Sixteenth => 1.0 }
+    let length = step_samples(song.tempo) * steps
+    let passed = s.at / length
+    ((passed.ceil() - passed) * length).to_u32()
+}
+
+/// How loud the music strand is now, without its note level.
+pub fn Score.volume(s: Score, voice: u32) -> f32 { if voice != NOTES { 1.0 } else { 1.0 - 0.42 * s.pump * limit(s.now * 1.6 - 0.4, 0.0, 1.0) } }
+
+/// Plays the steps that start in the next block.
+pub fn Synth.play_score(mut s: Synth) {
+    let block = BLOCK.to_f32() / RATE
+    s.score.now += (s.score.goal - s.score.now) * block * 1.2
+    s.score.pump *= 1.0 - block * 7.0
+    if !s.play_file() { return }
+    let .Some(song) = std.mem.replace(mut s.score.song, .None) else { return }
+    let length = step_samples(song.tempo)
+    while s.score.due < s.score.at + BLOCK.to_f64() {
+        let step = s.score.step
+        if step % 16 == 0 && s.score.next is .Some(_) {
+            let next = std.mem.replace(mut s.score.next, .None)
+            let offset = s.score.at - s.score.due
+            if next is .Some(n) { s.score.begin(move n) }
+            s.score.at = offset
+            return
+        }
+        let swing = if step % 2 == 1 { song.swing.to_f64() * length } else { 0.0 }
+        let wait = std.num.max(s.score.due - s.score.at + swing, 0.0).to_u32()
+        if !song.chords.is_empty() { s.play_step(song, step, wait) }
+        s.score.step += 1
+        s.score.due += length
+    }
+    s.score.at += BLOCK.to_f64()
+    s.score.song = .Some(move song)
+}
+
+fn Synth.note_on(mut s: Synth, voice: u32, layer: Layer, send: f32, wait: u32) {
+    let seed = next_random(mut s.seed)
+    // The first block already has the level of the music. Else each note clicks when the music is off.
+    let place = Place { volume: MUSIC * s.master.music * s.score.volume(voice) }
+    s.add(Strand.start(voice, .Music, layer, place, send, wait, seed))
+}
+
+priv fn Synth.play_step(mut s: Synth, song: Song, step: u32, wait: u32) {
+    let heat = s.score.now
+    let i = step % 16
+    let bar = step / 16
+    let chord = song.chords[(bar.to_u64()) % song.chords.len()].to_u32()
+    let base = std.num.max(chord, 1) - 1
+    let sixteenth = 15.0 / limit(song.tempo, 30.0, 300.0)
+    let feel = 0.85 + 0.15 * random01(mut s.seed)
+    let accent = (if i % 4 == 0 { 1.0 } else if i % 2 == 0 { 0.8 } else { 0.62 }) * feel
+
+    if i == 0 && bar % std.num.max(song.hold, 1) == 0 { s.pad(song, base, heat, sixteenth * 16.0 * std.num.max(song.hold, 1).to_f32(), wait) }
+
+    // Bass: long notes, then eighths, then a pattern with octaves.
+    let low = 24.0 + song.root.to_f32() + song.scale.semitones(base).to_f32()
+    let low_note = if low > 40.0 { low - 12.0 } else if low < 28.0 { low + 12.0 } else { low }
+    if heat > 0.12 {
+        let long = heat < 0.4
+        let plays = if long { i == 0 || i == 10 } else if song.half { i == 0 || i == 6 || i == 11 } else if heat < 0.72 { i % 2 == 0 && i != 4 } else { i % 4 != 1 }
+        let octave: f32 = if !long && (i % 8 == 6 || i == 11) { 12.0 } else { 0.0 }
+        if plays { s.bass(song, low_note + octave, if long || song.half { sixteenth * 5.0 } else { sixteenth * 0.9 }, accent * limit(heat * 4.0, 0.3, 1.0), heat, wait) }
+    }
+
+    // Arpeggio: chord notes up and down over two octaves.
+    if heat > 0.22 && (if song.half { i % 3 == 0 } else { heat > 0.55 || i % 2 == 0 }) {
+        let walk: [u32; 8] = [0, 2, 4, 7, 9, 7, 4, 2]
+        let n = if song.half { i / 3 } else if heat > 0.55 { i } else { i / 2 }
+        let degree = base + walk[((n + bar * 3) % 8).to_u64()]
+        let midi = 60.0 + song.root.to_f32() + song.scale.semitones(degree).to_f32()
+        s.pluck(song.pluck, if midi > 88.0 { midi - 12.0 } else { midi }, accent * song.arp * limit((heat - 0.17) * 4.0, 0.0, 1.0), if n % 2 == 0 { -0.45 } else { 0.45 }, heat, wait)
+    }
+
+    // Lead: the figure plays in two bars and rests in two.
+    if heat > 0.08 && bar % 4 < 2 {
+        let m = s.score.motif[((i + (bar % 2) * 6) % 16).to_u64()]
+        if m > 0 && (bar % 2 == 0 || i < 12) {
+            let tones: [u32; 5] = [0, 2, 4, 5, 7]
+            let midi = 72.0 + song.root.to_f32() + song.scale.semitones(base + tones[(m - 1).to_u64()]).to_f32()
+            s.lead(if midi > 91.0 { midi - 12.0 } else { midi }, accent * song.lead, wait)
+        }
+    }
+
+    s.drums(song, heat, i, bar, accent, wait)
+}
+
+/// Four chord notes. Each goes to the octave nearest to the middle, so the chords move smoothly.
+priv fn Synth.pad(mut s: Synth, song: Song, base: u32, heat: f32, seconds: f32, wait: u32) {
+    for k in 0..4u32 {
+        let midi = 36.0 + song.root.to_f32() + song.scale.semitones(base + k * 2).to_f32()
+        let low = 53.0 + k.to_f32() * 1.5
+        while midi < low { midi += 12.0 }
+        while midi >= low + 12.0 { midi -= 12.0 }
+        let f = note(midi)
+        let level = 0.085 * song.pad * (if k == 3 { 0.6 } else { 1.0 })
+        s.note_on(NOTES, Layer {
+            source: .Saw, freq: f, detune: 13.0, filter: .Low, cutoff: 700.0 + 700.0 * heat, cutoff_end: 1500.0 + 3600.0 * heat, cutoff_time: seconds * 0.6
+            q: 0.6, attack: 0.28, hold: seconds - 0.35, decay: 1.5, gain: level, width: 1.0, pan: -0.45 + 0.3 * k.to_f32(), wander: 0.15
+        }, 0.35, wait)
+        s.note_on(NOTES, Layer {
+            source: .Triangle, freq: f, detune: 7.0, attack: 0.4, hold: seconds - 0.45, decay: 1.8, gain: level * 1.1, width: 0.8, pan: 0.45 - 0.3 * k.to_f32()
+        }, 0.35, wait)
+    }
+}
+
+priv fn Synth.bass(mut s: Synth, song: Song, midi: f32, hold: f32, level: f32, heat: f32, wait: u32) {
+    let f = note(midi)
+    s.note_on(NOTES, Layer {
+        source: .Saw, freq: f, detune: 6.0, filter: .Low, cutoff: 500.0 + 1700.0 * heat * level, cutoff_end: 170.0 + 160.0 * heat, cutoff_time: 0.09, q: 1.2
+        attack: 0.004, hold, decay: 0.16, gain: 0.24 * song.bass * level, drive: 0.35, width: 0.25
+    }, 0.04, wait)
+    s.note_on(NOTES, Layer { freq: f, bright: 0.12, attack: 0.005, hold, decay: 0.14, gain: 0.14 * song.bass * level, width: 0.0 }, 0.0, wait)
+}
+
+priv fn Synth.pluck(mut s: Synth, kind: Pluck, midi: f32, level: f32, pan: f32, heat: f32, wait: u32) {
+    let f = note(midi)
+    match kind {
+        .Guitar => {
+            s.note_on(NOTES, Layer { source: .Modal, material: .String, freq: f, contact: 0.0011, decay: 2.2, bright: 0.72 + 0.2 * heat, gain: 0.2 * level, grit: 0.3, width: 0.5, pan: pan * 0.7 }, 0.3, wait)
+            s.note_on(NOTES, Layer { source: .Modal, material: .Wood, freq: 196.0, contact: 0.002, decay: 0.09, bright: 0.4, gain: 0.07 * level, grit: 0.5, pan: pan * 0.7 }, 0.2, wait)
+            return
+        }
+        .Iron => {
+            s.note_on(NOTES, Layer { source: .Modal, material: .String, freq: f * 0.5, contact: 0.0016, decay: 1.1, bright: 0.6 + 0.2 * heat, gain: 0.24 * level, grit: 0.4, width: 0.5, pan }, 0.25, wait)
+            s.note_on(NOTES, Layer { source: .Modal, material: .Metal, freq: f, contact: 0.0012, decay: 0.22, bright: 0.5, gain: 0.05 * level, grit: 0.4, width: 0.8, pan: -pan }, 0.5, wait)
+            return
+        }
+        .Saw => {
+            s.note_on(NOTES, Layer {
+                source: .Saw, freq: f, detune: 9.0, filter: .Low, cutoff: 900.0 + 2300.0 * heat, cutoff_end: 380.0, cutoff_time: 0.07, q: 1.0, attack: 0.004, decay: 0.32, gain: 0.13 * level, width: 0.8, pan
+            }, 0.4, wait)
+            return
+        }
+        .Glass => {
+            s.note_on(NOTES, Layer { freq: f, bright: 0.3, detune: 4.0, attack: 0.003, decay: 1.5, gain: 0.11 * level, width: 0.7, pan }, 0.6, wait)
+            s.note_on(NOTES, Layer { source: .Modal, material: .Chime, freq: f, contact: 0.0009, decay: 0.8, bright: 0.5, gain: 0.05 * level, grit: 0.05, width: 0.7, pan }, 0.6, wait)
+            return
+        }
+        .Keys => {}
+    }
+    s.note_on(NOTES, Layer {
+        freq: f, fm: 0.9 + 1.5 * heat, fm_ratio: 2.0, fm_time: 0.09, bright: 0.35, detune: 4.0, attack: 0.002, decay: 0.42, gain: 0.13 * level, width: 0.6, pan
+    }, 0.42, wait)
+    s.note_on(NOTES, Layer { source: .Modal, material: .Wood, freq: f, contact: 0.0005, decay: 0.12, bright: 0.85, gain: 0.09 * level, pan }, 0.3, wait)
+}
+
+priv fn Synth.lead(mut s: Synth, midi: f32, level: f32, wait: u32) {
+    let f = note(midi)
+    s.note_on(NOTES, Layer { source: .Modal, material: .Bell, freq: f, contact: 0.0006, decay: 1.3, bright: 0.7, gain: 0.13 * level, grit: 0.05, width: 0.7, pan: 0.15 }, 0.55, wait)
+    s.note_on(NOTES, Layer { source: .Triangle, freq: f, wobble: 0.12, wobble_rate: 5.2, attack: 0.012, hold: 0.06, decay: 0.7, gain: 0.08 * level, width: 0.6, pan: -0.1 }, 0.5, wait)
+}
+
+priv fn Synth.drums(mut s: Synth, song: Song, heat: f32, i: u32, bar: u32, accent: f32, wait: u32) {
+    if heat < 0.3 || song.drums <= 0.0 { return }
+    let level = song.drums * limit((heat - 0.22) * 3.5, 0.0, 1.0)
+    let fill = heat > 0.5 && bar % 8 == 7 && i >= 12
+    let kick = if song.half { i == 0 || (heat > 0.55 && i == 11) || (heat > 0.8 && i == 6) } else if heat < 0.55 { i == 0 || i == 10 } else { i % 4 == 0 || (heat > 0.8 && i == 14) }
+    if kick {
+        s.score.pump = song.pump
+        s.note_on(DRUMS, Layer { freq: 172.0, freq_end: 47.0, freq_time: 0.026, hold: 0.03, decay: 0.26, gain: 0.5 * level, drive: 0.4, width: 0.0 }, 0.03, wait)
+        s.note_on(DRUMS, Layer { source: .Noise, filter: .Low, cutoff: 6000.0, decay: 0.018, gain: 0.32 * level, width: 0.0 }, 0.05, wait)
+    }
+    let snare = if song.half { heat > 0.45 && i == 8 } else { (heat > 0.45 && i % 8 == 4) || (heat > 0.85 && (i == 7 || i == 15)) }
+    if snare {
+        // The second hit of a bar is 5 dB lower, so the ear does not get tired.
+        let hit = level * (if i == 4 || i == 8 { 1.0 } else if i == 12 { 0.56 } else { 0.25 })
+        if song.pluck == .Iron {
+            s.note_on(DRUMS, Layer { source: .Modal, material: .Metal, freq: 187.0, contact: 0.0014, decay: 0.7, bright: 0.55, gain: 0.26 * hit, grit: 0.4, width: 0.8 }, 0.55, wait)
+            s.note_on(DRUMS, Layer { source: .Noise, filter: .Band, cutoff: 1200.0, q: 0.7, decay: 0.12, gain: 0.3 * hit, width: 0.7 }, 0.4, wait)
+            return
+        }
+        s.note_on(DRUMS, Layer { source: .Noise, filter: .Band, cutoff: 3000.0, q: 0.45, decay: 0.19, gain: 0.42 * hit, drive: 0.2, width: 0.6 }, 0.3, wait)
+        s.note_on(DRUMS, Layer { source: .Modal, material: .Body, freq: 196.0, contact: 0.0018, decay: 0.17, bright: 0.7, gain: 0.32 * hit, grit: 0.5, width: 0.3 }, 0.2, wait)
+    }
+    let open = heat > 0.6 && i % 4 == 2 && !song.half
+    if song.half {
+        // A dry tick in place of the open hats.
+        if heat > 0.38 && i % 4 == 2 { s.note_on(DRUMS, Layer { source: .Modal, material: .Wood, freq: 880.0, contact: 0.0004, decay: 0.05, bright: 0.9, gain: 0.12 * level * accent, grit: 0.6, pan: 0.35 }, 0.3, wait) }
+    } else if (heat > 0.38 && i % 2 == 0) || heat > 0.7 {
+        s.note_on(DRUMS, Layer {
+            source: .Noise, filter: .High, cutoff: 7600.0, q: 0.9, decay: if open { 0.2 } else { 0.05 }, gain: (if open { 0.14 } else { 0.12 }) * level * accent, width: 0.8, pan: 0.2
+        }, 0.08, wait)
+    }
+    if fill {
+        s.note_on(DRUMS, Layer { source: .Modal, material: .Body, freq: 190.0 - 26.0 * (i - 12).to_f32(), contact: 0.003, decay: 0.4, gain: 0.55 * level, grit: 0.4, pan: -0.5 + 0.33 * (i - 12).to_f32() }, 0.25, wait)
+    }
+}

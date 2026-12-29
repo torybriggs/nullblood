@@ -1,0 +1,313 @@
+/// The island as data: a chain of strips (straight, curved or round) and the things on them.
+/// A strip is an exact surface, so the drop rolls over a joint and does not feel it.
+///
+/// Directions: heading 0 looks to -Z, and a positive turn goes right. `s` is the distance along
+/// a strip and `t` is the distance to the right of its centre line, in metres.
+namespace gilt
+
+const TAU: f32 = 6.2831853
+
+@derive(Copy, Eq)
+pub enum Shape { Line, Arc, Disc }
+
+@derive(Copy)
+pub struct Strip {
+    pub shape: Shape
+    /// The start of a line or an arc, or the centre of a disc.
+    pub x: f32
+    pub z: f32
+    pub heading: f32
+    /// The height at the start and at the end. The slope is zero at both ends.
+    pub y0: f32
+    pub y1: f32
+    pub length: f32
+    pub width: f32
+    /// The turn radius of an arc (positive is right) or the radius of a disc.
+    pub radius: f32 = 0.0
+    /// A curb holds the drop on the strip.
+    pub curb: bool = false
+}
+
+/// A strip reaches this far into its neighbours, so that a joint has no gap.
+const APRON: f32 = 1.0
+
+@derive(Copy)
+pub struct Spot { pub s: f32, pub t: f32 }
+
+pub fn ahead(heading: f32) -> math.Vec3 {
+    let (s, c) = heading.sin_cos()
+    math.Vec3.new(s, 0.0, -c)
+}
+pub fn right_of(heading: f32) -> math.Vec3 {
+    let (s, c) = heading.sin_cos()
+    math.Vec3.new(c, 0.0, s)
+}
+pub fn wrap(a: f32) -> f32 { a - TAU * (a / TAU).round() }
+
+/// The heading of the centre line at `s`.
+pub fn Strip.heading_at(p: Strip, s: f32) -> f32 {
+    if p.shape == .Arc { p.heading + s / p.radius } else { p.heading }
+}
+
+pub fn Strip.height(p: Strip, s: f32) -> f32 {
+    let u = std.f32.clamp(s / p.length, 0.0, 1.0)
+    p.y0 + (p.y1 - p.y0) * u * u * (3.0 - 2.0 * u)
+}
+
+/// Rise for each metre along the centre line.
+pub fn Strip.slope(p: Strip, s: f32) -> f32 {
+    let u = std.f32.clamp(s / p.length, 0.0, 1.0)
+    (p.y1 - p.y0) * 6.0 * u * (1.0 - u) / p.length
+}
+
+/// The point of the surface at (`s`, `t`).
+pub fn Strip.at(p: Strip, s: f32, t: f32) -> math.Vec3 {
+    let start = math.Vec3.new(p.x, 0.0, p.z)
+    let ground = if p.shape == .Arc {
+        let centre = start.add(right_of(p.heading).scale(p.radius))
+        centre.add(right_of(p.heading_at(s)).scale(t - p.radius))
+    } else { start.add(ahead(p.heading).scale(s)).add(right_of(p.heading).scale(t)) }
+    math.Vec3.new(ground.x, p.height(s), ground.z)
+}
+
+pub fn Strip.normal(p: Strip, s: f32) -> math.Vec3 {
+    let f = ahead(p.heading_at(s))
+    let k = p.slope(s)
+    math.Vec3.new(-f.x * k, 1.0, -f.z * k).normalize_or_zero()
+}
+
+/// The inverse of `at`, seen from above.
+pub fn Strip.spot(p: Strip, x: f32, z: f32) -> Spot {
+    let q = math.Vec3.new(x - p.x, 0.0, z - p.z)
+    if p.shape != .Arc { return Spot { s: q.dot(ahead(p.heading)), t: q.dot(right_of(p.heading)) } }
+    let c = q.sub(right_of(p.heading).scale(p.radius))
+    let side: f32 = if p.radius > 0.0 { -1.0 } else { 1.0 }
+    let turn = wrap(std.f32.atan2(c.z * side, c.x * side) - p.heading)
+    Spot { s: turn * p.radius, t: p.radius + side * c.length() }
+}
+
+/// No point of the strip is farther than this from its start, or from the centre of a disc.
+fn Strip.reach(p: Strip) -> f32 { if p.shape == .Disc { p.radius + 0.1 } else { p.length + APRON + p.width } }
+
+/// The nearest point of the strip, and true if (`x`, `z`) is above the strip.
+pub fn Strip.clamp(p: Strip, at: Spot) -> (Spot, bool) {
+    if p.shape == .Disc {
+        let d = std.f32.hypot(at.s, at.t)
+        if d <= p.radius { return (at, true) }
+        return (Spot { s: at.s * p.radius / d, t: at.t * p.radius / d }, false)
+    }
+    let near = Spot {
+        s: std.f32.clamp(at.s, -APRON, p.length + APRON)
+        t: std.f32.clamp(at.t, -p.width * 0.5, p.width * 0.5)
+    }
+    (near, near.s == at.s && near.t == at.t)
+}
+
+/// One point of the centre line of the whole path.
+@derive(Copy)
+pub struct Mark {
+    pub at: math.Vec3
+    pub heading: f32
+    /// The width of the floor here. It is 0 above the gap.
+    pub width: f32
+}
+
+/// The distance between two marks, in metres.
+pub const MARK_GAP: f32 = 0.5
+
+pub const IDOLS: u64 = 6
+pub const IDOL_RADIUS: f32 = 0.85
+
+@derive(Copy)
+pub struct Idol {
+    pub at: math.Vec3
+    /// The direction that the idol looks.
+    pub heading: f32
+    /// The centre of its round floor: this is also the place of return after a fall.
+    pub floor: math.Vec3
+    pub exit: f32
+    /// The distance of `floor` along the path.
+    pub along: f32
+}
+
+/// The arch at the way out of an idol floor: its foot, between the two pillars.
+pub fn Idol.arch(d: Idol) -> math.Vec3 { d.floor.add(ahead(d.exit).scale(4.9)) }
+/// From the middle of an arch to the centre of a pillar, and the size of a pillar, in metres.
+pub const ARCH_HALF: f32 = 4.45
+pub const PILLAR_RADIUS: f32 = 0.85
+
+/// A small bowl next to the path. It lights when the drop rolls near its edge of the path.
+@derive(Copy)
+pub struct Lamp {
+    pub at: math.Vec3
+    pub heading: f32
+    pub along: f32
+    /// 1 is the right edge and -1 is the left edge.
+    pub side: f32
+}
+
+pub struct Level {
+    pub strips: Vec<Strip> = []
+    pub marks: Vec<Mark> = []
+    pub idols: Vec<Idol> = []
+    /// In the order of the path.
+    pub lamps: Vec<Lamp> = []
+    pub launch: math.Vec3 = math.Vec3.ZERO
+    pub launch_along: f32 = 0.0
+    pub landing: math.Vec3 = math.Vec3.ZERO
+    pub gate: math.Vec3 = math.Vec3.ZERO
+    pub gate_heading: f32 = 0.0
+    pub gate_along: f32 = 0.0
+}
+
+/// A turtle that builds the island. It is always at the end of the path so far.
+priv struct Turtle {
+    level: Level
+    x: f32
+    z: f32
+    y: f32
+    heading: f32
+    /// The length of the path so far.
+    walked: f32 = 0.0
+}
+
+priv fn Turtle.strip(mut b: Turtle, shape: Shape, length: f32, rise: f32, width: f32, radius: f32, curb: bool) {
+    let p = Strip {
+        shape, x: b.x, z: b.z, heading: b.heading
+        y0: b.y, y1: b.y + rise, length, width, radius, curb
+    }
+    b.mark(p, width)
+    b.level.strips.push(p)
+    // Lamps change sides, 5 m apart or more, and none is near the ends of a strip.
+    let count = ((length - 2.0) / 7.0).round().to_u32()
+    for i in 0..count {
+        let s = length * (i.to_f32() + 0.5) / count.to_f32()
+        let side: f32 = if b.level.lamps.len() % 2 == 0 { 1.0 } else { -1.0 }
+        b.level.lamps.push(Lamp { at: p.at(s, side * (width * 0.5 + 0.62)), heading: p.heading_at(s), along: b.walked + s, side })
+    }
+    b.walked += p.length
+    let end = p.at(length, 0.0)
+    b.x = end.x
+    b.z = end.z
+    b.y = end.y
+    b.heading = p.heading_at(length)
+}
+
+priv fn Turtle.mark(mut b: Turtle, p: Strip, width: f32) {
+    // The marks keep an exact spacing over the joints of the strips.
+    let done = b.level.marks.len().to_f32() * MARK_GAP
+    let s = done - b.walked
+    while s < p.length {
+        b.level.marks.push(Mark { at: p.at(s, 0.0), heading: wrap(p.heading_at(s)), width })
+        s += MARK_GAP
+    }
+}
+
+priv fn Turtle.line(mut b: Turtle, length: f32, rise: f32, width: f32, curb: bool) { b.strip(.Line, length, rise, width, 0.0, curb) }
+
+/// `angle` in degrees: positive turns right.
+priv fn Turtle.arc(mut b: Turtle, radius: f32, angle: f32, rise: f32, width: f32, curb: bool) {
+    b.strip(.Arc, radius * angle.abs() * TAU / 360.0, rise, width, radius * std.f32.signum(angle), curb)
+}
+
+/// A round floor with an idol on the side that is away from the turn.
+priv fn Turtle.disc(mut b: Turtle, radius: f32, turn: f32, idol: bool) {
+    let along = b.walked + radius
+    let enter = b.heading
+    let exit = enter + turn * TAU / 360.0
+    let centre = math.Vec3.new(b.x, b.y, b.z).add(ahead(enter).scale(radius))
+    let flat = Strip { shape: .Disc, x: centre.x, z: centre.z, heading: enter, y0: b.y, y1: b.y, length: radius, width: radius * 2.0, radius }
+    let half = Strip { shape: .Line, x: b.x, z: b.z, heading: enter, y0: b.y, y1: b.y, length: radius, width: radius * 2.0 }
+    let done = b.level.marks.len().to_f32() * MARK_GAP
+    let s = done - b.walked
+    while s < radius * 2.0 {
+        // The heading turns inside the disc, and the centre line goes through its centre.
+        let u = s / (radius * 2.0)
+        let at = if s < radius { half.at(s, 0.0) } else { centre.add(ahead(exit).scale(s - radius)) }
+        let chord = 2.0 * std.f32.max(radius * radius - (s - radius) * (s - radius), 0.0).sqrt()
+        b.level.marks.push(Mark { at, heading: wrap(enter + (exit - enter) * u), width: std.f32.max(chord, 2.0) })
+        s += MARK_GAP
+    }
+    b.level.strips.push(flat)
+    if idol {
+        let side: f32 = if turn > 0.0 { -1.0 } else { 1.0 }
+        let out = right_of((enter + exit) * 0.5).scale(side * (radius - 1.5))
+        let at = centre.add(out)
+        b.level.idols.push(Idol { at, heading: wrap((enter + exit) * 0.5 - side * TAU / 4.0), floor: centre, exit: wrap(exit), along })
+    }
+    b.walked += radius * 2.0
+    let end = centre.add(ahead(exit).scale(radius))
+    b.x = end.x
+    b.z = end.z
+    b.heading = exit
+}
+
+/// Nothing below the drop: the launch stone is before it.
+priv fn Turtle.gap(mut b: Turtle, length: f32, rise: f32) {
+    let from = b.walked
+    let p = Strip { shape: .Line, x: b.x, z: b.z, heading: b.heading, y0: b.y, y1: b.y + rise, length, width: 0.0 }
+    b.mark(p, 0.0)
+    b.level.launch = p.at(-1.6, 0.0)
+    b.level.launch_along = from - 1.6
+    let end = p.at(length, 0.0)
+    b.x = end.x
+    b.z = end.z
+    b.y = end.y
+    b.level.landing = end.add(ahead(b.heading).scale(LANDING_IN))
+    b.walked += length
+}
+
+/// The launch aims this far behind the edge of the far floor.
+pub const LANDING_IN: f32 = 3.0
+
+/// Six stretches with one idea each: straight, curve, slope, launch, narrow, spiral.
+pub fn Level.island() -> Level {
+    let b = Turtle { level: Level {}, x: -41.0, z: 22.0, y: 0.0, heading: 0.0 }
+    b.disc(4.0, 0.0, false)
+    b.line(24.0, 0.0, 4.0, true)
+    b.disc(4.5, 12.0, true)
+    b.arc(22.0, 78.0, 0.0, 3.8, true)
+    b.disc(4.5, 20.0, true)
+    b.line(26.0, -5.0, 3.4, false)
+    b.disc(4.5, 38.0, true)
+    b.line(13.0, 0.0, 3.0, false)
+    b.gap(9.0, -0.6)
+    b.line(7.0, 0.0, 3.4, false)
+    b.disc(4.5, 34.0, true)
+    b.arc(13.0, 70.0, 0.6, 2.2, false)
+    b.arc(13.0, -46.0, 0.6, 2.0, false)
+    b.disc(4.5, 48.0, true)
+    b.arc(19.0, 122.0, 4.0, 2.6, false)
+    b.arc(15.0, 112.0, 4.0, 2.4, false)
+    b.disc(4.5, 82.0, true)
+    b.line(6.5, 1.4, 2.6, false)
+    Turtle.finish(move b)
+}
+
+priv fn Turtle.finish(move b: Turtle) -> Level {
+    let along = b.walked + SUMMIT_RADIUS
+    b.disc(SUMMIT_RADIUS, 0.0, false)
+    let floor = b.level.strips[b.level.strips.len() - 1]
+    b.level.gate = math.Vec3.new(floor.x, floor.y0, floor.z)
+    b.level.gate_heading = wrap(floor.heading)
+    b.level.gate_along = along
+    let Turtle { level, .. } = move b
+    level
+}
+
+pub const SUMMIT_RADIUS: f32 = 6.5
+
+/// The mark at a distance along the path.
+pub fn Level.mark(l: Level, along: f32) -> Mark {
+    let last = l.marks.len() - 1
+    let i = (std.f32.max(along, 0.0) / MARK_GAP).round().to_u64()
+    l.marks[if i > last { last } else { i }]
+}
+
+/// The centre line at a distance, between two marks.
+pub fn Level.line(l: Level, along: f32) -> math.Vec3 {
+    let s = std.f32.max(along, 0.0) / MARK_GAP
+    l.mark(s.floor() * MARK_GAP).at.lerp(l.mark((s.floor() + 1.0) * MARK_GAP).at, s - s.floor())
+}
+
+pub fn Level.length(l: Level) -> f32 { l.marks.len().to_f32() * MARK_GAP }

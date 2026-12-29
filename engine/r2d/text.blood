@@ -1,0 +1,293 @@
+/// Text on the canvas: one line, a number, and a box of wrapped lines.
+/// Only the picture has these calls. The rules must not depend on the width of a text: it changes with the language.
+namespace nullblood.r2d
+
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// The look of a text. `size` is the em: capitals are 0.71 of it.
+@derive(Copy)
+pub struct Type {
+    pub size: f32 = 16.0
+    /// Stroke width as a part of the em: 0.06 is light, 0.09 is regular and 0.14 is bold.
+    pub weight: f32 = 0.1
+    /// More space between letters, as a part of the em.
+    pub track: f32 = 0.0
+    pub align: Align = .Left
+    /// The height of a line in a text box, as a part of the em.
+    pub leading: f32 = 1.35
+    /// Shows capitals in place of small letters: "ä" is "Ä".
+    pub caps: bool = false
+    /// A font file of the game, from `Canvas.face`. Without it, the letters come from the engine, and strange letters from the device.
+    pub face: Face = Face {}
+    pub look: Style = Style {}
+}
+
+/// Draws text with its baseline at `y`. `look.turn` turns it around (x, y). It gives the width.
+pub fn Canvas.text(mut c: Canvas, text: str, x: f32, y: f32, t: Type) -> f32 {
+    let width = c.text_width(text, t)
+    c.push(x, y, t.look.turn)
+    c.letters(text, 0, text.len(), t.start(width), 0.0, t, direction(text))
+    c.pop()
+    width
+}
+
+/// Draws a whole number, with a comma between each three digits as in `points`. It makes no heap allocation.
+pub fn Canvas.number(mut c: Canvas, value: i64, x: f32, y: f32, t: Type) -> f32 {
+    // Places in `NUMBER`.
+    let digits: [u64; 27] = [0; 27]
+    let n: u64 = 0
+    // The lowest number has no positive i64.
+    let rest = if value < 0 { (-(value + 1)).to_u64() + 1 } else { value.to_u64() }
+    loop {
+        if n % 4 == 3 {
+            digits[n] = 10
+            n += 1
+        }
+        digits[n] = rest % 10
+        n += 1
+        rest /= 10
+        if rest == 0 { break }
+    }
+    if value < 0 {
+        digits[n] = 11
+        n += 1
+    }
+    let width: f32 = 0.0
+    for i in 0..n { width += c.advance(c.unit_at(NUMBER, digits[i], t), t) }
+    c.push(x, y, t.look.turn)
+    let pen = t.start(width)
+    for i in 0..n {
+        let at = digits[n - 1 - i]
+        pen += c.glyph(c.unit_at(NUMBER, at, t), NUMBER, at, pen, 0.0, t)
+    }
+    c.pop()
+    width
+}
+
+const NUMBER: str = "0123456789,-"
+
+pub fn Canvas.text_width(c: Canvas, text: str, t: Type) -> f32 {
+    let w: f32 = 0.0
+    let at: u64 = 0
+    while at < text.len() {
+        let u = c.unit_at(text, at, t)
+        w += c.advance(u, t)
+        at += u.len
+    }
+    w
+}
+
+/// Draws one line that gets smaller when it is wider than `room`. It gives the width.
+pub fn Canvas.text_fit(mut c: Canvas, text: str, x: f32, y: f32, room: f32, t: Type) -> f32 {
+    let (size, wide) = c.fit_line(text, room, t)
+    let shift: f32 = match t.align { .Left => 0.0, .Center => t.track * size * 0.5, .Right => t.track * size }
+    let _ = c.text(text, x + shift, y, Type { size, ..t })
+    wide
+}
+
+/// The size at which `text` fits into `room`, and its width then. The space after the last letter is not a part of the word.
+fn Canvas.fit_line(c: Canvas, text: str, room: f32, t: Type) -> (f32, f32) {
+    let wide = c.text_width(text, t) - t.track * t.size
+    let k = std.f32.min(room / std.f32.max(wide, 1.0), 1.0)
+    (t.size * k, wide * k)
+}
+
+// A box of lines.
+
+/// What a text fills. `cut` is true when it had more than the permitted lines.
+@derive(Copy, Eq)
+pub struct TextSize { pub w: f32 = 0.0, pub h: f32 = 0.0, pub lines: u32 = 0, pub cut: bool = false }
+
+/// Draws text in lines that are `room` wide at most, and gives its size. `y` is the top of the first line, and `x` is the left,
+/// the middle or the right of the lines, as `t.align` says. A line breaks at a space, after a hyphen and at `\n`.
+/// `lines` is the most lines, and 0 is no limit. A text that has more ends with "…".
+pub fn Canvas.text_box(mut c: Canvas, text: str, x: f32, y: f32, room: f32, t: Type, lines: u32 = 0) -> TextSize {
+    c.push(x, y, t.look.turn)
+    let down: f32 = if c.base == 0 { -1.0 } else { 1.0 }
+    let (size, at, side) = (TextSize {}, 0u64, direction(text))
+    while at < text.len() {
+        let l = c.next_line(text, at, room, t, size.lines + 1 == lines)
+        // The capitals are in the middle of the line.
+        let pen = t.start(l.width)
+        let base = down * t.size * (size.lines.to_f32() * t.leading + (t.leading + 0.714) * 0.5)
+        let dots = if l.cut { c.advance(c.unit_at(DOTS, 0, t), t) } else { 0.0 }
+        // The dots are at the end of the line: at the left for Arabic.
+        let left = l.cut && side == .Leftward
+        c.letters(text, at, l.to, if left { pen + dots } else { pen }, base, t, side)
+        if l.cut { let _ = c.glyph(c.unit_at(DOTS, 0, t), DOTS, 0, if left { pen } else { pen + l.width - dots + t.track * t.size }, base, t) }
+        size = size.add(l, t)
+        at = l.next
+    }
+    c.pop()
+    size
+}
+
+/// The size of a text in a `text_box`. It draws nothing.
+pub fn Canvas.text_size(c: Canvas, text: str, room: f32, t: Type, lines: u32 = 0) -> TextSize {
+    let (size, at) = (TextSize {}, 0u64)
+    while at < text.len() {
+        let l = c.next_line(text, at, room, t, size.lines + 1 == lines)
+        size = size.add(l, t)
+        at = l.next
+    }
+    size
+}
+
+const DOTS: str = "…"
+
+/// The bytes of a line end at `to`, and the next line starts at `next`. With `cut`, dots follow and `width` has them.
+@derive(Copy, Eq)
+struct Line { to: u64, next: u64, width: f32, cut: bool = false }
+
+fn TextSize.add(s: TextSize, l: Line, t: Type) -> TextSize {
+    TextSize { w: std.f32.max(s.w, l.width), h: s.h + t.size * t.leading, lines: s.lines + 1, cut: s.cut || l.cut }
+}
+
+/// The line that starts at the byte `from`. The `last` line has the dots when the text goes on.
+fn Canvas.next_line(c: Canvas, text: str, from: u64, room: f32, t: Type, last: bool) -> Line {
+    let l = c.break_line(text, from, room, t, true)
+    if !last || l.next >= text.len() { return l }
+    let dots = c.advance(c.unit_at(DOTS, 0, t), t)
+    let short = c.break_line(text, from, room - dots, t, false)
+    Line { to: short.to, next: text.len(), width: short.width + dots, cut: true }
+}
+
+/// `words`: the line breaks between words. A word that is wider than the line breaks between two letters.
+priv fn Canvas.break_line(c: Canvas, text: str, from: u64, room: f32, t: Type, words: bool) -> Line {
+    // The space after the last letter is not a part of the line.
+    let after = t.track * t.size
+    let (pen, at, in_space): (f32, u64, bool) = (0.0, from, false)
+    let best = Line { to: from, next: from, width: 0.0 }
+    let last: u32 = 0
+    while at < text.len() {
+        let u = c.unit_at(text, at, t)
+        let code = u.code
+        if code == 10 { return Line { to: at, next: at + 1, width: std.f32.max(pen - after, 0.0) } }
+        let wide = c.advance(u, t)
+        // Chinese and Japanese have no spaces: a line breaks between two letters, but not before a full stop.
+        if std.num.max(code, last) >= 0x2e80 && at > from && last != 32 && (breaks(code) || breaks(last)) && !holds(NOT_FIRST, code) && !holds(NOT_LAST, last) {
+            best = Line { to: at, next: at, width: pen - after }
+        }
+        last = code
+        if code == 32 {
+            best = if in_space { Line { next: at + 1, ..best } } else { Line { to: at, next: at + 1, width: std.f32.max(pen - after, 0.0) } }
+        } else if pen + wide - after > room && at > from {
+            // A text that is cut can end in a word, but not in a space.
+            if best.next > from && (words || in_space) { return best }
+            return Line { to: at, next: at, width: pen - after }
+        }
+        pen += wide
+        at += u.len
+        in_space = code == 32
+        if code == 45 || code == 0x2013 || code == 0x2014 { best = Line { to: at, next: at, width: pen - after } }
+    }
+    Line { to: at, next: at, width: std.f32.max(pen - after, 0.0) }
+}
+
+// Letters.
+
+/// The start of the pen for a text of this width.
+priv fn Type.start(t: Type, width: f32) -> f32 { match t.align { .Left => 0.0, .Center => -width * 0.5, .Right => -width } }
+
+/// How the words of a text go: all to the right, some to the left in a text that goes to the right, or the full text to the left.
+@derive(Copy, Eq)
+enum Direction { Rightward, Mixed, Leftward }
+
+/// The first letter of the text decides, as in a browser.
+fn direction(text: str) -> Direction {
+    // The first bytes of Hebrew and Arabic in UTF-8. Most texts end here.
+    let bytes: [u8] = text
+    let some = false
+    for b in bytes { if b >= 0xd6 && (b < 0xe1 || b == 0xef) { some = true } }
+    if !some { return .Rightward }
+    let first: u32 = 0
+    some = false
+    for letter_code in text.chars() {
+        let code: u32 = letter_code
+        some = some || leftward(code)
+        if first == 0 && letter(code) { first = code }
+    }
+    if !some { .Rightward } else if leftward(first) { .Leftward } else { .Mixed }
+}
+
+/// A letter or a digit that has a direction.
+priv fn letter(code: u32) -> bool { (code >= 48 && code < 58) || (code >= 65 && code < 91) || (code >= 97 && code < 123) || (code >= 0xc0 && code < 0x2000) || code >= 0x2c00 }
+
+/// Draws the bytes `from` to `to`. The baseline is at `y`.
+priv fn Canvas.letters(mut c: Canvas, text: str, from: u64, to: u64, pen: f32, y: f32, t: Type, side: Direction) {
+    if side != .Rightward { return c.letters_both(text, from, to, pen, y, t, side == .Leftward) }
+    let (x, at) = (pen, from)
+    while at < to {
+        let u = c.unit_at(text, at, t)
+        x += c.glyph(u, text, at, x, y, t)
+        at += u.len
+    }
+}
+
+/// One line with words that go to the left. Words and numbers of another script keep their order in it.
+@inline(never)
+priv fn Canvas.letters_both(mut c: Canvas, text: str, start: u64, end: u64, pen: f32, y: f32, t: Type, left: bool) {
+    let units = std.mem.replace(mut c.order, [])
+    units.clear()
+    let at = start
+    // Marks and spaces between two letters of one direction have this direction, and else the direction of the text.
+    let (known, before) = (0u64, left)
+    while at < end {
+        let u = c.unit_at(text, at, t)
+        units.push((u, at, left))
+        at += u.len
+        if !letter(u.code) { continue }
+        let goes = leftward(u.code)
+        let last = units.len() - 1
+        for i in known..last { units[i].2 = if goes == before { goes } else { left } }
+        units[last].2 = goes
+        known = last + 1
+        before = goes
+    }
+    let x = pen
+    let done: u64 = 0
+    let n = units.len()
+    // The order on the screen: a text to the left starts with its last part.
+    while done < n {
+        let from = if left { n - done } else { done }
+        let to = from
+        if left {
+            from -= 1
+            while from > 0 && units[from - 1].2 == units[to - 1].2 { from -= 1 }
+        } else {
+            to += 1
+            while to < n && units[to].2 == units[from].2 { to += 1 }
+        }
+        for k in 0..to - from {
+            let back = units[from].2
+            let (u, at, _) = units[if back { to - 1 - k } else { from + k }]
+            x += if back && other(u.code) is .Some(i) { c.glyph(c.unit_at(PAIRS, i, t), PAIRS, i, x, y, t) } else { c.glyph(u, text, at, x, y, t) }
+        }
+        done += to - from
+    }
+    c.order = move units
+}
+
+@inline
+priv fn Canvas.slot(c: Canvas, code: u32, t: Type) -> u64 { c.font.slot(if t.caps { capital(code, c.lang) } else { code }) }
+
+@inline
+priv fn Canvas.advance(c: Canvas, u: Unit, t: Type) -> f32 {
+    let space = space_of(u.code)
+    let w = if space > 0.0 { space } else if u.key == 0 { c.font.glyphs[c.slot(u.code, t)].advance } else { c.script.advance(u) }
+    t.size * (w / EM + t.weight * 0.4 + t.track)
+}
+
+/// Draws the unit at the byte `at` with its baseline at `y` and gives its advance. In the HUD, y goes down.
+priv fn Canvas.glyph(mut c: Canvas, u: Unit, text: str, at: u64, pen: f32, y: f32, t: Type) -> f32 {
+    let step = c.advance(u, t)
+    if space_of(u.code) > 0.0 { return step }
+    let g = if u.key == 0 { c.font.glyph(c.slot(u.code, t)) } else { c.strange_glyph(text, at, u, t) }
+    if g.size == 0 { return step }
+    let k = t.size / EM
+    let up: f32 = if c.base == 0 { 1.0 } else { -1.0 }
+    let x = pen + (step - (g.advance - SIDE * 2.0) * k) * 0.5 + g.cx * k
+    c.put(KIND_GLYPH, x, y + g.cy * k * up, g.hw * k, g.hh * k, Style { turn: 0.0, bevel: t.weight, ..t.look }, g.at, g.size)
+    step
+}

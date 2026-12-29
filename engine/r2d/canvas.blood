@@ -1,0 +1,515 @@
+/// The 2D canvas. A game fills it in each frame: `begin`, shapes, `hud`, shapes, `end`.
+///
+/// Each shape is one instance of 64 bytes in a storage buffer. One pipeline draws all of them
+/// from signed distances, with one draw for each layer in use. Large boxes and images take a
+/// shorter shader, so a layer can have more draws. The world has y up. The HUD has
+/// y down, starts at the top left and counts in points (CSS pixels).
+namespace nullblood.r2d
+
+/// World layers are 0 (back) to 11. HUD layers are 0 to 3 after `hud()`.
+pub const WORLD_LAYERS: u64 = 12
+pub const HUD_LAYERS: u64 = 4
+const LAYERS: u64 = 16
+/// Words of one instance.
+const STRIDE: u64 = 16
+
+const KIND_BOX: u32 = 0
+const KIND_DISC: u32 = 1
+const KIND_LINE: u32 = 2
+const KIND_STAR: u32 = 3
+const KIND_SPRITE: u32 = 4
+const KIND_GLYPH: u32 = 5
+const KIND_POLYGON: u32 = 6
+const KIND_PATH: u32 = 7
+const KIND_RIDGE: u32 = 8
+
+const FLAG_ADD: u32 = 0x40
+const FLAG_LIT: u32 = 0x80
+
+/// The pipelines of the world layers. The first one can draw each shape.
+const WAY_ANY: u32 = 0
+const WAY_PLAIN: u32 = 1
+const WAY_PLAIN_SOLID: u32 = 2
+const WAY_IMAGE: u32 = 3
+const WAY_IMAGE_SOLID: u32 = 4
+/// A smaller shape does not change the pipeline: the change costs more than the pixels.
+const BIG: f32 = 8192.0
+
+/// From instance `first` of `layer`, the shapes use pipeline `way`.
+@derive(Copy)
+struct Run {
+    layer: u64
+    first: u32
+    way: u32
+}
+
+/// `Vertical` runs from `fill` at the top to `to` at the bottom. `Radial` runs from the center out.
+@derive(Copy, Eq)
+pub enum Gradient { None, Vertical, Horizontal, Radial }
+
+@derive(Copy, Eq)
+pub enum Blend { Alpha, Add }
+
+/// The look of one shape. Sizes are in the units of the layer.
+@derive(Copy)
+pub struct Style {
+    pub fill: Color = WHITE
+    /// The second color of the gradient.
+    pub to: Color = WHITE
+    pub gradient: Gradient = .None
+    /// The outline and the glow use `edge`.
+    pub edge: Color = WHITE
+    /// Outline width, outside the shape.
+    pub outline: f32 = 0.0
+    /// Width of the soft border. A large value gives a shadow or fog.
+    pub soft: f32 = 0.0
+    /// How far the glow reaches. It adds light.
+    pub glow: f32 = 0.0
+    pub glow_power: f32 = 1.0
+    pub blend: Blend = .Alpha
+    /// Counterclockwise radians in the world, clockwise in the HUD.
+    pub turn: f32 = 0.0
+    /// The shape takes the light of `Lighting`. Without it, the shape has its own full color.
+    pub lit: bool = false
+    /// Width of the round edge that gives the shape a relief. Its radius makes a disc a ball.
+    /// For a sprite, the brightness of the image is the height, and 1 to 4 is a good strength.
+    pub bevel: f32 = 0.0
+    /// 0 is matt and 1 is wet.
+    pub gloss: f32 = 0.0
+    /// 0 to 1: how much of a sprite becomes the solid color `edge`, for a hit flash.
+    pub flash: f32 = 0.0
+    /// Your promise that a plain `rect`, a `sprite` or `tiles` has no clear part. A phone GPU then
+    /// does not draw what it hides. The border is hard, so use it for walls, floors and the sky.
+    /// It has no effect with a clear color or with `Blend.Add`.
+    pub solid: bool = false
+}
+
+/// A plain color.
+pub fn Style.of(fill: Color) -> Style { Style { fill } }
+/// A color that adds light, with a glow around it.
+pub fn Style.neon(color: Color, glow: f32) -> Style { Style { fill: color, edge: color, glow, blend: .Add } }
+
+/// Position, and the axes of the local space. It moves, turns, scales and squashes shapes.
+@derive(Copy)
+struct Frame {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    ax: f32 = 1.0
+    ay: f32 = 0.0
+    bx: f32 = 0.0
+    by: f32 = 1.0
+}
+
+pub struct Canvas {
+    /// Pixels for each HUD point, and the insets (top, right, bottom, left) in points that a
+    /// notch or a home bar covers. `begin` reads them from the host.
+    pub dpr: f32 = 1.0
+    pub safe: [f32; 4] = [0.0; 4]
+    /// World layers move with the camera by this factor: 1 is the play layer, 0 is the far sky.
+    pub parallax: [f32; 12] = [1.0; 12]
+    pub ambient: Color = WHITE
+    /// The direction to the sun (it need not have length 1) and its light, for `bevel` and `gloss`.
+    pub sun_dir: [f32; 3] = [-0.5, 0.7, 0.6]
+    pub sun: Color = BLACK
+    /// How much of the light of the lamps is visible in the air, with its shadows, and the first
+    /// layer in front of that air.
+    pub air: f32 = 0.0
+    pub air_layer: u64 = 6
+    /// How far the light of a lamp goes into a block, in world units. It fades on that way, so a wall has no hard line of light.
+    pub seep: f32 = 0.0
+    /// Exposure, bloom, grade, vignette, grain and lens. The HUD does not get them.
+    pub post: nullblood.post.Settings = nullblood.post.Settings { agx: false }
+    camera: Camera = Camera {}
+    width: f32 = 1.0
+    height: f32 = 1.0
+    layer: u64 = 0
+    base: u64 = 0
+    cover: Option<Cover> = .None
+    frame: Frame = Frame {}
+    moved: bool = false
+    stack: Vec<Frame>
+    /// The letters of one line with words to the left, with their place in the text and their direction.
+    order: Vec<(Unit, u64, bool)> = []
+    buckets: Vec<Vec<u32>>
+    runs: Vec<Run>
+    /// The meshes of this frame.
+    meshes: Vec<MeshDraw> = []
+    plates: Vec<Plate> = []
+    /// The pipeline of the last shape in each layer.
+    ways: [u32; 16] = [0; 16]
+    /// Square pixels for each square world unit, times 4.
+    area: f32 = 4.0
+    /// Many images of one kind follow, so each one counts as large.
+    many: bool = false
+    /// How many of `gl.batches` this frame uses.
+    batches: u64 = 0
+    points: Vec<f32>
+    lights: Vec<f32>
+    occluders: Vec<f32>
+    font: Font
+    script: Script = Script {}
+    words: Words
+    /// The words of the menu (`nullblood.ui`).
+    menu: MenuWords
+    /// `speak` sets it.
+    pub lang: Lang = .English
+    gl: Backend
+}
+
+/// `over`: a 3D game that draws only the HUD with `end_over`. It saves the memory of the 2D picture.
+/// Then `lit` shapes and `Canvas.light` have no light, because the light map has one pixel.
+/// `letters`: false is for a small picture without text. The start is shorter, and a letter goes on the sheet at its first use.
+pub fn Canvas.open(mut gpu: nullblood.gfx.Gpu, atlas: Atlas, over: bool = false, letters: bool = true) -> Canvas {
+    let font = Font.bake(letters)
+    let gl = Backend.open(mut gpu, atlas, mut font, over)
+    let buckets: Vec<Vec<u32>> = []
+    for _ in 0..LAYERS { buckets.push(Vec.with_capacity<u32>(4096)) }
+    Canvas {
+        stack: Vec.with_capacity<Frame>(16), buckets: move buckets, points: Vec.with_capacity<f32>(2048)
+        runs: Vec.with_capacity<Run>(64)
+        lights: Vec.with_capacity<f32>(MAX_LIGHTS * LIGHT_WORDS), occluders: Vec.with_capacity<f32>(MAX_OCCLUDERS * OCCLUDER_WORDS)
+        font: move font, words: Words.english(), menu: MenuWords.of(.English), gl: move gl
+    }
+}
+
+/// Call it from `View.resize`.
+pub fn Canvas.resize(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    c.gl.resize(mut gpu)
+    c.fit(gpu)
+}
+
+priv fn Canvas.fit(mut c: Canvas, gpu: nullblood.gfx.Gpu) {
+    c.dpr = gpu.dpr
+    c.safe = gpu.safe
+    c.width = gpu.width.to_f32()
+    c.height = gpu.height.to_f32()
+}
+
+/// Starts a frame on world layer 0.
+pub fn Canvas.begin(mut c: Canvas, gpu: nullblood.gfx.Gpu, camera: Camera) {
+    c.camera = camera
+    c.fit(gpu)
+    c.cover = .None
+    c.lights.clear()
+    c.occluders.clear()
+    c.base = 0
+    c.layer = 0
+    c.frame = Frame {}
+    c.moved = false
+    c.stack.clear()
+    c.points.clear()
+    c.batches = 0
+    c.runs.clear()
+    c.meshes.clear()
+    c.plates.clear()
+    c.ways = [WAY_ANY; 16]
+    c.area = 4.0 * camera.scale(c.width, c.height).pow(2.0)
+    for i in 0..LAYERS { c.buckets[i].clear() }
+    if c.script.asked.len() > 0 || c.font.full { c.take_letters(gpu) }
+}
+
+/// The next shapes go to layer `n`. A higher layer covers a lower one. In a layer, the last shape is on top.
+pub fn Canvas.on(mut c: Canvas, n: u64) {
+    c.layer = c.base + std.num.min(n, if c.base == 0 { WORLD_LAYERS - 1 } else { HUD_LAYERS - 1 })
+}
+
+/// The next shapes go to the HUD. It is drawn at full resolution after the post effects.
+pub fn Canvas.hud(mut c: Canvas) {
+    c.base = WORLD_LAYERS
+    c.layer = WORLD_LAYERS
+    c.frame = Frame {}
+    c.moved = false
+    c.stack.clear()
+}
+
+/// Multiplies the opacity of all that is in the HUD now by `k`. What comes after it is not changed. The menu clears the screen for
+/// itself with it, and a title can go away while the buttons of the game come.
+pub fn Canvas.fade_hud(mut c: Canvas, k: f32) {
+    if c.cover is .Some(cover) { c.cover(Cover { amount: cover.amount * k, ..cover }) }
+    for layer in WORLD_LAYERS..LAYERS {
+        if k <= 0.0 {
+            c.buckets[layer].clear()
+            continue
+        }
+        for i in 0..c.buckets[layer].len() / STRIDE {
+            // The opacity of the three colors, and the power of the glow: the high half of each word.
+            for at in [7u64, 9, 11, 13] {
+                let w = c.buckets[layer][i * STRIDE + at]
+                c.buckets[layer][i * STRIDE + at] = (w & 0xffff) | (half(halves(w).1 * k) << 16)
+            }
+        }
+    }
+}
+
+/// The size of the HUD in points.
+pub fn Canvas.hud_size(c: Canvas) -> (f32, f32) { (c.width / c.dpr, c.height / c.dpr) }
+
+/// The visible half width and half height in world units.
+pub fn Canvas.view_half(c: Canvas) -> (f32, f32) { c.camera.half(c.width, c.height) }
+
+/// The world point below a HUD point, for a touch or a pointer.
+pub fn Canvas.world_at(c: Canvas, x: f32, y: f32) -> (f32, f32) {
+    c.camera.world_at(c.width, c.height, x * c.dpr, y * c.dpr)
+}
+
+/// Moves the origin of the next shapes to (x, y), turns it and scales it, until `pop`.
+/// Different scales on the two axes squash and stretch a figure that has many parts.
+pub fn Canvas.push(mut c: Canvas, x: f32, y: f32, turn: f32 = 0.0, scale_x: f32 = 1.0, scale_y: f32 = 1.0) {
+    let f = c.frame
+    c.stack.push(f)
+    let (s, k): (f32, f32) = if turn == 0.0 { (0.0, 1.0) } else { turn.sin_cos() }
+    c.frame = Frame {
+        x: f.x + f.ax * x + f.bx * y, y: f.y + f.ay * x + f.by * y
+        ax: (f.ax * k + f.bx * s) * scale_x, ay: (f.ay * k + f.by * s) * scale_x
+        bx: (f.bx * k - f.ax * s) * scale_y, by: (f.by * k - f.ay * s) * scale_y
+    }
+    c.moved = true
+}
+
+pub fn Canvas.pop(mut c: Canvas) {
+    c.frame = c.stack.pop() catch { NotFound { .. } => Frame {} }
+    c.moved = c.stack.len() > 0
+}
+
+// Shapes. (x, y) is the center.
+
+pub fn Canvas.rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, s: Style) {
+    c.put(KIND_BOX, x, y, w * 0.5, h * 0.5, s, 0, 0)
+}
+
+/// `radius` is limited to half of the shorter side, so a large value gives a pill.
+pub fn Canvas.round_rect(mut c: Canvas, x: f32, y: f32, w: f32, h: f32, radius: f32, s: Style) {
+    let r = std.num.min(radius, std.num.min(w, h) * 0.5)
+    c.put(KIND_BOX, x, y, w * 0.5, h * 0.5, s, half2(r, 0.0), 0)
+}
+
+pub fn Canvas.circle(mut c: Canvas, x: f32, y: f32, r: f32, s: Style) { c.put(KIND_DISC, x, y, r, r, s, half2(0.0, std.f32.PI), 0) }
+
+pub fn Canvas.ellipse(mut c: Canvas, x: f32, y: f32, rx: f32, ry: f32, s: Style) {
+    c.push(x, y, s.turn, rx, ry)
+    c.put(KIND_DISC, 0.0, 0.0, 1.0, 1.0, Style { turn: 0.0, ..s }, half2(0.0, std.f32.PI), 0)
+    c.pop()
+}
+
+/// `width` goes inward from the radius.
+pub fn Canvas.ring(mut c: Canvas, x: f32, y: f32, r: f32, width: f32, s: Style) {
+    c.put(KIND_DISC, x, y, r, r, s, half2(width, std.f32.PI), 0)
+}
+
+/// A part of a ring with round ends, from angle `from` to angle `to` in radians.
+pub fn Canvas.arc(mut c: Canvas, x: f32, y: f32, r: f32, width: f32, from: f32, to: f32, s: Style) {
+    let half = std.num.clamp((to - from).abs() * 0.5, 0.0, std.f32.PI)
+    c.put(KIND_DISC, x, y, r, r, Style { turn: s.turn + (from + to) * 0.5, ..s }, half2(width, half), 0)
+}
+
+pub fn Canvas.line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, s: Style) {
+    c.taper(x0, y0, x1, y1, width, width, s)
+}
+
+/// A line with round ends and a width at each end: a trail, a limb, a flame.
+/// A horizontal gradient runs from the first end to the second.
+pub fn Canvas.taper(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width0: f32, width1: f32, s: Style) {
+    let (dx, dy) = ((x1 - x0) * 0.5, (y1 - y0) * 0.5)
+    let (mx, my) = ((x1 + x0) * 0.5, (y1 + y0) * 0.5)
+    let (r0, r1) = (width0 * 0.5, width1 * 0.5)
+    if !c.moved {
+        c.store(KIND_LINE, mx, my, half2(r0, r1), dx.to_bits(), dy.to_bits(), s, 0, 0)
+        return
+    }
+    let f = c.frame
+    let k = (f.ax * f.by - f.ay * f.bx).abs().sqrt()
+    c.store(KIND_LINE, f.x + f.ax * mx + f.bx * my, f.y + f.ay * mx + f.by * my, half2(r0 * k, r1 * k),
+        (f.ax * dx + f.bx * dy).to_bits(), (f.ay * dx + f.by * dy).to_bits(), s, 0, 0)
+}
+
+/// A regular shape with `sides` corners. The first corner points up.
+pub fn Canvas.ngon(mut c: Canvas, x: f32, y: f32, r: f32, sides: u32, s: Style, rounding: f32 = 0.0) {
+    c.put(KIND_STAR, x, y, r, r, s, half2(sides.to_f32(), 2.0), half2(rounding, 0.0))
+}
+
+/// `sharp` is 0 for a regular polygon and 1 for thin rays.
+pub fn Canvas.star(mut c: Canvas, x: f32, y: f32, r: f32, tips: u32, sharp: f32, s: Style, rounding: f32 = 0.0) {
+    let n = tips.to_f32()
+    c.put(KIND_STAR, x, y, r, r, s, half2(n, 2.0 + (n - 2.0) * sharp), half2(rounding, 0.0))
+}
+
+/// A closed outline of `x, y` pairs, convex or not, in any order. 64 points or less: the GPU cost is points × area.
+pub fn Canvas.polygon(mut c: Canvas, points: [f32], s: Style, rounding: f32 = 0.0) {
+    c.outline_of(KIND_POLYGON, points, rounding, s)
+}
+
+/// Ground from `x0` to `x1`: `heights` have equal steps, and `base` is the bottom. Any number of
+/// points has the same low GPU cost, so use it for hills and waves in place of `polygon`.
+pub fn Canvas.ridge(mut c: Canvas, x0: f32, x1: f32, base: f32, heights: [f32], s: Style) {
+    let n = heights.len()
+    // The shader divides by the packed half width.
+    if n < 2 || x1 <= x0 || half((x1 - x0) * 0.5) == 0 { return }
+    let top = heights[0]
+    for h in heights { top = std.num.max(top, h) }
+    let mid = (top + base) * 0.5
+    let first = (c.points.len() / 2).to_u32()
+    for i in 0..n {
+        c.points.push(heights[i] - mid)
+        c.points.push(heights[std.num.min(i + 1, n - 1)] - mid)
+    }
+    c.put(KIND_RIDGE, (x0 + x1) * 0.5, mid, (x1 - x0) * 0.5, (top - base) * 0.5, s, first, n.to_u32())
+}
+
+/// A line through `x, y` pairs, with one glow and no joints.
+pub fn Canvas.path(mut c: Canvas, points: [f32], width: f32, s: Style) { c.outline_of(KIND_PATH, points, width * 0.5, s) }
+
+priv fn Canvas.outline_of(mut c: Canvas, kind: u32, points: [f32], r: f32, s: Style) {
+    let n = points.len() / 2
+    if n < 2 { return }
+    let (x0, x1) = (points[0], points[0])
+    let (y0, y1) = (points[1], points[1])
+    for i in 1..n {
+        x0 = std.num.min(x0, points[i * 2])
+        x1 = std.num.max(x1, points[i * 2])
+        y0 = std.num.min(y0, points[i * 2 + 1])
+        y1 = std.num.max(y1, points[i * 2 + 1])
+    }
+    let (mx, my) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5)
+    let first = (c.points.len() / 2).to_u32()
+    for i in 0..n {
+        c.points.push(points[i * 2] - mx)
+        c.points.push(points[i * 2 + 1] - my)
+    }
+    c.put(kind, mx, my, (x1 - x0) * 0.5 + r, (y1 - y0) * 0.5 + r, s, first, n.to_u32() | (half(r) << 16))
+}
+
+/// `fill` multiplies the image. White shows it as it is.
+pub fn Canvas.sprite(mut c: Canvas, image: Sprite, x: f32, y: f32, w: f32, h: f32, s: Style) {
+    c.put(KIND_SPRITE, x, y, w * 0.5, h * 0.5, s, image.at, image.size)
+}
+
+/// A panel or a frame of any size from one image: the corners keep their form, and the parts between them stretch.
+/// `cut` is the width of a corner in texels of the image, and `border` is its width in the picture.
+pub fn Canvas.panel(mut c: Canvas, image: Sprite, cut: u32, x: f32, y: f32, w: f32, h: f32, border: f32, s: Style) {
+    let (iw, ih) = (image.size & 0xffff, image.size >> 16)
+    let up: f32 = if c.base == 0 { 1.0 } else { -1.0 }
+    let (from_x, wide) = ([0u32, cut, iw - cut], [cut, iw - cut * 2, cut])
+    let (from_y, high) = ([0u32, cut, ih - cut], [cut, ih - cut * 2, cut])
+    let (at_x, size_x) = ([(border - w) * 0.5, 0.0, (w - border) * 0.5], [border, w - border * 2.0, border])
+    let (at_y, size_y) = ([(h - border) * 0.5, 0.0, (border - h) * 0.5], [border, h - border * 2.0, border])
+    c.push(x, y, s.turn)
+    for row in 0..3 {
+        for col in 0..3 {
+            let part = Sprite { at: image.at + from_x[col] + (from_y[row] << 16), size: wide[col] | (high[row] << 16) }
+            c.sprite(part, at_x[col], at_y[row] * up, size_x[col], size_y[row], Style { turn: 0.0, ..s })
+        }
+    }
+    c.pop()
+}
+
+/// A full-screen transition. It covers all, also the HUD.
+@derive(Copy, Eq)
+pub enum CoverShape { Iris, Wipe, Fade }
+
+@derive(Copy)
+pub struct Cover {
+    pub shape: CoverShape = .Iris
+    /// 0 shows the picture and 1 hides it.
+    pub amount: f32
+    pub color: Color = BLACK
+    /// The light on the border of an iris or a wipe.
+    pub edge: Color = CLEAR
+    /// The center of the iris, in HUD points.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Canvas.cover(mut c: Canvas, cover: Cover) { c.cover = if cover.amount > 0.0 { .Some(cover) } else { .None } }
+
+// Encoding.
+
+/// Applies the turn and the current frame, then stores one instance.
+@inline
+fn Canvas.put(mut c: Canvas, kind: u32, x: f32, y: f32, w: f32, h: f32, s: Style, p0: u32, p1: u32) {
+    let (sn, cs): (f32, f32) = if s.turn == 0.0 { (0.0, 1.0) } else { s.turn.sin_cos() }
+    if !c.moved {
+        c.store(kind, x, y, half2(w, h), half2(cs, sn), half2(-sn, cs), s, p0, p1)
+        return
+    }
+    let f = c.frame
+    c.store(kind, f.x + f.ax * x + f.bx * y, f.y + f.ay * x + f.by * y, half2(w, h),
+        half2(f.ax * cs + f.bx * sn, f.ay * cs + f.by * sn), half2(f.bx * cs - f.ax * sn, f.by * cs - f.ay * sn), s, p0, p1)
+}
+
+@inline
+priv fn Canvas.store(mut c: Canvas, kind: u32, x: f32, y: f32, size: u32, ax: u32, by: u32, s: Style, p0: u32, p1: u32) {
+    let way = if c.layer < WORLD_LAYERS { way_of(kind, s, p0) } else { WAY_ANY }
+    if c.layer < WORLD_LAYERS { c.choose(way, size) }
+    // All pipelines read a negative softness as solid, so the border does not depend on the order.
+    let soft = if way == WAY_PLAIN_SOLID || way == WAY_IMAGE_SOLID { -1.0 } else { s.soft }
+    let ramp: u32 = match s.gradient { .None => 0, .Vertical => 0x10, .Horizontal => 0x20, .Radial => 0x30 }
+    let add: u32 = if s.blend is .Add { FLAG_ADD } else { 0 }
+    let lit: u32 = if s.lit { FLAG_LIT } else { 0 }
+    let gloss = (std.num.clamp(s.gloss, 0.0, 1.0) * 255.0).to_u32() << 8
+    let extra = half(if kind == KIND_SPRITE { s.flash } else { s.bevel }) << 16
+    let b: [u32; 16] = [
+        x.to_bits(), y.to_bits(), size, ax
+        by, kind | ramp | add | lit | gloss | extra, half2(s.fill.r, s.fill.g), half2(s.fill.b, s.fill.a)
+        half2(s.to.r, s.to.g), half2(s.to.b, s.to.a), half2(s.edge.r, s.edge.g), half2(s.edge.b, s.edge.a)
+        half2(if kind == KIND_SPRITE { s.bevel } else { s.outline }, soft), half2(s.glow, s.glow_power), p0, p1
+    ]
+    append(mut c.buckets[c.layer], b)
+}
+
+/// The best pipeline for one shape.
+@inline
+priv fn way_of(kind: u32, s: Style, p0: u32) -> u32 {
+    if s.soft != 0.0 || s.glow != 0.0 || s.gloss != 0.0 { return WAY_ANY }
+    let solid = s.solid && s.blend is .Alpha && s.fill.a >= 1.0 && (s.gradient is .None || s.to.a >= 1.0)
+    if kind == KIND_BOX {
+        if p0 != 0 || s.lit || s.bevel != 0.0 || s.outline != 0.0 || s.gradient is .Radial { return WAY_ANY }
+        return if solid { WAY_PLAIN_SOLID } else { WAY_PLAIN }
+    }
+    if kind != KIND_SPRITE || s.flash != 0.0 || !(s.gradient is .None) { return WAY_ANY }
+    if solid { WAY_IMAGE_SOLID } else { WAY_IMAGE }
+}
+
+/// Adds a run when the pipeline of the layer changes. A small shape does not pay for a change:
+/// the first pipeline draws each shape with the same result.
+@inline
+priv fn Canvas.choose(mut c: Canvas, best: u32, size: u32) {
+    let old = c.ways[c.layer]
+    let way = best
+    if way == old { return }
+    if way != WAY_ANY && !c.many {
+        let (w, h) = halves(size)
+        if w * h * c.area < BIG {
+            if old == WAY_ANY { return }
+            way = WAY_ANY
+        }
+    }
+    c.ways[c.layer] = way
+    c.runs.push(Run { layer: c.layer, first: (c.buckets[c.layer].len() / STRIDE).to_u32(), way })
+}
+
+@inline
+priv fn append(mut to: Vec<u32>, words: [u32; 16]) {
+    to.reserve(STRIDE)
+    for w in words { to.push(w) }
+}
+
+/// Both numbers of `half2`. For normal numbers only.
+@inline
+fn halves(word: u32) -> (f32, f32) { (unhalf(word & 0xffff), unhalf(word >> 16)) }
+@inline
+priv fn unhalf(h: u32) -> f32 { if h & 0x7fff == 0 { 0.0 } else { std.f32.from_bits(((h & 0x7fff) << 13) + 0x3800_0000).abs() } }
+
+/// Two half floats in one word, as `pack2x16float` in WGSL.
+@inline
+fn half2(a: f32, b: f32) -> u32 { half(a) | (half(b) << 16) }
+
+/// The bits of the nearest 16-bit float. Too small gives 0, too large gives the largest one.
+@inline
+fn half(x: f32) -> u32 {
+    let bits = x.to_bits()
+    let size = bits & 0x7fff_ffff
+    let sign = (bits >> 16) & 0x8000
+    if size < 0x3880_0000 { return sign }
+    if size > 0x477f_e000 { return sign | 0x7bff }
+    sign | ((size - 0x3800_0000 + 0x0fff) >> 13)
+}

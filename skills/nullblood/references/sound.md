@@ -1,0 +1,70 @@
+# Sound: the way of work
+
+Contents: the first steps, one sound that is alive, the level of each sound, a small speaker, a full run, the files on a slow network, what only a person can say.
+
+The calls, the ready sounds (`jump`, `impact`, `pickup` and more: `tools/api audio Sound`), the files and the players of the music are in `docs/audio/README.md`. The best example is `games/slumberfell/sound_strike.blood`.
+
+You cannot hear. So measure each thing that a number can say, write what no person has heard, and give the person one short file for each question.
+
+## The first steps
+
+1. Write the ten sounds that a player hears most. For each one, write what the real thing has and yours does not. Example: `docs/showcase/sound.md`. Start with the sound that comes most often.
+2. Find a recording of the real thing, and put your sound beside it: `tools/listen ... --ref`. Look at the attack, the fall and the parts.
+3. Use recordings for the detail, and the synth for the click, the weight and the exact time.
+
+## One sound that is alive
+
+- It has parts that start at different times: a push, a contact, and what falls after it. The clothes of the hero go with each move.
+- It has 4 recordings or more, and the parts have different numbers of recordings. So the same pair comes back late.
+- A loop is not a beat. A cloak in the wind is many single sounds at uneven times above a soft loop.
+- It follows the rules of the game: a landing is as loud as the body goes down, not one sound for all heights.
+
+## The level of each sound
+
+Do not guess a volume from the code. A layer, a distance and a room change it. In Slumberfell two important sounds were nearly silent on a phone for a full day, and nobody saw it.
+
+1. Put a test place in the function that plays your facts, for a short time. It plays one fact each 3 s, at its volume in the game, with the loops at 0:
+
+```blood hear
+if w.t > 600 && w.t % 180 == 0 {
+    match w.t / 180 - 4 {
+        0 => audio.play(nullblood.audio.impact(.Stone, 0.8), 1.0)
+        1 => audio.play(nullblood.audio.step(.Grass), 0.5)
+        _ => {}
+    }
+}
+```
+
+2. Measure all of them in one command. The first one is at 12 s:
+
+```sh
+tools/build slumberfell
+tools/listen --game slumberfell --play '4300 idle' --saved settings.music=0 --each hit,step --every 3 --from 12
+```
+
+3. Put them in an order that you can defend, and change the volumes until the table has it. For a game with fights: a strike that hits, a hit on the hero, a warning, a landing, a step, the music on the way, the wind.
+   A step of 3 dB is clear. A strike is 10 dB or more above a step.
+4. Take the test place out. Keep the table in the docs of the game.
+
+## A small speaker
+
+**A phone speaker gives almost nothing below 400 Hz.** So judge a sound for the phone by its part above 400 Hz. The column `phone` starts at 300 Hz and falls softly below it, so it is a little too kind. If it is more than 8 dB below the other column, a phone loses the weight of the sound, or all of it.
+Add the same movement one or two octaves higher: a `.Triangle` layer from 400 to 170 Hz with some `drive` below a sine from 150 to 58 Hz.
+
+## A full run
+
+- Measure a walk, a fight and the loudest moment, each one with `settings.music=0`, with `settings.sound=0`, and with both. In a fight the strikes stay above the music.
+- **Measure a full run before you change the master** (`audio.levels`). A walk is quiet, and a fight is not. A strike already touches the limiter. So more master makes the steps louder, but not the strike, and the strike loses its force.
+  Compare three values on the same run. A full run near -20 LUFS and a boss fight near -16 LUFS are the values of the two showcase games.
+- The limiter holds the samples at -1.5 dBFS. The peaks between two samples can go to 0 dBFS. That is a known limit of `engine/audio/master.blood`.
+- A room comes from the numbers too. Play one strike in each room, and look at each 0.1 s of the fall. If two rooms differ by less than 3 dB after 0.3 s, a person cannot tell them apart.
+
+## The files on a slow network
+
+- Ask for the files in the order of need: steps and strikes, then the wind, then the players of the music.
+- `tools/listen --net 1.5` gives the sound of that start. The time of each file: `docs/audio/README.md`, `slow.mjs`.
+- Let the wind play alone first. Then the players are here for the first note.
+
+## What only a person can say
+
+If it is good, if it is too much, and if it is right for the place. Give two versions at the same loudness, because the louder one always seems better. Say what changed, and do not say that it is better.

@@ -1,0 +1,353 @@
+/// Broken rock on the steep walls: buttresses, ledges and blocks that break the outline, and the stones that fell from them.
+/// A height map gives a wall that is one smooth sheet. These pieces give it planes, edges and steps.
+namespace slumberfell
+
+/// One piece. The z axis of the piece is the way out of the wall. `at` is on the surface of the wall.
+@derive(Copy)
+pub struct Crag { pub at: math.Vec3, pub turn: math.Quat, pub size: f32, form: u64, bank: bool = false }
+
+/// The box of a stone in its piece: the middle, the size, and the turn around y.
+@derive(Copy)
+struct Part { at: math.Vec3, size: math.Vec3, turn: f32 }
+
+/// The land is a wall where it rises more than this for each meter.
+const WALL: f32 = 1.2
+/// The river cuts into softer land: its banks are lower, and rock comes out where they rise more than this.
+const BANK: f32 = 0.70
+/// Meters between two deep gaps in such a bank.
+const GAPS: f32 = 38.0
+/// Forms 0 to 3 stand on a wall. A stone of form 4 lies at its foot.
+const WALL_FORMS: u64 = 4
+const CRAG_FORMS: u64 = 5
+
+/// The shoulder at the left of the first picture. The camera looks down along this wall, so a flat sheet is only long lines there.
+/// x and z of the place, meters from the edge down to the top of the piece, size, form.
+const NEAR_CRAGS: [[f32; 5]; 7] = [[-302.6, 325.4, 0.2, 0.45, 0.0], [-302.6, 319.0, 0.6, 0.5, 0.0], [-302.6, 322.0, 1.6, 0.55, 0.0], [-302.0, 314.6, 1.0, 0.75, 1.0], [-301.2, 307.6, 0.6, 1.0, 0.0], [-299.6, 318.6, 9.0, 0.9, 2.0], [-299.2, 310.6, 12.0, 1.0, 1.0]]
+/// From the middle of a wall piece up to its top.
+const TOPS: [f32; 4] = [6.5, 6.5, 4.2, 4.8]
+
+/// All pieces of one form, as boxes. `cut_stone` cuts their corners.
+priv fn parts(form: u64) -> Vec<Part> {
+    let r = nullblood.feel.Rand.stream(71 + form.to_u32(), 5)
+    let out: Vec<Part> = []
+    match form {
+        // A buttress: tall stones side by side, the highest near the middle.
+        0 | 1 => {
+            let x: f32 = -4.8
+            let broad = form == 0
+            while x < 3.8 {
+                // A broad stone, then a narrow one: stones of one size look like masonry.
+                let wide = if broad { r.range(3.8, 5.0) } else { r.range(1.5, 2.3) }
+                let high = 13.5 - (x + wide * 0.5).abs() * r.range(0.6, 1.8)
+                let deep = if broad { r.range(4.6, 5.6) } else { r.range(3.2, 4.2) }
+                broad = !broad
+                out.push(Part { at: math.Vec3.new(x + wide * 0.5, high * 0.5 - 7.0, deep * 0.5 - 2.4), size: math.Vec3.new(wide * 1.12, high, deep), turn: r.range(-0.22, 0.22) })
+                x += wide * 0.92
+            }
+        }
+        // A ledge: wide stones, and each one lies farther back than the one below it.
+        2 => {
+            let y: f32 = -5.6
+            for high in [4.4f32, 1.5, 3.2, 0.9] {
+                out.push(Part { at: math.Vec3.new(r.range(-1.4, 1.4), y + high * 0.5, 0.4 - y * 0.30), size: math.Vec3.new(7.6 - y * 0.40, high * 1.06, 5.2), turn: r.range(-0.12, 0.12) })
+                y += high * 0.97
+            }
+        }
+        // A broken block: large pieces that moved apart.
+        3 => {
+            out.push(Part { at: math.Vec3.new(-1.0, -0.4, 0.2), size: math.Vec3.new(6.4, 9.0, 5.0), turn: -0.10 })
+            out.push(Part { at: math.Vec3.new(3.0, -2.0, 0.5), size: math.Vec3.new(3.2, 5.6, 4.6), turn: 0.24 })
+            out.push(Part { at: math.Vec3.new(2.5, 2.2, -0.5), size: math.Vec3.new(2.6, 3.2, 4.0), turn: -0.20 })
+        }
+        _ => out.push(Part { at: math.Vec3.ZERO, size: math.Vec3.new(2.2, 1.5, 1.7), turn: 0.0 })
+    }
+    out
+}
+
+/// The space behind a plane.
+@derive(Copy)
+struct Cut { n: math.Vec3, far: f32 }
+
+/// A box that flat planes cut: a stone with hard edges. `corners`: the planes that cut its corners. `edge` is 1 at the upper end of the stone and 0 at its foot.
+/// `keep`: only the first of these planes cut, for a lighter copy of the same stone. `rim`: a face of a large stone has a broken rim.
+priv fn cut_stone(size: math.Vec3, corners: u64, keep: u64, rim: bool, mut r: nullblood.feel.Rand) -> nullblood.r3d.Shape {
+    let half = size.scale(0.5)
+    let cuts: Vec<Cut> = []
+    for i in 0u64..6 + corners {
+        let away = if i < 6 { 1.0 } else { r.range(0.70, 0.94) }
+        let n = if i < 6 {
+            let s = if i % 2 == 0 { 1.0f32 } else { -1.0 }
+            let lean = math.Vec3.new(r.range(-0.22, 0.22), r.range(-0.10, 0.10), r.range(-0.18, 0.18))
+            lean.add(match i / 2 { 0 => math.Vec3.new(s, 0.0, 0.0), 1 => math.Vec3.new(0.0, s, 0.0), _ => math.Vec3.new(0.0, 0.0, s) })
+        } else { math.Vec3.new(r.range(-1.0, 1.0) / half.x, r.range(-0.8, 1.0) / half.y, r.range(-0.3, 1.0) / half.z) }
+        let n = n.normalize_or_zero()
+        if n.length() < 0.5 || i >= 6 + keep { continue }
+        cuts.push(Cut { n, far: away * (n.x.abs() * half.x + n.y.abs() * half.y + n.z.abs() * half.z) })
+    }
+    let s = nullblood.r3d.Shape.new()
+    for i in 0u64..cuts.len() {
+        let face = face_of(cuts, i, size.length())
+        if face.len() < 3 { continue }
+        let mid = math.Vec3.ZERO
+        for p in face { mid = mid.add(p.scale(1.0 / face.len().to_f32())) }
+        // A small stone has no broken rim, and so it needs fewer triangles.
+        let small = !rim || half.x < 1.0 && half.y < 1.0
+        // `u` is the distance to the edge of the face in meters. Each triangle has its own middle, because each edge has its own distance.
+        let first = s.count()
+        for p in face { let _ = s.vertex(p, soft_normal(cuts[i].n, p, half), if small { 1.0 } else { 0.0 }, 0.0, p.y / size.y + 0.5) }
+        let n = face.len().to_u32()
+        if small {
+            for k in 2u32..n { s.triangle(first, first + k - 1, first + k) }
+            continue
+        }
+        for k in 0u32..n {
+            let (p, q) = (face[k.to_u64()], face[((k + 1) % n).to_u64()])
+            let far = mid.sub(p).cross(q.sub(p)).length() / std.f32.max(q.sub(p).length(), 0.001)
+            let top = s.vertex(mid, soft_normal(cuts[i].n, mid, half), far, 0.0, mid.y / size.y + 0.5)
+            s.triangle(top, first + k, first + (k + 1) % n)
+        }
+    }
+    s
+}
+
+/// The normal of a face leans a little to the normal of a round stone, so the light changes across a large face and neighbor faces come together.
+priv fn soft_normal(n: math.Vec3, p: math.Vec3, half: math.Vec3) -> math.Vec3 {
+    n.add(math.Vec3.new(p.x / half.x, p.y / half.y, p.z / half.z).normalize_or_zero().scale(0.38)).normalize_or_zero()
+}
+
+/// The corners of the face on plane `i`: a large square that all other planes cut.
+priv fn face_of(cuts: [Cut], i: u64, reach: f32) -> Vec<math.Vec3> {
+    let c = cuts[i]
+    let a = c.n.cross(if c.n.y.abs() < 0.9 { math.Vec3.new(0.0, 1.0, 0.0) } else { math.Vec3.new(1.0, 0.0, 0.0) }).normalize_or_zero().scale(reach)
+    let b = c.n.cross(a)
+    let mid = c.n.scale(c.far)
+    let face: Vec<math.Vec3> = [mid.sub(a).sub(b), mid.add(a).sub(b), mid.add(a).add(b), mid.sub(a).add(b)]
+    for k in 0u64..cuts.len() {
+        if k == i { continue }
+        let next: Vec<math.Vec3> = []
+        for j in 0u64..face.len() {
+            let (p, q) = (face[j], face[(j + 1) % face.len()])
+            let (dp, dq) = (p.dot(cuts[k].n) - cuts[k].far, q.dot(cuts[k].n) - cuts[k].far)
+            if dp <= 0.0 { next.push(p) }
+            if dp * dq < 0.0 { next.push(p.add(q.sub(p).scale(dp / (dp - dq)))) }
+        }
+        face = next
+    }
+    face
+}
+
+pub fn crags(v: Valley) -> Vec<Crag> {
+    let out: Vec<Crag> = []
+    for n in NEAR_CRAGS {
+        let form = n[4].to_u64()
+        let y = v.height(n[0] - 5.0, n[1]) - n[2] - TOPS[form] * n[3]
+        out.push(Crag { at: math.Vec3.new(n[0], y, n[1]), turn: math.Quat.from_rotation_y(1.5 + n[0].sin() * 0.15).mul(math.Quat.from_rotation_z(tilt(n[0], n[1]))), size: n[3], form })
+    }
+    let steep = walls(v)
+    let built = blocks(v)
+    // The large pieces first: they need the room. The small ones are few and fill the gaps.
+    for size in [1.7f32, 1.1, 0.6] {
+        for p in steep {
+            let r = chance_at(p.x, p.y, (size * 100.0).to_u32())
+            if r.unit() < 0.4 * size { hang(mut out, v, built, p.x + r.range(-1.0, 1.0), p.y + r.range(-1.0, 1.0), size, mut r) }
+        }
+    }
+    for i in 0..out.len() { fall(mut out, v, out[i], mut chance_at(out[i].at.x, out[i].at.z, 7)) }
+    out
+}
+
+/// Chance from the place only: a change of the land moves no piece on another wall.
+priv fn chance_at(x: f32, z: f32, index: u32) -> nullblood.feel.Rand { nullblood.feel.Rand.at(67, (x.to_bits().to_u64() << 32) | z.to_bits().to_u64(), index) }
+
+/// The places where the land is a wall, one for each 2 m.
+priv fn walls(v: Valley) -> Vec<math.Vec2> {
+    let out: Vec<math.Vec2> = []
+    let z = -RIM + 8.0
+    while z < RIM - 8.0 {
+        let x = -RIM + 8.0
+        while x < RIM - 8.0 {
+            let s = v.at(x, z)
+            if s.gx * s.gx + s.gz * s.gz > WALL * WALL || rocky_bank(v, x, z) { out.push(math.Vec2.new(x, z)) }
+            x += 2.0
+        }
+        z += 2.0
+    }
+    out
+}
+
+/// A part of the steep bank of the river is bare rock, and the woods stand on the other parts.
+fn rocky_bank(v: Valley, x: f32, z: f32) -> bool {
+    // As in `trees`: the gate keeps its woods.
+    let s = v.unworn(x, z)
+    s.gx * s.gx + s.gz * s.gz > BANK * BANK && v.dry(x, z) < 34.0 && (x * 0.061 + 0.6).sin() + (z * 0.067 + 1.9).sin() > -0.35
+}
+
+/// The layers of the rock lean this much along the wall. It changes slowly, so one part of a cliff has one tilt.
+priv fn tilt(x: f32, z: f32) -> f32 { 0.13 * (x / 71.0 + 1.3).sin() + 0.10 * (z / 53.0).sin() }
+
+priv fn hang(mut out: Vec<Crag>, v: Valley, built: [Block], x: f32, z: f32, most: f32, mut r: nullblood.feel.Rand) {
+    let s = v.at(x, z)
+    let steep = std.f32.hypot(s.gx, s.gz)
+    let bank = steep < WALL
+    if bank && (most > 1.2 || !rocky_bank(v, x, z)) { return }
+    let (ox, oz) = (-s.gx / std.f32.max(steep, 0.01), -s.gz / std.f32.max(steep, 0.01))
+    let size = r.range(0.75, 1.1) * most
+    // The top of a piece is not above the land behind it, so nobody sees a tooth on the edge of a field.
+    let behind = v.height(x - ox * 7.0, z - oz * 7.0)
+    let at = math.Vec3.new(x, std.f32.min(s.y, behind - 5.0 * size), z)
+    // Deep gaps cut the long wall of a bank into parts.
+    if bank && gap(x, z, ox.abs() > oz.abs()) < 3.3 * size + 1.2 { return }
+    let drop = s.y - v.height(x + ox * 7.0, z + oz * 7.0)
+    if drop < if bank { 2.5 } else { 5.0 * std.f32.max(size, 1.0) } || behind < s.y + if bank { 2.0 } else { 3.0 } { return }
+    if v.way(x, z) < 2.5 || s.y < 1.0 || on_giant(v, x, z) || std.f32.hypot(x - BROW.x, z - BROW.z) < 1.0 + 11.0 * size { return }
+    // The masonry stands free.
+    for b in built {
+        let gap = b.at.sub(at)
+        if gap.x.abs() < b.half.x + 5.5 * size && gap.y.abs() < b.half.y + 6.5 * size && gap.z.abs() < b.half.z + 5.5 * size { return }
+    }
+    for c in out {
+        let to = c.at.sub(at)
+        // On a bank the height does not count: a person falls into the pocket between a stone and the one close above it.
+        if (if bank { std.f32.hypot(to.x, to.z) } else { to.length() }) < 6.6 * (c.size + size) * 0.5 { return }
+    }
+    let turn = math.Quat.from_rotation_y(std.f32.atan2(ox, oz) + r.range(-0.15, 0.15)).mul(math.Quat.from_rotation_z(tilt(x, z)))
+    let c = Crag { at, turn, size, form: r.below(WALL_FORMS.to_u32()).to_u64(), bank }
+    if bank {
+        // A bank is not steep enough to hide the lower side of a stone, so the piece goes down until no stone hangs in the air.
+        let air = c.air_below(v)
+        if air > 3.2 * size { return }
+        c.at.y -= std.f32.max(air, 0.0)
+    }
+    out.push(c)
+}
+
+/// Meters from the middle of the nearest gap. `along_z`: the wall runs along z.
+priv fn gap(x: f32, z: f32, along_z: bool) -> f32 {
+    let p = if along_z { z + 5.0 * (x * 0.09).sin() } else { x + 5.0 * (z * 0.09).sin() }
+    (((p + 6.0 * (p * 0.047).sin()) / GAPS).fract().abs() - 0.5).abs() * GAPS
+}
+
+/// The most meters of air below a lower corner at the front of a stone.
+priv fn Crag.air_below(c: Crag, v: Valley) -> f32 {
+    let most: f32 = -9.0
+    for p in parts(c.form) {
+        for side in [-0.46f32, 0.46] {
+            let corner = p.at.add(math.Quat.from_rotation_y(p.turn).mul_vec3(p.size.mul(math.Vec3.new(side, -0.42, 0.46))))
+            let at = c.at.add(c.turn.mul_vec3(corner.scale(c.size)))
+            most = std.f32.max(most, at.y - v.height(at.x, at.z))
+        }
+    }
+    most + 0.15
+}
+
+/// The stones that fell from a piece. They lie where the land is flat again.
+priv fn fall(mut out: Vec<Crag>, v: Valley, from: Crag, mut r: nullblood.feel.Rand) {
+    let way = from.turn.mul_vec3(math.Vec3.new(0.0, 0.0, 1.0))
+    let far: f32 = 0.0
+    while far < 14.0 {
+        let s = v.at(from.at.x + way.x * far, from.at.z + way.z * far)
+        if std.f32.hypot(s.gx, s.gz) < 0.7 { break }
+        far += 1.0
+    }
+    if far >= 14.0 { return }
+    for _ in 0u32..1 + r.below(3) {
+        let (along, more) = (r.range(-6.0, 6.0), r.range(-0.5, 2.0) + r.unit() * r.unit() * 11.0)
+        let (x, z) = (from.at.x + way.x * (far + more) + way.z * along, from.at.z + way.z * (far + more) - way.x * along)
+        let size = 0.35 + 1.7 * r.unit() * r.unit() * r.unit()
+        if v.open_ground(x, z) { continue }
+        let turn = math.Quat.from_rotation_y(r.range(0.0, std.f32.TAU)).mul(math.Quat.from_rotation_x(r.range(-0.35, 0.35)))
+        out.push(Crag { at: math.Vec3.new(x, v.height(x, z) + size * r.range(-0.1, 0.4), z), turn, size, form: WALL_FORMS })
+    }
+}
+
+fn show_crags(mut s: nullblood.r3d.Scene, look: nullblood.r3d.Look, all: [Crag]) {
+    let lists: [Vec<nullblood.r3d.Instance>; 5] = [[], [], [], [], []]
+    for c in all {
+        // The layers in the picture lie as the stones lie.
+        let along = c.turn.mul_vec3(math.Vec3.new(1.0, 0.0, 0.0))
+        // A long wall in one tone is a gray sheet: some of its pieces are darker.
+        let r = chance_at(c.at.x, c.at.z, 9)
+        let dark = if c.bank { 0.05 + 0.30 * r.unit() } else { 0.0 }
+        lists[c.form].push(nullblood.r3d.Instance { at: c.at, turn: c.turn, scale: math.Vec3.splat(c.size), data: math.Vec4.new(dark, 0.0, along.x * along.y, along.z * along.y) })
+    }
+    for form in 0u64..CRAG_FORMS { let _ = s.group(s.mesh_levels([crag_shape(form, true), crag_shape(form, false)]), lists[form], look) }
+}
+
+/// `near`: the form for the camera near by. The other one is lighter, for a small picture of it.
+priv fn crag_shape(form: u64, near: bool) -> nullblood.r3d.Shape {
+    let r = nullblood.feel.Rand.stream(83 + form.to_u32(), 7)
+    let shape = nullblood.r3d.Shape.new()
+    for p in parts(form) {
+        let turn = math.Quat.from_rotation_y(p.turn)
+        shape.add(cut_stone(p.size, 16, if form >= WALL_FORMS { 5 } else if near { 16 } else { 8 }, near, mut r), p.at, turn)
+        if form >= WALL_FORMS { continue }
+        // Small broken stones on the upper edges: without them each edge is one straight line.
+        for k in 0u32..4 {
+            let (long, side) = (r.range(0.5, 1.5), if k == 3 { 0.32f32 } else { r.range(-0.32, 0.32) })
+            let at = p.size.mul(math.Vec3.new(side, r.range(0.40, 0.47), if k == 3 { r.range(-0.2, 0.4) } else { r.range(0.12, 0.28) }))
+            let lie = math.Quat.from_rotation_y(r.range(-1.5, 1.5)).mul(math.Quat.from_rotation_z(r.range(-0.4, 0.4)))
+            let stone = cut_stone(math.Vec3.new(long, long * r.range(0.4, 0.8), long * 0.8), 5, if near { 2 } else { 0 }, false, mut r)
+            shape.add(stone, p.at.add(turn.mul_vec3(at)), turn.mul(lie))
+        }
+    }
+    shape
+}
+
+/// The hero cannot go through a stone.
+fn solid_crags(mut room: nullblood.phys.World, all: [Crag]) {
+    for c in all {
+        // The feet go over a small stone.
+        if c.form >= WALL_FORMS && c.size < SOLID_ROCK { continue }
+        for p in parts(c.form) {
+            // The planes cut the corners, so the box is a little smaller than the stone.
+            let _ = room.add(nullblood.phys.box3(p.size.scale(0.46 * c.size), c.turn.mul(math.Quat.from_rotation_y(p.turn))), c.at.add(c.turn.mul_vec3(p.at.scale(c.size))), 0.0)
+        }
+    }
+}
+
+/// The surface of a wall piece. It needs `ground_map`, `OLD_STONE` and `ROCK_FACES`. `uv.x`: meters to the edge of the face, `edge`: 0 at the foot.
+/// `data`: how dark the piece is, 1 for a round rock with no broken rim, and the slope of the layers.
+const CRAG_CODE: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    // The layers lie as the pieces lie.
+    let q = vec3f(in.world.x, in.world.y - dot(in.world.xz, in.data.zw), in.world.z);
+    let dx = in.world_dx - vec3f(0, dot(in.world_dx.xz, in.data.zw), 0); let dy = in.world_dy - vec3f(0, dot(in.world_dy.xz, in.data.zw), 0);
+    // Most faces look to one side. A sharper normal gives them one read of a picture in place of two or three.
+    let side = in.normal * in.normal * in.normal;
+    let line = ground_on(q / 6, dx * 0.233, dy * 0.233, side, 1);
+    var faces = rock_faces(q / 5.5, dx / 5.5, dy / 5.5, side);
+    let pixel = max(length(in.world_dx), length(in.world_dy));
+    // Near the camera: flat chips of 10 to 50 cm, longer than high, as the layers break.
+    var fine = 0.45; var grain = vec3f(1);
+    let close = smoothstep(0.030, 0.008, pixel);
+    if (close > 0) {
+        let k = vec3f(0.48, 0.87, 0.48);
+        let small = rock_faces(q * k + 0.3, dx * k, dy * k, side);
+        fine = mix(fine, small.w, close); faces = vec4f(faces.xyz + small.xyz * vec3f(0.35, 0.60, 0.35) * close, faces.w);
+        // The picture again, three times smaller: without it a stone beside the camera is blurred.
+        let here = smoothstep(0.005, 0.002, pixel);
+        if (here > 0) { grain = mix(grain, 0.45 + 4.4 * ground_on(q.zyx / 1.9, dx.zyx / 1.9, dy.zyx / 1.9, side.zyx, 1).rgb, here * 0.7); }
+    }
+    // The edge of a stone is broken. A rim of one pixel is a line of dots, so it goes away.
+    let chip = smoothstep(0.20, 0.0, in.uv.x + in.data.y + (faces.w - 0.45) * 0.5 + (fine - 0.45) * 0.12) * smoothstep(0.10, 0.03, abs(in.uv_dx.x) + abs(in.uv_dy.x));
+    let t = vec4f(line.rgb * vec3f(2.55, 2.06, 1.50) * (0.60 + 0.38 * faces.w + 0.44 * fine) * (1 - 0.18 * saturate(in.normal.y)) * grain, 0.12 + 0.5 * line.a + 0.3 * faces.w + 0.25 * fine);
+    let old = old_stone(in, t, 1.0, 0.20);
+    let high = 0.55 * ground_smooth(q / 6, ground_texels(dx / 6, dy / 6), side, 1) - 0.16 * chip;
+    // A piece of a bank has its own tone (`data.x`), and it is dark and wet where it comes out of the shore.
+    var tone = vec3f(1);
+    if (in.data.x > 0) {
+        let damp = smoothstep(2.4, 0.2, in.world.y - land_near(in.world.xz) + 1.2 * (faces.w - 0.5));
+        tone = mix(vec3f(1), vec3f(0.52, 0.47, 0.42), in.data.x * 2) * (1 - 0.45 * damp);
+    }
+    // The ground gives light to a face that looks down.
+    let base = normalize(old.normal - faces.xyz * 0.5 + vec3f(0, 1.3 * saturate(-in.normal.y), 0));
+    // Moss covers the bumps. It turns the normal back and does not change the height: its hard edge would be a step, and a line of dots.
+    (*s).normal = mix(ground_bump(base, in.world_dx, in.world_dy, high * 0.32), old.normal, old.green);
+    // The foot of a tall stone is in the gap between its neighbours.
+    (*s).color = old.color * tone * mix(vec3f(1), vec3f(1.22, 0.90, 0.60), old.green) * mix(0.66, 0.95, smoothstep(0.0, 0.6, in.edge + in.data.y)) * (1 + 0.22 * chip);
+    (*s).metal = 0;
+    (*s).air = vale_air(in.world);
+    (*s).occlusion = mix(0.80, 1.0, smoothstep(0.05, 0.6, t.a));
+    (*s).rough = mix(0.88, 0.40, old.wet * (1 - old.green));
+}
+"

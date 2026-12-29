@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+// Put a new result file into the page about the engine: tools/engine-facts bench/results/<commit>.json [--write]
+// A fact with `from` in site/engine/facts.json gets the middle of the runs. Without --write it only shows the changes.
+// After a write, tools/engine-check runs.
+// "measured" needs three clean runs. A time that includes the processor also needs a quiet computer.
+// The texts do not change. `holds` of a chart lists what its sentence says, and tools/engine-check fails when that is no longer true.
+import { spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
+import { root } from './lib/files.mjs'
+
+const [file, flag] = process.argv.slice(2)
+if (!file || (flag && flag !== '--write')) { console.error('Usage: tools/engine-facts <results.json> [--write]'); process.exit(2) }
+const path = join(root, 'site/engine/facts.json')
+const page = JSON.parse(readFileSync(path, 'utf8'))
+const runs = JSON.parse(readFileSync(file, 'utf8')).filter((r) => r.status === 'ok' && !r.smoke)
+const get = (object, keys) => keys.split('.').reduce((o, k) => o?.[k], object)
+
+let changed = 0
+for (const [id, fact] of Object.entries(page.facts)) {
+  const { from } = fact
+  if (!from) continue
+  const rows = runs.filter((r) => r.scene === from.scene && (!from.n || r.n === from.n) && (!from.game || r.game === from.game) && (!from.variant || r.variant === from.variant))
+    .map((r) => ({ run: r, side: from.rival ? r.rivals?.[from.rival] : r }))
+    .filter(({ side }) => side && (!from.rival || side.status === 'ok') && [get(side, from.path)].flat().every(Number.isFinite))
+  if (!rows.length) { console.log(`${id}: not in this file`); continue }
+  const values = rows.flatMap(({ side }) => get(side, from.path)).map((v) => v * (from.scale ?? 1)).sort((a, b) => a - b)
+  const middle = values[Math.floor(values.length / 2)]
+  const value = fact.unit === 'ms' ? Number(middle.toFixed(middle < 10 ? 2 : 1)) : Math.round(middle)
+  // The GPU was alone in each run. Other programs change only the times of the processor.
+  const timed = /^(serialMs|cpuMs|stepMs|frameMs|race|starts|firstFrameMs)/.test(from.path)
+  const busy = timed && rows.some(({ run, side }) => run.busy || side.busy)
+  const unknown = timed && !busy && rows.some(({ run }) => run.busy == null)
+  const dirty = rows.some(({ run }) => run.dirty)
+  const next = {
+    value, state: rows.length >= 3 && !busy && !unknown && !dirty ? 'measured' : 'provisional', source: relative(root, resolve(file)),
+    conditions: `${from.where}, ${values.length === 1 ? 'one run' : `median of ${values.length} runs`}${busy ? ', other programs running' : ''}${unknown ? ", we didn't record the load" : ''}${dirty ? ', with local edits' : ''}`,
+  }
+  if (Object.keys(next).some((k) => next[k] !== fact[k])) changed++
+  console.log(`${id}: ${fact.value} -> ${value} ${fact.unit} (${values[0].toPrecision(3)} to ${values.at(-1).toPrecision(3)}), ${next.state}`)
+  Object.assign(fact, next)
+}
+console.log(`${changed} facts change`)
+if (flag) {
+  page.date = new Date(runs[0].time).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })
+  writeFileSync(path, `${JSON.stringify(page, null, 1)}\n`)
+  process.exit(spawnSync(join(root, 'tools/engine-check'), { stdio: 'inherit' }).status)
+}

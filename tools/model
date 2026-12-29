@@ -1,0 +1,49 @@
+#!/usr/bin/env node
+// See a 3D model from four sides in one picture: tools/model <name> [name...]
+// <name> is a function in any game: `pub fn lantern() -> nullblood.model.Model`. Two games with one name: tools/model gloam.lantern
+// The picture is .build/model/<name>.png, one for each name. It has a measuring rod, the size, the triangles and the draw calls.
+// --night: one warm lamp in the dark. --quality 1: as on a phone. --list: all models of all games.
+// --view 0-3: one view only, large (three quarters, front, side, above).
+// --turn: eight sides, 45 degrees between them, with no perspective, in squares with names. A folder: .build/model/<name>-turn/all.png, and 0.png to 315.png, large.
+//   With a concept also 0-plain.png and so on: the same pair with no lines.
+// --ref FOLDER: the same with the concept beside the model, at the same scale and in the same squares, and the outline of the concept over the model.
+//   The folder has pictures with the angle as the name (0.png, 90.png; at 90 the nose points left), or a row of views in one picture (0-45-90-135.png), and marks.json: read skills/nullblood/references/likeness.md
+//   --part 1.5-1.7: only what is between these heights in meters, larger. For a face.
+import { join } from 'node:path'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+import { hold } from './lib/hold.mjs'
+import { allModels, buildSheet, readConcept, takeRulers, takeSheet, takeTurn } from './lib/sheet.mjs'
+import { underGPU } from './harness/run.mjs'
+
+const { values: o, positionals: names } = args(import.meta.url, {
+  allowPositionals: true,
+  options: {
+    night: { type: 'boolean', default: false }, quality: { type: 'string', default: '2' },
+    view: { type: 'string' }, list: { type: 'boolean', default: false }, built: { type: 'boolean', default: false },
+    turn: { type: 'boolean', default: false }, ref: { type: 'string' }, part: { type: 'string' },
+  },
+})
+const models = allModels()
+if (o.list) { console.log(models.join('\n')); process.exit(0) }
+const found = names.map(name => models.filter(m => m === name || m.endsWith('.' + name)))
+if (!names.length || found.some(f => f.length !== 1) || !/^[0-3]$/.test(o.quality) || (o.view !== undefined && !/^[0-3]$/.test(o.view))) {
+  const twice = found.find(f => f.length > 1)
+  console.error(twice ? `More than one: ${twice.join(', ')}` : `Usage: tools/model <name> [name...]. Models: ${models.join(', ') || 'none'}`)
+  process.exit(2)
+}
+let concept
+if ((o.turn || o.ref !== undefined) && (o.night || o.view !== undefined)) { console.error('tools/model: --turn and --ref have their own light and their own views. Leave out --night and --view'); process.exit(2) }
+if (o.part !== undefined && o.ref === undefined) { console.error('tools/model: --part is for --ref'); process.exit(2) }
+if (o.ref !== undefined) {
+  if (names.length > 1) { console.error('tools/model: --ref is for one model'); process.exit(2) }
+  try { concept = readConcept(o.ref, join(root, '.build/model', `${names[0]}-turn`), o.part) } catch (e) { console.error(`tools/model: ${e.message}`); process.exit(2) }
+  if (!concept.marks) { await takeRulers(join(root, '.build/model', `${names[0]}-turn`), concept); process.exit(2) }
+}
+if (!o.built) { hold('models'); buildSheet(found.flat()) }
+await underGPU(['--built'], true)
+const codes = await Promise.all(names.map((name, i) => {
+  const seed = i * 2 + (o.night ? 1 : 0), out = join(root, '.build/model', name)
+  return o.turn || concept ? takeTurn({ out: `${out}-turn`, seed, quality: o.quality, concept }) : takeSheet({ out: `${out}${o.night ? '-night' : ''}.png`, seed, quality: o.quality, view: o.view })
+}))
+process.exitCode = Math.max(...codes)

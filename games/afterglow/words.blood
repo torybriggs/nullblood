@@ -1,0 +1,577 @@
+/// The words over the picture: one function for each screen. It reads the world and changes only `Ui`.
+namespace afterglow
+
+const CHAPTERS: [str; 4] = ["Windfarm", "Quarry", "Drowned city", "Summit"]
+/// Seconds.
+const SPLIT_TIME: f32 = 2.6
+const FOUND_TIME: f32 = 1.6
+const COUNT_TIME: f32 = 0.55
+
+fn draw_words(mut c: nullblood.r2d.Canvas, mut ui: afterglow.ui.Ui, w: World, ride: afterglow.ride.State, f: afterglow.art.Frame) {
+    c.hud()
+    let (wide, high) = c.hud_size()
+    if ui.rides != w.rides {
+        ui.rides = w.rides
+        ui.calls.clear()
+        ui.found = 0.0
+    }
+    ui.calls.read(f.facts, f.dt)
+    ui.found -= f.dt
+    for e in f.facts { if e is .Cell { .. } { ui.found = FOUND_TIME } }
+    match w.screen {
+        .Ride => draw_ride(mut c, ui, w, ride, wide, high)
+        .Levels => draw_map(mut c, w, wide, high)
+        .Title => draw_title(mut c, mut ui, w, wide, high)
+        .Pause => draw_pause(mut c, mut ui, w, wide, high)
+        .Result => draw_result(mut c, mut ui, w, wide, high)
+    }
+}
+
+/// Seconds since this screen came.
+priv fn World.age(w: World) -> f32 { (w.tick - w.since).to_f32() / 60.0 }
+
+fn draw_ride(mut c: nullblood.r2d.Canvas, ui: afterglow.ui.Ui, w: World, s: afterglow.ride.State, wide: f32, high: f32) {
+    let u = afterglow.ui.em(wide, high)
+    let touch = w.grip.touch || w.thumbs == 1
+    let (tall, low) = (wide < high, high < 480.0)
+    let card = w.cards[w.index.to_u64()]
+    let left = std.f32.max(u * 1.6, c.safe[3])
+    let right = wide - std.f32.max(u * 1.6, c.safe[1])
+    let top = std.f32.max(u * 1.1, c.safe[0])
+    let soot = afterglow.ui.SOOT
+    // Shade only where the words are.
+    c.ellipse(0.0, 0.0, u * 22.0, u * 10.0, nullblood.r2d.Style { fill: soot.alpha(0.8), to: soot.alpha(0.0), gradient: .Radial })
+    c.rect(wide * 0.5, u * 2.6, wide, u * 5.2, nullblood.r2d.Style { fill: soot.alpha(0.55), to: soot.alpha(0.0), gradient: .Vertical })
+
+    let size = u * (if low { 2.7 } else { 3.4 })
+    let _ = afterglow.ui.clock(mut c, s.time, left, top + size * 0.72, size, afterglow.ui.HOT)
+    let medal: afterglow.ui.Medal = if s.time <= card.gold { .Gold } else if s.time <= card.silver { .Silver } else if s.time <= card.bronze { .Bronze } else { .None }
+    if medal != .None {
+        let y = top + size * 0.72 + u * 1.3
+        let late = card.time(medal) - s.time < 3.0
+        afterglow.ui.medal(mut c, medal, left + u * 0.68, y, u * 0.68)
+        let _ = afterglow.ui.clock(mut c, card.time(medal), left + u * 1.8, y + u * 0.45, u * 1.3, if late { afterglow.ui.SIGNAL } else { afterglow.ui.CREAM })
+    }
+
+    // The line from the start to the finish.
+    let span = if tall { wide * 0.3 } else { std.f32.min(u * 34.0, wide * (if touch { 0.36 } else { 0.44 })) }
+    let from = if tall { wide * 0.42 } else { (wide - span) * 0.5 }
+    draw_progress(mut c, w, s, from, top + u * 0.7, span, u)
+    let age = (w.tick - w.split_at).to_f32() / 60.0
+    if w.split is .Some(d) && age < SPLIT_TIME { draw_split(mut c, d, from + span * 0.5, top + u * 2.9, u) }
+
+    let cells = if touch && !tall { afterglow.ui.Pads.of(wide, high).again.x - 22.0 - u * 1.2 } else { right }
+    let _ = afterglow.ui.pips(mut c, s.cells, cells - u * 2.68, top + u * 0.7, u * 1.3)
+    if ui.found > 0.0 { let _ = afterglow.ui.shout(mut c, "Cell found", cells, top + u * 2.7, u * 1.4, afterglow.ui.VERDIGRIS.alpha(std.f32.min(ui.found * 6.0, 1.0)), .Right) }
+
+    // The thumbs own both corners, so the dial goes to the middle. On a tall page the bike is there, so it goes below the time.
+    let time = w.tick.to_f32() / 60.0
+    let bottom = high - std.f32.max(u * 1.1, c.safe[2])
+    if !touch { afterglow.ui.dial(mut c, s, left, bottom, u * 10.4, time) } else if tall { afterglow.ui.dial(mut c, s, left, top + u * 10.0, u * 6.4, time) } else { afterglow.ui.dial(mut c, s, wide * 0.5 - u * 5.0, bottom, u * 7.2, time) }
+
+    let (cx, cy) = if touch && tall { (left, top + u * 11.6) } else if touch || tall || low { (left, top + u * 5.6) } else { (wide * 0.36, high * 0.13) }
+    ui.calls.draw(mut c, cx, cy, u * (if tall || low { 0.82 } else { 1.0 }), wide - cx - u)
+
+    if s.phase == .Ready { draw_plate(mut c, w, s, touch, wide, high, u) }
+    if touch { afterglow.ui.Pads.of(wide, high).draw(mut c, w.grip.thumbs) }
+}
+
+/// Start, relays and finish as a thin line. It is lit up to the bike.
+priv fn draw_progress(mut c: nullblood.r2d.Canvas, w: World, s: afterglow.ride.State, x: f32, y: f32, wide: f32, u: f32) {
+    let (x0, far) = (w.level.start.x, std.f64.max(w.level.finish.x - w.level.start.x, 1.0))
+    let done = s.phase == .Finished
+    let k = if done { 1.0 } else { std.f64.clamp((s.chassis.x - x0) / far, 0.0, 1.0).to_f32() }
+    c.rect(x + wide * 0.5, y, wide, 2.0, nullblood.r2d.Style.of(afterglow.ui.CREAM.alpha(0.5)))
+    if k > 0.0 { c.rect(x + wide * k * 0.5, y, wide * k, 2.4, nullblood.r2d.Style { fill: afterglow.ui.FILAMENT, edge: afterglow.ui.FILAMENT, glow: 7.0, glow_power: 0.7 }) }
+    let r = u * 0.34
+    for i in 0..w.level.relays.len() {
+        let at = x + wide * ((w.level.relays[i].x - x0) / far).to_f32()
+        let on = done || i.to_i32() <= s.relay
+        c.circle(at, y, r, if on { nullblood.r2d.Style { fill: afterglow.ui.HOT, edge: afterglow.ui.FILAMENT, glow: u * 0.7, glow_power: 0.8 } } else { nullblood.r2d.Style { fill: afterglow.ui.SOOT, edge: afterglow.ui.CREAM, outline: 2.0 } })
+    }
+    c.round_rect(x + wide, y, r * 1.9, r * 1.9, 1.5, if done { nullblood.r2d.Style { fill: afterglow.ui.HOT, edge: afterglow.ui.FILAMENT, glow: u * 0.7, glow_power: 0.8 } } else { nullblood.r2d.Style { fill: afterglow.ui.SOOT, edge: afterglow.ui.CREAM, outline: 2.0 } })
+    c.round_rect(x + wide * k, y, 3.2, u * 1.1, 1.6, nullblood.r2d.Style.of(nullblood.r2d.WHITE))
+}
+
+/// "+0.42 ahead": the time to the ghost at the last relay.
+priv fn draw_split(mut c: nullblood.r2d.Canvas, d: f64, x: f32, y: f32, u: f32) {
+    let ink = if d >= 0.0 { afterglow.ui.VERDIGRIS } else { afterglow.ui.SIGNAL }
+    let size = u * 1.6
+    c.round_rect(x, y, u * 8.6, u * 2.1, u * 0.2, nullblood.r2d.Style.of(afterglow.ui.SOOT.alpha(0.78)))
+    let pen = x - u * 3.7
+    pen += afterglow.ui.poster(mut c, if d >= 0.0 { "+" } else { "-" }, pen, y + size * 0.34, size, ink) + u * 0.15
+    pen += afterglow.ui.clock(mut c, d.abs(), pen, y + size * 0.34, size, ink)
+    let _ = afterglow.ui.poster(mut c, if d >= 0.0 { "ahead" } else { "behind" }, pen + u * 0.4, y + size * 0.34, size, ink)
+}
+
+/// The name of the level until the first input. The first level also shows the controls: the only help text in a ride.
+priv fn draw_plate(mut c: nullblood.r2d.Canvas, w: World, s: afterglow.ride.State, touch: bool, wide: f32, high: f32, u: f32) {
+    let card = w.cards[w.index.to_u64()]
+    let low = high < 480.0
+    let size = std.f32.min(u * (if low || wide < high { 2.4 } else { 3.2 }), wide * 0.09)
+    let y = high * (if low { 0.17 } else if wide < high { 0.31 } else { 0.18 })
+    let help = w.index == 0 && s.relay < 0
+    c.ellipse(wide * 0.5, y + size * 1.5, u * 34.0, u * (if help { 10.0 } else { 7.0 }), nullblood.r2d.Style { fill: afterglow.ui.SOOT.alpha(0.85), to: afterglow.ui.SOOT.alpha(0.0), gradient: .Radial })
+    if help { c.round_rect(wide * 0.5, y + size * 1.3 + u * 6.8, std.f32.min(wide * 1.1, u * 62.0), u * 9.0, u * 3.0, nullblood.r2d.Style { fill: afterglow.ui.SOOT.alpha(0.5), soft: u * 2.5 }) }
+    let bw = afterglow.ui.poster_width(c, card.name, size) + size * 1.7
+    let _ = afterglow.ui.board(mut c, card.name, (wide - bw) * 0.5, y, size)
+    let _ = afterglow.ui.sign(mut c, card.tagline, wide * 0.5, y + size * 1.3 + u * 1.9, u * 1.4, afterglow.ui.CREAM, .Center)
+    if help { draw_controls(mut c, w.grip.pad, touch, wide, y + size * 1.3 + u * 4.2, u * 1.1) }
+}
+
+/// One line with all controls, in two lines on a narrow page.
+priv fn draw_controls(mut c: nullblood.r2d.Canvas, pad: bool, touch: bool, wide: f32, y: f32, u: f32) {
+    let words: [str; 6] = ["Ride", "Brake and charge", "Lean", "Surge", "Hop, trick in the air", "Back to relay"]
+    let total: f32 = 0.0
+    for i in 0u64..6 { total += control(mut c, pad, touch, i, words[i], -9999.0, y, u) + u * 1.8 }
+    let lines: u64 = if total > wide * 0.94 { if total > wide * 1.8 { 3 } else { 2 } } else { 1 }
+    let each = 6 / lines
+    for l in 0..lines {
+        let w: f32 = -u * 1.8
+        for i in l * each..(l + 1) * each { w += control(mut c, pad, touch, i, words[i], -9999.0, y, u) + u * 1.8 }
+        let pen = (wide - w) * 0.5
+        for i in l * each..(l + 1) * each { pen += control(mut c, pad, touch, i, words[i], pen, y + l.to_f32() * u * 2.3, u) + u * 1.8 }
+    }
+}
+
+/// One control: its keys and its word. It gives the width.
+priv fn control(mut c: nullblood.r2d.Canvas, pad: bool, touch: bool, i: u64, word: str, x: f32, y: f32, u: f32) -> f32 {
+    let pen = x + keys(mut c, pad, touch, i, x, y, u * 0.9) + u * 0.5
+    pen += afterglow.ui.sign(mut c, word, pen, y + u * 0.38, u * 1.1, afterglow.ui.CREAM)
+    pen - x
+}
+
+/// The keys of a control for this player: 0 gas, 1 brake, 2 lean, 3 surge, 4 hop, 5 relay. `k` is the size of a key.
+priv fn keys(mut c: nullblood.r2d.Canvas, pad: bool, touch: bool, i: u64, x: f32, y: f32, k: f32) -> f32 {
+    if touch && i > 2 {
+        let w = afterglow.ui.key(mut c, "", x, y, k)
+        let (at, ink) = (x + w - k * 0.8, afterglow.ui.DARK)
+        match i { 3 => afterglow.ui.bolt(mut c, at, y, k * 0.5, ink), 4 => afterglow.ui.leap(mut c, at, y, k * 0.5, ink), _ => afterglow.ui.again(mut c, at, y, k * 0.42, ink) }
+        return w
+    }
+    if i == 2 && !pad {
+        let w = afterglow.ui.arrow_key(mut c, 3, x, y, k) + k * 0.25
+        return w + afterglow.ui.arrow_key(mut c, 1, x + w, y, k)
+    }
+    if i < 2 && !pad { return afterglow.ui.arrow_key(mut c, if i == 0 { 0 } else { 2 }, x, y, k) }
+    let name = if pad { match i { 0 => "RT", 1 => "LT", 2 => "LS", 3 => "A", 4 => "X", _ => "Y" } } else { match i { 3 => "Space", 4 => "X", _ => "R" } }
+    afterglow.ui.key(mut c, name, x, y, k)
+}
+
+/// The four tricks and how to do them, for the pause. `y` is the middle of the first line.
+priv fn draw_tricks(mut c: nullblood.r2d.Canvas, pad: bool, touch: bool, x: f32, y: f32, u: f32) {
+    let names: [str; 4] = ["No-hander", "Superman", "Tabletop", "Kiss of death"]
+    // The key before the hop: 1 brake, 3 surge.
+    let first: [u64; 4] = [0, 0, 1, 3]
+    let _ = afterglow.ui.sign(mut c, "In the air", x, y + u * 0.4, u * 1.15, afterglow.ui.DIM)
+    for i in 0u64..4 {
+        let at = y + u * 2.3 * (i + 1).to_f32()
+        let _ = afterglow.ui.sign(mut c, names[i], x, at + u * 0.42, u * 1.25, afterglow.ui.CREAM)
+        let pen = x + u * 8.4
+        if first[i] > 0 { pen += keys(mut c, pad, touch, first[i], pen, at, u) + u * 0.3 }
+        pen += keys(mut c, pad, touch, 4, pen, at, u) + u * 0.6
+        let _ = afterglow.ui.sign(mut c, if i == 0 { "tap" } else { "hold" }, pen, at + u * 0.42, u * 1.2, afterglow.ui.DIM)
+    }
+}
+
+/// Dark ground for the words at the left. The picture stays free at the right. A tall page has it at the top and at the
+/// bottom, `head` and `foot` high, or everywhere when there is no room between them.
+priv fn draw_ground(mut c: nullblood.r2d.Canvas, reach: f32, wide: f32, high: f32, head: f32 = 0.0, foot: f32 = 0.0) {
+    let soot = afterglow.ui.SOOT
+    if wide < high {
+        if foot <= 0.0 {
+            c.rect(wide * 0.5, high * 0.5, wide, high, nullblood.r2d.Style.of(soot.alpha(0.66)))
+            return
+        }
+        c.rect(wide * 0.5, head * 0.5, wide, head, nullblood.r2d.Style { fill: soot.alpha(0.85), to: soot.alpha(0.0), gradient: .Vertical })
+        c.rect(wide * 0.5, high - foot * 0.5, wide, foot, nullblood.r2d.Style { fill: soot.alpha(0.0), to: soot.alpha(0.92), gradient: .Vertical })
+        return
+    }
+    let edge = wide * reach * 1.12
+    // One shape: two of them show a seam.
+    c.rect(edge * 0.5, high * 0.5, edge, high, nullblood.r2d.Style { fill: soot.alpha(0.96), to: soot.alpha(0.0), gradient: .Horizontal })
+}
+
+fn draw_title(mut c: nullblood.r2d.Canvas, mut ui: afterglow.ui.Ui, w: World, wide: f32, high: f32) {
+    let s = w.sheet(wide, high)
+    draw_ground(mut c, 0.78, wide, high, s.top + s.logo * 0.4, high - s.first + s.step * 2.2)
+    ui.logo.draw(mut c, s.left - s.logo * 0.0078, s.top + s.em * 0.4, s.logo, w.age())
+    draw_rows(mut c, mut ui, w, s, s.top + s.em * 0.4 + s.logo * 0.157)
+}
+
+fn draw_pause(mut c: nullblood.r2d.Canvas, mut ui: afterglow.ui.Ui, w: World, wide: f32, high: f32) {
+    draw_ground(mut c, 0.84, wide, high)
+    let s = w.sheet(wide, high)
+    let size = s.em * (if s.low { 1.9 } else { 2.5 })
+    let _ = afterglow.ui.board(mut c, w.cards[w.index.to_u64()].name, s.left, s.top, size)
+    if !s.low { let _ = afterglow.ui.sign(mut c, "Paused", s.left + s.em * 0.1, s.top + size * 1.3 + s.em * 1.5, s.em * 1.2, afterglow.ui.DIM) }
+    draw_rows(mut c, mut ui, w, s, s.first - s.step * 0.6)
+    if w.menu.settings { return }
+    let (pad, touch) = (w.grip.pad, w.grip.touch || w.thumbs == 1)
+    if s.tall {
+        let y = s.first + s.step * 5.5 + s.em * 1.6
+        if y + s.em * 10.4 < high { draw_tricks(mut c, pad, touch, s.left, y, s.em) }
+    } else {
+        let u = std.f32.min(s.em, high / 26.0)
+        let (x, y) = (std.f32.max(s.left + s.em * 17.0, wide * 0.34), s.first)
+        c.round_rect(x + u * 7.9, y + u * 4.6, u * 18.6, u * 13.0, u * 0.5, nullblood.r2d.Style.of(afterglow.ui.SOOT.alpha(0.72)))
+        draw_tricks(mut c, pad, touch, x, y, u)
+    }
+}
+
+/// The rows of a menu are lamps on a wire. `feed`: where the wire starts.
+priv fn draw_rows(mut c: nullblood.r2d.Canvas, mut ui: afterglow.ui.Ui, w: World, s: afterglow.ui.Sheet, feed: f32) {
+    let (acts, n) = w.rows()
+    let u = s.em
+    let last = s.row(n - 1).y
+    let age = w.age()
+    ui.run_lamp(w.menu.row.to_f32(), w.tick, age < 0.05)
+    let lit = s.first + ui.lamp * s.step
+    // A warm light lies on the selected row.
+    let reach = std.f32.min(u * 24.0, s.width() * 0.9)
+    c.rect(s.left + reach * 0.5, lit, reach, s.step * 0.9, nullblood.r2d.Style { fill: afterglow.ui.FILAMENT.alpha(0.2), to: afterglow.ui.FILAMENT.alpha(0.0), gradient: .Horizontal })
+    c.rect(s.left, (feed + last) * 0.5, 2.0, last - feed, nullblood.r2d.Style { fill: afterglow.ui.FILAMENT, to: afterglow.ui.DEAD, gradient: .Vertical })
+    for i in 0..n { afterglow.ui.lamp(mut c, s.left, s.row(i).y, u * 0.5, false) }
+    afterglow.ui.lamp(mut c, s.left, lit, u * 0.56, true)
+    for i in 0..n {
+        let on = i == w.menu.row
+        let y = s.row(i).y
+        // The rows come one after the other, in a sixth of a second. A finger can use them at once.
+        let come = std.f32.smoothstep(0.0, 1.0, std.f32.clamp((age - 0.03 * i.to_f32()) / 0.16, 0.0, 1.0))
+        let x = s.left + u * (1.4 + 1.6 * (1.0 - come))
+        let ink = (if on { nullblood.r2d.WHITE } else { afterglow.ui.DIM }).alpha(come)
+        let word = w.label(acts[i])
+        // The first row is the one that most players want.
+        let main = i == 0 && !w.menu.settings
+        let size = u * (if main { 2.6 } else { 1.45 })
+        let wide = if main { afterglow.ui.poster(mut c, word, x, y + size * 0.35, size, ink) } else { afterglow.ui.sign(mut c, word, x, y + size * 0.35, size, ink) }
+        if on { c.rect(x + wide * 0.5, y + size * 0.5, wide, std.f32.max(u * 0.14, 2.0), nullblood.r2d.Style.of(afterglow.ui.FILAMENT)) }
+        let to = match acts[i] { .Ride => w.index, .Next => w.index + 1, .Goal => w.aim_level(), _ => afterglow.levels.COUNT }
+        if to < afterglow.levels.COUNT { let _ = afterglow.ui.sign(mut c, w.cards[to.to_u64()].name, x + wide + u * 0.8, y + size * 0.35, u * 1.3, ink) }
+        if acts[i] == .Paint { draw_paint(mut c, w, x + wide + u * 0.8, y, u, s.tall, ink) }
+        draw_value(mut c, w, acts[i], s, i, ink)
+    }
+}
+
+priv fn World.label(w: World, a: Act) -> str {
+    match a {
+        .Ride => if w.save.lit() > 0 { "Continue" } else { "Ride" }
+        .Next => "Next"
+        .Goal => if w.goal() is .Some(g) { g.aim.word() } else { "" }
+        .Retry => "Retry", .Resume => "Resume", .Respawn => "Back to relay", .Restart => "Restart level"
+        .Levels => "Levels", .Settings => "Settings", .Title => "Exit to title", .Gallery => "Back to the gallery"
+        .Music => "Music", .Sound => "Volume", .Ghost => "Ghost", .Shake => "Shake and flash", .Quality => "Quality", .Paint => "Paint", .Back => "Back"
+    }
+}
+
+/// The name of the paint in its colors, and what the next one needs.
+priv fn draw_paint(mut c: nullblood.r2d.Canvas, w: World, x: f32, y: f32, u: f32, tall: bool, ink: nullblood.r2d.Color) {
+    let set = w.save.paint
+    let paint = afterglow.art.paint(set)
+    let pen = x + swatch(mut c, set, x, y, u) + u * 0.5
+    let from = pen
+    pen += afterglow.ui.sign(mut c, paint.name, pen, y + u * 0.45, u * 1.3, ink) + u * 1.2
+    // A narrow page has the hint below the name.
+    let line = y + u * (if tall { 1.75 } else { 0.4 })
+    if tall { pen = from }
+    let found = w.save.found()
+    let open = afterglow.art.open_paints(found)
+    if open == afterglow.art.PAINTS { return }
+    let need = afterglow.art.paint(open).needs - found
+    pen += afterglow.ui.count(mut c, need.to_i64(), pen, line, u * 1.15, afterglow.ui.VERDIGRIS) + u * 0.35
+    let _ = afterglow.ui.sign(mut c, if need == 1 { "more cell opens the next" } else { "more cells open the next" }, pen, line, u * 1.0, afterglow.ui.DIM)
+}
+
+/// Body, jacket and scarf of a paint as three plates. It gives the width.
+priv fn swatch(mut c: nullblood.r2d.Canvas, i: u32, x: f32, y: f32, u: f32) -> f32 {
+    let q = afterglow.art.paint(i)
+    let step = u * 0.75
+    let at = x + step * 0.5
+    for color in [q.body, q.jersey, q.scarf] {
+        c.round_rect(at, y, step * 0.86, u * 1.1, u * 0.1, nullblood.r2d.Style.of(nullblood.r2d.Color.hex(color)))
+        at += step
+    }
+    step * 3.0
+}
+
+/// The value of a setting: ten lamps for a level, a word for a switch.
+priv fn draw_value(mut c: nullblood.r2d.Canvas, w: World, a: Act, s: afterglow.ui.Sheet, i: u64, ink: nullblood.r2d.Color) {
+    let set = w.save.settings
+    let b = s.bars(i)
+    let level: u32 = match a {
+        .Music => set.music, .Sound => set.sound
+        .Ghost | .Shake => {
+            let on = if a == .Ghost { w.save.ghost } else { !set.calm }
+            let _ = afterglow.ui.sign(mut c, if on { "On" } else { "Off" }, b.x - b.w * 0.5, b.y + s.em * 0.5, s.em * 1.45, if on { afterglow.ui.FILAMENT } else { ink })
+            return
+        }
+        .Quality => {
+            let word = match w.menu.quality { 1 => "Low", 2 => "Medium", 3 => "High", _ => "Auto" }
+            let pen = b.x - b.w * 0.5 + afterglow.ui.sign(mut c, word, b.x - b.w * 0.5, b.y + s.em * 0.5, s.em * 1.45, afterglow.ui.FILAMENT)
+            if w.menu.quality != set.quality { let _ = afterglow.ui.sign(mut c, "Back loads it", pen + s.em * 0.8, b.y + s.em * 0.5, s.em * 1.1, afterglow.ui.DIM) }
+            return
+        }
+        _ => return
+    }
+    let step = b.w / 10.0
+    for k in 0u32..10 {
+        c.round_rect(b.x - b.w * 0.5 + (k.to_f32() + 0.5) * step, b.y, step * 0.76, s.em * 1.1, s.em * 0.1, nullblood.r2d.Style.of(if k < level { afterglow.ui.FILAMENT } else { nullblood.r2d.Color.hex(0x433b46) }))
+    }
+}
+
+fn draw_result(mut c: nullblood.r2d.Canvas, mut ui: afterglow.ui.Ui, w: World, wide: f32, high: f32) {
+    let s = w.sheet(wide, high)
+    // Beams, rain and bright windows are behind these words, so they get a second shade.
+    let head = s.top + s.em * 31.0
+    draw_ground(mut c, 0.8, wide, high, head, high - s.first + s.step * 1.8)
+    let soot = afterglow.ui.SOOT
+    // The shade stays the same down to the last fact, and then it ends softly.
+    if s.tall { c.rect(wide * 0.5, 0.0, wide * 2.0, head * 1.7, nullblood.r2d.Style { fill: soot.alpha(0.78), soft: s.em * 6.0 }) } else {
+        c.rect(0.0, high * 0.5, wide * 1.3, high * 2.0, nullblood.r2d.Style { fill: soot.alpha(0.8), soft: wide * 0.16 })
+    }
+    let (u, x) = (s.em, s.left)
+    let k: f32 = if s.low { 0.72 } else { 1.0 }
+    let card = w.cards[w.index.to_u64()]
+    let o = w.outcome
+    let y = s.top
+    let _ = afterglow.ui.board(mut c, card.name, x, y, u * 2.5 * k)
+    y += u * 4.4 * k
+    // The time counts up, then the medal lands.
+    let t = std.f32.clamp(w.age() / COUNT_TIME, 0.0, 1.0)
+    let up = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    let size = u * 6.0 * k
+    let time = afterglow.ui.clock(mut c, o.time * up.to_f64(), x, y + size * 0.72, size, afterglow.ui.HOT)
+    let stamp = std.f32.smoothstep(COUNT_TIME, COUNT_TIME + 0.22, w.age())
+    if stamp > 0.0 {
+        // The stamp throws a ring of light and short rays.
+        let out = std.f32.clamp((w.age() - COUNT_TIME - 0.16) / 0.5, 0.0, 1.0)
+        let (mx, my, fade) = (x + time + size * 0.55, y + size * 0.36, (1.0 - out) * (1.0 - out))
+        if out > 0.0 && out < 1.0 && card.medal(o.time) != .None {
+            let r = size * (0.42 + 0.5 * out.sqrt())
+            c.ring(mx, my, r, size * 0.05 * (1.0 - out), nullblood.r2d.Style { fill: afterglow.ui.HOT.alpha(fade), edge: afterglow.ui.FILAMENT, glow: size * 0.2, glow_power: 0.7 * fade })
+            for i in 0u32..12 {
+                let (sn, cs) = (i.to_f32() * 0.5236 + 0.2).sin_cos()
+                let (from, to) = (r * 1.08, r * (1.2 + 0.25 * (i % 2).to_f32()))
+                c.line(mx + cs * from, my + sn * from, mx + cs * to, my + sn * to, size * 0.03, nullblood.r2d.Style.of(afterglow.ui.FILAMENT.alpha(fade)))
+            }
+        }
+        c.push(x + time + size * 0.55, y + size * 0.36, 0.14, 1.9 - 0.9 * stamp, 1.9 - 0.9 * stamp)
+        afterglow.ui.medal(mut c, card.medal(o.time), 0.0, 0.0, size * 0.42)
+        c.pop()
+    }
+    y += size * 0.72 + u * 2.5 * k
+    draw_verdict(mut c, card, o, x, y, u)
+    y += u * 2.6 * k
+    if w.last() { y += draw_ending(mut c, w, x, y, std.f32.min(u * 26.0, wide - x * 2.0), u, s.low) } else if !s.low {
+        draw_ladder(mut c, card, o.time, x, y, std.f32.min(u * 20.0, wide - x * 2.0), u)
+        y += u * 4.0
+    }
+    let run = w.run.state
+    let pen = x + afterglow.ui.pips(mut c, run.cells, x, y - u * 0.4, u * 1.1) + u * 0.6
+    pen = fact(mut c, cells(run.cells), "of 3 cells", "of 3 cells", pen, y, u)
+    pen = fact(mut c, run.crashes, "crash", "crashes", pen + u * 1.4, y, u)
+    pen = fact(mut c, run.flips, "flip", "flips", pen + u * 1.4, y, u)
+    if o.paint > 0 {
+        // Beside the facts, or below them on a tall page.
+        let (px, py) = if wide < high { (x, y + u * 2.3) } else { (pen + u * 1.8, y) }
+        let next = px + swatch(mut c, o.paint, px, py - u * 0.4, u) + u * 0.5
+        next += afterglow.ui.sign(mut c, "New paint:", next, py, u * 1.15, afterglow.ui.DIM) + u * 0.4
+        let _ = afterglow.ui.sign(mut c, afterglow.art.paint(o.paint).name, next, py, u * 1.3, afterglow.ui.HOT)
+    }
+    draw_rows(mut c, mut ui, w, s, s.first - s.step * 0.6)
+}
+
+priv fn cells(three: [bool; 3]) -> u32 {
+    let n: u32 = 0
+    for on in three { if on { n += 1 } }
+    n
+}
+
+/// "3 flips". It gives the right edge.
+priv fn fact(mut c: nullblood.r2d.Canvas, n: u32, one: str, many: str, x: f32, y: f32, u: f32) -> f32 {
+    let w = afterglow.ui.count(mut c, n.to_i64(), x, y, u * 1.3, afterglow.ui.HOT)
+    x + w + u * 0.35 + afterglow.ui.sign(mut c, if n == 1 { one } else { many }, x + w + u * 0.35, y, u * 1.15, afterglow.ui.CREAM)
+}
+
+/// What the time means: a new best, and what the next medal needs.
+priv fn draw_verdict(mut c: nullblood.r2d.Canvas, card: Card, o: Outcome, x: f32, y: f32, u: f32) {
+    let size = u * 1.25
+    let pen = x
+    if o.is_best {
+        let w = afterglow.ui.sign_width(c, "New best", size) + u * 0.9
+        c.round_rect(x + w * 0.5, y - size * 0.35, w, u * 1.7, u * 0.12, nullblood.r2d.Style.of(afterglow.ui.FILAMENT))
+        let _ = afterglow.ui.sign(mut c, "New best", x + w * 0.5, y, size, afterglow.ui.DARK, .Center)
+        pen += w + u * 0.6
+    } else {
+        pen += afterglow.ui.sign(mut c, "Best", pen, y, size, afterglow.ui.DIM) + u * 0.4
+        pen += afterglow.ui.clock(mut c, o.best, pen, y, size * 1.05, afterglow.ui.CREAM) + u * 1.0
+    }
+    let next = card.next(std.f64.min(o.time, o.best))
+    if next == .None {
+        let _ = afterglow.ui.sign(mut c, if card.medal(o.time) == .Gold { "Gold is the top medal." } else { "You have the gold." }, pen, y, size, afterglow.ui.CREAM)
+        return
+    }
+    let name = match next { .Gold => "Gold needs", .Silver => "Silver needs", _ => "Bronze needs" }
+    pen += afterglow.ui.sign(mut c, name, pen, y, size, afterglow.ui.CREAM) + u * 0.4
+    pen += afterglow.ui.clock(mut c, card.time(next), pen, y, size * 1.05, afterglow.ui.CREAM) + u * 0.9
+    pen += afterglow.ui.sign(mut c, "Find", pen, y, size, afterglow.ui.CREAM) + u * 0.4
+    let more = std.f64.max(((o.time - card.time(next)) * 100.0).ceil() / 100.0, 0.01)
+    pen += afterglow.ui.clock(mut c, more, pen, y, size * 1.05, afterglow.ui.HOT) + u * 0.3
+    let _ = afterglow.ui.sign(mut c, "s", pen, y, size, afterglow.ui.CREAM)
+}
+
+priv fn World.aim_level(w: World) -> u32 { if w.goal() is .Some(g) { g.level } else { afterglow.levels.COUNT } }
+
+/// The farewell, the whole line with the medal of each lamp, and the sum of the times. It gives its height.
+priv fn draw_ending(mut c: nullblood.r2d.Canvas, w: World, x: f32, y: f32, wide: f32, u: f32, low: bool) -> f32 {
+    let (one, two) = w.farewell()
+    let size = u * 1.4
+    let pen = x + afterglow.ui.sign(mut c, one, x, y, size, afterglow.ui.HOT)
+    // A narrow page has two lines.
+    let down: f32 = if low || wide > u * 25.0 { 0.0 } else { u * 1.9 }
+    let _ = afterglow.ui.sign(mut c, two, if down > 0.0 { x } else { pen + u * 0.5 }, y + down, size, afterglow.ui.HOT)
+    let line = y + down + u * 1.9
+    let step = (wide - u * 1.4) / (afterglow.ui.POSTS - 1).to_f32()
+    let at = x + u * 0.7
+    for i in 1..afterglow.ui.POSTS {
+        let live = w.save.records[i].done && w.save.records[i - 1].done
+        c.rect(at + step * (i.to_f32() - 0.5), line, step, 2.2, nullblood.r2d.Style.of(if live { afterglow.ui.FILAMENT } else { afterglow.ui.DEAD }))
+    }
+    for i in 0..afterglow.ui.POSTS {
+        let medal = w.cards[i].medal(w.save.records[i].time)
+        if medal == .None { afterglow.ui.lamp(mut c, at + step * i.to_f32(), line, u * 0.5, w.save.records[i].done) } else { afterglow.ui.medal(mut c, medal, at + step * i.to_f32(), line, u * 0.66) }
+    }
+    if low { return u * 4.2 }
+    let base = line + u * 2.7
+    let next = x + afterglow.ui.clock(mut c, w.total(), x, base, u * 1.4, afterglow.ui.HOT) + u * 0.4
+    next += afterglow.ui.sign(mut c, "for", next, base, u * 1.15, afterglow.ui.CREAM) + u * 0.4
+    next = fact(mut c, w.save.lit(), "level", "levels", next, base, u) + u * 1.4
+    let _ = fact(mut c, w.save.found(), "of 36 cells", "of 36 cells", next, base, u)
+    base - y + u * 2.4
+}
+
+/// The medal times on a wire, fast at the left. The arrow is this ride.
+priv fn draw_ladder(mut c: nullblood.r2d.Canvas, card: Card, time: f64, x: f32, y: f32, wide: f32, u: f32) {
+    let (low, high) = (card.gold * 0.88, card.bronze * 1.08)
+    let you = rung(time, low, high)
+    c.rect(x + wide * 0.5, y, wide, 2.0, nullblood.r2d.Style.of(afterglow.ui.DEAD))
+    c.rect(x + wide * (1.0 + you) * 0.5, y, wide * (1.0 - you), 2.4, nullblood.r2d.Style { fill: afterglow.ui.FILAMENT, edge: afterglow.ui.FILAMENT, glow: 6.0, glow_power: 0.6 })
+    let medals: [afterglow.ui.Medal; 3] = [.Gold, .Silver, .Bronze]
+    for m in medals {
+        let at = x + wide * rung(card.time(m), low, high)
+        afterglow.ui.medal(mut c, m, at, y, u * 0.7)
+        let _ = afterglow.ui.clock(mut c, card.time(m), at - u * 1.0, y + u * 1.8, u * 1.0, if time <= card.time(m) { afterglow.ui.CREAM } else { afterglow.ui.DIM })
+    }
+    afterglow.ui.triangle(mut c, nullblood.r2d.WHITE, afterglow.ui.Spot { x: x + wide * you, y: y - u * 1.1 }, 2, u * 0.45)
+}
+
+priv fn rung(time: f64, low: f64, high: f64) -> f32 { std.f64.clamp((time - low) / (high - low), 0.0, 1.0).to_f32() }
+
+fn draw_map(mut c: nullblood.r2d.Canvas, w: World, wide: f32, high: f32) {
+    let m = afterglow.ui.Map.of(wide, high)
+    let u = m.em
+    c.rect(wide * 0.5, high * 0.5, wide, high, nullblood.r2d.Style { fill: nullblood.r2d.Color.hex(0x0e0d1a).alpha(0.9), to: nullblood.r2d.Color.hex(0x1b1220).alpha(0.94), gradient: .Vertical })
+    draw_skies(mut c, w, m)
+    let lit: [bool; 12] = [false; 12]
+    for i in 0..afterglow.ui.POSTS { lit[i] = w.save.records[i].done }
+    m.line(mut c, lit)
+    for i in 0..afterglow.ui.POSTS { draw_post(mut c, w, m, i) }
+    for r in 0u64..4 {
+        let i = r * 3
+        let (x, y) = if m.tall { (m.at[i][0] + u * 1.2, m.foot(i) + u * 0.2) } else { (m.at[i][0] - u * 0.9, m.foot(i) + u * 1.8) }
+        let _ = afterglow.ui.sign(mut c, CHAPTERS[r], x, y, u * 1.15, afterglow.ui.DIM)
+    }
+    let y = m.back.y + u * 0.4
+    afterglow.ui.triangle(mut c, afterglow.ui.CREAM, afterglow.ui.Spot { x: u * 1.8, y: m.back.y }, 3, u * 0.5)
+    let _ = afterglow.ui.sign(mut c, "Title", u * 3.0, y, u * 1.3, afterglow.ui.CREAM)
+    let right = wide - u * 1.6
+    let pen = right - afterglow.ui.sign(mut c, "of 36 cells", right, y, u * 1.15, afterglow.ui.DIM, .Right) - u * 0.35
+    pen -= afterglow.ui.count(mut c, w.save.found().to_i64(), pen, y, u * 1.3, afterglow.ui.VERDIGRIS, .Right) + u * 1.6
+    pen -= afterglow.ui.sign(mut c, "of 12 lit", pen, y, u * 1.15, afterglow.ui.DIM, .Right) + u * 0.35
+    let _ = afterglow.ui.count(mut c, w.save.lit().to_i64(), pen, y, u * 1.3, afterglow.ui.FILAMENT, .Right)
+    draw_detail(mut c, w, m)
+}
+
+/// Each chapter has its own sky behind its posts. It is weak at first, and each lamp of the chapter makes it stronger.
+priv fn draw_skies(mut c: nullblood.r2d.Canvas, w: World, m: afterglow.ui.Map) {
+    let themes: [afterglow.ride.Theme; 4] = [.Dusk, .Quarry, .City, .Summit]
+    for r in 0u64..4 {
+        let k: f32 = 0.0
+        for i in r * 3..r * 3 + 3 { if w.save.records[i].done { k += 1.0 / 3.0 } }
+        let p = afterglow.art.palette(themes[r])
+        let sky = nullblood.r2d.Color.hex(if themes[r] == .City { 0x2a9a98 } else { p.sky_low })
+        let (a, b) = (m.at[r * 3], m.at[r * 3 + 2])
+        let (x, y) = ((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5 + m.post * 0.4)
+        let (rx, ry) = if m.tall { (m.wide * 0.8, m.post * 1.15) } else { ((b[0] - a[0]) * 1.5, m.high * 0.6) }
+        c.ellipse(x, y, rx, ry, nullblood.r2d.Style { fill: sky.alpha(0.1 + 0.34 * k), to: sky.alpha(0.0), gradient: .Radial })
+    }
+}
+
+priv fn draw_post(mut c: nullblood.r2d.Canvas, w: World, m: afterglow.ui.Map, i: u64) {
+    let u = m.em
+    let (x, y) = (m.at[i][0], m.at[i][1])
+    let r = w.save.records[i]
+    let (on, way) = (i == w.menu.level.to_u64(), w.save.is_open(i))
+    afterglow.ui.lamp(mut c, x, y, u * 0.62, r.done)
+    if on { c.ring(x, y, u * 1.05, 2.2, nullblood.r2d.Style.of(afterglow.ui.CREAM)) }
+    // The number plate of the post.
+    let py = y + u * 2.2
+    let (w0, h0) = (u * 1.8, u * 1.4)
+    if on { c.round_rect(x, py, w0, h0, u * 0.12, nullblood.r2d.Style { fill: nullblood.r2d.Color.hex(0x17433a), edge: afterglow.ui.CREAM, outline: 2.0 }) } else {
+        c.round_rect(x, py, w0, h0, u * 0.12, nullblood.r2d.Style.of(if r.done { afterglow.ui.DIM } else if way { nullblood.r2d.Color.hex(0x6b6070) } else { nullblood.r2d.Color.hex(0x3a333e) }))
+    }
+    let ink = if on || (way && !r.done) { afterglow.ui.CREAM } else if way { afterglow.ui.DARK } else { afterglow.ui.DEAD }
+    let _ = afterglow.ui.count(mut c, (i + 1).to_i64(), x, py + u * 0.48, u * 1.35, ink, .Center)
+    if !r.done { return }
+    // A short post has them beside its number.
+    let short = m.post < u * 5.2
+    afterglow.ui.medal(mut c, w.cards[i].medal(r.time), if short { x + u * 1.75 } else { x }, if short { py } else { y + u * 3.7 }, u * 0.62)
+    let _ = afterglow.ui.pips(mut c, r.three(), if short { x + u * 2.7 } else { x - u * 0.8 }, if short { py } else { y + u * 4.95 }, u * 0.78)
+}
+
+/// The words about the selected level: its name, its road and its best time.
+priv fn draw_detail(mut c: nullblood.r2d.Canvas, w: World, m: afterglow.ui.Map) {
+    let u = m.em
+    let i = w.menu.level.to_u64()
+    let card = w.cards[i]
+    let r = w.save.records[i]
+    let way = w.save.is_open(i)
+    let (left, right) = (u * 1.7, m.wide - u * 1.7)
+    if m.tall { c.rect(m.wide * 0.5, (m.detail + m.high) * 0.5, m.wide, m.high - m.detail, nullblood.r2d.Style { fill: nullblood.r2d.Color.hex(0x211730), to: nullblood.r2d.Color.hex(0x0c0910), gradient: .Vertical }) }
+    let top = m.detail + u * 0.9
+    let _ = afterglow.ui.board(mut c, card.name, left, top, u * 2.2)
+    let y = top + u * 4.5
+    if way { let _ = afterglow.ui.sign(mut c, card.tagline, left, y, u * 1.25, afterglow.ui.CREAM) } else {
+        let _ = afterglow.ui.sign(mut c, "Locked. Finish the level before it.", left, y, u * 1.25, afterglow.ui.SIGNAL)
+    }
+    // The road, with the relays on it. A flat level must stay flat.
+    if m.tall { draw_road(mut c, card, left, y + u * 0.6, right - left - u * 10.0, u * 3.6, u) } else {
+        let from = std.f32.max(m.wide * 0.4, left + u * 20.0)
+        draw_road(mut c, card, from, top, right - u * 12.0 - from, u * 5.0, u)
+    }
+    let x = if m.tall { right - u * 8.6 } else { right - u * 9.0 }
+    let line = if m.tall { y + u * 2.2 } else { top + u * 1.4 }
+    let best = r.time > 0.0
+    afterglow.ui.medal(mut c, if best { card.medal(r.time) } else { .Gold }, x + u * 0.7, line - u * 0.45, u * 0.7)
+    let w1 = afterglow.ui.sign(mut c, if best { "Best" } else { "Gold" }, x + u * 1.8, line, u * 1.1, afterglow.ui.DIM)
+    let _ = afterglow.ui.clock(mut c, if best { r.time } else { card.gold }, x + u * 2.3 + w1, line, u * 1.7, afterglow.ui.HOT)
+    // A closed level shakes its button for a press.
+    let since = (w.tick - w.menu.refused).to_f32() / 60.0
+    let no = if w.menu.refused > 0 && since < 0.5 { (since * 44.0).sin() * std.f32.exp(-8.0 * since) * u * 0.5 } else { 0.0 }
+    afterglow.ui.button(mut c, if way { "Ride" } else { "Locked" }, x + u * 4.0 + no, line + u * 2.5, u * 8.0, u * 3.2, way)
+}
+
+priv fn draw_road(mut c: nullblood.r2d.Canvas, card: Card, x: f32, y: f32, wide: f32, high: f32, u: f32) {
+    if wide < u * 3.0 { return }
+    let k = std.f32.min((high - u * 1.4) / std.f32.max(card.tallest * wide, 1.0), 5.0) * wide
+    let base = y + high
+    for i in 0..card.road.len() / 4 {
+        let q = i * 4
+        c.line(x + card.road[q] * wide, base - card.road[q + 1] * k, x + card.road[q + 2] * wide, base - card.road[q + 3] * k, 1.8, nullblood.r2d.Style.of(afterglow.ui.CREAM))
+    }
+    for i in 0..card.relays.len() / 2 {
+        let (rx, ry) = (x + card.relays[i * 2] * wide, base - card.relays[i * 2 + 1] * k)
+        c.line(rx, ry, rx, ry - u * 0.9, 1.6, nullblood.r2d.Style.of(afterglow.ui.BRASS))
+        c.circle(rx, ry - u * 1.05, u * 0.24, nullblood.r2d.Style.of(afterglow.ui.FILAMENT))
+    }
+}

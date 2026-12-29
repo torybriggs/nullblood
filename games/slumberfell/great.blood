@@ -1,0 +1,128 @@
+/// The Warden in motion: eight groups of stones, with the weight of 6 m.
+namespace slumberfell
+
+/// The parts of the model: body, head, heart, feet, the arm of stones, the arm that is a column, and the forearm with the fist.
+const GREAT: [str; 8] = ["body", "head", "heart", "foot_left", "foot_right", "arm_left", "arm_right", "fore_left"]
+pub struct Great {
+    prop: nullblood.model.Prop
+    pivots: [math.Vec3; 8]
+    one: [nullblood.r3d.Instance; 1] = [nullblood.r3d.Instance {}]
+    pose: GreatPose = GreatPose {}
+    /// The part that the last blow hit.
+    part: u64 = 0
+    /// Cracks with gold light, in the space of the body. The oldest one goes first.
+    cracks: [Crack; 6] = [Crack {}; 6]
+    next: u64 = 0
+    /// How much of the fist is open.
+    veil: f32 = 0.0
+    /// The knee is on the ground.
+    knelt: bool = false
+}
+
+/// True one time for each fall, when the knee meets the ground.
+pub fn Great.lands(mut g: Great, w: Warden) -> bool {
+    let down = w.stand == .Kneel && w.since >= KNEE_AT
+    let new = down && !g.knelt
+    g.knelt = down
+    new
+}
+
+/// A place where the staff broke the stone.
+@derive(Copy)
+priv struct Crack { at: math.Vec3 = math.Vec3.ZERO, out: math.Vec3 = math.Vec3.ZERO, seed: f32 = 0.0, live: bool = false }
+
+/// The staff touches the Warden.
+pub fn Great.hurt(mut g: Great, w: Warden, at: math.Vec3, way: math.Vec3, heavy: bool) {
+    let back = math.Quat.from_rotation_y(-w.facing)
+    let own = back.mul_vec3(at.sub(w.at))
+    g.pose.blow = way
+    g.pose.give.v += (if heavy { 5.4 } else { 3.4 }) * (if w.stand == .Kneel { 1.3 } else { 1.0 })
+    // The nearest group of stones jerks.
+    let least: f32 = 1000.0
+    for i in 0..8 { let far = g.pivots[i].sub(own).length(); if i != 2 && far < least { least = far; g.part = i } }
+    // Between the legs there is only air.
+    let on = math.Vec3.new(own.x + (g.pivots[g.part].x - own.x) * 0.6, own.y, own.z)
+    g.cracks[g.next] = Crack { at: on, out: back.mul_vec3(way.neg()), seed: own.x * 7.0 + own.z * 3.0 + g.next.to_f32(), live: true }
+    g.next = (g.next + 1) % 6
+}
+
+/// The light in the cracks. It is bright at the blow, and then it stays as an ember until the Warden is whole again.
+pub fn Great.glow(mut g: Great, mut fx: nullblood.fx.Effects, w: Warden, age: f32) {
+    if w.stand == .Broken || w.health >= WARDEN_HEALTH { g.cracks = [Crack {}; 6]; return }
+    let facing = math.Quat.from_rotation_y(w.facing)
+    for i in 0u64..6 {
+        let c = g.cracks[i]
+        if !c.live { continue }
+        let new: f32 = if (i + 1) % 6 == g.next { (-age * 5.0).exp() } else { 0.0 }
+        let light = 1.6 + 9.0 * new
+        let (at, out) = (w.at.add(facing.mul_vec3(c.at)), facing.mul_vec3(c.out))
+        let across = out.cross(math.Vec3.Y).normalize_or_zero()
+        for arm in 0u32..3 {
+            let angle = c.seed + arm.to_f32() * 2.1
+            let d = across.scale(angle.cos()).add(math.Vec3.Y.scale(angle.sin()))
+            let e = across.scale((angle + 0.9).cos()).add(math.Vec3.Y.scale((angle + 0.9).sin()))
+            fx.ribbon([at, at.add(d.scale(0.18)), at.add(d.scale(0.27)).add(e.scale(0.13)), at.add(d.scale(0.48)).add(e.scale(0.14))], nullblood.fx.Ribbon { wide: 0.085, thin: 0.8, color: math.Vec4.new(1.0 * light, 0.62 * light, 0.16 * light, 0.9), end: math.Vec4.new(0.8 * light, 0.3 * light, 0.04 * light, 0.0), shine: 0.8, face: out })
+        }
+    }
+}
+
+/// `stone` is the look `slumberfell.models.STONE_SURFACE`.
+pub fn Great.open(mut s: nullblood.r3d.Scene, stone: nullblood.r3d.Look) -> Great {
+    let prop = slumberfell.models.warden().open(mut s, stone)
+    let pivots = [math.Vec3.ZERO; 8]
+    for i in 0..8 { pivots[i] = prop.pivot(GREAT[i]) }
+    Great { prop: move prop, pivots }
+}
+
+/// A measurement leaves it out (`World.hide`).
+pub fn Great.hide(g: Great, mut s: nullblood.r3d.Scene) { for part in GREAT { g.prop.put(mut s, part, []) } }
+
+/// The eye of the camera and the hero. At the start there is no hero, so all is solid.
+@derive(Copy)
+pub struct Sight { eye: math.Vec3 = math.Vec3.ZERO, hero: math.Vec3 = math.Vec3.ZERO }
+/// How far each part of an arm goes down from its pivot, and how thick it is. The other parts are never open.
+const ARMS: [math.Vec2; 8] = [math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2.ZERO, math.Vec2 { x: 1.6, y: 0.5 }, math.Vec2 { x: 4.2, y: 0.6 }, math.Vec2 { x: 2.6, y: 1.0 }]
+
+/// The same for the stones of a broken Warden, which lie around a hero who stands in them: the body goes up from its pivot. The heart stays solid.
+const RUBBLE: [math.Vec2; 8] = [math.Vec2 { x: -3.0, y: 1.6 }, math.Vec2 { x: -0.8, y: 0.8 }, math.Vec2.ZERO, math.Vec2 { x: 1.9, y: 0.8 }, math.Vec2 { x: 1.9, y: 0.8 }, math.Vec2 { x: 1.6, y: 0.7 }, math.Vec2 { x: 4.2, y: 0.8 }, math.Vec2 { x: 2.6, y: 1.0 }]
+
+/// How much of this arm is open: 0 beside the view, and most of it between the camera and the hero. The player must see the next blow.
+fn veil_of(arm: nullblood.r3d.Instance, size: math.Vec2, view: Sight) -> f32 {
+    let way = view.hero.sub(view.eye)
+    let long = way.dot(way)
+    if size.y == 0.0 || long < 0.01 { return 0.0 }
+    let near: f32 = 1000.0
+    for k in 0..5 {
+        let p = arm.at.sub(arm.turn.mul_vec3(math.Vec3.Y.scale(size.x * k.to_f32() * 0.25))).sub(view.eye)
+        near = std.f32.min(near, p.distance(way.scale(std.f32.clamp(p.dot(way) / long, 0.0, 0.92))) - size.y)
+    }
+    VEIL * (1.0 - std.f32.smoothstep(0.0, 0.7, near))
+}
+const VEIL: f32 = 0.80
+
+pub fn Great.step(mut g: Great, mut s: nullblood.r3d.Scene, w: Warden, part: f32, time: f32, dt: f32 = 0.0, hit: Shiver = Shiver {}, view: Sight = Sight {}) {
+    g.pose.give.step(nullblood.feel.Spring { hz: 2.1, damping: 0.45 }, dt)
+    let t = w.since.to_f32() + part
+    let pieces = g.pose.step(w, g.pivots, part, time)
+    let p = g.pose.shown
+    let at = w.at.sub(w.velocity.scale(nullblood.DT * (1.0 - part)))
+    let facing = topple(g.pose.blow, 0.30 * g.pose.give.x).mul(math.Quat.from_rotation_y(w.facing))
+    // On its knee the heart comes out of the chest.
+    let open: f32 = if w.stand == .Kneel { std.f32.smoothstep(10.0, 24.0, t) * (1.0 - std.f32.smoothstep(112.0, 132.0, t)) } else { 0.0 }
+    // A blow lands as whole stone. Then the arm opens.
+    let clear: f32 = match w.stand { .Blow => 0.0, .Open => std.f32.smoothstep(5.0, 16.0, t), _ => 1.0 }
+    for i in 0..8 {
+        let k = i.to_f32()
+        let (place, turn) = (pieces[i].at, pieces[i].turn)
+        let light = if w.stand == .Broken { std.f32.max(1.0 - t / 60.0, 0.0) } else { p.light * (0.9 + 0.1 * (time * 6.0 + k).sin()) * (if w.angry() { 1.5 } else { 1.0 }) }
+        // The part that was hit moves more than the rest, and it alone turns white.
+        let own: f32 = if i == g.part { 1.0 } else { 0.0 }
+        let jerk = g.pose.blow.scale(own * (0.7 * g.pose.give.x + TREMBLE * hit.shake))
+        g.one[0] = nullblood.r3d.Instance { at: at.add(facing.mul_vec3(place)).add(jerk), turn: facing.mul(turn), scale: math.Vec3.splat(if i == 2 { 1.0 + 0.45 * open } else { 1.0 }), data: math.Vec4.new(light, 0.28 * own * hit.white, 0.0, 0.0) }
+        let veil = veil_of(g.one[0], if w.stand == .Broken { RUBBLE[i] } else { ARMS[i] }, view) * clear
+        // The arm above a fist opens with it.
+        if i == 5 { veil = std.f32.max(veil, g.veil) } else if i == 7 { g.veil = veil }
+        g.one[0].data.w = veil
+        g.prop.put(mut s, GREAT[i], g.one)
+    }
+}

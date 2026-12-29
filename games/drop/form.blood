@@ -1,0 +1,274 @@
+/// The form of the drop: its profile, the closed mesh of the gold half with the red in it, and the edges of the wire half.
+/// Y is the axis. The tip is at y = TALL.
+namespace drop
+
+const TALL: f32 = 1.25
+const WIDE: f32 = 1.02
+/// The cut goes through this point. Its normal points to the wire half: up and to the left.
+const CUT_AT: math.Vec3 = math.Vec3 { x: 0.0, y: -0.28, z: 0.0 }
+const CUT_N: math.Vec3 = math.Vec3 { x: -0.70710678, y: 0.70710678, z: 0.0 }
+/// Two directions in the cut: up to the right, and to the front.
+const CUT_U: math.Vec3 = math.Vec3 { x: 0.70710678, y: 0.70710678, z: 0.0 }
+const CUT_V: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+/// The top of the gold is this far below the cut.
+const LOW: f32 = 0.05
+
+/// How far a point is on the side of the wire.
+fn side_of(p: math.Vec3) -> f32 { p.sub(CUT_AT).dot(CUT_N) }
+
+/// A point of the surface. `t` goes from 0 at the tip to PI at the bottom.
+fn on_drop(t: f32, turn: f32) -> math.Vec3 {
+    let r = WIDE * std.f32.sin(t) * std.f32.pow(std.f32.max(std.f32.sin(t * 0.5), 0.0), 1.25)
+    math.Vec3.new(r * std.f32.cos(turn), TALL * std.f32.cos(t), r * std.f32.sin(turn))
+}
+
+/// The distance from the axis to the surface at the height of `p`, minus that of `p`, and the normal there. Above 0 is inside.
+priv fn depth_at(p: math.Vec3) -> (f32, math.Vec3) {
+    let t = std.f32.acos(std.f32.clamp(p.y / TALL, -0.99999, 0.99999))
+    let (sin, cos) = std.f32.sin_cos(t)
+    let (half, other) = std.f32.sin_cos(t * 0.5)
+    let quarter = std.f32.pow(half, 0.25)
+    let slope = WIDE * (cos * quarter * half + sin * 0.625 * quarter * other)     // The radius by `t`.
+    let far = std.f32.hypot(p.x, p.z)
+    let k = TALL * sin / std.f32.max(far, 0.00001)
+    (WIDE * sin * quarter * half - far, math.Vec3.new(p.x * k, slope, p.z * k).normalize_or_zero())
+}
+
+/// The surface from `from` in the direction `way`, near the distance `guess`: the distance and the normal.
+priv fn reach(from: math.Vec3, way: math.Vec3, guess: f32) -> (f32, math.Vec3) {
+    let far = guess
+    let normal = way
+    for _ in 0..12 {
+        let p = from.add(way.scale(far))
+        let (inside, n) = depth_at(p)
+        normal = n
+        let out = std.f32.hypot(n.x, n.z)
+        let step = inside * out / std.f32.max(n.dot(way), 0.15)       // `out` makes a length along the normal from a radius.
+        far += std.f32.clamp(step, -0.2, 0.2)
+        if step.abs() < 0.000002 { break }
+    }
+    (far, normal)
+}
+
+/// Around the axis of the cut, and from the bottom of the gold to its edge.
+pub const AROUND: u32 = 144
+const BODY: u32 = 40
+const BEND: u32 = 8
+const POOL: u32 = 24
+/// The round outer edge, the flat lip, the round inner edge, and how far the red is below the lip.
+const EDGE: f32 = 0.030
+const LIP: f32 = 0.012
+const INNER: f32 = 0.014
+/// Values for each vertex: place, normal, two in the cut, and the distance from the edge of the red (below 0: gold).
+pub const VERTEX: u32 = 9
+
+pub struct Body {
+    vertices: Vec<f32>
+    indices: Vec<u32>
+    /// The radius of the red for each direction, for the lines that mirror in it.
+    rim: Vec<f32>
+    /// The middle of the red.
+    middle: math.Vec3
+}
+
+priv fn Body.put(mut b: Body, p: math.Vec3, n: math.Vec3, edge: f32) {
+    let q = p.sub(CUT_AT)
+    for x in [p.x, p.y, p.z, n.x, n.y, n.z, q.dot(CUT_U), q.dot(CUT_V), edge] { b.vertices.push(x) }
+}
+
+/// The gold half. Each of the `AROUND` lines goes from the bottom to the edge, over the lip, and to the middle of the red.
+fn Body.make() -> Body {
+    let lines = BODY + 1 + (BEND + 1) * 2 + POOL + 1
+    let b = Body { vertices: Vec.with_capacity<f32>((AROUND * lines * VERTEX).to_u64()), indices: Vec.with_capacity<u32>((AROUND * lines * 6).to_u64()), rim: [], middle: math.Vec3.ZERO }
+    // The middle of the cut, a little below the lip.
+    let flat = CUT_AT.sub(CUT_N.scale(LOW))
+    let (right, _) = reach(flat, CUT_U, 0.9)
+    let (left, _) = reach(flat, CUT_U.neg(), 0.9)
+    let middle = flat.add(CUT_U.scale((right - left) * 0.5))
+    let start = middle.sub(CUT_N.scale(EDGE))
+    b.middle = middle.sub(CUT_N.scale(INNER))
+    for i in 0..AROUND {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / AROUND.to_f32() * std.f32.TAU)
+        let out = CUT_U.scale(cos).add(CUT_V.scale(sin))
+        // The last point of the body is where a ball of radius EDGE touches both the body and the plane of the lip.
+        let (low, high, far): (f32, f32, f32) = (1.2, 1.8, 0.8)
+        for _ in 0..18 {
+            let angle = (low + high) * 0.5
+            let way = out.scale(std.f32.sin(angle)).sub(CUT_N.scale(std.f32.cos(angle)))
+            let (r, n) = reach(start, way, far)
+            far = r
+            if side_of(start.add(way.scale(r))) + LOW < EDGE * (n.dot(CUT_N) - 1.0) { low = angle } else { high = angle }
+        }
+        let last = low
+        let guess: f32 = 0.8
+        let (p, n) = (start, out)
+        for j in 0..=BODY {
+            let angle = last * j.to_f32() / BODY.to_f32()
+            let way = out.scale(std.f32.sin(angle)).sub(CUT_N.scale(std.f32.cos(angle)))
+            let (r, normal) = reach(start, way, guess)
+            guess = r
+            p = start.add(way.scale(r))
+            n = normal
+            b.put(p, n, -1.0)
+        }
+        // Over the edge.
+        let core = p.sub(n.scale(EDGE))
+        let inward = n.sub(CUT_N.scale(n.dot(CUT_N))).normalize_or_zero().neg()
+        for j in 0..=BEND {
+            let m = n.lerp(CUT_N, j.to_f32() / BEND.to_f32()).normalize_or_zero()
+            b.put(core.add(m.scale(EDGE)), m, -1.0)
+        }
+        // The lip, and down to the red.
+        let turn = core.add(CUT_N.scale(EDGE - INNER)).add(inward.scale(LIP))
+        for j in 0..=BEND {
+            let (s, c) = std.f32.sin_cos(j.to_f32() / BEND.to_f32() * std.f32.HALF_PI)
+            let m = CUT_N.scale(c).add(inward.scale(s))
+            b.put(turn.add(m.scale(INNER)), m, -1.0)
+        }
+        // The red: it climbs a little at the gold, and its middle is a little higher, as a full glass.
+        let shore = turn.add(inward.scale(INNER))
+        let from = shore.sub(b.middle)
+        let wide = from.length()
+        b.rim.push(wide)
+        for j in 0..=POOL {
+            let k = j.to_f32() / POOL.to_f32()
+            let near = 1.0 - k * k                                  // More lines near the edge.
+            let edge = (1.0 - near) * wide
+            let climb = 0.010 * std.f32.exp(-edge / 0.022)
+            let height = climb + 0.030 * (1.0 - near * near)
+            let tilt = climb / 0.022 - 0.060 * near / wide
+            let normal = CUT_N.sub(from.scale(tilt / wide)).normalize_or_zero()
+            b.put(b.middle.add(from.scale(near)).add(CUT_N.scale(height)), normal, edge)
+        }
+    }
+    for i in 0..AROUND {
+        let (a, c) = (i * lines, (i + 1) % AROUND * lines)
+        for j in 0..(lines - 1) {
+            if j == BODY { continue }                                // Two points at one place: nothing to draw.
+            for x in [a + j, a + j + 1, c + j, c + j, a + j + 1, c + j + 1] { b.indices.push(x) }
+        }
+    }
+    move b
+}
+
+/// Values for each part of an edge: the two ends, the direction of the edge at each end, a normal, the parts of the way from the tip at the
+/// ends, and the kind. Two parts have the same direction where they meet, so their corners meet too.
+pub const LINE: u32 = 18
+/// The kinds: the half that stays wire, the half that turns to gold, and the line of the cut.
+const KEEPS: f32 = 0.0
+const GOES: f32 = 1.0
+const KNIFE: f32 = 2.0
+const RINGS: u32 = 15
+/// An edge follows the surface with this number of straight parts.
+const PARTS: u32 = 4
+
+pub struct Wire {
+    lines: Vec<f32>
+    /// The points of the mesh: place, normal, part of the way from the tip, kind.
+    dots: Vec<f32>
+}
+pub const DOT: u32 = 8
+
+/// The number of points in a ring.
+priv fn points_in(ring: u32) -> u32 { if ring == 0 || ring == RINGS { 1 } else if ring < 3 { 6 } else if ring < 6 { 12 } else if ring < 14 { 24 } else { 12 } }
+priv fn height_of(ring: u32) -> f32 { ring.to_f32() / RINGS.to_f32() * std.f32.PI }
+priv fn normal_at(p: math.Vec3) -> math.Vec3 {
+    let (_, n) = depth_at(p)
+    n
+}
+
+priv fn Wire.line(mut w: Wire, a: math.Vec3, b: math.Vec3, at_a: math.Vec3, at_b: math.Vec3, from: f32, to: f32, kind: f32) {
+    let n = normal_at(a.lerp(b, 0.5))
+    for v in [a, b, at_a, at_b, n] { for x in [v.x, v.y, v.z] { w.lines.push(x) } }
+    for x in [from, to, kind] { w.lines.push(x) }
+}
+
+/// The point and the direction at the part `k` of an edge.
+priv fn on_edge(t0: f32, a0: f32, t1: f32, a1: f32, k: f32) -> (math.Vec3, math.Vec3) {
+    let (before, after) = (std.f32.max(k - 0.002, 0.0), std.f32.min(k + 0.002, 1.0))
+    let (p, q) = (on_drop(std.f32.lerp(t0, t1, before), std.f32.lerp(a0, a1, before)), on_drop(std.f32.lerp(t0, t1, after), std.f32.lerp(a0, a1, after)))
+    (on_drop(std.f32.lerp(t0, t1, k), std.f32.lerp(a0, a1, k)), q.sub(p).normalize_or_zero())
+}
+
+/// One edge on the surface between two points of it, given as height and turn. The cut divides it.
+priv fn Wire.edge(mut w: Wire, t0: f32, a0: f32, t1: f32, a1: f32) {
+    // A tip has no turn of its own.
+    let (a0, a1) = (if t0 == 0.0 { a1 } else { a0 }, if t1 > 3.1415 { a0 } else { a1 })
+    let (p, d) = on_edge(t0, a0, t1, a1, 0.0)
+    let t = t0
+    for i in 1..=PARTS {
+        let k = i.to_f32() / PARTS.to_f32()
+        let next = std.f32.lerp(t0, t1, k)
+        let (q, f) = on_edge(t0, a0, t1, a1, k)
+        let (s, e) = (side_of(p), side_of(q))
+        let (from, to) = (t / std.f32.PI, next / std.f32.PI)
+        if s * e >= 0.0 { w.line(p, q, d, f, from, to, if s + e > 0.0 { KEEPS } else { GOES }) } else {
+            let m = s / (s - e)
+            let (x, way, straight) = (p.lerp(q, m), from + (to - from) * m, q.sub(p).normalize_or_zero())
+            w.line(p, x, d, straight, from, way, if s > 0.0 { KEEPS } else { GOES })
+            w.line(x, q, straight, f, way, to, if s > 0.0 { GOES } else { KEEPS })
+        }
+        p = q
+        t = next
+        d = f
+    }
+}
+
+fn Wire.make() -> Wire {
+    let w = Wire { lines: Vec.with_capacity<f32>(60000), dots: Vec.with_capacity<f32>(3000) }
+    for ring in 0..=RINGS {
+        if ring == 1 { continue }                                // Too near to the tip: the lines would run together.
+        let (count, t) = (points_in(ring), height_of(ring))
+        let step = std.f32.TAU / count.to_f32()
+        for i in 0..count {
+            let turn = i.to_f32() * step
+            let p = on_drop(t, turn)
+            let n = if ring == 0 { math.Vec3.Y } else if ring == RINGS { math.Vec3.NEG_Y } else { normal_at(p) }
+            for x in [p.x, p.y, p.z, n.x, n.y, n.z, t / std.f32.PI, if side_of(p) > 0.0 { KEEPS } else { GOES }] { w.dots.push(x) }
+            if count > 1 { w.edge(t, turn, t, turn + step) }
+            if ring == RINGS { break }
+            let under = if ring == 0 { 2 } else { ring + 1 }
+            let (below, next) = (points_in(under), height_of(under))
+            if below == count {
+                w.edge(t, turn, next, turn)
+                // The slanted edges change their direction from ring to ring.
+                if ring % 2 == 0 { w.edge(t, turn, next, turn + step) } else { w.edge(t, turn + step, next, turn) }
+            } else if below > count {
+                let small = std.f32.TAU / below.to_f32()
+                if count == 1 { for k in 0..below { w.edge(t, 0.0, next, k.to_f32() * small) } } else {
+                    for k in [-1.0f32, 0.0, 1.0] { w.edge(t, turn, next, turn + k * small) }
+                }
+            } else if below == 1 { w.edge(t, turn, next, turn) } else {
+                // Two points above for one below.
+                let two = step * 2.0
+                if i % 2 == 0 { w.edge(t, turn, next, turn) } else {
+                    w.edge(t, turn, next, turn - step)
+                    w.edge(t, turn, next, turn - step + two)
+                }
+            }
+        }
+    }
+    w.knife()
+    move w
+}
+
+/// The line where the plane of the cut meets the drop. Its way is the way of the knife: from the upper right to the lower left.
+priv fn Wire.knife(mut w: Wire) {
+    let (right, _) = reach(CUT_AT, CUT_U, 0.9)
+    let (left, _) = reach(CUT_AT, CUT_U.neg(), 0.9)
+    let middle = CUT_AT.add(CUT_U.scale((right - left) * 0.5))
+    let half = (right + left) * 0.5
+    let points: Vec<math.Vec3> = []
+    let ways: Vec<f32> = []
+    for i in 0..AROUND {
+        let (sin, cos) = std.f32.sin_cos(i.to_f32() / AROUND.to_f32() * std.f32.TAU)
+        let way = CUT_U.scale(cos).add(CUT_V.scale(sin))
+        let (far, _) = reach(middle, way, half)
+        points.push(middle.add(way.scale(far)))
+        ways.push(0.5 - 0.5 * far * cos / half)
+    }
+    for i in 0..AROUND {
+        let (before, next, after) = (points[(i + AROUND - 1) % AROUND], points[(i + 1) % AROUND], points[(i + 2) % AROUND])
+        w.line(points[i], next, next.sub(before).normalize_or_zero(), after.sub(points[i]).normalize_or_zero(), ways[i], ways[(i + 1) % AROUND], KNIFE)
+    }
+}

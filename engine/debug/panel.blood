@@ -1,0 +1,193 @@
+/// The debug menu that each game gets: levels, sliders, times and views. It is there only when debug is on (`?debug`), and it needs no
+/// code in a game. A game that has places and acts names them one time, in `Sim.debug`:
+///
+///     fn debug(mut w: World, mut p: nullblood.debug.Panel) {
+///         p.switch("No damage", mut w.safe)
+///         p.slider("Hour", mut w.hour, 0.0, 24.0)
+///         if p.act("Go to the bridge") { w.hero.jump(BRIDGE) }
+///     }
+///
+/// Each call is one row. The same function runs in each tick while its page is open, so the names and their order must not depend on chance.
+/// A change of the World marks the run: nothing of this run is saved after that.
+namespace nullblood.debug
+
+struct Line {
+    key: str
+    label: str
+    value: str
+    row: nullblood.ui.Row
+    /// The value is not the one of the level.
+    changed: bool
+}
+
+/// The same names make the rows, read the text of the settings and write it.
+@derive(Copy, Eq)
+enum Job { Show, Read, Write }
+
+pub struct Panel {
+    job: Job
+    did: nullblood.ui.Did = .None
+    lines: Vec<Line> = []
+    /// `name=value;name=value`: what `Read` reads and `Write` makes.
+    text: str = ""
+    /// A row of the game changed the World.
+    touched: bool = false
+}
+
+/// A heading between two groups of rows.
+pub fn Panel.title(mut p: Panel, label: str) { p.note("", label, "") }
+
+/// A row that starts something. It is true in the tick of the press.
+pub fn Panel.act(mut p: Panel, label: str) -> bool {
+    let now = p.press("", label)
+    if now { p.touched = true }
+    now
+}
+
+pub fn Panel.switch(mut p: Panel, label: str, mut on: bool) {
+    if p.job != .Show { return }
+    if p.answer() is .Some(to) {
+        on = to == 1
+        p.touched = true
+    }
+    p.line(Line { key: "", label: label.clone(), value: "", row: .Switch { on }, changed: false })
+}
+
+pub fn Panel.slider(mut p: Panel, label: str, mut x: f32, low: f32, high: f32) {
+    if p.job != .Show { return }
+    if p.slide("", label, mut x, low, high, 40, false, false) { p.touched = true }
+}
+
+// The rows of the engine. `usual` is the value of the level: only another value goes in the text.
+
+fn Panel.press(mut p: Panel, key: str, label: str) -> bool {
+    if p.job != .Show { return false }
+    let now = p.answer() is .Some(_)
+    p.line(Line { key: key.clone(), label: label.clone(), value: "", row: .Button, changed: false })
+    now
+}
+
+/// A row with words only.
+fn Panel.note(mut p: Panel, key: str, label: str, value: str) {
+    if p.job != .Show { return }
+    p.line(Line { key: key.clone(), label: label.clone(), value: value.clone(), row: .Text, changed: false })
+}
+
+/// A factor: 1 shows as 100 %.
+fn Panel.tune(mut p: Panel, key: str, label: str, mut x: f32, usual: f32, low: f32, high: f32) {
+    match p.job {
+        .Read => if p.number(key) is .Some(n) { x = std.f32.clamp(n, low, high) }
+        .Write => if x != usual { p.put(key, "$x") }
+        .Show => { let _ = p.slide(key, label, mut x, low, high, 20, x != usual, true) }
+    }
+}
+
+/// The width of the 3D picture: 0 is "Auto", and then 50 to 100 %.
+fn Panel.scale(mut p: Panel, key: str, label: str, mut x: f32, usual: f32) {
+    match p.job {
+        .Read => if p.number(key) is .Some(n) {
+            x = if n > 0.0 { std.f32.clamp(n, 0.5, 1.0) } else { 0.0 }
+        }
+        .Write => if x != usual { p.put(key, "$x") }
+        .Show => {
+            if p.answer() is .Some(to) { x = if to == 0 { 0.0 } else { 0.5 + (to - 1).to_f32() * 0.05 } }
+            let at = if x > 0.0 { ((x - 0.5) * 20.0 + 1.5).to_u32() } else { 0 }
+            p.line(Line { key: key.clone(), label: label.clone(), value: if x > 0.0 { percent(x) } else { "Auto" }, row: .Slider { at, of: 11 }, changed: x != usual })
+        }
+    }
+}
+
+/// All of `names` as buttons. `custom`: the values are not only those of this choice.
+fn Panel.buttons(mut p: Panel, key: str, mut x: u32, names: [str], custom: bool) {
+    if p.answer() is .Some(to) { x = to }
+    p.line(Line { key: key.clone(), label: "", value: if custom { "custom" } else { "" }, row: .Pick { at: x, of: names.len().to_u32() }, changed: custom })
+}
+
+/// One of `of`. A value that is not in the list stays until the player turns the row.
+fn Panel.pick(mut p: Panel, key: str, label: str, mut x: u32, usual: u32, of: [u32], names: [str]) {
+    match p.job {
+        .Read => if p.number(key) is .Some(n) { for v in of { if v.to_f32() == n { x = v } } }
+        .Write => if x != usual { p.put(key, "$x") }
+        .Show => {
+            if p.answer() is .Some(to) { x = of[to.to_u64()] }
+            let at: u64 = 0
+            for i in 0..of.len() { if of[i] == x { at = i } }
+            let value = if at < names.len() { names[at].clone() } else { "$x" }
+            p.line(Line { key: key.clone(), label: label.clone(), value, row: .Choice { at: at.to_u32(), of: of.len().to_u32() }, changed: x != usual })
+        }
+    }
+}
+
+fn Panel.tick(mut p: Panel, key: str, label: str, mut on: bool, usual: bool) {
+    match p.job {
+        .Read => if value_of(p.text, key) is .Some(t) { on = t != "0" }
+        .Write => if on != usual { p.put(key, if on { "1" } else { "0" }) }
+        .Show => {
+            if p.answer() is .Some(to) { on = to == 1 }
+            p.line(Line { key: key.clone(), label: label.clone(), value: "", row: .Switch { on }, changed: on != usual })
+        }
+    }
+}
+
+/// True if the player moved it now.
+fn Panel.slide(mut p: Panel, key: str, label: str, mut x: f32, low: f32, high: f32, of: u32, changed: bool, parts: bool) -> bool {
+    let set = p.answer()
+    if set is .Some(to) { x = low + (high - low) * (to.to_f32() / of.to_f32()) }
+    let at = std.f32.clamp((x - low) / (high - low) * of.to_f32() + 0.5, 0.0, of.to_f32()).to_u32()
+    p.line(Line { key: key.clone(), label: label.clone(), value: if parts { percent(x) } else { short(x) }, row: .Slider { at, of }, changed })
+    set is .Some(_)
+}
+
+/// What the player did to the row that comes next: 1 is a press.
+priv fn Panel.answer(p: Panel) -> Option<u32> {
+    match p.did {
+        .Set { row, to } => if row == p.lines.len() { .Some(to) } else { .None }
+        .Press { row } => if row == p.lines.len() { .Some(1) } else { .None }
+        _ => .None
+    }
+}
+
+/// A person can write the text, so it can have each letter.
+priv fn Panel.number(p: Panel, key: str) -> Option<f32> { if value_of(p.text, key) is .Some(t) { nullblood.number_of(t) } else { .None } }
+
+priv fn Panel.line(mut p: Panel, move l: Line) { p.lines.push(move l) }
+
+fn Panel.put(mut p: Panel, key: str, value: str) {
+    if !p.text.is_empty() { p.text.push(";") }
+    p.text.push(key)
+    p.text.push("=")
+    p.text.push(value)
+}
+
+/// The place of the next `c`, or the end. `std.text.find_from` does this too, but it adds 5 kB to the download of a small game.
+fn until(text: str, c: u8, from: u64) -> u64 {
+    let bytes: [u8] = text
+    let at = from
+    while at < bytes.len() && bytes[at] != c { at += 1 }
+    at
+}
+
+/// The value of `key` in `name=value;name=value`.
+fn value_of(text: str, key: str) -> Option<str> {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = until(text, ';', at)
+        let same = at + key.len()
+        if same < end && std.text.matches_at(text, at, key) && std.text.byte(text, same) == '=' { return .Some(text[same + 1..end].clone()) }
+        at = end + 1
+    }
+    .None
+}
+
+fn percent(x: f32) -> str { "${(x * 100.0 + 0.5).to_u32()} %" }
+
+/// A number with as many digits as a person can use.
+fn short(x: f32) -> str {
+    let a = x.abs()
+    let places: u32 = if a >= 100.0 || a == a.floor() { 0 } else if a >= 10.0 { 1 } else { 2 }
+    let ten: u64 = if places == 0 { 1 } else if places == 1 { 10 } else { 100 }
+    let n = (a.to_f64() * ten.to_f64() + 0.5).to_u64()
+    let sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if places == 0 { return "${sign}${n}" }
+    "${sign}${n / ten}.${if places == 2 && n % ten < 10 { "0" } else { "" }}${n % ten}"
+}

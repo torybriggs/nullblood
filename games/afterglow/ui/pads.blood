@@ -1,0 +1,138 @@
+/// The thumb pads: where they are, and what the fingers on them say. The world and the picture use the same places.
+/// The numbers come from the size of the page alone, because the world does not know the safe area. The margins keep the
+/// pads clear of the round corners and of the home bar.
+namespace afterglow.ui
+
+/// A place in points: the center and the size.
+@derive(Copy)
+pub struct Spot { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Spot.has(s: Spot, x: f32, y: f32, more: f32 = 0.0) -> bool {
+    (x - s.x).abs() <= s.w * 0.5 + more && (y - s.y).abs() <= s.h * 0.5 + more
+}
+
+@derive(Copy)
+pub struct Pads {
+    pub back: Spot, pub fore: Spot, pub hop: Spot
+    pub brake: Spot, pub go: Spot, pub surge: Spot
+    pub again: Spot, pub pause: Spot
+    /// One em of the pads.
+    pub em: f32
+    wide: f32, high: f32
+}
+
+/// What the thumbs do now.
+@derive(Copy, Eq, Default)
+pub struct Thumbs {
+    pub lean: f32 = 0.0
+    pub throttle: bool = false
+    pub brake: bool = false
+    pub surge: bool = false
+    pub hop: bool = false
+    pub again: bool = false
+    pub pause: bool = false
+}
+
+pub fn Pads.of(wide: f32, high: f32) -> Pads {
+    let em = std.f32.clamp(std.f32.min(wide, high) * 0.044, 14.0, 22.0)
+    let tall = high > wide
+    let size = em * 4.4
+    // A long page on its side is a phone with a camera in one end: 62 points is the widest safe area there.
+    let side = if tall { em * 0.7 } else if wide > high * 1.9 { 62.0 } else { em * 1.6 }
+    let step = size + em * (if tall { 0.5 } else { 0.8 })
+    let y = high - em * 1.4 - size * 0.5
+    let (left, right) = (side + size * 0.5, wide - side - size * 0.5)
+    let bar = Spot { w: em * 6.6, h: em * 3.4, y: y - size * 0.5 - em * 2.4 }
+    let corner = Spot { x: wide - std.f32.max(side, 14.0) - 22.0, y: if tall { 76.0 } else { 36.0 }, w: 44.0, h: 44.0 }
+    Pads {
+        back: Spot { x: left, y, w: size, h: size }, fore: Spot { x: left + step, y, w: size, h: size }, hop: Spot { x: side + bar.w * 0.5, ..bar }
+        go: Spot { x: right, y, w: size, h: size }, brake: Spot { x: right - step, y, w: size, h: size }, surge: Spot { x: wide - side - bar.w * 0.5, ..bar }
+        pause: corner, again: Spot { x: corner.x - 54.0, ..corner }, em, wide, high
+    }
+}
+
+/// Each finger owns the side that it started on, and may slide between the pads of that side. The surge bar also gives
+/// throttle, because one thumb cannot hold both. `skip`: fingers that belong to a menu.
+pub fn Pads.read(p: Pads, input: nullblood.Input, skip: Vec<u32>) -> Thumbs {
+    let t = Thumbs {}
+    for f in input.pointers {
+        // A tap can be shorter than a tick.
+        if skip.contains(f.id) || !(f.held || f.pressed) { continue }
+        let (x, y) = (f.at.px, f.at.py)
+        if f.start.py < p.high * 0.4 {
+            if f.pressed && p.pause.has(x, y, 8.0) { t.pause = true } else if f.pressed && p.again.has(x, y, 5.0) { t.again = true }
+            continue
+        }
+        if f.start.px < p.wide * 0.48 {
+            if y < p.hop.y + p.hop.h * 0.5 + p.em * 0.35 && x < p.hop.x + p.hop.w * 0.5 { t.hop = true } else { t.lean = if x > (p.back.x + p.fore.x) * 0.5 { 1.0 } else { -1.0 } }
+        } else if f.start.px > p.wide * 0.52 {
+            if y < p.surge.y + p.surge.h * 0.5 + p.em * 0.35 && x > p.surge.x - p.surge.w * 0.5 {
+                t.surge = true
+                t.throttle = true
+            } else if x > (p.brake.x + p.go.x) * 0.5 { t.throttle = true } else { t.brake = true }
+        }
+    }
+    t
+}
+
+
+pub fn Pads.draw(p: Pads, mut c: nullblood.r2d.Canvas, t: Thumbs) {
+    let e = p.em
+    triangle(mut c, pad(mut c, p.back, t.lean < 0.0), p.back, 3, e * 0.8)
+    triangle(mut c, pad(mut c, p.fore, t.lean > 0.0), p.fore, 1, e * 0.8)
+    triangle(mut c, pad(mut c, p.brake, t.brake), p.brake, 2, e * 0.8)
+    triangle(mut c, pad(mut c, p.go, t.throttle), p.go, 0, e * 0.8)
+    bolt(mut c, p.surge.x, p.surge.y, e * 0.8, pad(mut c, p.surge, t.surge))
+    leap(mut c, p.hop.x, p.hop.y, e * 0.8, pad(mut c, p.hop, t.hop))
+    let ink = pad(mut c, p.pause, false)
+    c.round_rect(p.pause.x - 5.0, p.pause.y, 4.5, 16.0, 1.0, nullblood.r2d.Style.of(ink))
+    c.round_rect(p.pause.x + 5.0, p.pause.y, 4.5, 16.0, 1.0, nullblood.r2d.Style.of(ink))
+    let _ = pad(mut c, p.again, false)
+    again(mut c, p.again.x, p.again.y, 9.0, ink)
+}
+
+/// The sign of the way back to the relay: a round arrow.
+pub fn again(mut c: nullblood.r2d.Canvas, x: f32, y: f32, size: f32, ink: nullblood.r2d.Color) {
+    c.arc(x, y, size, size * 0.29, -0.9, 3.9, nullblood.r2d.Style.of(ink))
+    c.push(x - size * 0.69, y - size * 0.71, 0.6)
+    c.ngon(0.0, 0.0, size * 0.55, 3, nullblood.r2d.Style.of(ink))
+    c.pop()
+}
+
+/// The plate of one pad. It gives the color of its sign.
+priv fn pad(mut c: nullblood.r2d.Canvas, s: Spot, on: bool) -> nullblood.r2d.Color {
+    let r = s.h * 0.5
+    if on {
+        c.round_rect(s.x, s.y, s.w, s.h, r, nullblood.r2d.Style { fill: FILAMENT, edge: FILAMENT, glow: s.h * 0.28, glow_power: 0.5 })
+        return DARK
+    }
+    c.round_rect(s.x, s.y, s.w - 4.0, s.h - 4.0, r, nullblood.r2d.Style { fill: SOOT.alpha(0.62), edge: CREAM.alpha(0.6), outline: 2.0 })
+    CREAM
+}
+
+/// `way`: 0 up, 1 right, 2 down, 3 left.
+fn triangle(mut c: nullblood.r2d.Canvas, ink: nullblood.r2d.Color, s: Spot, way: u32, r: f32) {
+    let (a, b) = (r * 0.8, r * 0.95)
+    let points: [f32; 6] = match way { 0 => [0.0, -a, b, a, -b, a], 1 => [a, 0.0, -a, b, -a, -b], 2 => [0.0, a, -b, -a, b, -a], _ => [-a, 0.0, a, -b, a, b] }
+    c.push(s.x, s.y)
+    c.polygon(points, nullblood.r2d.Style.of(ink))
+    c.pop()
+}
+
+fn bolt(mut c: nullblood.r2d.Canvas, x: f32, y: f32, r: f32, ink: nullblood.r2d.Color) {
+    let k = r / 7.0
+    let points: [f32; 12] = [1.5 * k, -7.0 * k, -5.0 * k, 1.2 * k, -1.0 * k, 1.2 * k, -2.2 * k, 7.0 * k, 5.0 * k, -1.6 * k, 0.6 * k, -1.6 * k]
+    c.push(x, y)
+    c.polygon(points, nullblood.r2d.Style.of(ink))
+    c.pop()
+}
+
+/// An arrow that leaves the ground.
+fn leap(mut c: nullblood.r2d.Canvas, x: f32, y: f32, r: f32, ink: nullblood.r2d.Color) {
+    let k = r / 7.0
+    let points: [f32; 14] = [0.0, -7.0 * k, 5.4 * k, -1.0 * k, 2.2 * k, -1.0 * k, 2.2 * k, 2.6 * k, -2.2 * k, 2.6 * k, -2.2 * k, -1.0 * k, -5.4 * k, -1.0 * k]
+    c.push(x, y)
+    c.polygon(points, nullblood.r2d.Style.of(ink))
+    c.rect(0.0, 5.8 * k, 12.0 * k, 2.2 * k, nullblood.r2d.Style.of(ink))
+    c.pop()
+}

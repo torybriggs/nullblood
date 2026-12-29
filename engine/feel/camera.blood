@@ -1,0 +1,91 @@
+/// A 2D camera that follows a character. It shows what comes, and small moves do not move it.
+namespace nullblood.feel
+
+@derive(Copy)
+pub struct FollowConfig {
+    /// The parts of the view in which the character moves without the camera.
+    pub dead_x: f32 = 0.1
+    pub dead_y: f32 = 0.4
+    /// The part of the view width that the camera looks ahead, and how fast it goes there.
+    pub ahead: f32 = 0.13
+    pub ahead_spring: Spring = Spring { hz: 0.9 }
+    /// How fast the camera moves sideways, and up and down.
+    pub spring_x: Spring = Spring { hz: 2.4 }
+    pub spring_y: Spring = Spring { hz: 1.5 }
+    /// The view gets larger by this factor at `full_speed`.
+    pub speed_zoom: f32 = 1.12
+    pub full_speed: f32 = 12.0
+    pub zoom_spring: Spring = Spring { hz: 0.6 }
+    /// The camera centre stays this part of the view above the feet.
+    pub lift: f32 = 0.12
+}
+
+@derive(Copy)
+pub struct Follow {
+    pub config: FollowConfig = FollowConfig {}
+    /// The view does not leave this box. Without it the world has no end.
+    pub bounds: Option<Box2> = .None
+    /// The centre of the view, without shake.
+    pub at: Spring2 = Spring2 {}
+    /// Multiply the visible width and height by this.
+    pub zoom: Spring1 = Spring1 { x: 1.0, to: 1.0 }
+    ahead: Spring1 = Spring1 {}
+    anchor: math.Vec2 = math.Vec2.ZERO
+    started: bool = false
+}
+
+/// The thing to follow. `settled` is true on the ground: then the camera takes the new height.
+/// So a jump does not move the picture up and down. A craft that flies is always settled.
+@derive(Copy)
+pub struct Target { pub x: f32, pub y: f32, pub vx: f32 = 0.0, pub vy: f32 = 0.0, pub settled: bool = true }
+
+/// The next `step` starts at the target. Use it after a respawn.
+pub fn Follow.cut(mut f: Follow) { f.started = false }
+
+/// `width` and `height` are the visible world at zoom 1. They can change in each frame.
+pub fn Follow.step(mut f: Follow, t: Target, width: f32, height: f32, dt: f32) {
+    let c = f.config
+    let first = !f.started
+    let speed = (t.vx * t.vx + t.vy * t.vy).sqrt()
+    f.zoom.to = 1.0 + (c.speed_zoom - 1.0) * std.f32.smoothstep(0.3, 1.0, speed / c.full_speed)
+    f.zoom.step(c.zoom_spring, dt)
+    let w = width * f.zoom.x
+    let h = height * f.zoom.x
+
+    // The camera keeps its look when the character stops, so that a stop does not scroll.
+    if t.vx.abs() > c.full_speed * 0.15 { f.ahead.to = if t.vx > 0.0 { c.ahead } else { -c.ahead } }
+    f.ahead.step(c.ahead_spring, dt)
+
+    if first {
+        f.anchor = math.Vec2.new(t.x, t.y)
+        f.started = true
+    }
+    f.anchor.x = std.f32.clamp(f.anchor.x, t.x - c.dead_x * w * 0.5, t.x + c.dead_x * w * 0.5)
+    f.anchor.y = if t.settled { t.y } else { std.f32.clamp(f.anchor.y, t.y - c.dead_y * h * 0.5, t.y + c.dead_y * h * 0.5) }
+
+    f.at.to = f.inside(f.anchor.x + f.ahead.x * w, f.anchor.y + c.lift * h, w, h)
+    if first { f.at = Spring2.at(f.at.to) }
+    c.spring_x.step(dt).apply(mut f.at.x.x, mut f.at.v.x, f.at.to.x)
+    c.spring_y.step(dt).apply(mut f.at.x.y, mut f.at.v.y, f.at.to.y)
+    f.at.x = f.inside(f.at.x.x, f.at.x.y, w, h)
+}
+
+priv fn Follow.inside(f: Follow, x: f32, y: f32, w: f32, h: f32) -> math.Vec2 {
+    let .Some(b) = f.bounds else { return math.Vec2.new(x, y) }
+    math.Vec2.new(fit(x, b.x0, b.x1, w), fit(y, b.y0, b.y1, h))
+}
+
+/// The nearest centre that keeps the view inside, or the middle if the view is larger.
+priv fn fit(x: f32, lo: f32, hi: f32, size: f32) -> f32 {
+    if hi - lo <= size { (lo + hi) * 0.5 } else { std.f32.clamp(x, lo + size * 0.5, hi - size * 0.5) }
+}
+
+pub fn FollowConfig.knobs(mut c: FollowConfig, mut k: Knobs) {
+    k.number("camera_dead_x", mut c.dead_x, 0.0, 0.5)
+    k.number("camera_dead_y", mut c.dead_y, 0.0, 0.9)
+    k.number("camera_ahead", mut c.ahead, 0.0, 0.3)
+    k.number("camera_ahead_hz", mut c.ahead_spring.hz, 0.2, 4.0)
+    k.number("camera_x_hz", mut c.spring_x.hz, 0.3, 8.0)
+    k.number("camera_y_hz", mut c.spring_y.hz, 0.3, 8.0)
+    k.number("camera_speed_zoom", mut c.speed_zoom, 1.0, 1.6)
+}

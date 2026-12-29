@@ -1,0 +1,57 @@
+namespace kernels;
+
+@repr(C) @derive(Copy)
+pub struct Plane { x: f32, y: f32, z: f32, d: f32 }
+
+@repr(C) @derive(Copy)
+pub struct Sphere { x: f32, y: f32, z: f32, r: f32 }
+
+priv fn visible(x: f32, y: f32, z: f32, r: f32, planes: [Plane]) -> u32 {
+    for p in planes {
+        if x*p.x + y*p.y + z*p.z + p.d < -r { return 0 }
+    }
+    1
+}
+
+@export("k_cull_aos")
+pub fn cull_aos(a: [Sphere], planes: [Plane], mut flags: [u32]) {
+    for i in 0..a.len() {
+        let s = a[i]
+        flags[i] = visible(s.x, s.y, s.z, s.r, planes)
+    }
+}
+
+@export("k_cull_soa")
+pub fn cull_soa(a: [f32], planes: [Plane], mut flags: [u32]) {
+    let n = a.len() / 4
+    for i in 0..n {
+        flags[i] = visible(a[i], a[n+i], a[2*n+i], a[3*n+i], planes)
+    }
+}
+
+/// The plane normals point in and have length one. A tangent sphere stays visible.
+/// Input columns are x, y, z, radius. Output is one 0 or 1 per sphere.
+@export("k_cull_simd")
+pub fn cull_simd(a: [f32], planes: [Plane], mut flags: [u32]) {
+    let n = a.len() / 4
+    assert a.len() % 4 == 0 && flags.len() >= n
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x = std.simd.f32x4.load_slice(a, i)
+        let y = std.simd.f32x4.load_slice(a, n+i)
+        let z = std.simd.f32x4.load_slice(a, 2*n+i)
+        let r = std.simd.f32x4.load_slice(a, 3*n+i)
+        let keep = std.simd.boolx4.splat(true)
+        for p in planes {
+            let dot = x * std.simd.f32x4.splat(p.x) + y * std.simd.f32x4.splat(p.y) + z * std.simd.f32x4.splat(p.z)
+            keep = keep & (dot + std.simd.f32x4.splat(p.d) >= -r)
+        }
+        let bits = std.simd.u32x4.select(keep, std.simd.u32x4.splat(1), std.simd.u32x4.splat(0))
+        bits.store_slice(mut flags, i)
+        i += 4
+    }
+    while i < n {
+        flags[i] = visible(a[i], a[n+i], a[2*n+i], a[3*n+i], planes)
+        i += 1
+    }
+}

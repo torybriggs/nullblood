@@ -1,0 +1,131 @@
+namespace nullblood.land
+
+priv fn small_vale(mut gpu: nullblood.gfx.Gpu) -> Vale {
+    let flat = Vec.filled<f32>(16, 0.0)
+    Vale.open(mut gpu, Chart { heights: Vec.filled<f32>(4096, 0.0), cells: 64, shore: flat.clone(), road: flat.clone(), coarse: 4, canopy: Vec.filled<u32>(16, 0), canopy_cells: 4 })
+}
+
+/// Woods on all sides of the middle: 40 x 40 trees of two kinds.
+priv fn woods(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale: Vale) -> Forest {
+    let trees: Vec<Tree> = []
+    for i in 0..1600u32 { trees.push(Tree { x: ((i % 40).to_f32() - 19.5) * 6.0, y: 0.0, z: ((i / 40).to_f32() - 19.5) * 6.0, radius: 2.0, height: 7.0, kind: i % 2 }) }
+    let kinds: Vec<Growth> = []
+    for _ in 0..2 { kinds.push(Growth { wood: nullblood.r3d.sphere(0.5), cards: Vec.filled<f32>(CARDS.to_u64() * 8, 0.0), leaf: 0 }) }
+    Forest.open(mut s, mut gpu, vale, trees, kinds)
+}
+
+/// One turn of the camera. The most trees and blades of a frame.
+priv fn turn(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, mut forest: Forest, mut turf: Turf) -> (u64, u32) {
+    let most = (0u64, 0u32)
+    for i in 0..24 {
+        let a = i.to_f32() * 0.2618
+        s.camera.eye = math.Vec3.new(-60.0 * a.cos(), 8.0, -60.0 * a.sin())
+        s.camera.target = math.Vec3.new(0.0, 4.0, 0.0)
+        gpu.clear()
+        turf.prepare(mut gpu, s, 0.0)
+        s.draw_extra(mut gpu, { mut s, mut gpu, m => if m is .Select { forest.select(mut gpu, s) } })
+        most = (std.num.max(most.0, forest.all.len()), std.num.max(most.1, turf.drawn))
+    }
+    most
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_turn(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, mut forest: Forest, mut turf: Turf) -> (u64, u32) {
+    turn(mut s, mut gpu, mut forest, mut turf)
+}
+
+test "a turn of the camera in new woods and new grass makes no heap allocation" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let s = nullblood.r3d.Scene.open(mut gpu, false, true)
+    let vale = small_vale(mut gpu)
+    // These woods warm the scene and the lists of the GPU. The other ones are cold.
+    let (warm, warm_turf) = (woods(mut s, mut gpu, vale), Turf.open(mut s, mut gpu, vale, 500000))
+    let forest = woods(mut s, mut gpu, vale)
+    let turf = Turf.open(mut s, mut gpu, vale, 500000)
+    let _ = turn(mut s, mut gpu, mut warm, mut warm_turf)
+    let (trees, blades) = check_turn(mut s, mut gpu, mut forest, mut turf)
+    assert trees > 1600 && blades > 0
+}
+
+test "a camera that looks down from a height has grass in its full picture" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+    let s = nullblood.r3d.Scene.open(mut gpu, false, true)
+    let vale = small_vale(mut gpu)
+    for (blades, high) in [(56000u32, 15.0f32), (600000, 15.0), (600000, 120.0)] {
+        let turf = Turf.open(mut s, mut gpu, vale, blades)
+        s.camera.eye = math.Vec3.new(0.0, high, 0.0)
+        for fall in [0.5f32, 2.0, 30.0] {
+            s.camera.target = math.Vec3.new(0.0, high - fall, -1.0)
+            gpu.clear()
+            turf.prepare(mut gpu, s, 0.0)
+            let cells: u64 = 0
+            for l in turf.lists { cells += l.len() / 2 }
+            assert cells <= PATCHES
+            let (right, up, ahead) = s.axes()
+            let tall = (s.camera.fov * 0.5).tan()
+            let seen: u32 = 0
+            for row in 0i32..20 {
+                for column in 0i32..20 {
+                    let (x, z) = ((column - 10).to_f32(), (row - 10).to_f32())
+                    let to = math.Vec3.new((x + 0.5) * PATCH, 0.0 - high, (z + 0.5) * PATCH)
+                    let deep = to.dot(ahead)
+                    if deep <= 0.0 || to.dot(right).abs() > deep * tall * 640.0 / 360.0 || to.dot(up).abs() > deep * tall || to.x.hypot(to.z) > 45.0 { continue }
+                    seen += 1
+                    let found = false
+                    for l in turf.lists { for i in 0..l.len() / 2 { if l[i * 2] == x * PATCH && l[i * 2 + 1] == z * PATCH { found = true } } }
+                    assert found
+                }
+            }
+            assert seen > 10 || high > 100.0
+        }
+    }
+}
+
+test "the level of a tree has each card that shows, and not many more" {
+    for needles in [false, true] {
+        for i in 1..399 {
+            let d = i.to_f32()
+            // The rule of the shader: a card after `want` has the size 0.
+            let want = std.f32.clamp(320.0 * (38.0 / d).pow(1.25), if needles { 30.0 } else { 14.0 }, 320.0)
+            let cards = TREE_CARDS[level_of(d, needles)].to_f32()
+            assert cards >= want && (cards <= want * 1.31 || cards == 30.0)
+        }
+        assert TREE_CARDS[level_of(TREE_FAR, needles)] == 20
+    }
+}
+
+test "rings on the water have one circle while they live, and none after that" {
+    let r = Ripples {}
+    assert r.reach(0.0).z < 0.0
+    r.add(math.Vec3.new(10.0, 0.0, 4.0), 1.0, 5.0)
+    r.add(math.Vec3.new(14.0, 0.0, 4.0), 0.5, 6.0)
+    let c = r.reach(7.0)
+    assert (c.x - 12.0).abs() < 1.0 && (c.y - 4.0).abs() < 0.01
+    // Each ring is in the circle with all of its waves.
+    for (x, start) in [(10.0f32, 5.0f32), (14.0, 6.0)] {
+        let far = (c.x - x).abs() + 0.30 + RIPPLE_SPEED * (7.0 - start)
+        assert far * far < c.z
+    }
+    // The first ring is over, and the circle is only around the second one.
+    assert r.reach(8.5).z > 0.0 && (r.reach(8.5).x - 14.0).abs() < 0.01
+    assert r.reach(6.0 + RIPPLE_LIFE + 0.1).z < 0.0
+    // A new game starts the time again.
+    assert r.reach(1.0).z < 0.0
+}
+
+test "the ninth ring takes the place of the oldest one" {
+    let r = Ripples {}
+    for i in 0..9u32 { r.add(math.Vec3.new(i.to_f32() * 10.0, 0.0, 0.0), 1.0, 1.0) }
+    let c = r.reach(1.0)
+    assert (c.x - 45.0).abs() < 0.01
+}
+
+test "ultra has the mirror for the water, but not on a phone" {
+    for handheld in [false, true] {
+        let gpu = nullblood.gfx.Gpu.new(2622, 1206, 3)
+        gpu.caps.handheld = handheld
+        gpu.caps.textures_per_stage = MIRROR_TEXTURES
+        let s = nullblood.r3d.Scene.open(mut gpu, false, true)
+        assert (Mirror.open(mut gpu, mut s) is .Some(_)) == !handheld
+    }
+}

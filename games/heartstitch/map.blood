@@ -1,0 +1,101 @@
+/// The map: the rooms that the hero saw, cut out of the stone, and a hint of each next one. The world stands while it shows.
+namespace heartstitch
+
+/// The open air of the giant in rows of one tile. `room` is the number of the room.
+@derive(Copy)
+struct Row { x0: f32, x1: f32, y: f32, room: u32 }
+
+struct Chart { rows: Vec<Row>, box: nullblood.feel.Box2 }
+
+fn Chart.of(g: Giant) -> Chart {
+    let c = Chart { rows: [], box: nullblood.feel.Box2 { x0: 1000.0, y0: 1000.0, x1: 0.0, y1: 0.0 } }
+    for n in 0..g.rooms.len() {
+        let b = g.rooms[n].box
+        c.box = nullblood.feel.Box2 { x0: std.f32.min(c.box.x0, b.x0), y0: std.f32.min(c.box.y0, b.y0), x1: std.f32.max(c.box.x1, b.x1), y1: std.f32.max(c.box.y1, b.y1) }
+        for j in 0..(b.y1 - b.y0).to_u32() {
+            let y = b.y0 + j.to_f32() + 0.5
+            let from = b.x0
+            for i in 0..=(b.x1 - b.x0).to_u32() {
+                let x = b.x0 + i.to_f32()
+                if x < b.x1 && !g.stone_at(x + 0.5, y) { continue }
+                if x > from { c.rows.push(Row { x0: from, x1: x, y, room: n.to_u32() }) }
+                from = x + 1.0
+            }
+        }
+    }
+    c
+}
+
+/// The map opens and closes. A move or a press closes it too.
+fn World.charts(mut w: World, c: Controls, i: nullblood.Input) {
+    let tap = false
+    for p in i.pointers { if p.pressed && w.started && (w.map || map_tap(i.width, i.height).contains(p.start)) { tap = true } }
+    if w.map {
+        if c.map || tap || c.x != 0.0 || c.jump.pressed || c.strike.pressed || c.dash.pressed { w.map = false }
+    } else if (c.map || tap) && w.started && w.hero.dead == 0 && w.won == 0 {
+        w.map = true
+        w.hero.from_x = w.hero.run.x
+        w.hero.from_y = w.hero.run.y
+    }
+}
+
+/// A finger on the beads opens the map. The page has its own button left of them, 52 px wide.
+fn map_tap(width: f32, height: f32) -> nullblood.Region {
+    if width <= 0.0 || height <= 0.0 { return nullblood.NO_TOUCH }
+    nullblood.Region { left: 52.0 / width, right: std.f32.max(0.45, 240.0 / width), top: 0.0, bottom: 0.15 }
+}
+
+fn Picture.map(mut p: Picture, w: World, dt: f32) {
+    p.mapped = std.f32.clamp(p.mapped + if w.map { dt * 7.0 } else { -dt * 7.0 }, 0.0, 1.0)
+    let on = p.mapped
+    if on == 0.0 { return }
+    let (width, height) = p.c.hud_size()
+    p.c.rect(width * 0.5, height * 0.5, width, height, nullblood.r2d.Style.of(nullblood.r2d.INK.alpha(on * 0.88)))
+    let b = p.chart.box
+    // A tall page shows the part around the hero.
+    let fit = std.f32.min((width - 60.0) / (b.x1 - b.x0), (height - 130.0) / (b.y1 - b.y0))
+    let k = std.f32.max(fit, 3.2)
+    let r = w.hero.run
+    let wide = k * (b.x1 - b.x0)
+    let shift = if wide > width - 60.0 { std.f32.clamp(((b.x0 + b.x1) * 0.5 - r.x) * k, -(wide - width + 60.0) * 0.5, (wide - width + 60.0) * 0.5) } else { 0.0 }
+    let (cx, cy) = (width * 0.5 + shift - (b.x0 + b.x1) * 0.5 * k, height * 0.5 + 6.0 + (b.y0 + b.y1) * 0.5 * k)
+    for n in 0..w.giant.rooms.len() {
+        if w.saw(n) { continue }
+        // The dark part beside a room that the hero knows.
+        let c = w.giant.rooms[n].box
+        let next = false
+        for m in 0..w.giant.rooms.len() { if w.saw(m) && c.touches(grown(w.giant.rooms[m].box)) { next = true } }
+        if next { p.c.rect(cx + (c.x0 + c.x1) * 0.5 * k, cy - (c.y0 + c.y1) * 0.5 * k, (c.x1 - c.x0) * k - 4.0, (c.y1 - c.y0) * k - 4.0, nullblood.r2d.Style { fill: DARK.alpha(on * 0.3), edge: CREAM.alpha(on * 0.16), outline: 1.0 }) }
+    }
+    for t in p.chart.rows {
+        if !w.saw(t.room.to_u64()) { continue }
+        let tone = match w.giant.rooms[t.room].mood { .Ribs => MAP_RIBS, .Wells => MAP_WELLS, .Heart => MAP_HEART }
+        p.c.rect(cx + (t.x0 + t.x1) * 0.5 * k, cy - t.y * k, (t.x1 - t.x0) * k, k + 0.6, nullblood.r2d.Style.of(tone.times(if t.room == w.room { 1.8 } else { 1.0 }).alpha(on)))
+    }
+    for t in w.props {
+        if !w.saw(t.room.to_u64()) || t.gone { continue }
+        let (x, y) = (cx + t.x * k, cy - t.y * k)
+        match t.kind {
+            .Knot => p.c.circle(x, y, 5.0, nullblood.r2d.Style { fill: GOLD.alpha(on), edge: WHITE_GOLD.alpha(on), outline: 1.5 })
+            .Scar => p.c.line(x, y - t.half_h * k, x, y + t.half_h * k, 2.0, nullblood.r2d.Style.of(CREAM.alpha(on)))
+            _ => {}
+        }
+    }
+    if w.heap.gold > 0 { p.c.circle(cx + w.heap.x * k, cy - (w.heap.y + 0.5) * k, 4.0 + (p.seconds * 4.0).sin(), nullblood.r2d.Style.of(GOLD.times(1.3).alpha(on))) }
+    let beat = 0.5 + 0.5 * (p.seconds * 5.0).sin()
+    p.c.circle(cx + r.x * k, cy - (r.y + 0.7) * k, 4.0, nullblood.r2d.Style.of(WHITE_GOLD.alpha(on)))
+    p.c.circle(cx + r.x * k, cy - (r.y + 0.7) * k, 7.0 + 4.0 * beat, nullblood.r2d.Style { fill: DARK.alpha(0.0), edge: WHITE_GOLD.alpha(on * (1.0 - beat * 0.8)), outline: 1.5 })
+    // What this giant gave back: the new beads, and the gold that is in its seams.
+    let look = nullblood.r2d.Type { size: 18.0, look: nullblood.r2d.Style.of(CREAM.alpha(on)) }
+    let low = height - 34.0 - p.c.safe[2]
+    for i in 0..5 { p.art.bead(mut p.c, width * 0.5 - 118.0 + i.to_f32() * 22.0, low, 22.0, i < w.hero.most - BEADS, on) }
+    p.art.coin(mut p.c, width * 0.5 + 52.0, low, 21.0, on)
+    let _ = p.c.text("${w.hero.sewn}", width * 0.5 + 68.0, low + 6.0, look)
+}
+
+priv fn World.saw(w: World, room: u64) -> bool { w.seen & 1u32 << room.to_u32() != 0 }
+priv fn grown(b: nullblood.feel.Box2) -> nullblood.feel.Box2 { nullblood.feel.Box2 { x0: b.x0 - 0.5, y0: b.y0 - 0.5, x1: b.x1 + 0.5, y1: b.y1 + 0.5 } }
+
+const MAP_RIBS: nullblood.r2d.Color = nullblood.r2d.Color { r: 0.05, g: 0.16, b: 0.17 }
+const MAP_WELLS: nullblood.r2d.Color = nullblood.r2d.Color { r: 0.04, g: 0.08, b: 0.22 }
+const MAP_HEART: nullblood.r2d.Color = nullblood.r2d.Color { r: 0.24, g: 0.07, b: 0.03 }

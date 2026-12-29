@@ -1,0 +1,259 @@
+/// The surface code of the game. All solid things use one shader, because each shader costs about half a second
+/// of the first load on a phone. `Instance.data.z` tells which part of it a thing uses.
+///
+/// `Instance.data`: x is the glow factor, y is 1 if the gilt map is below this stone.
+/// `params[0]`: the drop (xyz) and its light. `[1]`: seconds of the run, radius of the win wave, dawn, 0.
+/// `[2]` and `[3].xy`: the radius of each flood.
+namespace gilt
+
+/// `Instance.data.z`: masonry is 0. It becomes gold where the drop was, where an idol woke, and at the end everywhere.
+pub const KIND_SEA: f32 = 1.0
+pub const KIND_DROP: f32 = 2.0
+/// Halos and bowls. `data.x` is the light, 0 (cold bronze) to 1 (burning gold) and above. `data.y` is its power.
+pub const KIND_FLAME: f32 = 3.0
+
+/// The places are constants of the shader, because the island does not change.
+pub fn surface_code(l: Level) -> str {
+    let places: str = ""
+    for i in l.idols { places.push("vec3f(${i.at.x}, ${i.at.y}, ${i.at.z}), ") }
+    "const IDOLS = array<vec3f, 6>(${places});\nconst GATE = vec3f(${l.gate.x}, ${l.gate.y}, ${l.gate.z});\nconst MAP = ${MAP_METRES};\nconst SEA = ${SEA};\n${MAP_CODE}${NOISE_CODE}${MIST_CODE}${STONE_CODE}${SEA_CODE}${DROP_CODE}${FLAME_CODE}"
+}
+
+const MAP_CODE: str = r"
+@group(2) @binding(0) var gilt_map: texture_2d<f32>;
+@group(2) @binding(1) var gilt_sampler: sampler;
+"
+
+/// Banks of mist on the water that drift. The sea and the stone use one function, so the foot of a column
+/// goes into the bank without a line. The mist is brighter on the side of the moon or the sun.
+const MIST_CODE: str = r"
+fn bank(p: vec2f) -> f32 {
+    let t = frame.time.x;
+    let q = p * 0.042 + vec2f(t * 0.012, -t * 0.008);
+    return noise(q) * 0.55 + noise(q * 2.3 + vec2f(t * 0.02, 0)) * 0.28 + noise(q * 5.1) * 0.17;
+}
+fn mist(p: vec3f) -> f32 {
+    let dawn = frame.params[1].z;
+    let thick = smoothstep(mix(0.34, 0.44, dawn), 0.72, bank(p.xz)) * mix(0.86, 0.72, dawn);
+    let top = 0.6 + 6.0 * thick;
+    let high = saturate(1 - (p.y - SEA) / top);
+    return thick * high * high;
+}
+fn in_mist(in: SurfaceIn, s: ptr<function, Surface>) {
+    let m = mist(in.world);
+    if (m <= 0.002) { return; }
+    let mu = max(dot(-in.view, frame.sun.xyz), 0.0);
+    // The side of a bank that looks to the light is bright, and the other side is in its own shade.
+    let side = saturate(0.5 + (bank(in.world.xz) - bank(in.world.xz + normalize(frame.sun.xz) * 3.5)) * 3.6);
+    let air = mix(frame.fog_color.rgb * 1.25, vec3f(0.17, 0.15, 0.21), frame.params[1].z) * (0.75 + 0.5 * side)
+        + frame.sunlight.rgb * ((0.004 + 0.020 * side) + 0.05 * pow(mu, 6.0)) + frame.params[1].z * vec3f(0.55, 0.34, 0.20) * side * side;
+    (*s).color *= 1 - m; (*s).coat *= 1 - m; (*s).occlusion *= 1 - m; (*s).mirror *= 1 - m;
+    // A metal without colour reflects nothing, so no hard shadow falls on the mist.
+    (*s).metal = mix((*s).metal, 1.0, m); (*s).rough = mix((*s).rough, 1.0, m);
+    (*s).glow = mix((*s).glow, air, m);
+}
+"
+
+const STONE_CODE: str = r"
+fn flood_radius(i: u32) -> f32 { if (i < 4) { return frame.params[2][i]; } return frame.params[3][i - 4]; }
+
+/// The part of a mirror ray that hits the drop, 0 to 1. A rough floor makes the image wide and weak.
+fn drop_mirror(p: vec3f, r: vec3f, rough: f32) -> f32 {
+    let c = frame.params[0].xyz - p;
+    let along = max(dot(c, r), 0.0);
+    let miss = length(c - r * along);
+    let wide = 0.04 + rough * along * 0.9;
+    return smoothstep(0.5 + wide, 0.5 - min(wide, 0.45), miss) / (1 + 5 * wide * wide);
+}
+
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let part = u32(in.data.z);
+    if (part == 2u) { drop(in, s); return; }
+    if (part == 3u) { flame(in, s); return; }
+    if (part == 1u) { sea(in, s); } else { stone(in, s); }
+    in_mist(in, s);
+}
+fn stone(in: SurfaceIn, s: ptr<function, Surface>) {
+    let up = saturate(in.normal.y);
+    let p = in.world;
+    // Wide patches of dry and wet stone, and moss-dark water marks on the walls.
+    let patch_noise = noise(p.xz * 0.45 + p.y * 0.3);
+    let fine = noise(p.xz * 2.3 + vec2f(p.y * 1.7, -p.y * 1.3));
+    let grit = noise((p.xz + p.yy) * 9.0);
+    (*s).color *= 0.72 + 0.5 * patch_noise;
+    let wet = smoothstep(0.35, 0.75, patch_noise) * up * smoothstep(60.0, 25.0, in.distance);
+    (*s).coat = wet * 0.8;
+    (*s).rough = mix((*s).rough, 0.38, wet * 0.6);
+
+    // Joints between stones are dark. The walls have more of them near the camera.
+    let joint = smoothstep(0.7, 1.0, in.edge) * select(1.0, 0.0, in.data.y > 0.5);
+    (*s).color *= 1 - joint * 0.75;
+    (*s).occlusion *= 1 - joint * 0.8;
+    (*s).rough = mix((*s).rough, 1.0, joint);
+    (*s).normal = normalize(mix((*s).normal, normalize(vec3f(in.normal.x, 0.02, in.normal.z)), joint * step(0.05, abs(in.normal.x) + abs(in.normal.z)) * 0.8));
+    // The drop stands on the floor: a small dark place below it.
+    let under = p - frame.params[0].xyz;
+    let contact = mix(1.0, smoothstep(0.10, 0.85, length(under.xz)), smoothstep(1.4, 0.4, -under.y) * up * step(under.y, 0.0));
+
+    // How deep this point is in gold, in metres from the front. Above 0 is gold.
+    let seam = saturate(in.edge * 1.2 + (1 - (*s).occlusion) * 0.8);
+    let ragged = (fine - 0.5) * 0.55 + (grit - 0.5) * 0.22 + seam * 0.5;
+    var deep = -9.0;
+    var age = 99.0;
+    if (in.data.y > 0.5) {
+        let m = textureSampleLevel(gilt_map, gilt_sampler, p.xz / MAP + 0.5, 0).rg;
+        deep = (m.r - 0.42) * 1.45 + ragged * step(0.01, m.r) - (1 - up) * 0.25;
+        if (m.r <= 0.01) { deep = -9; }
+        age = frame.params[1].x - m.g;
+    }
+    var front = 0.0;
+    for (var i = 0u; i < 6; i++) {
+        let r = flood_radius(i);
+        if (r <= 0) { continue; }
+        let away = p - IDOLS[i];
+        // The gold runs down a wall, but not far.
+        let far = length(away * vec3f(1, select(1.0, 1.9, away.y < 0), 1));
+        let k = r - far + ragged * 1.6;
+        if (k > deep) { deep = k; age = max(k - 0.5, 0.0) * 0.35 + step(8.3, r) * 9.0; }
+    }
+    let wave = frame.params[1].y;
+    if (wave > 0) {
+        let k = wave - length(p - GATE) + ragged * 2.5;
+        if (k > deep) { deep = k; age = max(k, 0.0) * 0.12; }
+    }
+    // The path is lighter than the sea, and old gold sleeps in its joints. So the way ahead is clear at night.
+    let path = select(0.0, up, in.data.y > 0.5) * (1 - frame.params[1].z);
+    (*s).color *= 1 + 0.7 * path;
+    let shimmer = 0.35 + 1.3 * smoothstep(0.45, 0.8, noise(p.xz * 0.35 + vec2f(0, frame.time.x * 0.25)));
+    var glow = vec3f(1.0, 0.36, 0.05) * path * smoothstep(0.25, 0.48, in.edge) * shimmer * 0.11;
+    // How much of the drop this point reflects.
+    var shine = vec3f(0.5, 0.225, 0.05) * (*s).coat * up * (0.08 + pow(1 - saturate(dot(in.view, (*s).normal)), 4));
+    if (deep >= -1.2) { gild(in, s, deep, age, patch_noise, fine, grit, seam, &glow, &shine); }
+    // The dark place below the drop is also in the gold. Without it the drop is lost on a gold floor.
+    (*s).color *= 0.18 + 0.82 * contact;
+    (*s).occlusion *= contact;
+    (*s).glow = (glow + shine * drop_mirror(p, reflect(-in.view, (*s).normal), (*s).rough) * frame.params[0].w) * contact;
+}
+fn gild(in: SurfaceIn, s: ptr<function, Surface>, deep: f32, age: f32, patch_noise: f32, fine: f32, grit: f32, seam: f32, glow: ptr<function, vec3f>, shine: ptr<function, vec3f>) {
+    let gold = smoothstep(0.0, 0.10, deep);
+    let hot = exp(-age * 2.2);
+    let rim = exp(-abs(deep) * 9.0) * (0.25 + 1.6 * hot);
+    // Gold in the seams of the stone just outside of the front: the repair of a broken bowl.
+    let vein = smoothstep(0.62, 0.95, seam) * smoothstep(-1.1, 0.0, deep) * (1 - gold);
+
+    // New gold is bright and smooth. Old gold is deep amber, with dark patches and a hammered skin.
+    let old = smoothstep(0.4, 3.5, age);
+    let patina = smoothstep(0.25, 0.8, patch_noise * 0.6 + fine * 0.4);
+    let leaf = mix(mix(vec3f(1.0, 0.40, 0.045), vec3f(1.0, 0.54, 0.12), fine), mix(vec3f(0.58, 0.20, 0.022), vec3f(1.0, 0.47, 0.085), patina), old);
+    let cover = max(gold, vein);
+    (*s).color = mix((*s).color, leaf * (0.82 + 0.18 * grit), cover);
+    (*s).metal = mix((*s).metal, 1.0, cover);
+    (*s).rough = mix((*s).rough, mix(0.17 + 0.14 * fine, 0.24 + 0.24 * (1 - patina) + 0.10 * grit, old), cover);
+    (*s).coat *= 1 - cover;
+    // Metal leaf lies smooth over the grain of the stone.
+    (*s).normal = normalize(mix((*s).normal, in.normal, cover * mix(0.75, 0.45, old)));
+    (*s).occlusion = mix((*s).occlusion, 1.0, cover * 0.5);
+
+    let ember = vec3f(1.0, 0.27, 0.03);
+    *glow += ember * (rim * 1.5 + vein * (0.5 + hot * 2.0)) + vec3f(1.0, 0.33, 0.035) * gold * (0.008 + hot * (0.05 + 0.30 * seam));
+    *shine = mix(vec3f(0.015), leaf * 0.5, cover) * vec3f(1.0, 0.50, 0.11);
+}
+"
+
+/// Slow swell with small waves. Far waves are flat, so the moon makes a clean path of light.
+const SEA_CODE: str = r"
+/// The height, and the slope along x and z.
+fn swell(p: vec2f, t: f32) -> vec3f {
+    return noise3(p * 0.16 + vec2f(t * 0.11, t * 0.05)) * vec2f(1.5, 0.24).xyy + noise3(p * 0.41 - vec2f(t * 0.16, -t * 0.09)) * vec2f(0.7, 0.287).xyy
+        + noise3(p * 1.15 + vec2f(-t * 0.3, t * 0.24)) * vec2f(0.26, 0.299).xyy + noise3(p * 2.7 + vec2f(t * 0.4, t * 0.5)) * vec2f(0.09, 0.243).xyy;
+}
+fn sea(in: SurfaceIn, s: ptr<function, Surface>) {
+    let water = swell(in.world.xz, frame.time.x);
+    let slope = water.yz;
+    let calm = 0.34 / (1 + in.distance * 0.012);
+    (*s).normal = normalize(vec3f(-slope.x * calm, 1, -slope.y * calm));
+    (*s).color = mix(vec3f(0.006, 0.010, 0.020), vec3f(0.006, 0.055, 0.105), frame.params[1].z);
+    (*s).metal = 0;
+    (*s).rough = 0.10 + min(in.distance * 0.0012, 0.18);
+    (*s).occlusion = 1;
+    (*s).mirror = 1;
+    (*s).coat = 0;
+    var glow = vec3f(0.002, 0.004, 0.009) * water.x;
+    // The fire of each idol that woke lies on the water as a broken path of light.
+    let r = reflect(-in.view, normalize(vec3f(-slope.x * calm * 1.4, 1, -slope.y * calm * 1.4)));
+    for (var i = 0; i < 6; i++) {
+        let on = select(frame.params[3][max(i - 4, 0)], frame.params[2][min(i, 3)], i < 4) / 8.7;
+        if (on <= 0) { continue; }
+        let to = IDOLS[i] + vec3f(0, 2, 0) - in.world;
+        let away = length(to);
+        let hit = pow(saturate(dot(r, to / away)), 60.0);
+        glow += vec3f(1.0, 0.36, 0.06) * on * (hit * 0.9 + 0.55 / (1 + away * away * 0.012) * 0.06);
+    }
+    (*s).glow = glow;
+}
+"
+
+/// Liquid gold. A sky cube does not show the temple, so the mirror here is a small model of it:
+/// the sky, dark columns all around, and the floor with the gold that is on the gilt map.
+const DROP_CODE: str = r"
+fn around(p: vec3f, r: vec3f, rough: f32) -> vec3f {
+    let sky = sky_mirror(normalize(vec3f(r.x, abs(r.y) + 0.02, r.z)), rough) * 1.1;
+    // Columns: dark bars with a height that changes with the direction.
+    let turn = atan2(r.x, r.z) * 2.1;
+    let one = floor(turn);
+    let tall = 0.16 + 0.42 * hash21(vec2f(one, 3.0));
+    let bar = smoothstep(0.08, 0.14, fract(turn)) * smoothstep(0.60, 0.54, fract(turn)) * smoothstep(tall + 0.04, tall - 0.02, r.y);
+    let wall = vec3f(0.010, 0.010, 0.017);
+    var c = mix(sky, wall, bar);
+    if (r.y < 0) {
+        let far = 0.5 / max(-r.y, 0.03);
+        let at = p.xz + r.xz * far;
+        let gilt = smoothstep(0.38, 0.5, textureSampleLevel(gilt_map, gilt_sampler, at / MAP + 0.5, 0).r);
+        // The drop lights the floor near it.
+        let lit = frame.params[0].w / (0.35 + far * far * 0.6);
+        let joint = 0.7 + 0.3 * smoothstep(0.02, 0.10, min(fract(at.x * 0.9), fract(at.y * 0.7)));
+        let floor_light = mix(vec3f(0.05, 0.036, 0.035) * lit * 2.2 + 0.012, vec3f(0.95, 0.42, 0.08) * lit * 0.9 + vec3f(0.05, 0.03, 0.015), gilt) * joint;
+        c = mix(c, floor_light, smoothstep(0.0, 0.06, -r.y) * smoothstep(16.0, 6.0, far));
+    }
+    return c;
+}
+fn drop(in: SurfaceIn, s: ptr<function, Surface>) {
+    let n = in.object_normal;
+    let t = frame.time.x;
+    let a = noise(n.xy * 1.9 + vec2f(n.z * 1.6 + t * 0.30, n.x * 0.8));
+    let b = noise(n.zy * 3.4 + vec2f(a * 2.4 - t * 0.22, n.x * 2.1));
+    let c = noise(n.xz * 3.1 + vec2f(b * 1.7, a * 1.7 + t * 0.12));
+    // Long soft folds, as in a heavy liquid.
+    let fold = vec3f(a - 0.5, b - 0.5, c - 0.5);
+    let bent = normalize(in.normal + (fold - in.normal * dot(fold, in.normal)) * 0.42);
+    let facing = saturate(dot(bent, in.view));
+    let leaf = mix(vec3f(1.0, 0.44, 0.055), vec3f(1.0, 0.62, 0.17), b);
+    let fresnel = leaf + (vec3f(1.0, 0.80, 0.45) - leaf) * pow(1 - facing, 5);
+    let r = reflect(-in.view, bent);
+    // Heat in the thin lines where two folds meet. It turns with the ball, so the roll is visible.
+    let line = 1 - smoothstep(0.0, 0.055, abs(a * 0.6 + b * 0.4 - 0.47));
+    let heat = line * smoothstep(0.35, 0.65, c);
+    (*s).color = leaf;
+    (*s).metal = 1;
+    (*s).rough = 0.13;
+    (*s).coat = 0;
+    (*s).normal = bent;
+    (*s).occlusion = 0;
+    (*s).mirror = 0;
+    // Molten metal: the middle is hot, the edge is deep orange, and a cooler skin lies in folds.
+    let skin = smoothstep(0.30, 0.62, a * 0.55 + c * 0.45);
+    let core = mix(vec3f(0.50, 0.100, 0.004), vec3f(1.9, 0.80, 0.10), pow(facing, 1.6));
+    (*s).glow = around(in.world, r, 0.12) * fresnel * 0.75
+        + (core * mix(0.80, 0.05, skin) + vec3f(4.2, 1.5, 0.20) * heat + vec3f(0.9, 0.22, 0.012) * pow(1 - facing, 3.0)) * in.data.x;
+}
+"
+
+const FLAME_CODE: str = r"
+fn flame(in: SurfaceIn, s: ptr<function, Surface>) {
+    let k = saturate(in.data.x);
+    (*s).color = mix((*s).color, vec3f(1.0, 0.66, 0.24), k);
+    (*s).rough = mix(0.55, 0.22, k);
+    (*s).metal = 1;
+    (*s).glow = vec3f(1.0, 0.50, 0.12) * in.data.x * in.data.y;
+}
+"

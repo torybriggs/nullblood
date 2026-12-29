@@ -1,0 +1,90 @@
+/// The music. The heart of the Sleeper beats every four seconds, and all music stands on it. The tune is the song of the Sleeper: the hero knows two bars
+/// at the eye, and more of it the deeper they come. It rests between two times. Its last bar comes only when the last stitch is done.
+namespace heartstitch
+
+/// What plays now.
+@derive(Copy, Eq)
+enum Scene { Wander, Rest, Duel, Hush, Awake }
+
+/// Half beats of a bar, for the song and for the fight, which is two times as fast.
+const HALF: u32 = nullblood.audio.SLEEPER_BAR / 8
+const QUICK: u32 = HALF / 2
+/// The second stroke of the heart.
+const STROKE: u32 = 19
+
+/// A number from 0 to 1 that is always the same for the same bar.
+priv fn dice(n: u32) -> f32 {
+    let x = (n.wrapping_mul(2654435761)) ^ (n >> 3)
+    let y = (x ^ (x >> 15)).wrapping_mul(2246822519)
+    ((y ^ (y >> 13)) % 1000).to_f32() / 1000.0
+}
+
+fn World.duel(w: World) -> bool { w.cairn.fights() && w.room == w.cairn.room }
+
+fn World.scene(w: World) -> Scene {
+    if w.won > 0 { return .Awake }
+    if w.duel() { return .Duel }
+    // Before and after the fight there is only the heart.
+    if w.room == w.cairn.room && w.cairn.mood != .Absent { return .Hush }
+    for p in w.props { if p.kind == .Knot && !p.gone && (p.x - w.hero.run.x).abs() < 7.0 && (p.y - w.hero.run.y).abs() < 5.0 { return .Rest } }
+    .Wander
+}
+
+/// How many bars of the song the hero knows in this place.
+priv fn World.bars(w: World) -> u32 { if w.room < 4 { 2 } else if w.room < 8 { 4 } else { 6 } }
+
+/// The heart is louder near its place, faster in the fight, and steady at the end.
+priv fn World.beat(w: World, mut audio: nullblood.audio.Audio) {
+    let (time, pace): (u32, u32) = if w.won > 0 { (w.won, nullblood.audio.SLEEPER_BAR) } else if w.duel() { (w.tick.to_u32(), if w.cairn.angry() { 60 } else { 120 }) } else { (w.tick.to_u32(), nullblood.audio.SLEEPER_BAR) }
+    let (at, second) = (time % pace, std.num.min(STROKE, pace / 4))
+    if at != 0 && at != second { return }
+    let far = std.f32.hypot(w.cairn.x - w.hero.run.x, w.cairn.y - w.hero.run.y)
+    let near = std.f32.clamp(1.0 - far / 130.0, 0.0, 1.0)
+    let loud: f32 = match w.scene() { .Awake => 0.75, .Duel => 0.45, .Hush => 0.95, _ => 0.24 + 0.66 * near * near }
+    audio.note(nullblood.audio.heart(if at == 0 { 1.0 } else { 0.62 }), loud)
+}
+
+/// `danger` is 0 to 1: how much of a fight with small foes there is.
+fn World.music(w: World, danger: f32, opening: u32, mut audio: nullblood.audio.Audio) {
+    if !w.started { return }
+    w.beat(mut audio)
+    if w.hero.dead > 0 { return }
+    let time = w.tick.to_u32()
+    match w.scene() {
+        .Duel => if time % QUICK == 0 { audio.sleeper_fight(time / QUICK, 1.0, true, w.cairn.angry()) }
+        // The first bar starts on the second beat of the heart.
+        .Awake => if w.won >= nullblood.audio.SLEEPER_BAR && w.won % HALF == 0 { audio.sleeper_home(w.won / HALF - 8) }
+        .Rest => if time % HALF == 0 { audio.sleeper_rest(time / HALF) }
+        .Hush => {}
+        .Wander => if danger > 0.3 {
+            if time % QUICK == 0 { audio.sleeper_fight(time / QUICK, std.f32.min((danger - 0.2) * 1.4, 1.0)) }
+        } else if time % HALF == 0 { w.wander(time / HALF, opening, mut audio) }
+    }
+}
+
+/// The song on the way: some bars, then a rest. The player of the tune tells the place: a flute in the bones, glass in the wells, the cellos at the heart.
+priv fn World.wander(w: World, half: u32, opening: u32, mut audio: nullblood.audio.Audio) {
+    let air = w.giant.rooms[w.room].mood
+    let (step, bar) = ((half % 8).to_u64(), half / 8)
+    let known = w.bars()
+    let bars = std.num.max(bar, opening) - opening + known
+    let (turn, round) = (bars / (known + 3), bars % (known + 3))
+    let full: f32 = match air { .Ribs => 0.3, .Wells => 0.25, .Heart => 0.55 }
+    // Water keeps its own time in the wells.
+    if air == .Wells && dice(half * 7 + 3) < 0.2 { audio.play(drip(nullblood.audio.pentatonic(8 + (dice(half) * 5.0).to_i32())), 0.5 + 0.5 * dice(half + 90), 1.0, dice(half + 40) * 1.4 - 0.7) }
+    if round >= known {
+        if step == 0 && dice(bar) < 0.3 { audio.sleeper_way(half, (bar % 2 * 4).to_u64(), .None, full * 0.6, 0.85) }
+        return
+    }
+    let part = round.to_u64()
+    // Each third time in the bones the cellos take the tune.
+    let singer: Option<nullblood.audio.Singer> = match air { .Ribs => .Some(if turn % 3 == 2 { .Cello } else { .Flute }), .Wells => .None, .Heart => .Some(.Cello) }
+    audio.sleeper_way(half, part, singer, full, 1.2)
+    if air != .Wells { return }
+    let note = nullblood.audio.SLEEPER_TUNE[part][step]
+    if note == nullblood.audio.REST { return }
+    let midi = nullblood.audio.pentatonic(note)
+    let pan = (half.to_f32() * 1.7).sin() * 0.35
+    audio.note(nullblood.audio.glass(midi, 0.3, 1.0), 0.75, 1.0, pan)
+    audio.note(nullblood.audio.glass(midi + 12.0, 0.2, 0.0).later(0.75), 0.25, 1.0, -pan)
+}

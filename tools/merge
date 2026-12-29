@@ -1,0 +1,277 @@
+#!/usr/bin/env node
+// For several agents that work at the same time, each in its own worktree of one computer. If you work alone, or send pull requests, use `tools/prove`: it is the same proof.
+// There it is the only way to main: tools/merge <branch> [branch...]. Run it from any worktree. Exit code 0: `main` has the branches.
+// It merges them in a worktree of its own and runs `tools/prove` there. `main` and `dist/` change only after a pass, so `main` is always proved.
+// A group that changes only documents gets a short proof: the check of the documents and their examples.
+// Each proof writes one line with its times and the memory of the Mac (tools/lib/memory.sh) to .git/ichor-merge.log.
+// One proof runs at a time, in the order of arrival. Branches that wait are proved together. If that fails, the branches that changed the failed game or
+// folder wait, and the others get a proof without them. If no branch is more probable than another, each half gets its own proof, down to one branch.
+// A new request for a branch replaces the one that waits, and it keeps its place. The older caller ends with `REPLACED` and exit code 3.
+// The branches in .git/ichor-merge.order go first, in one proof of their own. Only the person or agent that leads the work writes this file.
+// After a merge it starts `tools/clean`, so that old build stores do not fill the disk.
+// The copy of `main` always does the work. `MERGE_SELF=1` uses this copy: only for a change of this file.
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { appendFileSync, constants, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { args } from './lib/args.mjs'
+
+const { positionals: branches } = args(import.meta.url, { allowPositionals: true })
+if (!branches.length) { console.error('Usage: tools/merge <branch>'); process.exit(2) }
+const git = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+// `.git` of a worktree is a file. The main checkout holds the lock and the build.
+const main = dirname(git(import.meta.dirname, 'rev-parse', '--path-format=absolute', '--git-common-dir'))
+const official = join(main, 'tools/merge')
+if (import.meta.filename !== official && !process.env.MERGE_SELF) process.exit(spawnSync(official, branches, { stdio: 'inherit' }).status ?? 1)
+
+const LIMIT = Number(process.env.MERGE_LIMIT ?? 1200) * 1000
+const lock = join(main, '.git/ichor-merge.lock'), queue = join(main, '.git/ichor-merge.queue'), order = join(main, '.git/ichor-merge.order')
+const tree = join(homedir(), '.cache/ichor/prove', createHash('sha256').update(main).digest('hex').slice(0, 12))
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+const read = (file) => { try { return readFileSync(file, 'utf8') } catch { return '' } }
+/**
+ * Which of these processes still are a merge or a freeze. The system gives the number of a dead process to another program.
+ * On a full Mac `ps` can give nothing. So an answer counts only if this process is in it: else all others would look dead.
+ */
+function living(pids) {
+  const asked = new Set([process.pid, ...pids])
+  for (let i = 0; i < 20; i++) {
+    // All processes: `ps -p` of a Mac refuses the full list when one number is too high for it.
+    const { stdout } = spawnSync(process.env.MERGE_PS ?? 'ps', ['-A', '-o', 'pid=,command='], { encoding: 'utf8', maxBuffer: 64 << 20 })
+    const found = new Set((stdout ?? '').split('\n').filter((l) => /tools\/(merge|freeze)\b/.test(l)).map((l) => parseInt(l)).filter((p) => asked.has(p)))
+    if (found.has(process.pid)) return found
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
+  }
+  throw Error('`ps` does not find this process')
+}
+/** Another process never reads a half-written file. */
+const write = (file, value) => { writeFileSync(file + '.part', JSON.stringify(value)); renameSync(file + '.part', file) }
+
+let mine = `${Date.now()}-${process.pid}`
+let holds = false, proof
+/** One rename, so that nobody finds a lock without its owner. */
+function release() {
+  if (!holds) return
+  const old = `${lock}.old-${process.pid}`
+  renameSync(lock, old)
+  rmSync(old, { recursive: true, force: true })
+  holds = false
+  for (const f of readdirSync(dirname(lock))) if (f.startsWith('ichor-merge.lock.dead-')) rmSync(join(dirname(lock), f), { recursive: true, force: true })
+}
+function clean() {
+  for (const file of [mine, mine + '.result']) rmSync(join(queue, file), { force: true })
+  // A proof can need time to end. So its lock stays, and the next caller waits for this end in `take()`.
+  if (proof) try { process.kill(-proof.pid, 'SIGTERM') } catch {}
+  else release()
+}
+process.on('exit', clean)
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(signal, () => process.exit(code))
+
+/**
+ * The tickets of all callers that live and have no answer, in their order: { name, branches, most, late, level }.
+ * `most` is the largest group for this one. `late` is the time from which a probable culprit waits again. Only tickets of one level go together.
+ */
+function tickets() {
+  const all = readdirSync(queue), pid = (f) => Number(/^\d+-(\d+)/.exec(f)?.[1]), live = living(all.map(pid))
+  const files = all.filter((f) => {
+    if (live.has(pid(f))) return true
+    rmSync(join(queue, f), { force: true })
+  })
+  const first = read(order).split(/\s+/).filter(Boolean)
+  return files.filter((f) => /^\d+-\d+$/.test(f) && !files.includes(f + '.result')).flatMap((name) => {
+    try {
+      const t = { name, ...JSON.parse(read(join(queue, name))) }
+      return [{ ...t, at: t.late ?? parseInt(name), level: t.late ? 2 : t.branches.every(([b]) => first.includes(b)) ? 0 : 1 }]
+    } catch { return [] } // It went away.
+  }).sort((a, b) => (a.level > 0) - (b.level > 0) || a.at - b.at || (a.name < b.name ? -1 : 1))
+}
+
+/** Puts the ticket of this caller into the queue, in the place of an older one for the same branches. A ticket in a proof stays. */
+function ask(ticket) {
+  const names = ticket.branches.map(([b]) => b), proving = read(join(lock, 'tickets')).split(' ')
+  const old = tickets().filter((t) => t.branches.every(([b]) => names.includes(b)) && !proving.includes(t.name))
+  if (old.length) mine = `${Math.min(...old.map((t) => parseInt(t.name)))}-${process.pid}`
+  write(join(queue, mine), ticket)
+  for (const t of old) answer(t, false, `REPLACED ${label(t)}: a newer request for ${label(ticket)} has its place.`, 3)
+}
+
+/** Only the first in the queue calls this. The lock comes with its owner in it, in one rename. */
+async function take() {
+  const holder = Number(read(join(lock, 'pid')))
+  if (holder && !living([holder]).has(holder)) {
+    await end(Number(read(join(lock, 'proof'))))
+    // Two callers can come here. The second rename fails, because this folder is there and not empty. So nobody takes the lock of a live caller away.
+    const dead = `${lock}.dead-${holder}`
+    try { renameSync(lock, dead) } catch { return false }
+    // Between the look and the rename the dead lock can go away and a live caller can take it: give it back.
+    if (Number(read(join(dead, 'pid'))) !== holder) { renameSync(dead, lock); return false }
+  }
+  const own = `${lock}.${process.pid}`
+  mkdirSync(own, { recursive: true })
+  writeFileSync(join(own, 'pid'), String(process.pid))
+  try { renameSync(own, lock); return holds = true } catch { rmSync(own, { recursive: true, force: true }); return false }
+}
+
+/** A killed holder leaves its proof behind, in the tree that this caller uses next. */
+async function end(group) {
+  const works = () => group > 1 && spawnSync('lsof', ['-a', '-g', String(group), '-d', 'cwd', '-Fn'], { encoding: 'utf8' }).stdout.includes('\nn' + tree)
+  for (let i = 0; works(); i++) {
+    if (i === 20) throw Error(`the old proof ${group} does not end`)
+    try { process.kill(-group, 'SIGKILL') } catch {}
+    await sleep(250)
+  }
+}
+
+const label = (ticket) => ticket.branches.map(([branch, commit]) => `${branch}@${commit.slice(0, 7)}`).join(' ')
+const answer = (ticket, ok, text, code = ok ? 0 : 1) => write(join(queue, ticket.name + '.result'), { ok, text, code })
+
+function prepare() {
+  if (!existsSync(join(tree, '.git'))) {
+    rmSync(tree, { recursive: true, force: true })
+    git(main, 'worktree', 'prune')
+    git(main, 'worktree', 'add', '--detach', tree, 'main')
+  }
+  git(tree, 'checkout', '-q', '-f', '--detach', 'main')
+  git(tree, 'clean', '-fdq')
+}
+
+const inMain = (commit) => spawnSync('git', ['merge-base', '--is-ancestor', commit, 'main'], { cwd: main }).status === 0
+
+/** Merges the branches of the tickets that go together. A ticket that does not fit to `main` itself, or is there already, gets its answer now. */
+function together(list) {
+  const joined = []
+  for (const ticket of list) {
+    if (ticket.branches.every(([, commit]) => inMain(commit))) { answer(ticket, true, `${label(ticket)} is in main already`); continue }
+    const before = git(tree, 'rev-parse', 'HEAD')
+    for (const [branch, commit] of ticket.branches) {
+      const r = spawnSync('git', ['merge', '--no-edit', '-q', '-m', `Merge branch '${branch}'`, commit], { cwd: tree, encoding: 'utf8' })
+      if (r.status === 0) continue
+      const files = git(tree, 'diff', '--name-only', '--diff-filter=U')
+      git(tree, 'reset', '-q', '--hard', before)
+      if (!joined.length) answer(ticket, false, `CONFLICT ${branch}: ${files.replaceAll('\n', ' ') || r.stderr.trim()}`)
+      ticket.out = true
+      break
+    }
+    if (!ticket.out) joined.push(ticket)
+  }
+  return joined
+}
+
+/** Only documents and captures: no program reads them, so the games and the pages in dist/ stay. */
+const documents = (base) => git(tree, 'diff', '--name-only', base).split('\n').every((f) => /^(docs|captures|skills)\/|^[^/]+\.md$/.test(f))
+
+/** Runs `tools/prove` in its own process group, so that a signal or the limit ends all of it. */
+async function prove(...args) {
+  let out = ''
+  proof = spawn('tools/prove', args, { cwd: tree, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  for (const pipe of [proof.stdout, proof.stderr]) pipe.on('data', (data) => { out += data })
+  const { pid } = proof
+  if (pid) writeFileSync(join(lock, 'proof'), String(pid))
+  const timer = setTimeout(() => { out += `\nFAIL no end in ${LIMIT / 1000} s`; try { process.kill(-pid, 'SIGKILL') } catch {} }, LIMIT)
+  const code = await new Promise((done) => { proof.on('error', (e) => { out += e; done(1) }); proof.on('exit', done) })
+  clearTimeout(timer)
+  try { process.kill(-pid, 'SIGTERM') } catch {} // What it left behind.
+  proof = undefined
+  return { ok: code === 0, out }
+}
+
+function ready() {
+  if (git(main, 'branch', '--show-current') !== 'main') throw Error('the main checkout is not on main')
+  if (git(main, 'status', '--porcelain', '--untracked-files=no')) throw Error('main has local edits')
+}
+
+/** Gives the proved tree to `main`. The copy of `dist/` is complete before `main` moves, then it takes its place in one step. */
+function publish(commit, pages) {
+  const built = pages && existsSync(join(tree, 'dist'))
+  const sh = (text) => execFileSync('sh', ['-ec', text, 'sh', tree, main], { stdio: ['ignore', 'pipe', 'pipe'] })
+  if (built) {
+    const copy = join(main, '.build/dist.new')
+    rmSync(copy, { recursive: true, force: true })
+    cpSync(join(tree, 'dist'), copy, { recursive: true, verbatimSymlinks: true, mode: constants.COPYFILE_FICLONE }) // It shares the blocks on the disk, where the system can do it.
+  }
+  ready()
+  if (Number(read(join(lock, 'pid'))) !== process.pid) throw Error('another caller has the merge lock')
+  git(main, 'merge', '--ff-only', '-q', commit)
+  if (git(main, 'rev-parse', 'refs/heads/main') !== commit) throw Error(`main is not at the proved commit ${commit}`)
+  if (built) sh('. "$1/tools/lib/swap.sh"; swap "$2/.build/dist.new" "$2/dist"')
+}
+
+/** The failed lines first, because the end of the text can be from a part that passed. */
+function reason(out) {
+  const lines = out.trim().split('\n')
+  return [...lines.filter((l) => /^(FAIL|FAILED)\b|^\s*timeout cases=|\bfailed=[1-9]/.test(l)).map((l) => l.slice(0, 600)).slice(0, 20), '---', ...lines.slice(-25)].join('\n')
+}
+
+/** The tickets that changed a game or a folder that a failed line names. Empty if that says nothing. */
+function culprits(joined, out) {
+  const places = new Set()
+  for (const line of out.split('\n').filter((l) => /^(FAIL|FAILED|error)\b|^\[load\] rejected|^\s*((fail|timeout) cases=|rerun:)/.test(l))) {
+    for (const word of line.match(/\w+/g)) if (existsSync(join(tree, 'games', word))) places.add(`games/${word}`)
+    for (const [, part] of line.matchAll(/\bnullblood\.(\w+)/g)) places.add(`engine/${part}`)
+    for (const [path] of line.matchAll(/\b(engine|host|native|site|skills|tools)\/[\w./-]+/g)) places.add(dirname(path))
+  }
+  const changed = (commit) => git(main, 'diff', '--name-only', `main...${commit}`).split('\n')
+  const found = joined.filter((t) => t.branches.some(([, commit]) => changed(commit).some((f) => [...places].some((p) => f.startsWith(p + '/')))))
+  return found.length < joined.length ? found : []
+}
+
+const memory = () => spawnSync('sh', [join(import.meta.dirname, 'lib/memory.sh')], { encoding: 'utf8' }).stdout?.trim() ?? ''
+
+/** One proof, for this caller and all that go with it. */
+async function lead() {
+  ready()
+  const list = tickets()
+  const me = list[0]
+  if (me?.name !== mine) return
+  const from = performance.now()
+  prepare()
+  const base = git(tree, 'rev-parse', 'HEAD')
+  const joined = together([me, ...list.filter((t) => t !== me && t.level === me.level && (t.most ?? Infinity) >= (me.most ?? Infinity))].slice(0, me.most))
+  if (!joined.includes(me)) return // It has its answer, and the next one leads.
+  writeFileSync(join(lock, 'tickets'), joined.map((t) => t.name).join(' '))
+  if (joined.some((t) => existsSync(join(queue, t.name + '.result')))) return // A newer request replaced it just now.
+  const names = joined.map(label).join(' '), commit = git(tree, 'rev-parse', 'HEAD')
+  console.error(`proof of ${names}`)
+  const short = documents(base), { ok, out } = await prove(...short ? ['--documents'] : [])
+  const time = `${new Date().toLocaleTimeString('en-GB')} ${ok ? 'ok' : 'FAILED'} ${Math.round((performance.now() - from) / 1000)} s ${names} ${/^time .*/m.exec(out)?.[0] ?? ''} ${memory()}`
+  appendFileSync(join(main, '.git/ichor-merge.log'), time + '\n')
+  writeFileSync(join(main, `.git/ichor-merge${ok ? '' : '-failed'}.txt`), `${time}\n${out}`)
+  if (ok) {
+    if (git(main, 'rev-parse', 'main') !== base) return // A commit came to `main` by another way.
+    publish(commit, !short)
+    const facts = out.split('\n').filter((l) => /listed=|gzipped|^plays=|^time /.test(l)).map((l) => l.replace(/^PASS build \w+ /, '')).join('\n')
+    for (const t of joined) answer(t, true, `${facts}\nmerged ${names} at ${git(main, 'rev-parse', '--short', 'HEAD')} in ${Math.round((performance.now() - from) / 1000)} s`)
+    spawn(join(main, 'tools/clean'), { detached: true, stdio: 'ignore' }).on('error', () => {}).unref()
+  } else if (joined.length > 1) {
+    const guess = me.level === 2 ? [] : culprits(joined, out), most = Math.ceil(joined.length / 2), late = Date.now()
+    console.error(guess.length ? `the proof of all together failed: now without ${guess.map(label).join(' ')}` : `the proof of all together failed: now ${most} at a time`)
+    if (guess.length) for (const { name, branches } of guess) write(join(queue, name), { branches, late })
+    else for (const { name, branches, late } of joined) write(join(queue, name), { branches, most, late })
+  } else answer(joined[0], false, `${reason(out)}\nREFUSED ${names}: main stays at ${git(main, 'rev-parse', '--short', 'HEAD')}. All of the output: ${join(main, '.git/ichor-merge-failed.txt')}`)
+}
+
+// The ticket keeps the commits. A commit that comes to the branch later needs its own merge.
+const wanted = branches.map((branch) => { try { return [branch, git(main, 'rev-parse', '-q', '--verify', `refs/heads/${branch}`)] } catch { console.error(`no branch ${branch}`); process.exit(2) } })
+mkdirSync(queue, { recursive: true })
+ask({ branches: wanted })
+let told
+for (;;) {
+  const result = read(join(queue, mine + '.result'))
+  if (result) {
+    const { ok, text, code } = JSON.parse(result)
+    console[ok ? 'log' : 'error'](text)
+    process.exit(code ?? (ok ? 0 : 1))
+  }
+  const list = tickets()
+  // Somebody removed the ticket, but this caller lives.
+  if (!list.some((t) => t.name === mine) && !existsSync(join(queue, mine + '.result'))) { write(join(queue, mine), { branches: wanted }); continue }
+  if (list[0]?.name === mine && !holds && await take()) {
+    try { await lead() } catch (e) { console.error(`merge: ${e.stderr || e.message}`); process.exit(2) }
+    release()
+    continue
+  }
+  const before = list.slice(0, list.findIndex((t) => t.name === mine)).map(label).join(' ')
+  if (told !== before) { console.error(before ? `waiting for ${before}` : `waiting for the merge lock: pid ${read(join(lock, 'pid'))}`); told = before }
+  await sleep(500)
+}

@@ -1,0 +1,70 @@
+namespace nullblood.fx
+
+test "Fractional emission, forces, life curve and upload share one instance format" {
+    let p = Particles.new(3,7)
+    let e = Emitter { rate: 2.0, velocity: math.Vec3.X }
+    let f = Forces { acceleration: math.Vec3 { y: -4.0 }, drag: 2.0 }
+    let curve = Curve { start: Key { radius: 0.0 }, middle: Key { radius: 2.0 } }
+    assert p.emit(mut e,0.25) == 0
+    assert p.emit(mut e,0.25) == 1
+    p.step(f,0.5)
+    let g = nullblood.gfx.Gpu.new(16,16,0)
+    let dst = g.buffer(nullblood.gfx.BufferDesc { label: "test", size: 96, usage: 40 })
+    assert p.upload(curve,mut g,dst) == 1
+    let data = g.staging_view()
+    assert data.len() == 8 && data[0] == 0.25 && data[1] == -0.5
+    assert data[3] == 2.0 && data[7] == 1.0
+    g.clear()
+    assert p.burst(e,4) == 2
+    p.step(f,0.5)
+    assert p.count == 2 && p.upload(curve,mut g,dst) == 2
+    let before = std.perf.heap_allocs()
+    g.clear()
+    p.step(f,0.25)
+    assert p.upload(curve,mut g,dst) == 2
+    assert std.perf.heap_allocs() == before
+    assert g.staging_view()[3] == 1.0 && g.staging_view()[7] == 0.5
+    p.step(f,0.25)
+    assert p.count == 0
+}
+
+test "Reproduce burst and expiry with a seed" (seed: u64) {
+    let e = Emitter { extent: math.Vec3.ONE, spread: math.Vec3.ONE, jitter: 0.5 }
+    let f = Forces { strength: 2.0 }
+    let a = Particles.new(10,seed.to_u32())
+    let b = Particles.new(10,seed.to_u32())
+    let _ = a.burst(e,10)
+    let _ = b.burst(e,10)
+    a.step(f,1.0)
+    b.step(f,1.0)
+    assert a.count == b.count
+    for i in 0..a.count { assert a.x[i] == b.x[i] && a.age[i] == b.age[i] }
+}
+
+test "Dispatch one million slots without a second upload" {
+    let g = nullblood.gfx.Gpu.new(16,16,0)
+    let cloud = Cloud.new(mut g,1000000,17)
+    g.clear()
+    cloud.step(mut g,Emitter {},Forces {},Curve {},0.01)
+    assert g.staging_view().len() == 40
+    assert g.words[g.words.len()-4] == 7813
+    g.clear()
+    let before = std.perf.heap_allocs()
+    cloud.step(mut g,Emitter {},Forces {},Curve {},0.01)
+    assert std.perf.heap_allocs() == before
+    cloud.close(mut g)
+}
+
+test "Layer writes the camera before drawing four vertices per instance" {
+    let g = nullblood.gfx.Gpu.new(640,360,2)
+    let layer = Layer.new(mut g,.Additive,false)
+    let buffer = g.buffer(nullblood.gfx.BufferDesc { label: "instances", size: 320, usage: 40 })
+    g.clear()
+    layer.flat(mut g,0.0,0.0,320.0,180.0)
+    let n = g.words.len()
+    layer.draw(mut g,buffer,0)
+    assert g.words.len() == n
+    layer.draw(mut g,buffer,10)
+    assert g.words[g.words.len()-4] == 4 && g.words[g.words.len()-3] == 10
+    assert g.staging_view()[0] == 1.0/320.0
+}

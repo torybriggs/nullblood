@@ -1,0 +1,227 @@
+/// Reads a .glb file: binary glTF 2.0. It makes shapes, materials, nodes, skins and clips from the bytes.
+/// A bad file, or a file with a necessary part that this reader does not know, fails with the reason. It does not trap.
+///
+/// Known: triangles with normals, one UV set, metal-rough materials with pictures, nodes, skins and clips.
+/// Not known: morph targets, sparse data, compressed data and soft transparency. `Glb.notes` lists what it left out.
+namespace nullblood.asset
+
+pub enum BadGlb { Bad { why: str } }
+
+pub struct Glb {
+    pub meshes: Vec<Vec<Part>>
+    /// The last one is for a part with no material.
+    pub materials: Vec<Paint>
+    pub nodes: Vec<Node>
+    pub skins: Vec<Rig>
+    pub clips: Vec<Clip>
+    pub images: Vec<Picture>
+    pub notes: Vec<str>
+}
+
+/// One draw: a shape with one material. `holds` is empty with no skin.
+/// With `dyed`, the vertices have colors: red and green in the UV and blue in the edge. If the material has pictures, the edge has the darkness.
+pub struct Part { pub shape: nullblood.r3d.Shape, pub holds: Vec<nullblood.r3d.Hold>, pub material: u32, bones: u32, dyed: bool }
+
+/// A material and its pictures, as indexes in `Glb.images`.
+@derive(Copy)
+pub struct Paint {
+    pub material: nullblood.r3d.Material
+    /// sRGB color, and sRGB emitted light.
+    pub color: Option<u32> = .None
+    pub glow: Option<u32> = .None
+    /// Green is roughness and blue is metal. Red is occlusion if `shade` is true.
+    pub rough: Option<u32> = .None
+    pub shade: bool = false
+    pub normal: Option<u32> = .None
+    pub bump: f32 = 1.0
+    /// Where the alpha of the color picture is below this value, there is a hole. 0 is no hole.
+    pub cut: f32 = 0.0
+    pub two_sided: bool = false
+}
+
+/// True if a mesh with this material can keep the colors of its vertices in the UV.
+fn Paint.plain(p: Paint) -> bool { p.color is .None && p.glow is .None && p.rough is .None && p.normal is .None }
+
+/// A picture (PNG, JPEG or WebP) in the file: its first byte and its size.
+@derive(Copy)
+pub struct Picture { pub from: u32, pub size: u32 }
+
+@derive(Copy)
+pub struct Node {
+    pub mesh: Option<u32>
+    pub skin: Option<u32>
+    parent: Option<u32> = .None
+    /// The place in relation to the parent.
+    rest: Pose
+    /// In place of `rest`, for a node with a matrix.
+    fixed: Option<math.Mat4>
+    /// The default scene has this node.
+    shown: bool = false
+}
+
+@derive(Copy)
+struct Pose { at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY, size: math.Vec3 = math.Vec3.ONE }
+
+pub struct Rig { joints: Vec<u32>, inverse: Vec<math.Mat4> }
+
+const MAX_BONES: u64 = 256
+/// The limit of `Scene.skin_with` for one shape.
+const MAX_VERTICES: u64 = 0xf_ffff
+/// Numbers in all tables together. More than one table can use the same bytes, so a small file could ask for a lot of memory.
+const MAX_NUMBERS: u64 = 64_000_000
+const MAGIC: u32 = 0x4654_6c67
+const JSON_CHUNK: u32 = 0x4e4f_534a
+const BINARY_CHUNK: u32 = 0x004e_4942
+
+priv fn bad(why: str) -> BadGlb { .Bad { why: why.clone() } }
+
+pub fn Glb.read(bytes: [u8]) -> Glb fails { BadGlb } {
+    let (doc, body, start) = split(bytes)?
+    if !doc.asset.version.starts_with("2.") { fail bad("The glTF version is not 2.") }
+    if !doc.extensions_required.is_empty() { fail bad("The file needs the extension ${doc.extensions_required[0]}, which this reader does not have.") }
+    let r = Reader { body, left: MAX_NUMBERS, notes: [] }
+
+    let images: Vec<Picture> = []
+    for i in doc.images {
+        let .Some(view) = i.buffer_view else { fail bad("A picture is outside the file.") }
+        let (from, size) = r.span(doc, view)?
+        images.push(Picture { from: (start + from).to_u32(), size: size.to_u32() })
+    }
+    let materials: Vec<Paint> = []
+    for m in doc.materials { materials.push(m.paint(doc, images.len(), mut r.notes)?) }
+    materials.push(Paint { material: nullblood.r3d.Material { color: math.Vec3.ONE, metal: 0.0, rough: 0.8, grain: 0.0 } })
+
+    let meshes: Vec<Vec<Part>> = []
+    for m in doc.meshes {
+        let parts: Vec<Part> = []
+        for p in m.primitives {
+            if !p.targets.is_empty() { note(mut r.notes, "morph targets") }
+            parts.push(r.part(doc, p, materials)?)
+        }
+        meshes.push(move parts)
+    }
+    let skins: Vec<Rig> = []
+    for s in doc.skins { skins.push(r.rig(doc, s)?) }
+    let nodes = tree(doc)?
+    for n in nodes {
+        if n.mesh is .Some(mesh) {
+            if mesh.to_u64() >= meshes.len() { fail bad("A node has a mesh that is not in the file.") }
+            if n.skin is .Some(skin) {
+                if skin.to_u64() >= skins.len() { fail bad("A node has a skin that is not in the file.") }
+                for p in meshes[mesh.to_u64()] {
+                    if p.bones.to_u64() > skins[skin.to_u64()].joints.len() { fail bad("A vertex has a bone that is not in its skin.") }
+                }
+            }
+        }
+    }
+    let clips: Vec<Clip> = []
+    for i in 0..doc.animations.len() {
+        let clip = r.clip(doc, doc.animations[i])?
+        clips.push(move clip)
+    }
+    Glb { meshes: move meshes, materials: move materials, nodes: move nodes, skins: move skins, clips: move clips, images: move images, notes: move r.notes }
+}
+
+/// The index of the clip with this name.
+pub fn Glb.clip(g: Glb, name: str) -> Option<u32> {
+    for i in 0..g.clips.len() { if g.clips[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn note(mut notes: Vec<str>, what: str) {
+    for n in notes { if n == what { return } }
+    notes.push(what.clone())
+}
+
+/// Finds the JSON and the binary part. The last value is the place of the binary part in the file.
+priv fn split(bytes: [u8]) -> (Doc, [u8], u64) from { bytes } fails { BadGlb } {
+    if bytes.len() < 20 || std.bytes.load_u32_le(bytes, 0) != MAGIC { fail bad("This is not a .glb file.") }
+    if std.bytes.load_u32_le(bytes, 4) != 2 { fail bad("The .glb version is not 2.") }
+    let size = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if std.bytes.load_u32_le(bytes, 16) != JSON_CHUNK || 20 + size > bytes.len() { fail bad("The file is cut or damaged.") }
+    let text = std.bytes.to_str(bytes[20..20 + size]) catch { _ => fail bad("The JSON part is damaged.") }
+    let doc = std.json.decode<Doc>(text) catch {
+        std.json.Bad { field, expected, .. } => fail bad("The JSON part is damaged at `${field ?? "?"}`: it must be ${expected}.")
+    }
+    let at = 20 + size
+    if at == bytes.len() { return (doc, bytes[at..at], at) }
+    if at + 8 > bytes.len() || std.bytes.load_u32_le(bytes, at + 4) != BINARY_CHUNK { fail bad("The file is cut or damaged.") }
+    let length = std.bytes.load_u32_le(bytes, at).to_u64()
+    if at + 8 + length > bytes.len() { fail bad("The file is cut or damaged.") }
+    (doc, bytes[at + 8..at + 8 + length], at + 8)
+}
+
+/// The nodes, parents first in `order_of`. Each node has one parent at most, and there is no circle.
+priv fn tree(doc: Doc) -> Vec<Node> fails { BadGlb } {
+    let nodes: Vec<Node> = []
+    for n in doc.nodes {
+        let fixed: Option<math.Mat4> = .None
+        if !n.matrix.is_empty() {
+            if n.matrix.len() != 16 { fail bad("The matrix of a node does not have 16 numbers.") }
+            let m = matrix_at(n.matrix, 0)
+            if !m.is_finite() { fail bad("A number is too large.") }
+            fixed = .Some(m)
+        }
+        let rest = Pose { at: vec3(n.translation, 0.0)?, turn: quat(n.rotation)?, size: vec3(n.scale, 1.0)? }
+        nodes.push(Node { mesh: n.mesh, skin: n.skin, rest, fixed })
+    }
+    for i in 0..nodes.len() {
+        for c in doc.nodes[i].children {
+            if c.to_u64() >= nodes.len() { fail bad("A node has a child that is not in the file.") }
+            if nodes[c.to_u64()].parent is .Some(_) { fail bad("A node has two parents.") }
+            nodes[c.to_u64()].parent = .Some(i.to_u32())
+        }
+    }
+    let order = order_of(nodes)
+    if order.len() != nodes.len() { fail bad("The nodes make a circle.") }
+
+    // The nodes of the default scene, and all that hangs on them.
+    if doc.scenes.is_empty() { for n in mut nodes { n.shown = true } }
+    else {
+        if doc.scene.to_u64() >= doc.scenes.len() { fail bad("The default scene is not in the file.") }
+        for r in doc.scenes[doc.scene.to_u64()].nodes {
+            if r.to_u64() >= nodes.len() { fail bad("The scene has a node that is not in the file.") }
+            nodes[r.to_u64()].shown = true
+        }
+        for i in order {
+            if nodes[i.to_u64()].parent is .Some(p) { if nodes[p.to_u64()].shown { nodes[i.to_u64()].shown = true } }
+        }
+    }
+    nodes
+}
+
+/// The indexes of the nodes, each parent before its children. A circle is not in the list.
+fn order_of(nodes: [Node]) -> Vec<u32> {
+    let order: Vec<u32> = []
+    let children: Vec<Vec<u32>> = []
+    for i in 0..nodes.len() {
+        children.push([])
+        if nodes[i].parent is .None { order.push(i.to_u32()) }
+    }
+    for i in 0..nodes.len() { if nodes[i].parent is .Some(p) { children[p.to_u64()].push(i.to_u32()) } }
+    let at: u64 = 0
+    while at < order.len() {
+        let i = order[at].to_u64()
+        for c in children[i] { order.push(c) }
+        at += 1
+    }
+    order
+}
+
+priv fn vec3(list: [f32], missing: f32) -> math.Vec3 fails { BadGlb } {
+    if list.is_empty() { return math.Vec3.splat(missing) }
+    if list.len() != 3 { fail bad("A vector does not have 3 numbers.") }
+    let v = math.Vec3.new(list[0], list[1], list[2])
+    if !v.is_finite() { fail bad("A number is too large.") }
+    v
+}
+
+priv fn quat(list: [f32]) -> math.Quat fails { BadGlb } {
+    if list.is_empty() { return math.Quat.IDENTITY }
+    if list.len() != 4 { fail bad("A rotation does not have 4 numbers.") }
+    math.Quat.from_xyzw(list[0], list[1], list[2], list[3]).normalize_or_identity()
+}
+
+fn matrix_at(list: [f32], at: u64) -> math.Mat4 { math.Mat4.from_cols(column(list, at), column(list, at + 4), column(list, at + 8), column(list, at + 12)) }
+
+priv fn column(list: [f32], at: u64) -> math.Vec4 { math.Vec4 { x: list[at], y: list[at + 1], z: list[at + 2], w: list[at + 3] } }

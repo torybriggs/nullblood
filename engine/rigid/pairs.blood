@@ -1,0 +1,263 @@
+namespace nullblood.rigid
+
+// Broad phase. Each body has bounds with a margin. A body asks for new neighbours only when it leaves its bounds.
+// The grid repeats in space, so it has no edge. Two bodies from different repeats fail the test of the bounds.
+priv const MARGIN: f32 = 0.05
+priv const SIDE: u64 = 32
+
+@repr(C) @derive(Copy)
+pub struct Bounds {
+    low: simd<f32, 4>
+    high: simd<f32, 4>
+}
+
+pub struct Grid {
+    cell: f32 = 0.0
+    changed: bool = true
+    start: Vec<u32>
+    ids: Vec<u32>
+    bounds: Vec<Bounds>
+    large: Vec<u32>
+}
+
+pub fn Grid.new(capacity: u64) -> Grid {
+    Grid { start: Vec.filled<u32>(SIDE*SIDE*SIDE+1,0), ids: Vec.filled<u32>(capacity,0), large: Vec.with_capacity<u32>(capacity),
+        bounds: Vec.filled<Bounds>(capacity,Bounds { low: std.simd.f32x4.splat(0.0), high: std.simd.f32x4.splat(0.0) }) }
+}
+
+/// Room for `count` bodies.
+pub fn Grid.reserve(mut g: Grid, count: u64) {
+    while g.ids.len() < count {
+        g.ids.push(0)
+        g.bounds.push(Bounds { low: std.simd.f32x4.splat(0.0), high: std.simd.f32x4.splat(0.0) })
+    }
+}
+
+/// A cell is as large as the largest body that moves, with its margins.
+pub fn Grid.fit(mut g: Grid, size: f32) { g.cell = std.f32.max(g.cell,size+4.0*MARGIN) }
+
+@inline
+priv fn wrap(x: f32, cell: f32) -> u64 { ((x/cell).floor().to_i32() & 31).to_u64() }
+
+@inline
+priv fn cell_of(b: Body, cell: f32) -> u64 {
+    let c = b.low.add(b.high).scale(0.5)
+    (wrap(c.y,cell)*SIDE+wrap(c.z,cell))*SIDE+wrap(c.x,cell)
+}
+
+@inline
+priv fn bounds(b: Body) -> Bounds {
+    Bounds { low: std.simd.f32x4.from_array([b.low.x,b.low.y,b.low.z,0.0]), high: std.simd.f32x4.from_array([b.high.x,b.high.y,b.high.z,0.0]) }
+}
+
+@inline
+priv fn meet(a: Bounds, b: Bounds) -> bool {
+    std.simd.boolx4.bitmask((a.low <= b.high) & (b.low <= a.high)) == 15
+}
+
+@inline
+priv fn apart(a: Body, b: Body) -> bool {
+    a.low.x > b.high.x || b.low.x > a.high.x || a.low.y > b.high.y || b.low.y > a.high.y || a.low.z > b.high.z || b.low.z > a.high.z
+}
+
+/// Half of the size of the box around a turned body.
+@inline
+priv fn extent(b: Body) -> math.Vec3 {
+    if b.radius > 0.0 { return math.Vec3.splat(b.radius) }
+    let q = b.turn
+    let h = b.half
+    let xx = 2.0*q.x*q.x
+    let yy = 2.0*q.y*q.y
+    let zz = 2.0*q.z*q.z
+    let xy = 2.0*q.x*q.y
+    let xz = 2.0*q.x*q.z
+    let yz = 2.0*q.y*q.z
+    let wx = 2.0*q.w*q.x
+    let wy = 2.0*q.w*q.y
+    let wz = 2.0*q.w*q.z
+    math.Vec3.new((1.0-yy-zz).abs()*h.x+(xy-wz).abs()*h.y+(xz+wy).abs()*h.z,
+        (xy+wz).abs()*h.x+(1.0-xx-zz).abs()*h.y+(yz-wx).abs()*h.z,
+        (xz-wy).abs()*h.x+(yz+wx).abs()*h.y+(1.0-xx-yy).abs()*h.z)
+}
+
+// Give new bounds to each body that left its old ones.
+priv fn refit(mut bodies: [Body], cell: f32, dt: f32) -> bool {
+    let changed = false
+    for b in mut bodies {
+        if !b.moves() && !b.moved { continue }
+        let e = extent(b)
+        // A fast body also gets the space of its next step, so that it cannot pass through a thin one.
+        let ahead = b.velocity.scale(dt)
+        let lo = b.at.sub(e)
+        let hi = b.at.add(e)
+        if ahead.length_sq() > 4.0*b.quick {
+            lo = lo.add(ahead.min(math.Vec3.ZERO))
+            hi = hi.add(ahead.max(math.Vec3.ZERO))
+        }
+        if b.moved || lo.x < b.low.x || lo.y < b.low.y || lo.z < b.low.z || hi.x > b.high.x || hi.y > b.high.y || hi.z > b.high.z {
+            b.low = lo.sub(math.Vec3.splat(MARGIN))
+            b.high = hi.add(math.Vec3.splat(MARGIN))
+            b.moved = true
+            let size = b.high.sub(b.low)
+            b.large = size.x > cell || size.y > cell || size.z > cell
+            changed = true
+        }
+    }
+    changed
+}
+
+@overflow(wrap)
+priv fn sort_cells(bodies: [Body], cell: f32, mut start: [u32], mut ids: [u32], mut sorted: [Bounds], mut large: Vec<u32>) {
+    for s in mut start { s = 0 }
+    large.clear()
+    for i in 0..bodies.len() {
+        if bodies[i].large { large.push(i.to_u32()) } else { start[cell_of(bodies[i],cell)] += 1 }
+    }
+    let sum: u32 = 0
+    for s in mut start {
+        sum += s
+        s = sum
+    }
+    // Fill each cell from its end. Then `start` holds the first item again.
+    let k = bodies.len()
+    while k > 0 {
+        k -= 1
+        if bodies[k].large { continue }
+        let c = cell_of(bodies[k],cell)
+        start[c] -= 1
+        let at = start[c].to_u64()
+        ids[at] = k.to_u32()
+        sorted[at] = bounds(bodies[k])
+    }
+}
+
+@inline
+pub fn World.meet(mut w: World, i: u64, j: u64) {
+    let a = std.num.min(i,j)
+    let b = std.num.max(i,j)
+    if w.bodies[i].fixed && w.bodies[j].fixed { return }
+    // Half of the table stays empty, so that a search ends.
+    if w.pairs.len()*2 > w.known.keys.len() {
+        w.known = Known.new(w.pairs.len()*2)
+        for k in 1..w.pairs.len() { let _ = w.known.insert(w.pairs[k].a.to_u64()*4294967296+w.pairs[k].b.to_u64()) }
+    }
+    if w.known.insert(a*4294967296+b) {
+        w.pairs.push(Pair { a: a.to_u32(), b: b.to_u32() })
+        w.disturb(a,b)
+    }
+}
+
+/// `place` moved a fixed body. A body that sleeps beside it must look again.
+priv fn World.disturb(mut w: World, a: u64, b: u64) {
+    if w.bodies[a].fixed && w.bodies[a].moved && !w.bodies[b].awake { w.wake(b.to_u32()) }
+    if w.bodies[b].fixed && w.bodies[b].moved && !w.bodies[a].awake { w.wake(a.to_u32()) }
+}
+
+pub fn World.find_pairs(mut w: World, dt: f32) {
+    // Drop the pairs that are apart. The last pair takes the free place.
+    let k: u64 = 1
+    if refit(mut w.bodies,w.grid.cell,dt) || w.grid.changed {
+        while k < w.pairs.len() {
+            let a = w.pairs[k].a.to_u64()
+            let b = w.pairs[k].b.to_u64()
+            let moved = w.bodies[a].moved || w.bodies[b].moved
+            if moved { w.disturb(a,b) }
+            if moved && apart(w.bodies[a],w.bodies[b]) {
+                // A support went away in one step.
+                if w.pairs[k].count > 0 {
+                    if !w.bodies[a].awake { w.wake(a.to_u32()) }
+                    if !w.bodies[b].awake { w.wake(b.to_u32()) }
+                }
+                w.known.remove(a*4294967296+b)
+                let last = w.pairs[w.pairs.len()-1]
+                w.pairs[k] = last
+                w.pairs.truncate(w.pairs.len()-1)
+            } else { k += 1 }
+        }
+        w.grid.changed = false
+        sort_cells(w.bodies,w.grid.cell,mut w.grid.start,mut w.grid.ids,mut w.grid.bounds,mut w.grid.large)
+        for i in 0..w.bodies.len() {
+            if w.bodies[i].moved { w.ask(i) }
+        }
+        for b in mut w.bodies { b.moved = false }
+    }
+}
+
+// Find the neighbours of a body that moved.
+pub fn World.ask(mut w: World, i: u64) {
+    let own = bounds(w.bodies[i])
+    if w.bodies[i].large {
+        for j in 0..w.bodies.len() {
+            if j != i && (!w.bodies[j].moved || j > i) && meet(own,bounds(w.bodies[j])) { w.meet(i,j) }
+        }
+        return
+    }
+    for k in 0..w.grid.large.len() {
+        let j = w.grid.large[k].to_u64()
+        if !w.bodies[j].moved && meet(own,bounds(w.bodies[j])) { w.meet(i,j) }
+        else if w.bodies[j].moved && j > i && meet(own,bounds(w.bodies[j])) { w.meet(i,j) }
+    }
+    let c = w.bodies[i].low.add(w.bodies[i].high).scale(0.5)
+    let cell = w.grid.cell
+    let x = wrap(c.x,cell)
+    let y = wrap(c.y,cell)
+    let z = wrap(c.z,cell)
+    for dy in 0u64..3 {
+        for dz in 0u64..3 {
+            let row = (((y+dy+31)&31)*SIDE+((z+dz+31)&31))*SIDE
+            for dx in 0u64..3 {
+                let at = row+((x+dx+31)&31)
+                for k in w.grid.start[at].to_u64()..w.grid.start[at+1].to_u64() {
+                    if meet(own,w.grid.bounds[k]) {
+                        let j = w.grid.ids[k].to_u64()
+                        if j != i && (!w.bodies[j].moved || j > i) { w.meet(i,j) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The set of pairs that exist. Open addressing with a shift back at each removal, so it has no dead entries.
+pub struct Known {
+    keys: Vec<u64>
+    mask: u64
+}
+
+pub fn Known.new(count: u64) -> Known {
+    let size: u64 = 64
+    while size < count*2 { size *= 2 }
+    Known { keys: Vec.filled<u64>(size,0), mask: size-1 }
+}
+
+@overflow(wrap)
+pub fn Known.home(k: Known, key: u64) -> u64 { ((key*11400714819323198485) >> 32) & k.mask }
+
+/// False if the key was there. No key is 0, because the second body of a pair is never body 0.
+pub fn Known.insert(mut k: Known, key: u64) -> bool {
+    let at = k.home(key)
+    while k.keys[at] != 0 {
+        if k.keys[at] == key { return false }
+        at = (at+1) & k.mask
+    }
+    k.keys[at] = key
+    true
+}
+
+@overflow(wrap)
+pub fn Known.remove(mut k: Known, key: u64) {
+    let hole = k.home(key)
+    while k.keys[hole] != key { hole = (hole+1) & k.mask }
+    let at = hole
+    while true {
+        at = (at+1) & k.mask
+        let other = k.keys[at]
+        if other == 0 { break }
+        // Move the entry only if its home is not between the hole and its place.
+        if ((at-k.home(other)) & k.mask) >= ((at-hole) & k.mask) {
+            k.keys[hole] = other
+            hole = at
+        }
+    }
+    k.keys[hole] = 0
+}

@@ -1,0 +1,101 @@
+namespace nullblood.post
+
+/// Right-handed view, infinite reversed Z. Jitter is the projected image offset in UV.
+@derive(Copy)
+pub struct Camera {
+    pub near: f32 = 0.1
+    pub tan_half_y: f32 = 0.5
+    pub jitter_x: f32 = 0.0
+    pub jitter_y: f32 = 0.0
+    pub cut: bool = false
+}
+
+@derive(Copy)
+struct AoTargets {
+    raw: nullblood.gfx.Texture
+    smooth: Image
+    integrate: Screen
+    filter: Screen
+}
+
+/// Half-resolution indirect diffuse visibility. Signed oct normals are in view space.
+@derive(Copy)
+pub struct Ao {
+    pub view: nullblood.gfx.TextureView
+    pub enabled: bool = true
+    pub radius: f32 = 1.2
+    layout: nullblood.gfx.BindLayout
+    integral: nullblood.gfx.RenderPipeline
+    bilateral: nullblood.gfx.RenderPipeline
+    data: nullblood.gfx.Buffer
+    targets: AoTargets
+}
+
+fn ao_targets(mut g: nullblood.gfx.Gpu, depth: nullblood.gfx.TextureView, normal: nullblood.gfx.TextureView, width: u32, height: u32,
+              layout: nullblood.gfx.BindLayout, integral: nullblood.gfx.RenderPipeline, bilateral: nullblood.gfx.RenderPipeline, data: nullblood.gfx.Buffer) -> AoTargets {
+    let w = (width+1)/2
+    let h = (height+1)/2
+    let raw = image(mut g, "horizons", "r8unorm", w, h)
+    let smooth = image(mut g, "visibility", "r8unorm", w, h)
+    let steps: Vec<Screen> = []
+    for i in 0..2 {
+        let source = if i == 0 { normal } else { raw.view }
+        let group = g.bind_group("gtao", layout, [
+            nullblood.gfx.Bind.view(0, depth), nullblood.gfx.Bind.view(1, normal)
+            nullblood.gfx.Bind.view(2, source), nullblood.gfx.Bind.buffer(3, data, 0, 32)
+        ])
+        let target = if i == 0 { raw.view } else { smooth.view }
+        let pipe = if i == 0 { integral } else { bilateral }
+        let pass = g.pass(nullblood.gfx.PassDesc {
+            label: "gtao"
+            color_attachments: [nullblood.gfx.ColorAttachment { view: target, clear_value: [1.0, 1.0, 1.0, 1.0] }]
+        })
+        steps.push(Screen { pass, pipe, group })
+    }
+    AoTargets { raw: raw.texture, smooth, integrate: steps[0], filter: steps[1] }
+}
+
+pub fn Ao.create(mut g: nullblood.gfx.Gpu, depth: nullblood.gfx.TextureView, normal: nullblood.gfx.TextureView, width: u32, height: u32) -> Ao {
+    let layout = g.bind_layout("gtao", [
+        nullblood.gfx.Slot.texture(0, FRAG, "depth")
+        nullblood.gfx.Slot.texture(1, FRAG, "float")
+        nullblood.gfx.Slot.texture(2, FRAG, "float")
+        nullblood.gfx.Slot.buffer(3, FRAG, "uniform")
+    ])
+    let module = g.shader("gtao", "$TRIANGLE$OCT$HORIZONS")
+    let integral = fragment(mut g, layout, module, "integrate", "r8unorm")
+    let bilateral = fragment(mut g, layout, module, "bilateral", "r8unorm")
+    let data = uniform(mut g, "ao lens", 32)
+    let targets = ao_targets(mut g, depth, normal, width, height, layout, integral, bilateral, data)
+    Ao { view: targets.smooth.view, layout, integral, bilateral, data, targets }
+}
+
+pub fn Ao.resize(mut a: Ao, mut g: nullblood.gfx.Gpu, depth: nullblood.gfx.TextureView, normal: nullblood.gfx.TextureView, width: u32, height: u32) {
+    g.destroy_texture(a.targets.raw)
+    g.destroy_texture(a.targets.smooth.texture)
+    a.targets = ao_targets(mut g, depth, normal, width, height, a.layout, a.integral, a.bilateral, a.data)
+    a.view = a.targets.smooth.view
+}
+
+pub fn Ao.prepare(a: Ao, mut g: nullblood.gfx.Gpu, camera: Camera) {
+    if !a.enabled { return }
+    g.write_f32(a.data, 0, [
+        camera.near, camera.tan_half_y, camera.jitter_x, camera.jitter_y
+        a.radius, 0.0, 0.0, 0.0
+    ])
+}
+
+pub fn Ao.draw(a: Ao, mut g: nullblood.gfx.Gpu) {
+    if !a.enabled {
+        g.begin(a.targets.filter.pass)
+        g.end()
+        return
+    }
+    a.targets.integrate.draw(mut g)
+    a.targets.filter.draw(mut g)
+}
+
+pub fn Ao.run(a: Ao, mut g: nullblood.gfx.Gpu, camera: Camera) {
+    a.prepare(mut g, camera)
+    a.draw(mut g)
+}

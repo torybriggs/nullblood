@@ -1,0 +1,127 @@
+namespace nullblood.phys
+
+pub fn sphere(radius: f32) -> Shape {
+    assert radius > 0.0
+    Shape { spatial: true, radius, moment: math.Vec3.splat(0.4*radius*radius) }
+}
+
+/// Half sizes follow the local axes. Rotation sets the initial body pose.
+pub fn box3(half: math.Vec3, rotation: math.Quat) -> Shape {
+    assert half.x > 0.0 && half.y > 0.0 && half.z > 0.0
+    let h = half.mul(half)
+    let s = Shape { spatial: true, count: 8, rotation: rotation.normalize_or_identity(),
+        moment: math.Vec3.new(h.y+h.z,h.x+h.z,h.x+h.y).scale(1.0/3.0) }
+    for i in 0..8 {
+        let x = if i & 1 == 0 { -half.x } else { half.x }
+        let y = if i & 2 == 0 { -half.y } else { half.y }
+        let z = if i & 4 == 0 { -half.z } else { half.z }
+        s.points[i] = math.Vec3.new(x,y,z)
+    }
+    s
+}
+
+/// The two end centres set the initial orientation. Body rotation takes
+/// the local Y axis to the long axis. Centre dynamic capsules on the origin.
+pub fn capsule3(a: math.Vec3, b: math.Vec3, radius: f32) -> Shape {
+    let line = b.sub(a)
+    let length = line.length_sq().sqrt()
+    assert length > 0.0 && radius > 0.0
+    let rotation = math.Quat.from_rotation_arc(math.Vec3.Y,line)
+    let cap = (4.0*radius)/(3.0*length+4.0*radius)
+    let r2 = radius*radius
+    let axial = (0.5-0.1*cap)*r2
+    let side = (1.0-cap)*(length*length/12.0+0.25*r2) +
+        cap*(0.4*r2+length*length*0.25+0.375*length*radius)
+    let s = Shape { spatial: true, count: 2, radius, rotation,
+        moment: math.Vec3.new(side,axial,side) }
+    s.points[0] = rotation.conjugate().mul_vec3(a)
+    s.points[1] = rotation.conjugate().mul_vec3(b)
+    s
+}
+
+/// A static triangle collides on both sides.
+pub fn triangle(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> Shape {
+    assert b.sub(a).cross(c.sub(a)).length_sq() > 1.0e-14
+    let s = Shape { spatial: true, fixed: true, count: 3 }
+    s.points[0] = a
+    s.points[1] = b
+    s.points[2] = c
+    s
+}
+
+/// Insert an indexed static mesh. Each index triple has its own bounds.
+/// Return the first body ID. Triangle k has ID first+k.
+pub fn World.mesh(mut w: World, vertices: [math.Vec3], indices: [u32]) -> u64 {
+    assert indices.len()%3 == 0
+    let first = w.bodies.len()
+    for i in 0..indices.len()/3 {
+        let a = vertices[indices[3*i].to_u64()]
+        let b = vertices[indices[3*i+1].to_u64()]
+        let c = vertices[indices[3*i+2].to_u64()]
+        let p = a.add(b).add(c).scale(1.0/3.0)
+        let _ = w.add(triangle(a.sub(p),b.sub(p),c.sub(p)),p,0.0)
+    }
+    first
+}
+
+priv fn edge_count(h: Hull) -> u64 {
+    if h.count == 8 { 3 } else if h.count == 3 { 3 } else { h.count-1 }
+}
+
+@inline
+priv fn edge(h: Hull, i: u64) -> math.Vec3 {
+    if h.count == 3 { h.v[(i+1)%3].sub(h.v[i]) }
+    else { h.v[1 << i].sub(h.v[0]) }
+}
+
+priv fn planes3(h: Hull, a: Hull, b: Hull, d: math.Vec3, mut best: Gap) {
+    if h.count == 8 {
+        for i in 0..3 { axis(a,b,d,edge(h,i),mut best) }
+    } else if h.count == 3 {
+        let n = edge(h,0).cross(edge(h,1))
+        axis(a,b,d,n,mut best)
+        for i in 0..3 { axis(a,b,d,n.cross(edge(h,i)),mut best) }
+    }
+}
+
+// A rounded vertex can be closest to the interior of an edge. A box has
+// three edge directions and four distinct segments for each direction.
+priv fn round_axes(h: Hull, other: Hull, d: math.Vec3, mut best: Gap) {
+    for i in 0..h.count {
+        let p = h.v[i].sub(d)
+        for j in 0..other.count {
+            let v = other.v[j].sub(p)
+            axis(h,other,d,v,mut best)
+            if other.count == 8 {
+                for k in 0..3 {
+                    if j & (1 << k) == 0 {
+                        let e = edge(other,k)
+                        axis(h,other,d,v.sub(e.scale(v.dot(e)/e.length_sq())),mut best)
+                    }
+                }
+            } else if other.count == 3 || (other.count == 2 && j == 0) {
+                let e = edge(other,j)
+                axis(h,other,d,v.sub(e.scale(v.dot(e)/e.length_sq())),mut best)
+            }
+        }
+    }
+}
+
+priv fn spatial_gap(a: Hull, b: Hull, d: math.Vec3) -> Gap {
+    let best = Gap {}
+    planes3(a,a,b,d,mut best)
+    planes3(b,a,b,d,mut best)
+    for i in 0..edge_count(a) {
+        for j in 0..edge_count(b) {
+            axis(a,b,d,edge(a,i).cross(edge(b,j)),mut best)
+        }
+    }
+    if a.count <= 2 { round_axes(a,b,d,mut best) }
+    if b.count <= 2 {
+        let reverse = Gap { distance: best.distance, normal: best.normal.neg() }
+        round_axes(b,a,d.neg(),mut reverse)
+        best.normal = reverse.normal.neg()
+        best.distance = reverse.distance
+    }
+    best
+}

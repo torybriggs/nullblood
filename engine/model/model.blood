@@ -1,0 +1,169 @@
+/// A model in code: shapes with materials, in parts that can turn, with marks for a flame or a hand.
+///
+///     pub fn lantern() -> nullblood.model.Model {
+///         let m = nullblood.model.Model.new()
+///         let iron = m.paint("iron", nullblood.r3d.Material { color: nullblood.r3d.rgb(0x3A3F44), metal: 1.0, rough: 0.5 })
+///         m.add(iron, nullblood.r3d.torus(0.06, 0.008), math.Vec3.new(0.0, 0.5, 0.0))
+///         m.part("lid", math.Vec3.new(0.0, 0.3, -0.1))                // what comes next turns around this point
+///         m.add(iron, nullblood.r3d.cylinder(0.1, 0.02), math.Vec3.new(0.0, 0.31, 0.0))
+///         m
+///     }
+///
+/// `tools/model lantern` shows it. In a game `lantern().open(mut scene)` gives a `Prop`, which shows many copies.
+/// The foot is at y = 0 and the front looks to +Z, in meters. All places are places in the model, also for the shapes of a part.
+namespace nullblood.model
+
+pub struct Model {
+    paints: Vec<Named>
+    parts: Vec<Part>
+    pieces: Vec<Piece>
+    marks: Vec<Mark>
+    /// Surface code that `tools/model` shows it with. A game gives its look to `open`.
+    pub code: str = ""
+}
+
+/// A material of a model.
+@derive(Copy, Eq)
+pub struct Paint { index: u32 }
+
+struct Named { name: str, material: nullblood.r3d.Material }
+struct Part { name: str, pivot: math.Vec3 }
+struct Mark { name: str, at: math.Vec3 }
+/// All shapes with one material in one part. It becomes one draw call.
+struct Piece { part: u32, paint: u32, shape: nullblood.r3d.Shape }
+
+/// An empty model. Its first part is "body", around the origin.
+pub fn Model.new() -> Model { Model { paints: [], parts: [Part { name: "body", pivot: math.Vec3.ZERO }], pieces: [], marks: [] } }
+
+pub fn Model.paint(mut m: Model, name: str, material: nullblood.r3d.Material) -> Paint {
+    m.paints.push(Named { name: name.clone(), material })
+    Paint { index: m.paints.len().to_u32() - 1 }
+}
+
+/// Starts a part that can turn around `pivot`. Each `add` after it goes to this part.
+pub fn Model.part(mut m: Model, name: str, pivot: math.Vec3) {
+    // A model starts in the part `body`. Its own name for it, with a pivot, is no second part.
+    if m.pieces.is_empty() && m.parts.len() == 1 && m.parts[0].name == name { m.parts[0].pivot = pivot; return }
+    m.parts.push(Part { name: name.clone(), pivot })
+}
+
+/// Adds a shape to the last part. Shapes with the same material become one mesh.
+pub fn Model.add(mut m: Model, paint: Paint, shape: nullblood.r3d.Shape, at: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY, size: f32 = 1.0) {
+    let part = m.parts.len().to_u32() - 1
+    for p in mut m.pieces {
+        if p.part == part && p.paint == paint.index { p.shape.add(shape, at, turn, size); return }
+    }
+    let first = nullblood.r3d.Shape.new()
+    first.add(shape, at, turn, size)
+    m.pieces.push(Piece { part, paint: paint.index, shape: move first })
+}
+
+/// A place with a name: the flame of a lamp, the end of a branch. More than one mark can have the same name.
+pub fn Model.mark(mut m: Model, name: str, at: math.Vec3) { m.marks.push(Mark { name: name.clone(), at }) }
+
+/// The lowest and the highest corner of the box around the model at rest.
+pub fn Model.bounds(m: Model) -> (math.Vec3, math.Vec3) {
+    let (low, high) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    let first = true
+    for p in m.pieces {
+        if p.shape.count() == 0 { continue }
+        let (a, b) = p.shape.bounds()
+        low = if first { a } else { low.min(a) }
+        high = if first { b } else { high.max(b) }
+        first = false
+    }
+    (low, high)
+}
+
+pub fn Model.triangles(m: Model) -> u64 {
+    let n: u64 = 0
+    for p in m.pieces { n += p.shape.triangles() }
+    n
+}
+
+/// One draw call for each: a part with one material.
+pub fn Model.draws(m: Model) -> u64 { m.pieces.len() }
+
+/// A model in a scene. It shows any number of copies.
+pub struct Prop {
+    draws: Vec<Draw>
+    parts: Vec<Part>
+    marks: Vec<Mark>
+}
+
+@derive(Copy)
+struct Draw { part: u32, group: nullblood.r3d.Group, material: nullblood.r3d.MaterialId }
+
+/// Puts the meshes and the materials in the scene. Call it one time, in `View.open`. `look` is surface code for all of it.
+pub fn Model.open(m: Model, mut s: nullblood.r3d.Scene, look: nullblood.r3d.Look = nullblood.r3d.STANDARD) -> Prop {
+    let materials: Vec<nullblood.r3d.MaterialId> = []
+    for p in m.paints { materials.push(s.material(p.material)) }
+    let draws: Vec<Draw> = []
+    for p in m.pieces { draws.push(Draw { part: p.part, group: s.group(s.mesh(p.shape), [], look), material: materials[p.paint.to_u64()] }) }
+    let parts: Vec<Part> = []
+    for p in m.parts { parts.push(Part { name: p.name.clone(), pivot: p.pivot }) }
+    let marks: Vec<Mark> = []
+    for k in m.marks { marks.push(Mark { name: k.name.clone(), at: k.at }) }
+    Prop { draws: move draws, parts: move parts, marks: move marks }
+}
+
+/// Shows these copies, with each part at rest. The model has its own materials, so `Instance.material` has no effect.
+/// Call it when the copies change. `data.x` multiplies the glow: 0 for a lamp that is off.
+pub fn Prop.show(p: Prop, mut s: nullblood.r3d.Scene, copies: [nullblood.r3d.Instance]) {
+    for d in p.draws {
+        s.fill(d.group, copies.len().to_u32()) { mut out =>
+            for i in 0..copies.len() {
+                let c = copies[i]
+                c.material = d.material
+                c.write(mut out, i.to_u32())
+            }
+        }
+    }
+}
+
+/// Turns one part of each copy around its pivot. Call it after `show`, with the same copies and one turn for each.
+pub fn Prop.turn(p: Prop, mut s: nullblood.r3d.Scene, part: str, copies: [nullblood.r3d.Instance], turns: [math.Quat]) {
+    assert copies.len() == turns.len()
+    for d in p.draws {
+        if p.parts[d.part.to_u64()].name != part { continue }
+        let pivot = p.parts[d.part.to_u64()].pivot
+        d.fill(mut s, copies, pivot) { i =>
+            let c = copies[i]
+            c.at = c.at.add(c.turn.mul_vec3(pivot.mul(c.scale)))
+            c.turn = c.turn.mul(turns[i])
+            c
+        }
+    }
+}
+
+/// Puts one part at its own places, with no `show`: `at` is where its pivot goes. For loose stones that a game moves one by one.
+pub fn Prop.put(p: Prop, mut s: nullblood.r3d.Scene, part: str, places: [nullblood.r3d.Instance]) {
+    for d in p.draws {
+        if p.parts[d.part.to_u64()].name == part { d.fill(mut s, places, p.parts[d.part.to_u64()].pivot) { i => places[i] } }
+    }
+}
+
+/// The place of the pivot of a part, in the space of the model. (0, 0, 0) if there is no such part.
+pub fn Prop.pivot(p: Prop, part: str) -> math.Vec3 {
+    for o in p.parts { if o.name == part { return o.pivot } }
+    math.Vec3.ZERO
+}
+
+/// Writes the copies of one draw. `place` gives the place of the pivot.
+priv fn Draw.fill(d: Draw, mut s: nullblood.r3d.Scene, copies: [nullblood.r3d.Instance], pivot: math.Vec3, place: u64 -> nullblood.r3d.Instance) {
+    s.fill(d.group, copies.len().to_u32()) { mut out =>
+        for i in 0..copies.len() {
+            let c = place(i)
+            c.material = d.material
+            c.at = c.at.sub(c.turn.mul_vec3(pivot.mul(c.scale)))
+            c.write(mut out, i.to_u32())
+        }
+    }
+}
+
+/// The places in the world of all marks with this name, for one copy at rest.
+pub fn Prop.marks(p: Prop, name: str, copy: nullblood.r3d.Instance) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for m in p.marks { if m.name == name { out.push(copy.at.add(copy.turn.mul_vec3(m.at.mul(copy.scale)))) } }
+    out
+}

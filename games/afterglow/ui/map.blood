@@ -1,0 +1,131 @@
+/// The level map: a power line with one post for each level. A wide page has one row that climbs from the windfarm to
+/// the summit. A tall page has one row for each chapter.
+namespace afterglow.ui
+
+pub const POSTS: u64 = 12
+const ROWS: f32 = 4.0
+
+@derive(Copy)
+pub struct Map {
+    pub em: f32
+    pub tall: bool
+    /// The lamps, and the length of a post.
+    pub at: [[f32; 2]; 12]
+    pub post: f32
+    /// Top of the words about the selected level.
+    pub detail: f32
+    pub back: Spot
+    pub ride: Spot
+    pub wide: f32
+    pub high: f32
+}
+
+pub fn Map.of(wide: f32, high: f32) -> Map {
+    let u = em(wide, high)
+    let tall = wide < high * 1.15
+    let detail = high - (if tall { u * 13.2 } else { std.f32.min(u * 8.6, high * 0.33) })
+    let top = u * 3.4
+    let room = detail - top
+    let at: [[f32; 2]; 12] = [[0.0; 2]; 12]
+    let post = if tall { room / ROWS * 0.62 } else { std.f32.min(u * 7.4, room * 0.44) }
+    if tall {
+        let row = room / ROWS
+        for i in 0..POSTS { at[i] = [wide * (0.2 + 0.3 * (i % 3).to_f32()), top + row * (i / 3).to_f32() + u * 1.1 + (i % 2).to_f32() * 7.0] }
+    } else {
+        // 11 spans, and half a span more between two chapters.
+        let pad = std.f32.max(40.0, wide * 0.065)
+        let step = (wide - pad * 2.0) / 12.5
+        let rise = room - post - u * 3.4
+        let x = pad
+        for i in 0..POSTS {
+            if i > 0 { x += step * (if i % 3 == 0 { 1.5 } else { 1.0 }) }
+            let k = (x - pad) / (wide - pad * 2.0)
+            at[i] = [x, top + u * 1.6 + rise * (1.0 - k * 0.8 - 0.1 * (i.to_f32() * 2.1).sin())]
+        }
+    }
+    let ride = if tall { Spot { x: wide * 0.5, y: high - u * 3.9, w: wide, h: u * 7.8 } } else { Spot { x: wide - u * 6.0, y: (detail + high) * 0.5, w: u * 12.0, h: high - detail } }
+    Map { em: u, tall, at, post, detail, back: Spot { x: u * 5.0, y: u * 1.8, w: u * 10.0, h: std.f32.max(u * 3.4, 46.0) }, ride, wide, high }
+}
+
+/// The post below a finger.
+pub fn Map.find(m: Map, x: f32, y: f32) -> Option<u32> {
+    if y > m.detail { return .None }
+    let best: Option<u32> = .None
+    let near = std.f32.max(m.em * 3.4, 40.0)
+    for i in 0..POSTS {
+        let dx = (x - m.at[i][0]).abs()
+        let y0 = m.at[i][1]
+        if dx < near && y > y0 - m.em * 2.0 && y < y0 + m.post + m.em {
+            near = dx
+            best = .Some(i.to_u32())
+        }
+    }
+    best
+}
+
+/// The next post in a direction.
+pub fn Map.walk(m: Map, from: u32, dx: i32, dy: i32) -> u32 {
+    let step = if m.tall { dx + dy * 3 } else { dx - dy }
+    let to = from.to_i32() + step
+    if to < 0 || to >= POSTS.to_i32() { from } else { to.to_u32() }
+}
+
+/// The ground, the posts and the wire. `lit`: the levels that have light.
+pub fn Map.line(m: Map, mut c: nullblood.r2d.Canvas, lit: [bool; 12]) {
+    let u = m.em
+    if !m.tall {
+        // Soft hills through the feet of the posts.
+        let hills: [f32; 64] = [0.0; 64]
+        let k: u64 = 0
+        for i in 0u64..64 {
+            let x = m.wide * i.to_f32() / 63.0
+            while k < POSTS && m.at[k][0] < x { k += 1 }
+            let a: [f32; 2] = if k == 0 { [-20.0, m.foot(0) + 10.0] } else { [m.at[k - 1][0], m.foot(k - 1)] }
+            let b: [f32; 2] = if k == POSTS { [m.wide + 20.0, m.foot(POSTS - 1) - 12.0] } else { [m.at[k][0], m.foot(k)] }
+            // `ridge` wants y up, and the page has y down.
+            hills[i] = -(a[1] + (b[1] - a[1]) * std.f32.smoothstep(a[0], b[0], x))
+        }
+        c.push(0.0, 0.0, 0.0, 1.0, -1.0)
+        c.ridge(0.0, m.wide, -m.high - 4.0, hills, plain(nullblood.r2d.Color.hex(0x271b35)))
+        // Nearer hills in front, each one lower, calmer and darker. The words of the level are on the last one.
+        let near: [f32; 64] = [0.0; 64]
+        for (n, ink) in [(1u64, 0x1c1329u32), (2u64, 0x130d1c), (3u64, 0x0c0910)] {
+            let k = n.to_f32() / 3.0
+            for i in 0u64..64 {
+                let wave = (i.to_f32() * (0.21 - 0.03 * n.to_f32()) + 2.1 * n.to_f32()).sin() * u * 1.1
+                near[i] = -(-hills[i] + (m.detail - u * 0.6 + hills[i]) * k + wave * (1.0 - k * 0.6))
+            }
+            c.ridge(0.0, m.wide, -m.high - 4.0, near, plain(nullblood.r2d.Color.hex(ink)))
+        }
+        c.pop()
+        for i in 1u64..64 { c.line(m.wide * (i - 1).to_f32() / 63.0, -hills[i - 1], m.wide * i.to_f32() / 63.0, -hills[i], 1.4, plain(DEAD.alpha(0.55))) }
+    }
+    for i in 0..POSTS {
+        let (x, y) = (m.at[i][0], m.at[i][1])
+        c.line(x, y + u * 0.5, x, m.foot(i) + 4.0, 3.0, plain(nullblood.r2d.Color.hex(0x6b5d50)))
+        c.line(x - u * 0.7, y + u * 1.05, x + u * 0.7, y + u * 1.05, 3.0, plain(nullblood.r2d.Color.hex(0x6b5d50)))
+    }
+    let feed = [-20.0f32, m.at[0][1] + u * 1.9]
+    wire(mut c, feed, m.arm(0), u * 0.5, true)
+    for i in 1..POSTS {
+        // In a tall page the line leaves the row at the right and comes back at the left.
+        if m.tall && i % 3 == 0 {
+            wire(mut c, m.arm(i - 1), [m.wide + 20.0, m.arm(i - 1)[1] + u], u * 0.4, lit[i - 1])
+            wire(mut c, [-20.0, m.arm(i)[1] + u], m.arm(i), u * 0.4, lit[i - 1])
+        } else { wire(mut c, m.arm(i - 1), m.arm(i), u * 0.9, lit[i - 1]) }
+    }
+}
+
+priv fn Map.arm(m: Map, i: u64) -> [f32; 2] { [m.at[i][0], m.at[i][1] + m.em * 1.05] }
+pub fn Map.foot(m: Map, i: u64) -> f32 { m.at[i][1] + m.post }
+
+/// A wire that hangs between two insulators.
+priv fn wire(mut c: nullblood.r2d.Canvas, a: [f32; 2], b: [f32; 2], sag: f32, live: bool) {
+    let points: [f32; 26] = [0.0; 26]
+    for i in 0u64..13 {
+        let t = i.to_f32() / 12.0
+        points[i * 2] = a[0] + (b[0] - a[0]) * t
+        points[i * 2 + 1] = a[1] + (b[1] - a[1]) * t + sag * 4.0 * t * (1.0 - t)
+    }
+    if live { c.path(points, 2.6, nullblood.r2d.Style { fill: HOT, edge: FILAMENT, glow: 9.0, glow_power: 0.75 }) } else { c.path(points, 1.8, plain(DEAD)) }
+}

@@ -1,0 +1,89 @@
+/// The villagers: each walks between two places, rests, turns, and stops for the hero.
+namespace labwalk
+
+@derive(Copy)
+struct Villager {
+    actor: nullblood.act.Actor
+    ends: [math.Vec3; 2]
+    speed: f32
+    /// The end that it goes to now.
+    goal: u64 = 1
+    now: f32 = 0.0
+    rest: nullblood.feel.Timer = nullblood.feel.Timer {}
+}
+
+const VILLAGERS: u32 = 3
+/// The capsule of a villager, half of its length without the ends.
+const TALL: f32 = 0.45
+
+fn Villager.new(i: u32) -> Villager {
+    let r = nullblood.feel.Rand.at(23, i.to_u64(), 1)
+    let from = v(r.range(-9.0, 9.0), 0.0, r.range(-12.0, 9.0))
+    let turn = r.range(0.0, std.f32.TAU)
+    let (ends, speed) = match i {
+        0 => ([v(-2.4, 0.0, -10.5), v(-2.4, 0.0, 0.6)], 3.6f32)
+        1 => ([v(1.0, 0.0, 5.6), v(-3.6, 0.0, 2.0)], 1.0f32)
+        2 => ([v(3.4, 0.0, 26.0), v(-3.4, 0.0, 26.0)], 0.8f32)
+        _ => ([from, from.add(v(std.f32.sin(turn), 0.0, std.f32.cos(turn)).scale(r.range(3.0, 7.0)))], r.range(0.7, 3.8))
+    }
+    let way = ends[1].sub(ends[0])
+    Villager { actor: nullblood.act.Actor.new(40 + i, ends[0], std.f32.atan2(way.x, way.z), nullblood.act.Build {}.sized(0.86 + 0.09 * (i * 7 % 5).to_f32())), ends, speed }
+}
+
+/// One tick. `hero` is the place of the player.
+fn Villager.tick(mut p: Villager, hero: math.Vec3) {
+    let at = p.actor.now.at
+    let facing = p.actor.now.facing
+    let to_hero = hero.sub(at)
+    let close = to_hero.length() < 1.9
+    let way = p.ends[p.goal].sub(at)
+    let far = std.f32.hypot(way.x, way.z)
+    p.rest.tick()
+    if far < 0.15 { p.goal = 1 - p.goal; p.rest.start(90) }
+    let turn = nullblood.feel.wrap_angle((if close { std.f32.atan2(to_hero.x, to_hero.z) } else { std.f32.atan2(way.x, way.z) }) - facing)
+    let go = !close && !p.rest.live() && turn.abs() < 0.6
+    // It turns when it is time to go again, and not for a hero at its side.
+    if (!p.rest.live() && !close) || (close && turn.abs() > 0.8) || p.actor.now.pace > 0.0 { facing += std.f32.clamp(turn, -0.07, 0.07) }
+    let goal = if go { std.f32.min(p.speed, far * 2.5 + 0.2) } else { 0.0 }
+    p.now += std.f32.clamp(goal - p.now, -0.12, 0.08)
+    if close { p.actor.look_at(hero.add(v(0.0, 1.1, 0.0))) } else { p.actor.look_ahead() }
+    p.actor.feel(if close { 0.9 } else { 0.3 }, if close { 0.3 } else { 0.0 })
+    let velocity = nullblood.phys.way_of(facing).scale(p.now)
+    let next = ground(at.add(velocity.scale(nullblood.DT)))
+    let _ = p.actor.tick(nullblood.act.Motion { at: next, facing, velocity }) { q => ground(q).y }
+}
+
+/// On the lawn or its hill.
+priv fn ground(p: math.Vec3) -> math.Vec3 {
+    let (x, z) = (p.x - HILL.x, p.z - HILL.z)
+    let on = x.abs() < HILL_SIDE * 0.5 && z.abs() < HILL_SIDE * 0.5
+    v(p.x, if on { std.f32.max(hill(x, z), 0.0) } else { 0.0 }, p.z)
+}
+
+/// The first three stop the hero, so they have a body.
+fn add_guests(mut room: nullblood.phys.World) -> u64 {
+    let first = room.bodies.len()
+    for i in 0..VILLAGERS { let _ = room.add(nullblood.phys.capsule3(v(0.0, -TALL, 0.0), v(0.0, TALL, 0.0), 0.26), Villager.new(i).ends[0].add(v(0.0, TALL + 0.3, 0.0)), 0.0) }
+    first
+}
+
+/// Makes the group as large as `crowd`, and gives all of them one tick.
+fn World.walk_folk(mut w: World) {
+    if w.folk.len() > w.crowd.to_u64() { w.folk.truncate(w.crowd.to_u64()) }
+    while w.folk.len() < w.crowd.to_u64() { w.folk.push(Villager.new(w.folk.len().to_u32())) }
+    let hero = w.hero.at
+    for i in 0..VILLAGERS.to_u64() { w.room.bodies[w.guests + i].enabled = i < w.folk.len() }
+    for i in 0..w.folk.len() {
+        w.folk[i].tick(hero)
+        if i < VILLAGERS.to_u64() { w.room.bodies[w.guests + i].position = w.folk[i].actor.now.at.add(v(0.0, TALL + 0.3, 0.0)) }
+    }
+}
+
+/// A coat and a hat for each.
+fn costume(i: u64) -> nullblood.act.Costume {
+    let coats: [math.Vec3; 5] = [v(0.62, 0.36, 0.07), v(0.24, 0.10, 0.28), v(0.10, 0.24, 0.10), v(0.55, 0.16, 0.18), v(0.16, 0.18, 0.40)]
+    let skins: [math.Vec3; 3] = [v(0.74, 0.38, 0.19), v(0.42, 0.20, 0.10), v(0.86, 0.56, 0.36)]
+    let hats: [math.Vec3; 4] = [v(0.70, 0.16, 0.10), v(0.34, 0.20, 0.44), v(0.24, 0.11, 0.045), v(0.80, 0.52, 0.42)]
+    let caps: [nullblood.act.Cap; 4] = [.Poppy, .Bud, .Acorn, .Mushroom]
+    nullblood.act.Costume { coat: coats[i % 5], skin: skins[i % 3], cap: caps[i % 4], hat: hats[i % 4] }
+}

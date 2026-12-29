@@ -1,0 +1,138 @@
+/// Effects that go on for some time after a fact: the fountain of a relay, the fireworks at the end, and real lamps
+/// for flashes, so that the road and the bike take their light.
+namespace afterglow.fx
+
+@derive(Copy)
+struct Flare { at: math.Vec3, color: math.Vec3, power: f32, range: f32, life: f32, age: f32 = 0.0 }
+
+const FLARES: u64 = 7
+/// Seconds of fireworks after the finish.
+const SHOW: f32 = 7.0
+
+pub struct Show {
+    fountain: math.Vec3 = math.Vec3.ZERO
+    flows: f32 = 0.0
+    gate: math.Vec3 = math.Vec3.ZERO
+    /// Seconds since the finish, -1: not yet.
+    time: f32 = -1.0
+    next: f32 = 0.0
+    count: u32 = 0
+    flares: Vec<Flare> = []
+    /// The heat of the surge, smooth.
+    surge: f32 = 0.0
+    held: f32 = 0.0
+}
+
+fn Show.clear(mut w: Show) {
+    w.flows = 0.0
+    w.time = -1.0
+    w.surge = 0.0
+    w.flares.clear()
+}
+
+priv fn Show.flare(mut w: Show, at: math.Vec3, color: math.Vec3, power: f32, range: f32, life: f32) {
+    let new = Flare { at, color, power, range, life }
+    if w.flares.len() >= FLARES { let _ = w.flares.remove(0) ?? new }
+    w.flares.push(new)
+}
+
+fn Show.fact(mut w: Show, fact: afterglow.ride.Fact, p: Spray) {
+    let up = math.Vec3.new(0.0, 0.6, 1.2)
+    match fact {
+        .Relay { at, .. } => {
+            w.fountain = at.at()
+            w.flows = 1.5
+            w.flare(at.at().add(math.Vec3.new(0.0, 2.2, 1.4)), p.lamp.scale(0.22), 30.0, 14.0, 1.2)
+        }
+        .Finish { at, .. } => {
+            w.gate = at.at()
+            w.time = 0.0
+            w.next = 0.3
+            w.count = 0
+        }
+        .Crash { at, .. } => w.flare(at.at().add(up), HOT.scale(0.16), 26.0, 9.0, 0.35)
+        .Cell { at, .. } => w.flare(at.at().add(up), CELL.scale(0.25), 14.0, 8.0, 0.4)
+        .Launch { at, .. } => w.flare(at.at().add(up), p.accent.scale(0.22), 26.0, 10.0, 0.35)
+        .Zap { at, .. } => w.flare(at.at().add(up), WHITE.scale(0.18), 20.0, 9.0, 0.16)
+        .Flip { at, .. } => w.flare(at.at().add(up), p.lamp.scale(0.22), 14.0, 8.0, 0.4)
+        .Close { at } => w.flare(at.at().add(up), HOT.scale(0.16), 12.0, 7.0, 0.25)
+        _ => {}
+    }
+}
+
+fn Show.step(mut w: Show, mut p: Spray, mut s: nullblood.r3d.Scene, ride: afterglow.ride.State, dt: f32) {
+    if w.flows > 0.0 {
+        w.flows -= dt
+        let wish = 300.0 * dt * std.f32.clamp(w.flows, 0.0, 1.0)
+        let n = wish.to_u32() + (if p.pool.rand.chance(wish - std.f32.floor(wish)) { 1 } else { 0 })
+        for _ in 0..n {
+            let (x, dx) = (w.fountain.x + p.off(0.5), p.off(2.0))
+            let (rise, life) = (5.0 + p.unit() * 5.5, 1.3 + p.unit() * 1.1)
+            p.ember(x, w.fountain.y + 0.1, dx, rise, life, p.lamp, 6.0)
+        }
+    }
+    if w.time >= 0.0 {
+        w.time += dt
+        if w.time > w.next && w.time < SHOW { w.shell(mut p) }
+    }
+    w.held = if ride.surging { w.held + dt } else { 0.0 }
+    let want: f32 = if ride.surging { 1.0 } else { 0.0 }
+    w.surge += (want - w.surge) * (1.0 - std.f32.exp((if want > w.surge { -24.0 } else { -6.0 }) * dt))
+    if w.surge > 0.02 {
+        let flicker = 0.85 + 0.15 * std.f32.sin(w.held * 47.0)
+        s.lights.push(nullblood.r3d.Light { at: ride.rear.at.at(0.9).add(math.Vec3.new(-0.5, 0.3, 0.0)), color: math.Vec3.new(1.0, 0.5, 0.17), power: 9.0 * w.surge * flicker, range: 7.0 })
+    }
+    let i: u64 = 0
+    while i < w.flares.len() {
+        w.flares[i].age += dt
+        let f = w.flares[i]
+        if f.age >= f.life {
+            let _ = w.flares.remove(i) ?? f
+            continue
+        }
+        let k = 1.0 - f.age / f.life
+        s.lights.push(nullblood.r3d.Light { at: f.at, color: f.color, power: f.power * k * k, range: f.range })
+        i += 1
+    }
+}
+
+/// Where the wave of light passes, small sparks go up from the road. They run with its front, to both sides.
+fn Show.front(mut w: Show, mut p: Spray, relight: afterglow.art.Relight, dt: f32) {
+    for wave in relight.waves {
+        if wave.age <= 0.0 || wave.age > 1.5 { continue }
+        // Soft light on the road, just behind the front that goes ahead.
+        let ahead = wave.pole + 24.0 * wave.age
+        let floor = p.ground.under(ahead)
+        if ahead < wave.right && floor > p.kill && p.pool.rand.chance(dt * 40.0) {
+            p.pool.add(Grain { kind: FLASH, x: ahead, y: floor + 0.5, z: -0.6, vx: 10.0, life: 0.3, size: 2.6, grow: 1.4, color: p.lamp, power: 0.11 * (1.0 - wave.age / 1.5), flat: 0.45 })
+        }
+        for side in [-1.0f32, 1.0f32] {
+            for _ in 0..3 {
+                let x = wave.pole + side * 24.0 * (wave.age - p.unit() * dt)
+                let y = p.ground.under(x)
+                if y < p.kill || x < wave.left || x > wave.right || !p.pool.rand.chance(dt * 50.0) { continue }
+                let (rise, life, dx) = (0.6 + p.unit() * 2.2, 0.8 + p.unit() * 1.0, side * p.unit() * 2.0)
+                p.ember(x, y + 0.05, dx, rise, life, p.lamp, -0.4)
+            }
+        }
+    }
+}
+
+/// The next shell of the fireworks. The first ones are gold, and then every third has the color of the chapter.
+priv fn Show.shell(mut w: Show, mut p: Spray) {
+    let turn = w.count
+    w.count += 1
+    w.next = w.time + 0.62 + p.unit() * 0.3
+    // Three places in turn, all to the right of the tower: the words of the result are at the left.
+    let side: f32 = match turn % 3 { 0 => 5.5, 1 => 15.5, _ => 10.5 }
+    let color = if turn % 3 == 2 { p.accent } else { p.lamp }
+    p.shell(w.gate, w.gate.x + side + p.off(1.8), w.gate.y + 9.5 + p.off(2.0), color, 0.85 + p.unit() * 0.4)
+}
+
+/// The picture answers the surge: colors split for a moment and the corners get dark.
+/// `soft` is below 1 for a player who does not want flashes.
+fn Show.grade(w: Show, mut s: nullblood.r3d.Scene, trauma: f32, soft: f32) {
+    let kick = w.surge * (0.22 + 0.78 * std.f32.exp(-5.0 * w.held))
+    s.grade.chromatic = (0.7 * kick + 0.5 * trauma * trauma) * soft
+    s.grade.vignette = 0.3 + 0.12 * w.surge
+}

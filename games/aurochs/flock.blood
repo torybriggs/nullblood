@@ -1,0 +1,206 @@
+/// Draws the herd. The GPU gets the columns of the simulation as they are, and one list of animal numbers for
+/// each detail level. The vertex shader puts an animal on the ground, turns it and moves its legs.
+namespace aurochs
+
+const LEVELS: u64 = 5
+/// The lists after the levels.
+const SHADED: u64 = 5
+const DUSTY: u64 = 6
+const LISTS: u64 = 7
+/// An animal of a level is nearer than this, in meters. The last level has no end but the horizon.
+const REACH: [f32; 5] = [9.0, 26.0, 80.0, 260.0, 2600.0]
+/// The first level that a phone lights at its vertices.
+const FAR_LEVEL: u64 = 2
+/// The number of the golden bull in a list.
+const HERO: u32 = 0xffff_ffff
+
+pub struct Flock {
+    look: nullblood.r3d.OwnLook
+    /// The light look for the levels from `FAR_LEVEL`, on a phone.
+    far: Option<nullblood.r3d.OwnLook>
+    dust: nullblood.r3d.OwnLook
+    vertices: Vec<nullblood.gfx.Buffer> = []
+    indices: Vec<nullblood.gfx.Buffer> = []
+    sizes: Vec<u32> = []
+    lists: nullblood.gfx.Buffer
+    /// One list after the other in one memory: the levels, the shadows, the dust.
+    picks: Vec<u32>
+    room: u64
+    counts: [u32; 7] = [0; 7]
+}
+
+pub fn Flock.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, room: u64) -> Flock {
+    let number = nullblood.gfx.VertexBuffer { array_stride: 4, step_mode: "instance", attributes: [nullblood.gfx.Attribute { shader_location: 3, offset: 0, format: "uint32" }] }
+    let body = nullblood.gfx.VertexBuffer { array_stride: 32, attributes: [
+        nullblood.gfx.Attribute { shader_location: 0, offset: 0, format: "float32x3" }
+        nullblood.gfx.Attribute { shader_location: 1, offset: 12, format: "float32x3" }
+        nullblood.gfx.Attribute { shader_location: 2, offset: 24, format: "float32x2" }
+    ] }
+    let code = "${nullblood.land.LAND_CODE}${ANIMAL}${GAIT}${HERD}"
+    let look = s.own_look(mut gpu, "herd", "${code}${COAT}${HERD_NEAR}", [body.clone(), number.clone()], .Some(layout), "none")
+    let far: Option<nullblood.r3d.OwnLook> = if gpu.graphics.level < 2 { .Some(s.own_look(mut gpu, "far herd", "${code}${HERD_FAR}", [body, number.clone()], .Some(layout), "none")) } else { .None }
+    let dust = s.own_look(mut gpu, "dust", "${nullblood.land.LAND_CODE}${ANIMAL}${DUST_SHADER}", [number], .Some(layout), "none", true)
+    let f = Flock {
+        look, far, dust, room, picks: Vec.filled<u32>(room * LISTS, 0)
+        lists: gpu.buffer(nullblood.gfx.BufferDesc { label: "herd lists", size: room * LISTS * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+    }
+    for level in 0u32..LEVELS.to_u32() {
+        let b = match level { 0 => beast_fine(), 4 => speck(), _ => beast(level - 1) }
+        let v = gpu.buffer(nullblood.gfx.BufferDesc { label: "beast", size: b.vertices.len() * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
+        let i = gpu.buffer(nullblood.gfx.BufferDesc { label: "beast", size: b.indices.len() * 4, usage: nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST })
+        gpu.write_f32(v, 0, b.vertices)
+        gpu.write_u32(i, 0, b.indices)
+        f.vertices.push(v)
+        f.indices.push(i)
+        f.sizes.push(b.indices.len().to_u32())
+    }
+    f
+}
+
+/// An animal of a few pixels: a back, a head and two pairs of legs.
+priv fn speck() -> Beast {
+    let b = Beast { vertices: [], indices: [] }
+    for part in [[0.0f32, -1.05, 1.15, 0.72, 1.72, 0.36], [0.0, -1.8, -1.0, 0.95, 1.6, 0.18], [1.0, -0.75, -0.4, 0.0, 0.8, 0.26], [3.0, 0.65, 1.0, 0.0, 0.8, 0.26]] {
+        let from = b.vertices.len().to_u32() / 8
+        let along: f32 = if part[0] > 0.0 { 1.0 } else { 0.0 }
+        // A roof: two sides that meet at the top.
+        for k in 0..6u32 {
+            let z = if k % 2 == 0 { part[1] } else { part[2] }
+            let x: f32 = match k / 2 { 0 => 0.0 - part[5], 1 => 0.0, _ => part[5] }
+            let y: f32 = if k / 2 == 1 { part[4] } else { part[3] }
+            let nx: f32 = match k / 2 { 0 => -0.8, 1 => 0.0, _ => 0.8 }
+            for v in [x, y, z, nx, if k / 2 == 1 { 1.0 } else { 0.5 }, if k % 2 == 0 { -0.3 } else { 0.3 }, part[0], if k / 2 == 1 { 0.0 } else { along }] { b.vertices.push(v) }
+        }
+        for i in [0u32, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5, 0, 2, 4, 1, 5, 3] { b.indices.push(from + i) }
+    }
+    b
+}
+
+/// Selects a level for each animal in view and sends the lists and the columns. Call it before the passes.
+pub fn Flock.prepare(mut f: Flock, mut gpu: nullblood.gfx.Gpu, s: nullblood.r3d.Scene, w: World, columns: nullblood.gfx.Buffer) {
+    let h = w.herd
+    let (_, _, ahead) = s.axes()
+    let flat = (ahead.x * ahead.x + ahead.z * ahead.z).sqrt()
+    let (ax, az) = (ahead.x / std.f32.max(flat, 0.01), ahead.z / std.f32.max(flat, 0.01))
+    let aspect = gpu.width.to_f32() / gpu.height.to_f32()
+    let wide = (s.camera.fov * 0.5).tan() * aspect * 1.08
+    f.counts = [0; 7]
+    f.pick(0, HERO)
+    f.pick(SHADED, HERO)
+    // A phone uses the lighter shapes earlier.
+    let phone = gpu.graphics.level < 2
+    sort_out(mut f.picks, mut f.counts, h.x[0..h.count], h.z[0..h.count], h.wake[0..h.count], h.pace[0..h.count], f.room, View2 { x: s.camera.eye.x, z: s.camera.eye.z, ax, az, wide, far2: if phone { 3.2 } else { 1.0 }, shade: if phone { 80.0 } else { 130.0 }, dust: if phone { 0.14 } else { 0.33 }, dust_far: if phone { 300.0 } else { 700.0 } })
+    for k in 0..LISTS {
+        let from = k * f.room
+        let n = f.counts[k].to_u64()
+        if n > 0 { gpu.write_u32(f.lists, (from * 4).to_u32(), f.picks[from..from + n]) }
+    }
+    let bytes = (h.x.len() * 4).to_u32()
+    gpu.write_f32(columns, 0, h.x)
+    gpu.write_f32(columns, bytes, h.z)
+    gpu.write_f32(columns, bytes * 2, h.vx)
+    gpu.write_f32(columns, bytes * 3, h.vz)
+    gpu.write_f32(columns, bytes * 4, h.stride)
+    gpu.write_f32(columns, bytes * 5, h.wake)
+    gpu.write_f32(columns, bytes * 6, h.pace)
+}
+
+priv fn Flock.pick(mut f: Flock, list: u64, animal: u32) {
+    f.picks[list * f.room + f.counts[list].to_u64()] = animal
+    f.counts[list] += 1
+}
+
+/// The view from above: the eye, the direction, the half width for each meter ahead, and the factor for the
+/// square of a distance when it selects a shape. Then the reach of the shadows, and the part of the animals
+/// that make dust and its reach.
+@derive(Copy)
+struct View2 { x: f32, z: f32, ax: f32, az: f32, wide: f32, far2: f32, shade: f32, dust: f32, dust_far: f32 }
+
+priv fn sort_out(mut picks: [u32], mut counts: [u32; 7], x: [f32], z: [f32], wake: [f32], pace: [f32], room: u64, v: View2) {
+    if z.len() != x.len() || wake.len() != x.len() || pace.len() != x.len() || picks.len() < room * LISTS || x.len() >= room { return }
+    let n = counts
+    for i in 0..x.len() {
+        let (dx, dz) = (x[i] - v.x, z[i] - v.z)
+        let deep = dx * v.ax + dz * v.az
+        let d2 = dx * dx + dz * dz
+        if d2 < v.shade * v.shade {
+            picks[SHADED * room + n[SHADED].to_u64()] = i.to_u32()
+            n[SHADED] += 1
+        }
+        if deep < -4.0 { continue }
+        if (dx * v.az - dz * v.ax).abs() > deep * v.wide + 7.0 { continue }
+        if d2 > REACH[4] * REACH[4] { continue }
+        let size = d2 * v.far2
+        let k: u64 = if size < REACH[0] * REACH[0] { 0 } else if size < REACH[1] * REACH[1] { 1 } else if size < REACH[2] * REACH[2] { 2 } else if size < REACH[3] * REACH[3] { 3 } else { 4 }
+        picks[k * room + n[k].to_u64()] = i.to_u32()
+        n[k] += 1
+        // One cloud of dust for each third running animal. The place in the columns changes, the pace does not.
+        let own = pace[i] * 8191.7
+        if own - own.floor() < v.dust && wake[i] > 0.4 && d2 > 100.0 && d2 < v.dust_far * v.dust_far {
+            picks[DUSTY * room + n[DUSTY].to_u64()] = i.to_u32()
+            n[DUSTY] += 1
+        }
+    }
+    counts = n
+}
+
+pub fn Flock.solid(f: Flock, mut gpu: nullblood.gfx.Gpu) {
+    gpu.use_render(f.look.solid)
+    for k in 0..LEVELS {
+        if k == FAR_LEVEL && f.far is .Some(far) { gpu.use_render(far.solid) }
+        f.draw(mut gpu, k, k)
+    }
+}
+
+/// All near animals, with a lighter shape than in the picture.
+pub fn Flock.shadow(f: Flock, mut gpu: nullblood.gfx.Gpu, group: nullblood.gfx.BindGroup, cascade: u32) {
+    gpu.use_render(f.look.shadow)
+    gpu.bind(2, group)
+    f.draw(mut gpu, SHADED, if cascade == 0 && gpu.graphics.level >= 2 { 2 } else { 3 })
+}
+
+pub fn Flock.layers(f: Flock, mut gpu: nullblood.gfx.Gpu, group: nullblood.gfx.BindGroup) {
+    if f.counts[DUSTY] == 0 { return }
+    gpu.use_render(f.dust.solid)
+    gpu.bind(2, group)
+    gpu.vertex_buffer(0, f.lists, (DUSTY * f.room * 4).to_u32())
+    gpu.draw(6, f.counts[DUSTY])
+}
+
+priv fn Flock.draw(f: Flock, mut gpu: nullblood.gfx.Gpu, list: u64, level: u64) {
+    if f.counts[list] == 0 { return }
+    gpu.vertex_buffer(0, f.vertices[level])
+    gpu.vertex_buffer(1, f.lists, (list * f.room * 4).to_u32())
+    gpu.index_buffer(f.indices[level], true)
+    gpu.draw_indexed(f.sizes[level], f.counts[list])
+}
+
+/// One animal from the columns.
+const ANIMAL: str = r"
+struct Animal { at: vec2f, v: vec2f, stride: f32, wake: f32, pace: f32, hero: bool }
+/// The herd opens a way between the camera and the bull. It is only in the picture.
+fn make_way(at: vec2f) -> vec2f {
+    let eye = frame.eye.xz;
+    let way = land.hero.xz - eye;
+    let long = dot(way, way);
+    if (long > 900) { return at; }
+    let k = clamp(dot(at - eye, way) / long, -0.4, 0.8);
+    let off = at - eye - way * k;
+    let far = length(off);
+    let wide = 4.6 - 1.6 * max(k, 0.0);
+    return at + off / max(far, 0.05) * max(wide - far, 0.0) * 0.5 * (1 + saturate((wide - far) / wide));
+}
+fn animal_of(id: u32) -> Animal {
+    if (id == 0xffffffffu) { return Animal(land.hero.xz, land.motion.xy, land.night.w, 1, 1, true); }
+    let n = arrayLength(&herd) / 7;
+    let v = vec2f(herd[id + n * 2], herd[id + n * 3]);
+    // The columns are from the last tick. The picture is a part of a tick later.
+    let own = herd[id + n * 6];
+    // Animals with equal space make straight rows. A small offset of its own for each one hides
+    // them, and a slow move from side to side.
+    let loose = (vec2f(fract(own * 7919.3), fract(own * 3571.9)) - 0.5) * 2.6
+        + vec2f(sin(land.motion.w * (1.0 + fract(own * 511.7)) + own * 700), 0) * 0.45 * saturate(length(v) * 0.1);
+    let at = vec2f(herd[id], herd[id + n]) + loose + v * land.motion.z;
+    return Animal(make_way(at), v, herd[id + n * 4] + length(v) * 0.16 * land.motion.z, herd[id + n * 5], herd[id + n * 6], false);
+}
+"

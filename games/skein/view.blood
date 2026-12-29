@@ -1,0 +1,320 @@
+/// Draws the ring of piers, the drop, its thread and the words.
+namespace skein
+
+const TURN: f32 = 6.2831855
+/// The ring of piers as a circle, in meters.
+const RADIUS: f32 = AROUND / TURN
+const HERO: f32 = 15.0
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    c: nullblood.r2d.Canvas
+    stone: nullblood.r3d.MaterialId
+    gold: nullblood.r3d.MaterialId
+    light: nullblood.r3d.MaterialId
+    piers: nullblood.r3d.Group
+    hero: nullblood.r3d.Group
+    drop: nullblood.r3d.Group
+    thread: nullblood.r3d.Group
+    trail: nullblood.r3d.Group
+    beads: nullblood.r3d.Group
+    /// The place of the last fall.
+    wet: f32
+    air: Option<nullblood.audio.Loop>
+    /// The instances of a frame, so that a frame allocates nothing.
+    many: Vec<nullblood.r3d.Instance>
+    strands: Vec<nullblood.r3d.Instance>
+    card: nullblood.r2d.Result
+}
+
+/// Bends the flat line into the circle. `out` is meters away from the center of the ring.
+priv fn bend(x: f32, y: f32, out: f32 = 0.0) -> math.Vec3 {
+    let (sin, cos) = (x / RADIUS).sin_cos()
+    math.Vec3.new(sin * (RADIUS + out), y, cos * (RADIUS + out))
+}
+
+priv fn turn_at(x: f32) -> math.Quat { math.Quat.from_rotation_y(x / RADIUS) }
+
+/// A cylinder of height 1 from `a` to `b`.
+priv fn strand(a: math.Vec3, b: math.Vec3, wide: f32, material: nullblood.r3d.MaterialId) -> nullblood.r3d.Instance {
+    let way = b.sub(a)
+    let long = std.f32.max(way.length(), 0.001)
+    nullblood.r3d.Instance {
+        at: a.lerp(b, 0.5)
+        turn: math.Quat.from_rotation_arc(math.Vec3.Y, way.scale(1.0 / long))
+        scale: math.Vec3.new(wide, long, wide)
+        material
+    }
+}
+
+/// A fluted column with a capital, an arm and a ring. The bottom of the ring is at 0.
+/// From far away the flutes are smaller than a pixel, so the far shape is smooth.
+priv fn pier(near: bool) -> nullblood.r3d.Shape {
+    let deep: f32 = if near { 0.07 } else { 0.0 }
+    let s = nullblood.r3d.tube(17.0, 10, if near { 140 } else { 24 }) { a, y =>
+        let flute = (a * 14.0).sin().abs() * deep + 0.04 - deep * 0.57
+        let foot = std.f32.max(0.0, 1.0 - y * 0.06) * 0.12
+        0.62 + foot - flute
+    }
+    let all = nullblood.r3d.Shape.new()
+    all.add(s, math.Vec3.new(0.0, -16.2, -3.3))
+    all.add(nullblood.r3d.cylinder(0.66, 0.34, 0.92, 0.05, 48), math.Vec3.new(0.0, 0.95, -3.3))
+    all.add(nullblood.r3d.box(2.0, 0.34, 2.0, 0.05), math.Vec3.new(0.0, 1.28, -3.3))
+    all.add(nullblood.r3d.box(0.62, 0.56, 5.0, 0.06), math.Vec3.new(0.0, 1.72, -2.1))
+    all.add(nullblood.r3d.box(0.86, 0.2, 5.3, 0.04), math.Vec3.new(0.0, 2.09, -2.1))
+    all.add(nullblood.r3d.cylinder(0.09, 0.8, -1.0, 0.02, 16), math.Vec3.new(0.0, 1.1, 0.0))
+    all.add(nullblood.r3d.torus(0.4, 0.08, 40), math.Vec3.new(0.0, 0.4, 0.0), math.Quat.from_rotation_x(TURN * 0.25))
+    all
+}
+
+/// The great drop of marble in the middle of the ring.
+priv fn hero_shape() -> nullblood.r3d.Shape {
+    let points: Vec<math.Vec2> = []
+    for i in 0u32..=40 {
+        let u = i.to_f32() / 40.0
+        let r = (u * TURN * 0.5).sin() * (1.0 - u).sqrt() * 6.4
+        points.push(math.Vec2.new(std.f32.max(r, 0.0), u * HERO))
+    }
+    nullblood.r3d.lathe(points, 72)
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        s.sky = nullblood.r3d.Sky { gradient: true, top: nullblood.r3d.rgb(0x12102e), horizon: nullblood.r3d.rgb(0x6d5080), ground: nullblood.r3d.rgb(0x0b0a10), stars: 0.5, clouds: 0.2 }
+        s.sun = nullblood.r3d.Sun { to: math.Vec3.new(-0.35, 0.36, -0.8), color: nullblood.r3d.rgb(0xffd9a0), power: 9.0, width: 0.02, reach: 70.0 }
+        s.fog = nullblood.r3d.Fog { density: 0.004, base: 0.0, falloff: 0.1, glow: 0.5 }
+        s.reflections = 0.8
+        let marble = s.look(mut g, MARBLE)
+        let sea = s.look(mut g, INK_SEA)
+        let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xc9c4d6), rough: 0.35 })
+        let ink = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x0b0a10), rough: 0.08 })
+        let gold = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xffc24a), metal: 1.0, rough: 0.16 })
+        let living = s.look(mut g, LIVING)
+        let light = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xffc24a), metal: 0.0, rough: 0.4, glow: math.Vec3.new(2.4, 0.92, 0.09) })
+        let _ = s.place(s.mesh(nullblood.r3d.plane(1600.0, 1600.0)), nullblood.r3d.Instance { material: ink }, sea, false)
+        let many: Vec<nullblood.r3d.Instance> = Vec.filled<nullblood.r3d.Instance>(PIERS.to_u64(), nullblood.r3d.Instance { material: stone })
+        let strands: Vec<nullblood.r3d.Instance> = Vec.filled<nullblood.r3d.Instance>(TRAIL, nullblood.r3d.Instance { material: light, scale: math.Vec3.ZERO })
+        let piers = s.group(s.mesh_levels([pier(true), pier(false)]), many, marble)
+        let hero = s.place(s.mesh(hero_shape()), nullblood.r3d.Instance { material: stone }, marble)
+        let drop = s.place(s.mesh(nullblood.r3d.sphere(0.5, 40)), nullblood.r3d.Instance { material: gold }, living)
+        let line = s.mesh(nullblood.r3d.cylinder(1.0, 1.0, -1.0, 0.0, 8))
+        let thread = s.place(line, nullblood.r3d.Instance { material: light }, nullblood.r3d.STANDARD, false)
+        let trail = s.group(line, strands, nullblood.r3d.STANDARD, false)
+        let beads = s.group(s.mesh(nullblood.r3d.sphere(0.13, 12)), [nullblood.r3d.Instance { material: light }; 14], nullblood.r3d.STANDARD, false)
+        let c = nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64))
+        Picture { s: move s, c: move c, stone, gold, light, piers, hero, drop, thread, trail, beads, wet: 0.0, air: .None, many: move many, strands: move strands, card: nullblood.r2d.Result { name: "", medal: .None, value: "" } }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) {
+        p.s.resize(mut g)
+        p.c.resize(mut g)
+    }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let now = (w.run.t.to_f32() + alpha) * TICK
+        p.s.time = now
+        p.look_at(w, g.width.to_f32() / std.f32.max(g.height.to_f32(), 1.0), alpha)
+        p.gild(w, now)
+        p.pose(w, alpha, now)
+        p.scatter(w, now)
+        p.s.draw(mut g)
+        p.words(w, mut g, now)
+    }
+
+    fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
+        let r = w.run
+        if p.air is .None {
+            audio.room(nullblood.audio.Room { decay: 2.6, size: 1.6, damp: 0.55, level: 1.1 })
+            let _ = audio.start(nullblood.audio.drone(38.0), 0.55)
+            p.air = .Some(audio.start(nullblood.audio.wind(), 0.2))
+        }
+        if p.air is .Some(air) && r.t % 4 == 0 {
+            let speed = (r.vx * r.vx + r.vy * r.vy).sqrt() / 19.0
+            audio.tune(air, 0.15 + speed * speed * 0.75, 0.8 + speed * 0.5)
+        }
+        // The first tick of a new run has no event.
+        if r.t == 0 { return }
+        if r.caught_t == r.t {
+            // Each pier has its own note, so a run without a gap plays the whole tune.
+            audio.play(nullblood.audio.bell(nullblood.audio.pentatonic(TUNE[(r.last % 30).to_u64()]), 0.75, if r.last % 5 == 0 { 0.8 } else { 0.0 }), 0.8)
+            audio.play(nullblood.audio.pluck(nullblood.audio.pentatonic(TUNE[(r.last % 30).to_u64()] - 5), 0.6), 0.6)
+        }
+        if r.flew_t == r.t { audio.play(nullblood.audio.whoosh(0.35), 0.35, 1.2) }
+        if r.fell_t == r.t {
+            audio.play(nullblood.audio.thud(), 0.9)
+            audio.play(nullblood.audio.step(.Water), 1.6, 0.6)
+        }
+        if r.ended == 1 { audio.play(nullblood.audio.win(), 1.0) }
+    }
+}
+
+/// Steps on the pentatonic ladder: four phrases that climb and a last one that comes home.
+const TUNE: [i32; 30] = [0, 2, 3, 5, 3, 2, 3, 5, 6, 5, 3, 5, 6, 8, 6, 5, 6, 8, 10, 8, 6, 8, 5, 6, 3, 5, 8, 6, 5, 3]
+
+/// Small beads of gold: from the ink after a fall, and from the ring at a catch.
+priv fn Picture.scatter(mut p: Picture, w: World, now: f32) {
+    let r = w.run
+    let fell = r.fell_t > r.caught_t
+    let from = if fell { r.fell_t } else { r.caught_t }
+    let age = if from > 0 { now - from.to_f32() * TICK } else { 9.0 }
+    let all: [nullblood.r3d.Instance; 14] = [nullblood.r3d.Instance { scale: math.Vec3.ZERO, material: p.light }; 14]
+    if age < 1.1 {
+        let ring = w.rings[r.last.to_u64()]
+        let at = if fell { bend(p.wet, 0.2) } else { bend(ring.x, ring.y) }
+        for i in 0u32..14 {
+            let k = nullblood.feel.Rand.at(r.seed, from.to_u64(), i)
+            let turn = k.unit() * TURN
+            let (sin, cos) = turn.sin_cos()
+            let wide = k.range(0.8, 3.4)
+            let up = if fell { k.range(4.0, 10.0) } else { k.range(-1.0, 3.0) }
+            let size = std.f32.max(1.0 - age / 1.1, 0.0) * k.range(0.5, 1.3)
+            all[i.to_u64()] = nullblood.r3d.Instance {
+                at: at.add(math.Vec3.new(cos * wide * age, up * age - 7.0 * age * age, sin * wide * age))
+                scale: math.Vec3.splat(size)
+                material: p.light
+            }
+        }
+    }
+    p.s.set(p.beads, all)
+}
+
+/// The camera is outside the ring, behind the drop. At the end it moves up and shows the whole thread.
+priv fn Picture.look_at(mut p: Picture, w: World, aspect: f32, alpha: f32) {
+    let r = w.run
+    let x = r.cam_x + r.vx * alpha * TICK * 0.9
+    let tall = std.f32.clamp((1.3 - aspect) / 0.6, 0.0, 1.0)
+    let back = std.f32.lerp(11.0, 13.5, tall)
+    let eye = bend(x - back, r.cam_y + std.f32.lerp(1.4, 2.6, tall), std.f32.lerp(9.5, 7.5, tall))
+    let target = bend(x + std.f32.lerp(5.0, 5.5, tall), r.cam_y + 0.4, std.f32.lerp(-1.5, -1.0, tall))
+    let fov = std.f32.lerp(0.80, 1.02, tall)
+    // On the title the camera is farther away and looks higher, so that the name has the sky.
+    let calm = if r.started { std.f32.smoothstep(70.0, 0.0, r.clock.to_f32()) } else { 1.0 }
+    eye = eye.lerp(bend(x - back * 1.25, r.cam_y + 1.0, 14.0), calm)
+    target = target.add(math.Vec3.new(0.0, 2.6 * calm, 0.0))
+    let end = std.f32.smoothstep(0.4, 4.2, r.ended.to_f32() * TICK)
+    // Far enough for the whole ring in the free part of the screen.
+    let half = (fov * 0.5).tan() * std.f32.min(aspect, 1.0)
+    let far = (RADIUS + 7.0) / half * std.f32.lerp(1.25, 1.0, tall)
+    // The last view is from the side of the sun, so that the light falls on the gold.
+    let from = math.Vec3.new(-0.96, 0.0, -0.28)
+    let right = math.Vec3.new(from.z, 0.0, 0.0 - from.x)
+    let middle = right.scale(std.f32.lerp(RADIUS * -0.75, 0.0, tall)).add(from.scale(std.f32.lerp(0.0, RADIUS * 0.5, tall)))
+    let high = middle.add(from.scale(far * 0.80)).add(math.Vec3.new(0.0, far * 0.62, 0.0))
+    p.s.camera = nullblood.r3d.Camera {
+        eye: eye.lerp(high, end)
+        target: target.lerp(middle, end)
+        fov
+    }
+}
+
+/// How far the gold has come, in meters, `age` seconds after the touch.
+priv fn front(age: f32) -> f32 { 1.0 + 15.0 * (1.0 - (0.0 - age * 0.9).exp()) }
+
+priv fn Picture.gild(mut p: Picture, w: World, now: f32) {
+    p.s.lights.clear()
+    // The next ring shines when a press takes it.
+    let next = w.ahead() % PIERS
+    let shine: f32 = if w.near() { -1.4 } else { -0.12 }
+    for i in 0u32..PIERS {
+        let k = i.to_u64()
+        // The first pier is the last ring too, so it gets its gold a second time.
+        let ring = if i == 0 && w.rings[PIERS.to_u64()].lit > 0 { w.rings[PIERS.to_u64()] } else { w.rings[k] }
+        let away = (ring.x - w.run.cam_x).abs()
+        let age = if ring.lit > 0 { now - ring.lit.to_f32() * TICK } else { 0.0 }
+        let far = if ring.lit > 0 { front(age) } else { 0.0 }
+        p.many[k] = nullblood.r3d.Instance { at: bend(ring.x, ring.y), turn: turn_at(ring.x), material: p.stone, data: math.Vec4.new((0.0 - age * 0.8).exp(), far, i.to_f32() * 7.3, if i == next { shine } else { 0.0 }) }
+        if ring.lit > 0 && std.f32.min(away, AROUND - away) < 34.0 {
+            p.s.lights.push(nullblood.r3d.Light { at: bend(ring.x, ring.y + 0.4, 0.3), color: nullblood.r3d.rgb(0xffa640), power: 5.0 + 16.0 * (0.0 - age * 2.0).exp(), range: 8.0 })
+        }
+    }
+    p.s.set(p.piers, p.many.view_of())
+    let part = w.run.gilded.to_f32() / PIERS.to_f32()
+    let end = std.f32.smoothstep(0.5, 3.5, w.run.ended.to_f32() * TICK)
+    let rise = std.f32.lerp(part * 0.6, 1.3, end) * HERO
+    let one: [nullblood.r3d.Instance; 1] = [nullblood.r3d.Instance { at: math.Vec3.new(0.0, -1.5, 0.0), material: p.stone, data: math.Vec4.new(1.0, rise, 2.0, 1.0) }]
+    p.s.set(p.hero, one)
+}
+
+priv fn Picture.pose(mut p: Picture, w: World, alpha: f32, now: f32) {
+    let r = w.run
+    let sunk = r.sunk > 0
+    let x = r.x + r.vx * alpha * TICK
+    let y = r.y + r.vy * alpha * TICK
+    let at = bend(x, y)
+    let speed = (r.vx * r.vx + r.vy * r.vy).sqrt()
+    let way = turn_at(x).mul_vec3(math.Vec3.new(r.vx, r.vy, 0.0)).normalize_or_zero()
+    let turn = if speed > 0.5 { math.Quat.from_rotation_arc(math.Vec3.Y, way) } else { math.Quat.IDENTITY }
+    let pull = std.f32.min(speed * 0.02, 0.4)
+    let size = if sunk { 0.0f32 } else { 1.0 }
+    let body: [nullblood.r3d.Instance; 1] = [nullblood.r3d.Instance { at, turn, scale: math.Vec3.new((1.0 - pull * 0.45) * size, (1.0 + pull) * size, (1.0 - pull * 0.45) * size), material: p.gold }]
+    p.s.set(p.drop, body)
+    if !sunk { p.s.lights.push(nullblood.r3d.Light { at: at.add(math.Vec3.new(0.0, 0.2, 0.0)), color: nullblood.r3d.rgb(0xffb050), power: 16.0, range: 13.0, radius: 0.4 }) }
+    let hold: [nullblood.r3d.Instance; 1] = [
+        if r.hang >= 0 {
+            let ring = w.rings[r.hang.to_u64()]
+            strand(at, bend(ring.x, ring.y), 0.045, p.light)
+        } else { nullblood.r3d.Instance { scale: math.Vec3.ZERO, material: p.light } }
+    ]
+    p.s.set(p.thread, hold)
+    // The way of the drop stays in the air as a thread.
+    let n = w.trail.len()
+    let wide = std.f32.lerp(0.035, 0.28, std.f32.smoothstep(0.6, 4.0, r.ended.to_f32() * TICK))
+    p.strands.clear()
+    for i in 1u64..n {
+        let (a, b) = (w.trail[i - 1], w.trail[i])
+        if a.distance(b) < 2.5 { p.strands.push(strand(bend(a.x, a.y), bend(b.x, b.y), wide, p.light)) }
+    }
+    p.s.set(p.trail, p.strands.view_of())
+    let age = if r.fell_t > 0 { now - r.fell_t.to_f32() * TICK } else { 9.0 }
+    if r.sunk > 0 { p.wet = r.x }
+    let hit = bend(p.wet, 0.0)
+    p.s.params[1] = math.Vec4.new(0.2 * std.f32.smoothstep(0.8, 3.6, r.ended.to_f32() * TICK), 0.0, 0.0, 0.0)
+    p.s.params[0] = math.Vec4.new(hit.x, hit.z, age, 1.0)
+}
+
+const MENU: nullblood.ui.Look = nullblood.ui.Look { mark: .Line, weight: 0.08, track: 0.04, size: 1.04 }
+
+fn how() -> nullblood.ui.Help {
+    nullblood.ui.Help {
+        goal: "Swing from ring to ring all the way round, and make each pier gold."
+        touch: "Hold when a ring shines: you hang from it.\nLet go as you rise: you fly."
+        keys: "Hold Space or the mouse button when a ring shines.\nLet go as you rise: you fly."
+    }
+}
+
+priv fn Picture.words(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, now: f32) {
+    let r = w.run
+    p.c.begin(g, nullblood.r2d.Camera {})
+    p.c.hud()
+    let (wide, _) = p.c.hud_size()
+    let u = p.c.unit()
+    if !r.started {
+        p.c.wordmark("SKEIN", 1.0)
+        p.c.hint("HOLD TO HANG, LET GO TO FLY", now, 1.0)
+        p.card.name = ""
+    } else if r.ended == 0 {
+        // The ring of dots is a small map: one dot for each pier.
+        let (x, y) = (wide - p.c.safe[1] - 48.0 * u, p.c.safe[0] + 48.0 * u)
+        p.c.circle(x, y, 44.0 * u, nullblood.r2d.Style { fill: nullblood.r2d.INK.alpha(0.5), soft: 16.0 * u })
+        for i in 0u32..PIERS {
+            let (sin, cos) = (i.to_f32() * TURN / PIERS.to_f32()).sin_cos()
+            let lit = w.rings[i.to_u64()].lit > 0
+            let look = if lit { nullblood.r2d.Style.of(nullblood.r2d.GOLD) } else { nullblood.r2d.Style.of(nullblood.r2d.MARBLE.alpha(0.4)) }
+            p.c.circle(x + sin * 34.0 * u, y - cos * 34.0 * u, if lit { 2.4 * u } else { 1.6 * u }, look)
+        }
+        let big = nullblood.r2d.Type { size: 25.0 * u, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.WHITE_GOLD) }
+        let _ = p.c.number((r.clock / 60).to_i64(), x, y + 9.0 * u, big)
+        // Help until the player has the third pier.
+        if r.gilded < 4 && r.sunk == 0 { p.c.hint(if r.hang < 0 { "HOLD WHEN THE RING SHINES" } else if r.idle { "HOLD, THEN LET GO AS YOU RISE" } else { "LET GO AS YOU RISE" }, now, 1.0) }
+    } else {
+        if p.card.name == "" {
+            let missed = PIERS - r.gilded
+            let medal: nullblood.r2d.Medal = if r.score <= GOLD { .Gold } else if r.score <= SILVER { .Silver } else { .Bronze }
+            p.card = nullblood.r2d.Result { name: "THE RING IS WHOLE", medal, value: nullblood.r2d.seconds(r.score), best: nullblood.r2d.seconds(r.best), record: r.record, note: if missed == 0 { "EACH PIER IS GOLD" } else { "$missed MISSED, +$missed s" } }
+        }
+        p.c.result(p.card, r.ended.to_f32() * TICK - 1.7)
+    }
+    g.pause.draw(mut p.c, MENU, how())
+    p.c.end_over(mut g)
+}

@@ -1,0 +1,103 @@
+/// The hands of the player: keyboard, gamepad and thumbs become one `Hands`, and three wishes.
+namespace afterglow
+
+/// R is held this many ticks: the level starts again.
+const HOLD_RESTART: u32 = 30
+
+pub struct Grip {
+    /// Buttons that were down in a menu do nothing in the ride until they go up.
+    stale: bool = false
+    /// The hop button was down when the ride lost the player. Its release is then no hop.
+    drop: bool = false
+    /// Fingers that touched a menu.
+    skip: Vec<u32> = Vec.with_capacity<u32>(8)
+    held_r: u32 = 0
+    /// The player uses the glass, so the picture shows the pads.
+    pub touch: bool = false
+    /// The last button was on a gamepad.
+    pub pad: bool = false
+    mouse: bool = false
+    cursor: [f32; 2] = [-1.0; 2]
+    pub thumbs: afterglow.ui.Thumbs = afterglow.ui.Thumbs {}
+}
+
+/// What the player wants besides the ride.
+@derive(Copy, Default)
+struct Wish {
+    pub pause: bool = false
+    pub respawn: bool = false
+    pub restart: bool = false
+}
+
+/// The ride starts or goes on: all that is down now belongs to the menu.
+fn Grip.hold(mut g: Grip, input: nullblood.Input) {
+    g.stale = true
+    g.drop = true
+    g.held_r = HOLD_RESTART + 1
+    g.skip.clear()
+    for p in input.pointers { if p.held { g.skip.push(p.id) } }
+}
+
+/// Each tick, on each screen: a mouse moves with no button down, and a finger cannot.
+fn Grip.watch(mut g: Grip, input: nullblood.Input) {
+    if input.cursor is .Some(at) {
+        if input.pointers.is_empty() && g.cursor[0] >= 0.0 && (at.x != g.cursor[0] || at.y != g.cursor[1]) { g.mouse = true }
+        g.cursor = [at.x, at.y]
+    }
+    for p in input.pointers { if p.pressed { g.touch = !g.mouse } }
+    let (keys, pad) = any_key(input)
+    if keys || pad { g.touch = false }
+    if keys != pad { g.pad = pad }
+    g.skip.retain({ id => input.pointers.any({ p => p.id == id && p.held && !p.pressed }) })
+}
+
+/// A new press on the keyboard, and on the gamepad.
+priv fn any_key(input: nullblood.Input) -> (bool, bool) {
+    let (keys, pad) = (false, false)
+    let on_keys: [nullblood.Key; 9] = [.ArrowUp, .KeyW, .Enter, .Space, .ArrowDown, .ArrowRight, .ArrowLeft, .KeyD, .KeyS]
+    let on_pad: [nullblood.Key; 7] = [.PadA, .PadRT, .PadUp, .PadDown, .PadLeft, .PadRight, .PadStart]
+    for k in on_keys { keys = keys || input.pressed(k) }
+    for k in on_pad { pad = pad || input.pressed(k) }
+    (keys, pad)
+}
+
+priv fn down(input: nullblood.Input, key: nullblood.Key) -> bool { input.held(key) || input.pressed(key) }
+
+/// How far a trigger is in. `full`: a key or a thumb does the same. A script presses only the key of the trigger.
+priv fn reach(input: nullblood.Input, name: str, key: nullblood.Key, full: bool) -> f64 {
+    let v = input.range(name).to_f64()
+    if full { 1.0 } else if v > 0.0 { v } else if down(input, key) { 1.0 } else { 0.0 }
+}
+
+fn Grip.read(mut g: Grip, input: nullblood.Input) -> (afterglow.ride.Hands, Wish) {
+    let t = if input.width > 0.0 { afterglow.ui.Pads.of(input.width, input.height).read(input, g.skip) } else { afterglow.ui.Thumbs {} }
+    // A click of a mouse is not a thumb.
+    if !g.touch { t = afterglow.ui.Thumbs {} }
+    g.thumbs = t
+    let keys = input.held(.Space) || input.held(.PadA) || input.held(.ShiftLeft) || input.held(.ShiftRight)
+    if !keys { g.stale = false }
+    let left = down(input, .ArrowLeft) || down(input, .KeyA) || down(input, .PadLeft)
+    let right = down(input, .ArrowRight) || down(input, .KeyD) || down(input, .PadRight)
+    let lean = (if right { 1.0f64 } else { 0.0 }) - (if left { 1.0f64 } else { 0.0 })
+    // The stick also presses the keys of the pad, so it comes first.
+    let stick = input.range("padX").to_f64()
+    let gas = down(input, .ArrowUp) || down(input, .KeyW) || t.throttle
+    let brake = down(input, .ArrowDown) || down(input, .KeyS) || t.brake
+    let hands = afterglow.ride.Hands {
+        throttle: reach(input, "padRT", .PadRT, gas), brake: reach(input, "padLT", .PadLT, brake)
+        lean: if stick != 0.0 { stick } else if lean != 0.0 { lean } else { t.lean.to_f64() }
+        surge: (keys && !g.stale) || t.surge, hop: down(input, .KeyX) || down(input, .KeyK) || down(input, .PadX) || t.hop
+    }
+    if input.lost() { g.drop = true }
+    if g.drop && !hands.hop {
+        g.drop = false
+        hands.drop = true
+    }
+    g.held_r = if input.held(.KeyR) { g.held_r + 1 } else { 0 }
+    let wish = Wish {
+        pause: input.pressed(.Escape) || input.pressed(.KeyP) || input.pressed(.PadStart) || t.pause
+        respawn: input.pressed(.KeyR) || input.pressed(.PadY) || t.again
+        restart: g.held_r == HOLD_RESTART || input.pressed(.PadBack)
+    }
+    (hands, wish)
+}

@@ -1,0 +1,375 @@
+/// The herd. Each animal sees its real neighbours, the mean motion of its part of the herd, the ground, the
+/// leader and the night, in each tick.
+///
+/// One tick: put the animals in order of their 4 m cell (a counting sort that moves the columns), push
+/// neighbours apart, collect the mean motion in 32 m cells, then steer four animals at a time. The GPU reads
+/// the same columns, so nothing packs an instance.
+///
+/// `bench/scenes/s8.js` has the same rules in JavaScript with the same digest. Change both together.
+namespace aurochs
+
+/// The near grid repeats after `SIDE` cells of `CELL` meters. Animals 2 km apart can share a cell, and the
+/// distance test then finds nothing.
+pub const CELL: f32 = 4.0
+const SIDE: u64 = 512
+const CELLS: u64 = SIDE * SIDE
+/// Two animals on the two sides of the first column do not see each other. This puts that line at x = 1024 m,
+/// where no herd goes.
+const SEAM: f32 = 256.0
+/// Neighbours closer than this push. It must be less than a cell.
+const APART: f32 = 3.9
+/// The most animals of one row of three cells that one animal looks at. It limits the time of a dense crowd.
+const LOOK: u64 = 24
+/// The wide grid: the mean motion of the herd.
+const BLOCK: f32 = 32.0
+const BLOCKS: u64 = 64
+
+pub const TOP: f32 = 33.0
+const PUSH: f32 = 400.0
+/// Unused lanes after the last animal are here, far from all others.
+const NOWHERE: f32 = 1.0e9
+
+/// What the herd reacts to.
+@derive(Copy)
+pub struct Leader {
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vz: f32 = 0.0
+    /// The night is at each `z` above this. It turns an animal to stone.
+    pub night: f32 = 1.0e9
+    /// How much the herd follows: 0 to 1.
+    pub call: f32 = 1.0
+}
+
+/// One column for each value. The order changes in each tick.
+pub struct Herd {
+    pub count: u64
+    pub x: Vec<f32>
+    pub z: Vec<f32>
+    pub vx: Vec<f32>
+    pub vz: Vec<f32>
+    /// Place in the stride, 0 to 1.
+    pub stride: Vec<f32>
+    /// How awake it is: 0 grazes, 1 runs, -1 is stone.
+    pub wake: Vec<f32>
+    /// Its own speed, about 1. It never changes, so the picture uses it as the name of the animal.
+    pub pace: Vec<f32>
+    spare: Vec<f32>
+    key: Vec<u32>
+    order: Vec<u32>
+    /// The first animal of each near cell.
+    start: Vec<u32>
+    push_x: Vec<f32>
+    push_z: Vec<f32>
+    /// Animals, momentum x and z, and wake for each wide cell.
+    flow: Vec<f32>
+}
+
+pub fn Herd.new(count: u64) -> Herd {
+    let room = (count + 3) / 4 * 4 + 4
+    Herd {
+        count
+        x: Vec.filled<f32>(room, NOWHERE), z: Vec.filled<f32>(room, NOWHERE), vx: Vec.filled<f32>(room, 0.0), vz: Vec.filled<f32>(room, 0.0)
+        stride: Vec.filled<f32>(room, 0.0), wake: Vec.filled<f32>(room, 0.0), pace: Vec.filled<f32>(room, 1.0), spare: Vec.filled<f32>(room, 0.0)
+        key: Vec.filled<u32>(room, 0), order: Vec.filled<u32>(room, 0), start: Vec.filled<u32>(CELLS + 1, 0)
+        push_x: Vec.filled<f32>(room, 0.0), push_z: Vec.filled<f32>(room, 0.0), flow: Vec.filled<f32>(BLOCKS * BLOCKS * 4, 0.0)
+    }
+}
+
+pub fn Herd.step(mut h: Herd, ground: nullblood.land.Ground, lead: Leader) {
+    h.sort()
+    let n = h.count
+    apart(h.x, h.z, h.start, h.key, mut h.push_x, mut h.push_z, n)
+    collect(mut h.flow, h.x, h.z, h.vx, h.vz, h.wake, n)
+    let room = h.x.len() - 4
+    steer(mut h.x.items.slice_mut(0, room), mut h.z.items.slice_mut(0, room), mut h.vx.items.slice_mut(0, room), mut h.vz.items.slice_mut(0, room)
+        mut h.stride.items.slice_mut(0, room), mut h.wake.items.slice_mut(0, room), h.pace[0..room], h.push_x[0..room], h.push_z[0..room], h.flow, ground, lead)
+    for i in n..room {
+        h.x[i] = NOWHERE
+        h.z[i] = NOWHERE
+    }
+}
+
+/// Puts all columns in the order of the near cells. Neighbours are then together in memory.
+fn Herd.sort(mut h: Herd) {
+    let n = h.count
+    keys(mut h.key, h.x, h.z, n)
+    rank(mut h.start, mut h.order, h.key, n)
+    // The keys move too, as the bits of a float column would.
+    gather(mut h.spare, h.x, h.order, n)
+    std.mem.swap(mut h.spare, mut h.x)
+    gather(mut h.spare, h.z, h.order, n)
+    std.mem.swap(mut h.spare, mut h.z)
+    gather(mut h.spare, h.vx, h.order, n)
+    std.mem.swap(mut h.spare, mut h.vx)
+    gather(mut h.spare, h.vz, h.order, n)
+    std.mem.swap(mut h.spare, mut h.vz)
+    gather(mut h.spare, h.stride, h.order, n)
+    std.mem.swap(mut h.spare, mut h.stride)
+    gather(mut h.spare, h.wake, h.order, n)
+    std.mem.swap(mut h.spare, mut h.wake)
+    gather(mut h.spare, h.pace, h.order, n)
+    std.mem.swap(mut h.spare, mut h.pace)
+    for i in n..h.x.len() {
+        h.x[i] = NOWHERE
+        h.z[i] = NOWHERE
+    }
+}
+
+/// The near cell of each animal. The low bits of a float with a large offset are the whole number.
+priv fn keys(mut key: [u32], x: [f32], z: [f32], n: u64) {
+    if key.len() < n || x.len() < n || z.len() < n { return }
+    let per: f32 = 1.0 / CELL
+    for i in 0..n { key[i] = low(x[i] * per + SEAM) + low(z[i] * per) * 512 }
+}
+
+@inline(always)
+priv fn low(v: f32) -> u32 { (v + 12582912.0).to_bits() & 511 }
+
+/// A stable counting sort: `start` gets the first place of each cell and `order` the old index for each place.
+/// The herd is in few of the 512 rows. An empty row has one number in all its cells, so it is only a fill.
+@overflow(wrap)
+priv fn rank(mut start: [u32], mut order: [u32], key: [u32], n: u64) {
+    if start.len() != CELLS + 1 || order.len() < n || key.len() < n { return }
+    let used: [bool; 512] = [false; 512]
+    for i in 0..n { used[((key[i] & 262143) / 512).to_u64()] = true }
+    for r in 0..SIDE { if used[r] { std.slice.fill(mut start[r * SIDE..(r + 1) * SIDE], 0) } }
+    for i in 0..n { start[(key[i] & 262143).to_u64()] += 1 }
+    let sum: u32 = 0
+    for r in 0..SIDE {
+        if !used[r] {
+            std.slice.fill(mut start[r * SIDE..(r + 1) * SIDE], sum)
+            continue
+        }
+        for c in r * SIDE..(r + 1) * SIDE {
+            sum += start[c]
+            start[c] = sum
+        }
+    }
+    start[CELLS] = sum
+    // `start[c]` is the end of the cell now. It moves back to the first place while the cell fills from its end.
+    for k in 0..n {
+        let i = n - 1 - k
+        let c = (key[i] & 262143).to_u64()
+        start[c] -= 1
+        let to = start[c].to_u64()
+        if to < order.len() { order[to] = i.to_u32() }
+    }
+}
+
+priv fn gather(mut to: [f32], from: [f32], order: [u32], n: u64) {
+    if to.len() < n || order.len() < n { return }
+    for i in 0..n { to[i] = from[order[i].to_u64()] }
+}
+
+/// The push of all near neighbours on each animal.
+fn apart(x: [f32], z: [f32], start: [u32], key: [u32], mut push_x: [f32], mut push_z: [f32], n: u64) {
+    if start.len() != CELLS + 1 || x.len() < n + 4 || z.len() != x.len() || push_x.len() < n || push_z.len() < n { return }
+    let last = x.len() - 4
+    let (one, zero, near) = (all(1.0), all(0.0), all(1.0 / (APART * APART)))
+    let i: u64 = 0
+    while i < n {
+        // All animals of a cell look at the same three rows.
+        let (col, row) = (low(x[i] * 0.25 + SEAM).to_u64(), low(z[i] * 0.25).to_u64())
+        let end = std.num.min(start[row * SIDE + col + 1].to_u64(), n)
+        let (left, right) = (if col == 0 { 0 } else { col - 1 }, std.num.min(col + 2, SIDE))
+        let rows: [u64; 6] = [0; 6]
+        for k in 0..3 {
+            let base = ((row + k + SIDE - 1) % SIDE) * SIDE
+            let from = start[base + left].to_u64()
+            rows[k * 2] = from
+            rows[k * 2 + 1] = std.num.min(std.num.min(start[base + right].to_u64(), from + LOOK), last)
+        }
+        let first = i
+        while i < end {
+            let (px, pz) = (all(x[i]), all(z[i]))
+            let (sx, sz) = (zero, zero)
+            for k in 0..3 {
+                let j = rows[k * 2]
+                let to = rows[k * 2 + 1]
+                while j < to {
+                    let dx = px - std.simd.f32x4.load_slice(x, j)
+                    let dz = pz - std.simd.f32x4.load_slice(z, j)
+                    let w = std.simd.f32x4.max(one - (dx * dx + dz * dz) * near, zero)
+                    let k2 = w * w
+                    sx = sx + dx * k2
+                    sz = sz + dz * k2
+                    j += 4
+                }
+            }
+            push_x[i] = (sx.lane(0) + sx.lane(1)) + (sx.lane(2) + sx.lane(3))
+            push_z[i] = (sz.lane(0) + sz.lane(1)) + (sz.lane(2) + sz.lane(3))
+            i += 1
+        }
+        if i == first { i += 1 }
+    }
+}
+
+/// Adds the motion of each animal to its wide cell.
+priv fn collect(mut flow: [f32], x: [f32], z: [f32], vx: [f32], vz: [f32], wake: [f32], n: u64) {
+    if flow.len() != BLOCKS * BLOCKS * 4 || x.len() < n || z.len() < n || vx.len() < n || vz.len() < n || wake.len() < n { return }
+    std.slice.fill(mut flow, 0.0)
+    for i in 0..n {
+        let c = block(x[i] * (1.0 / BLOCK), z[i] * (1.0 / BLOCK))
+        let v = std.simd.f32x4.from_array([1.0, vx[i], vz[i], std.f32.max(wake[i], 0.0)])
+        (std.simd.f32x4.load_slice(flow, c) + v).store_slice(mut flow, c)
+    }
+}
+
+/// The first float of a wide cell.
+@inline(always)
+priv fn block(x: f32, z: f32) -> u64 {
+    let (c, r) = ((x + 12582912.0).to_bits() & 63, (z + 12582912.0).to_bits() & 63)
+    ((r * 64 + c) * 4).to_u64()
+}
+
+/// The sum of the four wide cells around a place, with smooth weights.
+@inline(always)
+priv fn around(flow: [f32], gx: f32, gz: f32, fx: f32, fz: f32) -> simd<f32, 4> {
+    let (c0, c1) = ((gx + 12582912.0).to_bits() & 63, (gx + 12582913.0).to_bits() & 63)
+    let (r0, r1) = ((gz + 12582912.0).to_bits() & 63, (gz + 12582913.0).to_bits() & 63)
+    let k = all(fx)
+    let a = std.simd.f32x4.load_slice(flow, ((r0 * 64 + c0) * 4).to_u64())
+    let b = std.simd.f32x4.load_slice(flow, ((r1 * 64 + c0) * 4).to_u64())
+    let low = a + (std.simd.f32x4.load_slice(flow, ((r0 * 64 + c1) * 4).to_u64()) - a) * k
+    let high = b + (std.simd.f32x4.load_slice(flow, ((r1 * 64 + c1) * 4).to_u64()) - b) * k
+    low + (high - low) * all(fz)
+}
+
+/// Decides and moves, four animals at a time.
+priv fn steer(
+    mut x: [f32], mut z: [f32], mut vx: [f32], mut vz: [f32], mut stride: [f32], mut wake: [f32], pace: [f32]
+    push_x: [f32], push_z: [f32], flow: [f32], ground: nullblood.land.Ground, lead: Leader
+) {
+    let n = x.len()
+    if n % 4 != 0 || z.len() != n || vx.len() != n || vz.len() != n || stride.len() != n || wake.len() != n || pace.len() != n { return }
+    if push_x.len() != n || push_z.len() != n || flow.len() != BLOCKS * BLOCKS * 4 { return }
+    let (dt, zero, one, half) = (all(nullblood.DT), all(0.0), all(1.0), all(0.5))
+    let (lx, lz, lvx, lvz) = (all(lead.x), all(lead.z), all(lead.vx), all(lead.vz))
+    // The herd runs to a place in front of the leader, so it closes around them.
+    let (ax, az) = (all(lead.x + lead.vx * 0.9), all(lead.z + lead.vz * 0.9))
+    let (night, call, top) = (all(lead.night), all(lead.call), all(TOP))
+    let k: u64 = 0
+    while k + 4 <= n {
+        let (px, pz) = (std.simd.f32x4.load_slice(x, k), std.simd.f32x4.load_slice(z, k))
+        let (ux, uz) = (std.simd.f32x4.load_slice(vx, k), std.simd.f32x4.load_slice(vz, k))
+        let (own, was) = (std.simd.f32x4.load_slice(pace, k), std.simd.f32x4.load_slice(wake, k))
+
+        // The mean motion of the herd here.
+        let (bx, bz) = (px * all(1.0 / BLOCK), pz * all(1.0 / BLOCK))
+        let (gx, gz) = (nullblood.land.round4(bx - half), nullblood.land.round4(bz - half))
+        let (fx, fz) = (bx - gx, bz - gz)
+        let m = turn(
+            around(flow, gx.lane(0), gz.lane(0), fx.lane(0), fz.lane(0)), around(flow, gx.lane(1), gz.lane(1), fx.lane(1), fz.lane(1))
+            around(flow, gx.lane(2), gz.lane(2), fx.lane(2), fz.lane(2)), around(flow, gx.lane(3), gz.lane(3), fx.lane(3), fz.lane(3)))
+        let each = one / (m.a + all(0.01))
+        let (mx, mz, mood) = (m.b * each, m.c * each, m.d * each)
+
+        // The leader: a call that gets weaker with the distance.
+        let (dx, dz) = (ax - px, az - pz)
+        let far = dx * dx + dz * dz
+        let hear = call / (one + far * all(1.0 / 14400.0))
+        let (ex, ez) = (px - lx, pz - lz)
+        let close = ex * ex + ez * ez
+
+        // Awake: near the leader, or because the others are awake.
+        let shock = std.simd.f32x4.max(one - close * all(1.0 / 4900.0), zero) * all(5.0) * call + std.simd.f32x4.max(mood - all(0.12), zero) * all(2.2)
+        let up = std.simd.f32x4.min(was + shock * dt, one)
+        let stone = pz > night
+        let alive = std.simd.f32x4.select(was < zero, was, std.simd.f32x4.select(stone, all(-1.0), up))
+        let run = std.simd.f32x4.max(alive, zero)
+
+        // Alone it runs from the night. Near the leader it goes with them. The herd pulls it along.
+        let pull = hear * all(9.0) / (std.simd.f32x4.sqrt(far) + all(30.0))
+        let (wx, wz) = (lvx + dx * pull, lvz + dz * pull)
+        let trust = std.simd.f32x4.min(hear * all(1.7), one)
+        let (gox, goz) = (wx * trust, all(-0.72 * TOP) + (wz + all(0.72 * TOP)) * trust)
+        let (tox, toz) = (gox + (mx - gox) * all(0.35), goz + (mz - goz) * all(0.35))
+        let slow = run * run
+
+        // Steep ground costs speed and turns the herd into the valley.
+        let g = ground.at4(px, pz)
+        let steep = g.gx * g.gx + g.gz * g.gz
+        let fall = (all(5.0) + steep * all(90.0)) * slow
+        let hard = all(PUSH) * (all(0.25) + slow * all(0.75))
+        let kick = std.simd.f32x4.max(one - close * all(1.0 / 36.0), zero) * all(60.0)
+        let cx = (tox * slow - ux) * all(2.4) + std.simd.f32x4.load_slice(push_x, k) * hard - g.gx * fall + ex * kick
+        let cz = (toz * slow - uz) * all(2.4) + std.simd.f32x4.load_slice(push_z, k) * hard - g.gz * fall + ez * kick
+        let (nx, nz) = (ux + cx * dt, uz + cz * dt)
+
+        // The top speed, less on a climb. Stone does not move.
+        let speed = std.simd.f32x4.sqrt(nx * nx + nz * nz)
+        let climb = std.simd.f32x4.max((nx * g.gx + nz * g.gz) / (speed + one), zero)
+        let most = std.simd.f32x4.select(alive < zero, zero, top * own * (all(0.1) + run * all(0.9)) / (one + climb * all(1.5)))
+        let keep = most / std.simd.f32x4.max(speed, most + all(0.000001))
+        nx = nx * keep
+        nz = nz * keep
+        let gone = std.simd.f32x4.min(speed, most)
+        let step = std.simd.f32x4.load_slice(stride, k) + gone * dt * all(0.16)
+
+        (px + nx * dt).store_slice(mut x, k)
+        (pz + nz * dt).store_slice(mut z, k)
+        nx.store_slice(mut vx, k)
+        nz.store_slice(mut vz, k)
+        (step - nullblood.land.round4(step - half)).store_slice(mut stride, k)
+        alive.store_slice(mut wake, k)
+        k += 4
+    }
+}
+
+@derive(Copy)
+struct Four { a: simd<f32, 4>, b: simd<f32, 4>, c: simd<f32, 4>, d: simd<f32, 4> }
+
+/// Turns four animals with four values into four values with four animals.
+@inline(always)
+priv fn turn(p: simd<f32, 4>, q: simd<f32, 4>, r: simd<f32, 4>, s: simd<f32, 4>) -> Four {
+    Four {
+        a: std.simd.f32x4.from_array([p.lane(0), q.lane(0), r.lane(0), s.lane(0)])
+        b: std.simd.f32x4.from_array([p.lane(1), q.lane(1), r.lane(1), s.lane(1)])
+        c: std.simd.f32x4.from_array([p.lane(2), q.lane(2), r.lane(2), s.lane(2)])
+        d: std.simd.f32x4.from_array([p.lane(3), q.lane(3), r.lane(3), s.lane(3)])
+    }
+}
+
+@inline(always)
+priv fn all(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+
+pub fn Herd.digest(h: Herd) -> str { "${h.hash()}" }
+
+/// One number that changes when any animal changes. It has 32 bits, so that JavaScript can do it too.
+@overflow(wrap)
+pub fn Herd.hash(h: Herd) -> u32 {
+    let a: u32 = 2166136261
+    for i in 0..h.count {
+        // `+ 0.0` makes -0 and 0 equal.
+        for v in [h.x[i], h.z[i], h.vx[i], h.vz[i], h.stride[i], h.wake[i], h.pace[i]] { a = (a ^ (v + 0.0).to_bits()) * 16777619 }
+    }
+    a
+}
+
+/// `count` animals in one dense crowd that runs with the leader: the worst moment.
+pub fn Herd.crowd(count: u64, seed: u32) -> Herd {
+    let h = Herd.new(count)
+    let r = nullblood.feel.Rand.stream(seed, 17)
+    let side = (count.to_f32() * 5.5).sqrt()
+    for i in 0..count {
+        h.x[i] = r.range(-0.5, 0.5) * side
+        h.z[i] = r.range(-0.5, 0.5) * side
+        h.vz[i] = -20.0
+        h.wake[i] = 1.0
+        h.stride[i] = r.unit()
+        h.pace[i] = r.range(0.9, 1.1)
+    }
+    h
+}
+
+/// The leader of the benchmark: at full speed in long curves, for ever.
+pub fn Leader.flight(mut l: Leader, tick: u32) {
+    let u = tick.to_f32() * 0.0011
+    let turn = u - (u + 12582912.0 - 12582912.0)
+    l.vx = turn * (8.0 - 16.0 * turn.abs()) * 14.0
+    l.vz = -27.0
+    l.x += l.vx * nullblood.DT
+    l.z += l.vz * nullblood.DT
+}
