@@ -53,6 +53,15 @@ Three things on the gallery are real 3D scenes of the engine that answer a finge
 `site/skills.json` has the words, and `tools/lib/parts.mjs` makes the cells. Each cell is a link to its guide. A skill has a picture only if the picture shows what the skill does, and it is our own: no concept, no decoration.
 The two models of the smith have the same camera and light. The run comes from `tools/motion ... --page`.
 
+## The documentation
+
+`tools/docs` makes the pages from the Markdown of the repository. A reader stays long, so these pages are quiet: one white sheet, night only for the bar and the code.
+
+- No label and no cut on these pages, only the sign in the bar. Gold is the way to the next page.
+- In code, a word of the language is heavy, a value that a person can change is gold, and a comment is `#E5C9BF`. No other colors.
+- In a change, the new lines have a light ground and a plus. The old lines are pale, and the copy button leaves them out.
+- The text comes first, then the picture. Each table and each block of code scrolls in its own box, never the page. All of it works without JavaScript, except the search and the copy buttons.
+
 ## The word
 
 `null` is thin (weight 300) and `blood` is heavy (900). Face: Anybody, width 118%, small letters, no space. In a sentence, write Nullblood.
@@ -122,6 +131,7 @@ A clever last line. Long dashes. Text that says how honest it is. Words such as 
 - A button says what happens: "Play Slumberfell", "About the engine". Not "Get started" or "Learn more".
 - A number has a source and its machine. A weak result stays on the page. Never "best", "first", "AAA" or "blazing fast".
 - Do not give the name of another game. The names of rivals are only in a measurement.
+  The title of a source keeps its true name, also when it has the name of a game.
 - Say "a modern iPhone", not the model.
 - Use they/them for people.
 

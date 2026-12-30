@@ -57,7 +57,7 @@ cell `n` is `map.tiles[n - 1]` and shows `images[n - 1]`.
 ## A map from Tiled
 
 [Tiled](https://www.mapeditor.org) is a free editor. Save the map as `games/<game>/levels/<name>.tmj` and run `tools/tiled <game>`. It writes
-`<name>.blood` with the text above as `NAME_TILES`. Commit both files. The gate stops when they are not the same.
+`<name>.blood` with the text above as `NAME_TILES`. Commit both files. `tools/check` stops when they are not the same.
 
 - Use an orthogonal map with square tiles, and embed the tile set (or save it as `.tsj`).
 - The class of a tile is its name. Its properties are `wall` (`solid` or `plank`) and `letter`. The map property `size` is the tile in world units.

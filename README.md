@@ -6,6 +6,8 @@ Nullblood is a 2D and 3D game engine for the browser, written in [Blood](https:/
 
 AI agents wrote almost all of it: the engine, the games, the tests and most of these docs. That's also who it's built for. An agent can write a game here, play it from a script, look at any frame, and find the exact step where something broke. You can do all of that by hand too.
 
+The docs are at [torybriggs.dev/nullblood/docs](https://torybriggs.dev/nullblood/docs/). They start with a small game that you make yourself, one change at a time.
+
 ![Six of the games: Slumberfell, Heartstitch, Afterglow, Lantern Yard, Aurochs and Smelt](docs/games.jpg)
 
 > [!WARNING]
@@ -110,7 +112,7 @@ tools/play hop --script games/hop/plays/win.play --shots every:10 --sheet .build
 ## Find your way around
 
 - [Game guide](skills/nullblood/SKILL.md): how to do each thing a game needs
-- [Docs](docs/README.md): the engine, its design, and the pages for people who work on it
+- [The docs folder](docs/README.md): the engine, its design, and the pages for people who work on it
 - [Architecture](docs/architecture.md): what lives where, and why
 
 Want to help? Read [CONTRIBUTING.md](CONTRIBUTING.md) first. For security problems, see [SECURITY.md](.github/SECURITY.md).

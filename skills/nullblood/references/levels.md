@@ -161,7 +161,7 @@ Slumberfell does this: a step takes 6 ms on the M3 Max.
 
 ## The editor
 
-`tools/build <game>`, then `tools/serve 5215 --edit` in a worktree, then `/<game>/?edit` or `/<game>/?edit=<level>`. The game draws the picture, and the editor is a layer
+`tools/build <game>`, then `tools/serve 5230 --edit`, then `/<game>/?edit` or `/<game>/?edit=<level>`. The game draws the picture, and the editor is a layer
 over it. It works only in a browser, not in `native/`. The page of a game with levels also has a small pencil that opens it. In a copy of `tools/pack`, only a game with `"open": "?edit"` in
 `site/games.json` has the editor and the pencil.
 
@@ -170,7 +170,7 @@ over it. It works only in a browser, not in `native/`. The page of a game with l
 - Save writes `games/<game>/levels/<level>.blood`. The server refuses a text with a fault, and a file that changed after the page read it. The new constant is in the game
   after the next `tools/build`. The page itself always shows the file. With no such server, the browser keeps the level
   (`host/editor/local.js`): "Download" gives the file, "Open" reads one, and "Start over" brings the level of the game back.
-- With `tools/serve 5215 --edit --live` and `?edit&live`, a change that an agent writes in the file is in the picture at once. Without `--live` the page looks at the file
+- With `tools/serve 5230 --edit --live` and `?edit&live`, a change that an agent writes in the file is in the picture at once. Without `--live` the page looks at the file
   when its window gets the focus.
 - The picture of a kind comes from the game: one thing of this kind with the settings of the open level. So `enter` must accept a level that has only one thing.
 - A script uses the same orders: `nullblood.edit.pick(ids)`, `step(() => nullblood.edit.level.set(id, { at: [1, 0, 2] }))`, `play()`, `stop()`, `undo()`, `save()`, `level.text()`.

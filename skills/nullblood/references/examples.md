@@ -1,7 +1,5 @@
 # Which game shows what
 
-Read the part that you need, not the full game.
-
 | You want | Read |
 | --- | --- |
 | The smallest 3D game, tests with bots and golden pictures | `games/spin` |
@@ -33,4 +31,4 @@ Read the part that you need, not the full game.
 | Post effects: clouds and ocean without a `Scene`, fog and lens with one | `games/labpost/coast.blood`, `temple.blood`, `engine/post/README.md` |
 | Compute, storage textures, indirect draws, reads from the GPU | `games/labgfx` |
 
-Some games have a `README.md` in their folder. For Heartstitch and Slumberfell read `docs/showcase/`.
+Of a large game, read only the part that you need. Some games have a `README.md` in their folder. For Heartstitch and Slumberfell read `docs/showcase/`.

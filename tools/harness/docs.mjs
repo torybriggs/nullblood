@@ -3,6 +3,7 @@
 // and SKILL.md has the form of agentskills.io. Without it (in tools/native-tests) it also compiles and runs the starters and each Blood block.
 // The word after ```blood says where a block belongs: `items` (in a file), `tick`, `draw`, `hear` (in that function), `open` (in View.open, with
 // a scene `s`), `sim` (in the impl of nullblood.Sim).
+// The page docs/first-game.md changes the 2D starter with ```diff blocks. The test does the same, and the bot of the game must win at the end.
 import { cpSync, existsSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { execFile } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
@@ -10,17 +11,19 @@ import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { version, workspace } from '../lib/blood.mjs'
 import { root } from '../lib/files.mjs'
+import { copyStarter } from '../lib/starter.mjs'
 
 process.chdir(root)
 const skill = 'skills/nullblood'
+const first = 'docs/first-game.md'
 const pages = globSync(skill + '/references/*.md').sort()
 const read = file => readFileSync(file, 'utf8')
 const faults = [], pageOf = new Map()
 const fault = (file, text) => faults.push(`${file}: ${text}`)
 
 const engine = globSync('engine/**/*.blood').map(read).join('\n')
-/** `hop` is the game in the examples. Generated folders are absent in a new checkout. */
-const example = path => /[<>*$]|\bhop\b|^(games\/<|web\/|dist\/|\.build)/.test(path)
+/** `hop` and `pulse` are the games in the examples. Generated folders are absent in a new checkout. */
+const example = path => /[<>*$]|\b(hop|pulse)\b|^(games\/<|web\/|dist\/|\.build)/.test(path)
 
 function text(file) {
   const body = read(file)
@@ -35,16 +38,16 @@ function text(file) {
   }
 }
 
-for (const file of ['AGENTS.md', 'README.md', skill + '/SKILL.md', ...globSync('skills/second-nature/{SKILL,mechanics}.md'), ...pages, ...globSync('docs/{r3d,feel,devices,architecture,blood-cookbook,publish}.md')]) text(file)
+for (const file of ['AGENTS.md', 'README.md', first, skill + '/SKILL.md', ...globSync('skills/second-nature/{SKILL,mechanics}.md'), ...pages, ...globSync('docs/{r3d,feel,devices,architecture,blood-cookbook,publish}.md')]) text(file)
 const head = /^---\nname: (.+)\ndescription: (.+)\n---\n/.exec(read(skill + '/SKILL.md'))
 if (!head || head[1] !== basename(skill) || head[2].length > 1024) fault(skill, 'SKILL.md needs the name of its folder and a description of 1024 characters or less')
 if (read(skill + '/SKILL.md').split('\n').length > 500) fault(skill, 'SKILL.md has more than 500 lines')
 for (const page of pages) if (!read('AGENTS.md').includes(page)) fault('AGENTS.md', `the table does not have ${page}`)
 for (const link of ['.claude/skills/nullblood', '.agents/skills/nullblood']) if (!existsSync(link + '/SKILL.md')) fault(link, 'the link to the skill is broken')
 
-// The site and the README give the same start.
+// The site, the README and the first page of the documentation give the same start.
 const { agent, terminal } = JSON.parse(read('site/start.json'))
-for (const block of [agent, terminal.join('\n')]) if (!read('README.md').includes(`\n${block}\n\`\`\``)) fault('README.md', `the start is not the one of site/start.json: ${block}`)
+for (const block of [agent, terminal.join('\n')]) for (const file of block === agent ? ['README.md'] : ['README.md', first]) if (!read(file).includes(`\n${block}\n\`\`\``)) fault(file, `the start is not the one of site/start.json: ${block}`)
 
 const WORLD = `@derive(std.Json)
 pub struct World {
@@ -84,17 +87,40 @@ test "${page}, block ${count}" {
   return count
 }
 
+/** The game of the first page: `pulse`, with its tests. And `pulse1` has the new rules with the old picture, because a reader saves that too. */
+function lesson(games) {
+  const blocks = [...read(first).matchAll(/^```(?:diff games\/(\w+)\/(\S+)|blood)\n([\s\S]*?)\n```/gm)], game = blocks.find((b) => b[1])[1], to = join(games, game)
+  copyStarter('2d', to)
+  pageOf.set(game, first)
+  let last
+  for (const [, , file = 'view.blood', body] of blocks) {
+    if (last === 'world.blood' && file !== last) {
+      cpSync(to, to + 1, { recursive: true })
+      for (const name of globSync(to + 1 + '/*.blood')) writeFileSync(name, read(name).replaceAll(game, game + 1))
+      rmSync(join(to + 1, 'world_tests.blood')) // The bot of the starter does not win with the new rules, as the page says.
+      pageOf.set(game + 1, first)
+    }
+    last = file
+    const change = /^[-+]/m.test(body), side = (out) => change ? body.split('\n').filter((l) => l[0] !== out).map((l) => l.slice(1)).join('\n') + '\n' : body
+    const parts = read(join(to, file)).split(side('+'))
+    if (parts.length !== 2) fault(first, `${parts.length - 1} places in ${file} for:\n${side('+')}`)
+    else writeFileSync(join(to, file), parts.join(side('-')))
+  }
+}
+
 if (!process.argv.includes('--text')) {
-  const dir = mkdtempSync(join(tmpdir(), 'nullblood-docs-'))
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-docs-')), clear = () => rmSync(dir, { recursive: true, force: true })
+  // Blood refuses the store for a new folder while the old one is there, so a stopped run removes its folder too.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, () => { clear(); process.exit(1) })
   try {
     for (const from of ['engine', 'package.lock']) cpSync(from, join(dir, from), { recursive: true })
     writeFileSync(join(dir, 'workspace.blood'), workspace('engine', 'games/*'))
     mkdirSync(join(dir, 'games'))
     const count = blocks(join(dir, 'games'))
+    lesson(join(dir, 'games'))
     for (const kind of ['game2d', 'game3d']) {
       const to = join(dir, 'games', kind)
-      cpSync(join(skill, 'assets', kind), to, { recursive: true })
-      for (const file of globSync(to + '/*.blood')) writeFileSync(file, read(file).replaceAll('starter', kind))
+      copyStarter(kind.slice(4), to)
       const world = '    let app = nullblood.App.open<World, Picture>(1, nullblood.gfx.Gpu.new(764, 1160, 1))\n    for _ in 0..90 { app.input.key(.Space, app.ticks % 10 < 3); app.step(1); app.draw(0.5) }\n    assert app.sim.seed > 1'
       writeFileSync(join(to, 'docs_tests.blood'), `namespace ${kind}\n\ntest "the starter ${kind} plays, draws and starts again" {\n${world}\n}\n`)
     }
@@ -102,13 +128,13 @@ if (!process.argv.includes('--text')) {
     const blood = (store, ...args) => promisify(execFile)('blood', args, { cwd: dir, maxBuffer: 64 << 20, env: { ...process.env, BLOOD_DB: `${process.env.BLOOD_DB ?? `${homedir()}/.cache/ichor/docs/${version}`}/${store}` } })
     if (!faults.length) {
       const [, { stdout }] = await Promise.all([blood('check', 'check', '.'), blood('test', 'test', '--engine', 'native', 'games')])
-      console.log(stdout.trim().split('\n').pop(), `${count} blocks and 2 starters of the documents`)
+      console.log(stdout.trim().split('\n').pop(), `${count} blocks, 2 starters and the first page of the documents`)
     }
   } catch (e) {
     const out = (e.stdout ?? '') + (e.stderr ?? e.stack)
     // The name of the page comes first, so that the owner sees it and tools/merge finds the branch.
     for (const page of new Set([...out.matchAll(/\bgames\/(\w+)\//g)].flatMap(([, name]) => pageOf.get(name) ?? []))) faults.push(`FAIL ${page}: a Blood block`)
     fault('Blood blocks', `${e.signal ?? e.code}: ` + out)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { clear() }
 }
 if (faults.length) { console.error(faults.join('\n')); process.exit(1) }

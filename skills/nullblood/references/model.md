@@ -114,7 +114,7 @@ These are the counts of the models of Slumberfell, not limits that a test found.
 
 ## Blender
 
-Blender is optional. The game needs only the `.glb`, and no check and no merge needs Blender.
+Blender is optional. The game needs only the `.glb`, and no check needs Blender.
 
 | You have | Command | You get |
 | --- | --- | --- |

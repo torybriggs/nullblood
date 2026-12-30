@@ -1,7 +1,8 @@
 # Put the public copy on a static host
 
-A person decides if, when and where, and logs in. An agent makes the copy and tests it, and it does not upload.
-The Cloudflare steps come from its documents, read on 2026-12-29. Nobody ran them for this project.
+The owner of the project decides if, when and where, and logs in. A coding agent can make the copy and test it, and it does not upload.
+The Cloudflare steps come from its documents, read on 2026-12-29. On that day we ran the upload for this project: Workers with static assets,
+in a folder of our own domain. The site is live. We did not run the steps for a `workers.dev` address, for Cloudflare Access, or to go back and remove.
 
 ## Decide first
 
@@ -36,19 +37,20 @@ npx wrangler login
 npx wrangler deploy --config tools/cloudflare/wrangler.jsonc
 ```
 
-The first command opens the browser for the login. The second one uploads the folder and shows the address. For the next version,
+The first command opens the browser for the login. The second one uploads the folder and shows the address.
+Cloudflare needs about a minute to bring the files to all its places. Before that, some can answer 404. For the next version,
 make the copy again and use the second command again. Requests for files are free. A request for a clip starts the small Worker
 `tools/cloudflare/clips.js`, and the free plan has 100,000 of these in each day. The limit is for the **whole account**: after it, your other
 Workers stop too, until midnight UTC. One look at the full gallery starts it 20 times in Chrome and 40 times in Safari (a local test on 2026-12-29).
 So about 2,500 full visits with Safari use the day.
 
 The Worker is necessary for Safari: Cloudflare sends a full file when a browser asks for a part, and Safari then plays no video.
-`host/tests/clips.test.mjs` tests its answers. **Not tested on Cloudflare.**
+`host/tests/clips.test.mjs` tests its answers. On the live site it gives a part of a clip with the answer 206 (2026-12-29).
 
 ## In a folder of your own domain
 
 The copy also works in a folder, such as `https://example.com/games/`, beside another site on the same domain. The domain must be a zone of
-the same account. Tested on a computer with `wrangler dev`, not on Cloudflare.
+the same account. Our live site runs in this way.
 
 1. Make the copy with `tools/pack --url https://example.com/games/`.
 2. Add this to `tools/cloudflare/wrangler.jsonc`. `base_path` needs Wrangler 4.148 or later, and the patterns of `run_worker_first` get the folder too.
@@ -78,7 +80,7 @@ the same account. Tested on a computer with `wrangler dev`, not on Cloudflare.
 
 1. Open the gallery in Chrome, and in Safari on a Mac and an iPhone. Start Knell, make a sound, and use the link back.
 2. Look at the network list: there must be no request to another host and no POST.
-3. Ask for a part of a clip: `curl -sI -X GET -r 0-1 https://NAME.ACCOUNT.workers.dev/site/media/slumberfell.mp4`. The answer must be 206.
+3. Ask for a part of a clip: `curl -sI -X GET -r 0-1 ADDRESS/site/media/slumberfell.mp4`. ADDRESS is the address of `--url`, without its last slash. The answer must be 206.
    If it is 200, the Worker does not run. Then look at the cards on the iPhone: the clips play, but not with less motion or low power.
 4. Send the link to yourself in a message, and look at the preview picture.
 
@@ -92,7 +94,7 @@ lower the memory of Safari in our test. A `_headers` file goes in `.build/pack/n
 ## Without a network
 
 After a visit to the gallery, the phone gets a full copy of the games, about 8 MB with compression, without the clips. Then the
-gallery and all games work without a network. The file `sw.js` does this. It is only in this copy, not on our own ports.
+gallery and all games work without a network. The file `sw.js` does this. It is only in this copy, not in the pages that `tools/serve` gives.
 
 - With a network, each file comes from the server, so a new version shows at once. The phone uses its copy only when the
   network fails. A new copy replaces the old one only when each file has the correct hash.

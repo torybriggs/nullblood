@@ -160,7 +160,7 @@ For some figures `Cast` is enough: each figure has its own pose, and all parts a
 Leave the face away from 14 m. `games/labwalk/folk.blood` has villagers who walk, rest, turn and stop for the hero. `nullblood.tune("crowd", 300)`
 in the console of that page makes 300.
 
-Milliseconds for one frame of Folly, Apple M3 Max, Chrome, `phone-large-land`, quality 1, the GPU alone, the processor busy with other work
+Milliseconds for one frame of `games/labwalk`, Apple M3 Max, Chrome, `phone-large-land`, quality 1, the GPU alone, the processor busy with other work
 (`tools/gpu node bench/walk/crowd.mjs`). A phone was not measured.
 
 | Walkers | Rules, one tick | Picture, processor | GPU |

@@ -82,7 +82,7 @@ material has pictures, only the brightness of its vertex colors stays.
 
 ## The cost
 
-MacBook, Chrome, GPU alone, `labgrove`: 520 trees and 60 × 60 m of grass. Median of 600 frames.
+Measured on a MacBook in Chrome, with the GPU alone, in `labgrove`: 520 trees and 60 × 60 m of grass. Median of 600 frames.
 
 | 3D picture | All | No trees | No grass | 4,200 trees |
 | --- | --- | --- | --- | --- |

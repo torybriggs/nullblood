@@ -50,7 +50,7 @@ let _ = s.place(wall, nullblood.r3d.Instance { material: brick }, art.look)     
 - `tint`, `dull` (roughness), `metal`, `relief`, `coat` change the picture. `stain: 0.4` hides the repeats of a large floor.
 - One group can mix the materials of one `Pictures`: `Instance.material` selects the picture.
 - Each material needs 11 MB of GPU memory at 1024 x 1024 (`high`, `ultra`), and 3 MB at 512 x 512 (`low`, `medium`).
-- Cost on the MacBook (Chrome, GPU alone): a full screen of pictures adds 0.02 ms at quality 1 (764 x 1160) and 0.06 ms at quality 2 against plain
+- Cost on a MacBook (Chrome, GPU alone): a full screen of pictures adds 0.02 ms at quality 1 (764 x 1160) and 0.06 ms at quality 2 against plain
   materials. Phone cost: not verified.
 - Example, with a script that makes the pictures: `games/labyard`.
 

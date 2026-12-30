@@ -8,7 +8,7 @@ const { agent, terminal, needs } = JSON.parse(readFileSync(join(root, 'site/star
 const safe = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
 // A line of code breaks after a slash, not in a word.
 const code = (line) => `<code>${safe(line).replaceAll('/', '/<wbr>')}</code>`
-const address = terminal[0].match(/https:\S+(?=\.git)/)[0]
+export const address = terminal[0].match(/https:\S+(?=\.git)/)[0]
 if (!agent.includes(`${address} `)) throw Error('site/start.json: the line for an agent and the clone command have different addresses')
 
 /** A skill: its picture, and its words as a link to the guide. A tap on the picture does not open the guide. */

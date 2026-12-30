@@ -95,7 +95,7 @@ p.c.end_over(mut g)                                               // after `Scen
 
 ## The screens
 
-Sizes, the traps of the phone and the ports for links: `docs/devices.md`. The profiles of `--device`: `phone` 382 × 580, `phone-land` 594 × 368,
+Sizes and the traps of the phone: `docs/devices.md`. The profiles of `--device`: `phone` 382 × 580, `phone-land` 594 × 368,
 `phone-large` 669 × 743, `phone-large-land` 951 × 537, `desktop` 1920 × 1080.
 
 A rotation or a split screen changes the size during play, and `View.resize` runs. The world continues. So all places and limits are in world units. The one use of `input.width` and

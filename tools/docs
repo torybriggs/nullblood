@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+// Make the pages of the documentation, dist/docs/, from the Markdown of the repository: tools/docs [another folder]
+// docs/pages.json has the list: the groups, and for each page its address, title, one line and source. The source stays the only text.
+// `intro` is a text for a person above a guide that is for agents. `parts` takes only these `##` parts of the source. A group can have a `text` too.
+// A link to a file with a page goes to the page, and each other file of the repository goes to GitHub, also a part that the page leaves out. A link to nothing is a fault.
+// The name of a guide in the text, such as `levels.md`, becomes a link with the title of its page. A name of nothing is a fault.
+// The pages have no framework and work without JavaScript. The search needs it: dist/docs/search.json has the titles, the parts and the words of each part.
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { gzipSync } from 'node:zlib'
+import { blood } from './lib/colors.mjs'
+import { root } from './lib/files.mjs'
+import { address, fill } from './lib/parts.mjs'
+import { markdown, plain, safe, slug } from './lib/markdown.mjs'
+import { sizeOf } from './lib/webp.mjs'
+
+const own = join(root, 'dist/docs'), out = resolve(process.argv[2] ?? own)
+const groups = JSON.parse(readFileSync(join(root, 'docs/pages.json')))
+const pages = groups.flatMap((g) => g.pages.map((p) => ({ ...p, group: g })))
+const template = readFileSync(join(root, 'site/docs/index.html'), 'utf8')
+const read = (file) => readFileSync(join(root, file), 'utf8')
+
+/** Only the parts of a source that `parts` names, with the title of the document. */
+function source({ file, parts }) {
+  const text = read(file)
+  if (!parts) return text
+  const all = text.split(/^(?=## )/m)
+  return parts.map((name) => all.find((part) => part.startsWith(`## ${name}\n`)) ?? (() => { throw Error(`no part "${name}"`) })()).join('')
+}
+
+/** If a document has the heading of this link. */
+const partOf = (text, id) => [...text.matchAll(/^#+ (.+)$/gm)].some(([, name]) => slug(plain(name)) === id)
+
+const NAMES = { '': 'Text', text: 'Text', sh: 'Terminal', blood: 'Blood', json: 'JSON', jsonc: 'JSON', js: 'JavaScript' }
+/** The lines of a block. In a change, a line that goes out has no text for a selection, so a copy has only the new code. */
+function block(kind, text) {
+  const [language, file = ''] = kind.split(' '), change = language === 'diff'
+  const name = change ? basename(file) : NAMES[language]
+  if (!name) throw Error(`an unknown kind of code: ${kind}`)
+  const color = language === 'blood' || (change && file.endsWith('.blood')) ? blood : (t) => safe(t).split('\n')
+  const lines = color(change ? text.replace(/^[-+ ]/gm, '') : text), marks = change ? text.split('\n').map((l) => l[0]) : []
+  // A command, a change and a single line wrap, because their end is important. A line that goes on stands below its own start,
+  // and the indent that all lines have does not show: it takes the place from a phone.
+  const wraps = change || ['sh', 'text'].includes(language) || lines.length === 1, indent = (line) => /^ */.exec(line)[0].length
+  const same = Math.min(...lines.filter(Boolean).map(indent))
+  // It can break after a point, a bracket or a slash, and never in an option such as `--out` or after the `#` of a comment. The gap before a comment is small on a phone.
+  const breaks = (line) => language === 'sh' ? line.replace(/(?<=\S)( +)(# \S+)(.*)/, '<span class="gap">$1</span><em><span>$2</span>$3</em>').replace(/(?<= )--?[a-z][\w-]*/g, '<span>$&</span>').replace(/\w\/(?=\w)/g, '$&<wbr>') : line.replace(/\w\.(?=[A-Za-z])|\((?=\S)/g, '$&<wbr>')
+  const row = (line, i) => {
+    const tag = { '-': 'del', '+': 'ins' }[marks[i]] ?? 'span', own = indent(line)
+    return `<${tag}${own ? ` style="--own: ${own}ch; --same: ${same}ch"` : ''}>${breaks(line)}\n</${tag}>`
+  }
+  const html = lines.map(wraps ? row : (line) => `${line}\n`).join('')
+  return `<figure class="block${wraps ? ' wraps' : ''}${change ? ' change' : ''}"><figcaption>${safe(name)}</figcaption><pre${wraps ? '' : ' tabindex="0"'}><code>${html}</code></pre></figure>`
+}
+
+/** Each folder of a game has these, so the name alone says no file. */
+const EACH = ['README.md', 'LICENSE.md', 'assets/LICENSE.md']
+
+function make(page, i) {
+  const up = page.id ? '../' : './', site = page.id ? '../../' : '../', here = dirname(page.file)
+  const to = (p) => (p.id ? `${up}${p.id}/` : up)
+  const link = (target) => {
+    if (/^https?:/.test(target)) return target
+    const [path, id] = target.split('#'), file = path ? relative(root, join(root, here, path)) : page.file
+    const other = path ? pages.find((p) => p.file === file) : page
+    if (other && !(id && other.parts && partOf(read(file), id) && !partOf(source(other), id))) return (other === page ? '' : to(other)) + (id ? `#${id}` : '')
+    if (!existsSync(join(root, file))) throw Error(`no file for the link ${target}`)
+    return `${address}/${statSync(join(root, file)).isDirectory() ? 'tree' : 'blob'}/main/${file}${id ? `#${id}` : ''}`
+  }
+  const picture = (path, words) => {
+    const file = join(root, here, path), { width, height } = sizeOf(readFileSync(file)), name = `${basename(dirname(file))}-${basename(file)}`
+    mkdirSync(join(out, 'pictures'), { recursive: true })
+    cpSync(file, join(out, 'pictures', name))
+    return `<img src="${up}pictures/${encodeURIComponent(name)}" width="${width}" height="${height}" alt="${safe(words)}">`
+  }
+  /** The name of a guide says nothing to a person: a page shows its title, and another document keeps its name. */
+  const guide = (name) => {
+    const path = [here, '.'].map((from) => join(from, name)).find((file) => existsSync(join(root, file))), other = pages.find((p) => p.file === path)
+    if (!path) throw Error(`no guide with the name ${name}`)
+    return `<a href="${link(relative(here, path)) || '#'}">${other ? safe(other.title) : `<code>${name}</code>`}</a>`
+  }
+  const text = (source) => {
+    const { html, heads } = markdown(source, { link, picture, code: block })
+    // A long name in the text can break after a slash, a point or a line, so that it fits in a table on a phone. An option such as `--out` stays whole.
+    return { heads, html: html.replace(/<a .*?<\/a>|<code>([\w./-]+\.md)<\/code>/g, (all, name) => !name || EACH.includes(name) ? all : guide(name))
+      .replace(/(?<!<pre[^>]*>)<code>[^<]{2,}<\/code>/g, (code) => code.replace(/(?<![\w-])--?[a-z][\w-]*|\?[a-z]\w*|-&gt;|&lt;[a-z]+&gt;/g, '<span>$&</span>').replace(/[^<\s]\/(?=\w)|\w_(?=\w)|\w\.(?=[A-Za-z])|\w\((?=\w)/g, '$&<wbr>')) }
+  }
+  // The page has its own list of parts, so the line "Contents:" of a guide stays out.
+  const { html, heads } = text(source(page).replace(/^Contents: .*(\n.+)*\n/m, ''))
+  // A first part with the name of the page needs no heading, only its place for a link.
+  const again = heads[0].level === 2 && heads[0].text === page.title
+  const body = html.replace(/<h1[^>]*>.*?<\/h1>\n?/, '').replace(again ? /<h2 (id="[^"]*")>.*?<\/h2>/ : /$^/, '<a $1></a>'), list = heads.filter((h) => h.level === 2).slice(+again)
+  const intro = page.intro ? `<div class="intro">${text(page.intro).html}</div>` : ''
+  const contents = list.map((h) => `<li><a href="#${h.id}">${safe(h.text)}</a></li>`).join('')
+  const nav = groups.map((g) => `<h3>${safe(g.group)}</h3>\n${g.text ? `<p>${safe(g.text)}</p>\n` : ''}<ul>${g.pages.map((p) => p.id === page.id
+    ? `<li><a href="${to(p)}" aria-current="page">${safe(p.title)}</a><ul>${contents}</ul></li>` : `<li><a href="${to(p)}">${safe(p.title)}</a></li>`).join('\n')}</ul>`).join('\n')
+  const next = pages[i + 1]
+  const values = {
+    up, site, nav, title: safe(page.title), text: safe(page.text), body,
+    intro,
+    about: page.group.text ? `<p class="about">${safe(page.group.text)}</p>` : '',
+    contents: list.length > 2 ? `<details class="contents"><summary>On this page</summary><ul>${contents}</ul></details>` : '',
+    source: `${address}/blob/main/${page.file}`,
+    next: next ? `<a class="next" href="${to(next)}"><span>Next</span><b>${safe(next.title)}</b> ${safe(next.text)}</a>` : '',
+  }
+  mkdirSync(join(out, page.id), { recursive: true })
+  writeFileSync(join(out, page.id, 'index.html'), fill(template, values))
+  return { ...page, html, links: [...(intro + body).matchAll(/href="([^"]*)"/g)].map((m) => m[1]), ids: new Set([...body.matchAll(/<(?:h[1-4]|a) id="([^"]+)"/g)].map((m) => m[1])), heads }
+}
+
+/** One row for each page and each of its parts: the address, the title, the name of the part, and each word of its text one time. `world.blood` is one word more. */
+function index({ id, title, html, heads }) {
+  const words = (part) => [...new Set(part.replace(/<\/?(?:a|b|code|i|span|wbr)\b[^>]*>/g, '').replace(/<[^>]*>|&\w+;/g, ' ').toLowerCase().match(/[\w-]+(?:\.\w+)+|[a-z_]\w+/g)?.flatMap((word) => [word, ...word.includes('.') ? word.match(/[a-z_]\w+/g) ?? [] : []]) ?? [])]
+  const [start, ...parts] = html.split(/<h[1-4] id=".*?<\/h[1-4]>/)
+  const row = (h, i) => h.level === 1 ? [id, title, '', words(parts[i])] : [`${id}#${h.id}`, title, h.text, words(parts[i])]
+  return [...heads[0]?.level === 1 ? [] : [[id, title, '', words(start)]], ...heads.map(row)]
+}
+
+// It empties the folder, so it takes only its own or an empty one.
+if (out !== own && existsSync(out) && readdirSync(out).length) throw Error(`${out} has other files`)
+rmSync(out, { recursive: true, force: true })
+mkdirSync(out, { recursive: true })
+for (const file of ['docs.css', 'docs.js']) cpSync(join(root, 'site/docs', file), join(out, file))
+const done = pages.map((page, i) => { try { return make(page, i) } catch (e) { throw Error(`${page.file}: ${e.message}`) } })
+for (const page of done) for (const link of page.links) {
+  const [path, id] = link.split('#')
+  if (/^https?:/.test(link) || !id) continue
+  const other = path ? done.find((p) => p.id === path.replace(/^[./]+|\/$/g, '')) : page
+  if (!other.ids.has(id)) throw Error(`${page.file}: no part ${link}`)
+}
+// A word in one of three parts or more helps nobody, for example "the". The search knows these words, and does not look for them.
+const rows = done.flatMap(index), count = {}
+for (const [, , , words] of rows) for (const word of words) count[word] = (count[word] ?? 0) + 1
+const common = Object.keys(count).filter((word) => count[word] >= rows.length / 3), skip = new Set(common)
+writeFileSync(join(out, 'search.json'), JSON.stringify({ common, rows: rows.map(([path, title, part, words]) => [path, title, part, words.filter((word) => !skip.has(word)).join(' ')]) }))
+
+const kb = (n) => `${Math.round(n / 1000)} kB`
+const sizes = pages.map((p) => readFileSync(join(out, p.id, 'index.html'))), sum = (list) => list.reduce((a, b) => a + b, 0)
+const search = readFileSync(join(out, 'search.json'))
+console.log(`${relative(root, out)}/: ${pages.length} pages, ${kb(sum(sizes.map((s) => s.length)))}, ${kb(sum(sizes.map((s) => gzipSync(s).length)))} with gzip. The search: ${kb(search.length)}, ${kb(gzipSync(search).length)} with gzip`)

@@ -1,7 +1,7 @@
 # Blood cookbook
 
 For work on the engine: FFI, memory, SIMD, services. The syntax and the errors that each game meets are in
-[skills/nullblood/references/blood.md](../skills/nullblood/references/blood.md): read it first. Version: v0.0.26. All `blood` blocks come from [`docs/research/blood-snippets/`](research/blood-snippets/), which passes `blood check` and `blood test`. We tried the rows about the language again with 0.0.26 on 2026-12-29. The rows about the linker, capabilities, services and virtual time are from 0.0.25, and "docs only" is not tried.
+[The Blood language](../skills/nullblood/references/blood.md): read it first. Version: v0.0.26. All `blood` blocks come from [`docs/research/blood-snippets/`](research/blood-snippets/), which passes `blood check` and `blood test`. We tried the rows about the language again with 0.0.26 on 2026-12-29. The rows about the linker, capabilities, services and virtual time are from 0.0.25, and "docs only" is not tried.
 
 ## Seven rules
 
@@ -21,7 +21,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang   # Apple clang has no wasm32 target. On Linux: the clang of the system
 export BLOOD_DB=$HOME/.cache/ichor/db-<branch>     # one store for each worktree, outside the checkout
 blood test                    # inner loop: it also checks what the tests reach
-tools/check                   # the gate, before a commit. A warning of the linter stops it. Advice is in .build/lint.txt
+tools/check                   # run it before each commit. A warning of the linter stops it. Advice is in .build/lint.txt
 tools/build <game>            # unset BLOOD_DB first: it has one store for each game. Add --dev for a fast build
 blood map --sig 'std.simd.*'  # find an exact signature; do not guess
 ```
@@ -351,7 +351,7 @@ A failed property prints a small case and a token: `draws [3, 307, 567, 626] ...
 
 ### Traps in the engine code
 
-We saw each of these in the spike.
+We met each of these in our own code.
 
 | Trap | Fix |
 | --- | --- |

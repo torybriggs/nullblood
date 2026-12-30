@@ -103,12 +103,12 @@ Change one thing, measure, keep it or take it back. To find the expensive part, 
 - **The Mac does not predict the phone.** Safari on the Mac is nearer to it than Chrome. Only a phone gives phone numbers: `/bench/` on the address of `tools/serve`, and
   `tools/phone` prints its results. Ask the person with the phone to run it, and say what to press.
 - **A slow place in a visit on the phone:** `tools/phone --replay` plays the newest visit again on the Mac, tick by tick, and gives the time of each pass and the place each 10 s.
-  In a row of `device.jsonl`, `gpuMs` is one frame only. Use `gpuMeanMs`. What the records have: `docs/devices.md`.
+  In a row of `device.jsonl`, `gpuMs` is one frame only. Use `gpuMeanMs`. What the records have: [docs/devices.md](../../../docs/devices.md#what-the-phone-sends-and-how-to-play-a-visit-again).
 - `nullblood.perf()` in the console of a page gives the times of the last frames and `renderScale`, the size to which the engine lowered the 3D picture.
   `?pace=0` stops that.
 - A game that runs at 60 with 3 ms of GPU time and a game with 12 ms look the same. Read the times, not the frame rate.
 - **A median cannot see one slow picture.** Heartstitch has a good median and one long frame at each new backdrop. So count the work of each frame, not only its time: requests for memory (`heap.mjs`), new pipelines, uploads, draws. Look at the longest frame too.
-- One late frame at a tap is from Safari itself (`docs/devices.md`).
+- One late frame at a tap is from Safari itself ([docs/devices.md](../../../docs/devices.md#the-test-page)).
 
 ## The first load
 

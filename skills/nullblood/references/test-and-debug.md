@@ -98,7 +98,7 @@ touch only, write a small search in the folder of the game: `open` and `play` of
 moment. Try some gestures, keep the best one, and print the lines as a play script. Make a second bot that
 is blind: a fixed rhythm or constant input. If it wins gold, the medal has no value. A bot with small errors shows if the level is fair.
 
-A bot that knows the way never does the strange thing. The trial game Echo passed all its tests and had these five faults. Ask each question of your game, and write a test for each "I do not know":
+A bot that knows the way never does the strange thing. One of our trial games passed all its tests and had these five faults. Ask each question of your game, and write a test for each "I do not know":
 
 - **An enemy, in each of its moods:** what if the hero touches it, or flies through it? An owl that listened or slept could catch nobody.
 - **The press that starts a round:** does the hero get it too? With the thumb still down after "play again" the bat flew, but it did not call.
@@ -185,7 +185,7 @@ tools/session close
 ### A page that follows the code
 
 ```sh
-tools/serve 5215 --live                          # 5215 is a free port
+tools/serve 5230 --live                          # or another free port
 ```
 
 Open `/hop/?live`. When a file of the game, the engine or the host changes, the server builds the game. The page then runs the same inputs with the
@@ -263,20 +263,20 @@ The hash of a run has the seed, the input and the text of `state`. A field that 
 import { withSafari } from './lib/safari.mjs' // For a file in tools/.
 const title = await withSafari(async ({ open, run, size }) => {
   await size(951, 640)
-  await open('http://127.0.0.1:5210/hop/')
+  await open('http://127.0.0.1:5230/hop/')
   return run('await window.ready; return document.title') // An async function body. Its result comes back as JSON.
 })
 ```
 
-- It opens one page in WebKit with a small program of our own. The page has its own graphics process, and that process ends with it.
+- It opens one page in WebKit with a small program, `tools/lib/webkit.swift`. The page has its own graphics process, and that process ends with it.
 - The page has no sound, and its `AudioContext` stays suspended. `withSafari(use, 50, { sound: true })` permits sound. Use it only to measure sound or a
   live game. A page that ends hard with an open sound output leaves it in macOS: 11 of them used four cores of an M3 Max.
 - **Never use `safaridriver`.** It uses the graphics process of the Safari of the person at the Mac. A page with WebGPU that closes there
-  leaves its buffers: 270 MB for one start of Gilt. Two days of tests left 66 GB on one Mac, and all work became slow.
+  leaves its buffers there after the test: 270 MB for one start of Gilt. After many tests the full Mac is slow.
 - `footprint` and the Activity Monitor do not show this memory. `driver` in `tools/clean --memory` shows it, in GB for the full Mac.
 - `tools/clean --memory` also shows our own programs, and it ends those that lost their parent. It never ends a program of a person.
-- `tools/cpu` warns when `driver` is above 20. With `tools/merge`, `.git/ichor-merge.log` has the number of each proof, so you see when it started
-  to grow. Find the test of that hour. Do not end Safari: ask the person.
+- `tools/cpu` warns when `driver` is above 20: then a test leaves memory in another program. Find that test, and change it to `withSafari`.
+  An agent does not close the Safari of a person. It asks first.
 
 ## Keep a picture
 
