@@ -43,6 +43,22 @@ let _ = s.group(s.mesh(nullblood.r3d.plane(1.0, 1.0)), [], puff, false)
 (`uv_dx`, `world_dx`). `surface` starts with the values of the material and changes them: `color`, `metal`, `rough`, `normal`, `glow`,
 `occlusion`, `coat`, `alpha`, `mirror`, `air` (your own air in place of the fog: its light, and the part that it hides). All types: `WGSL_SURFACE` in `engine/r3d/pass_scene.blood`. `Scene.time` is `frame.time.x`.
 
+`surface` and `matte` can also read the shadow of the sun: 0 is shadow, 1 is light. Use it for a light of your own, for example in steps:
+
+```blood items
+const STEPS: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let depth = dot(in.world - frame.eye.xyz, frame.ahead.xyz);           // meters along the view, not `in.distance`
+    let sun = sun_shadow(in.world, in.normal, depth, in.pixel) * max(dot(in.normal, frame.sun.xyz), 0.0);
+    (*s).glow = (*s).color * select(0.25, 1.0, sun > 0.3);
+    (*s).color = vec3f(0); (*s).metal = 1.0; (*s).occlusion = 0.0;        // no light of the engine: only `glow` stays
+}
+"
+```
+
+The engine reads the shadow again for its own light, so this costs one more read. `glow` looks do not have `sun_shadow`, and the shader does not compile. The same is
+true for `Scene.open_plain` with `plain` (only diffuse light).
+
 ## Leaves, flags and holes
 
 Four more functions change the form of a look with `surface`, `matte` or `glow`. The shadows have the same form.

@@ -41,6 +41,7 @@ expect player.y > 10
 tools/play hop --headless --script FILE                                             # no GPU, a second or less. The game must have a `Picture`
 tools/play hop --script FILE --shots every:30 --sheet .build/look.png --device phone   # many pictures in one image
 tools/play hop --script FILE --video .build/run.mp4                                 # motion
+tools/play hop --headless --script FILE --tune jump=12,speed=3                      # other values of knobs (`docs/feel.md`), from the first tick
 tools/play hop --script FILE --shots 60 --state .build/run.json --compare           # Chrome and Node give the same run
 ```
 

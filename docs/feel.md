@@ -48,4 +48,4 @@ fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {   // optional method of nu
 }
 ```
 
-`nullblood.tune("jump_height", 4)` sets a value. It clamps to the range, fails for an unknown name, and stays after `reset`. `nullblood.state().tune` lists each name with its value and range. A tune call changes the run, so a replay needs the same values.
+`nullblood.tune("jump_height", 4)` sets a value. It clamps to the range, fails for an unknown name, and stays after `reset`. `nullblood.state().tune` lists each name with its value and range. A tune call changes the run, so a replay needs the same values. `--tune jump_height=4,lamp_radius=6` does it in `tools/play`, `tools/shot` and `tools/listen`, before the first tick. A recording of `tools/play` keeps the values.

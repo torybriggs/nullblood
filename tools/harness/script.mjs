@@ -59,6 +59,15 @@ function keys(token, names) {
   return [':' + token]
 }
 
+/** `--tune exposure=0.8,level=2` as events before the first tick: `[0, knob, value]`. The game refuses a name that it does not have. */
+export function tunes(text = '') {
+  return text.split(',').filter(Boolean).map((pair) => {
+    const [, name, value] = /^([^=]+)=(-?[\d.]+(?:e[+-]?\d+)?)$/i.exec(pair) ?? []
+    if (!Number.isFinite(Number(value ?? NaN))) throw Error(`invalid knob "${pair}", use --tune name=number,name=number`)
+    return [0, name, Number(value)]
+  })
+}
+
 /** The input events of a benchmark case. The knob `bench` starts the worst moment. */
 export function inputs(c) {
   const { events } = script(c.play, 'desktop', c.game, [c.width, c.height])

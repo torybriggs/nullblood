@@ -43,12 +43,32 @@ p.s.draw(mut g)
 - Set `s.cut = true` for one frame when the camera jumps, or when the game jumps in time (another hour, a save). The game says it: a picture cannot know it from a color. If not, the old picture smears at quality 2 and 3.
 - `nullblood.feel.Follow`, `Shake` and `Spring3` move a camera well: `docs/feel.md`.
 
+## A camera that is far away
+
+A small `fov` from 60 to 200 m gives an almost flat view, as in a strategy game. `sun.reach` and the fog count from the eye, so set them for this distance:
+
+```blood draw
+let (away, deep) = (120.0f32, 25.0f32)                 // meters to the middle of the scene, and from there to its nearest and farthest visible point
+p.s.camera = nullblood.r3d.Camera { eye: math.Vec3.new(0.0, 0.55, 0.83).scale(away), target: math.Vec3.ZERO, fov: 0.12, near: away - deep }
+p.s.sun.reach = (away + deep) * 1.15                   // shadows fade over the last 12 % of `reach`
+```
+
+- With the default `reach` of 80, a scene at 120 m has no shadow, only the small dark spot of `touch`.
+- The shadow maps share the way from `near` to `reach`. With the default `near`, most of them lie in the empty air before the scene. Here, `near: 95` in place of 0.1
+  makes the shadows two to four times as sharp, with the same number of maps.
+- `near` cuts away what is nearer. If the front of the ground is gone, `deep` is too small. A thing before `near` still throws its shadow.
+- If the camera moves in and out, calculate both from the distance in each frame.
+- The fog covers the empty air too. From a low camera, 0.02 is mist at 20 m and makes all gray at 120 m: divide `density` by 6 for 6 times the distance. Then near and far
+  things in the scene have almost the same fog. A high camera needs less change, because the fog gets thin above `base` (`falloff`): look at a capture.
+- For mist that starts in the scene, set `density: 0.0` and give the looks their own air (`shaders.md`):
+  `let part = 0.8 * smoothstep(105.0, 140.0, in.distance); (*s).air = vec4f(vec3f(0.55, 0.65, 0.8) * part, part);`
+
 ## Light
 
 Do it in this order: sun, then exposure, then lamps, then bloom.
 
 - `s.sun.to` points to the sun. A low sun (`y` 0.2 to 0.4) gives long shadows and shape. A sun behind the camera makes all flat.
-- `s.sun.reach` is where shadows end. Make it as small as the scene permits: shadows get sharper.
+- `s.sun.reach` is where shadows end, in meters from the eye. Make it as small as the scene permits: shadows get sharper.
 - `s.sky` lights each surface. `gradient: true` gives your own colors. Below the horizon, `ground` shows.
 - `s.fog` separates near from far. 0.01 is mist, 0.05 is thick. It also hides the end of the floor.
 - A lamp is `s.lights.push(nullblood.r3d.Light { at, color, power: 6.0, range: 8.0 })`, 64 at most. A small `range` costs less.
@@ -275,7 +295,8 @@ Keep an `nullblood.r2d.Canvas` in the picture. After the 3D draw call `c.begin(g
 | All flat and gray | The sun is behind the camera, or `exposure` is wrong. Lower the sun and turn it to the side |
 | Gold or metal is brown or black | It reflects a dark sky. Add clouds, a lighter `horizon` or a lamp |
 | The pattern is too strong or too small | `Material.size` is the meters for one repeat, `relief` its depth. `finish: .Smooth` has no pattern. `second` with `mottle` (0 to 1) mixes in a second color |
-| Soft, unclear shadows | `sun.reach` is too large |
+| Soft, unclear shadows | `sun.reach` is too large, or `camera.near` is too small for a camera that is far away |
+| No shadows, or only a dark spot at the feet | `sun.reach` is smaller than the distance from the eye to the scene |
 | Smears behind moving things | A jump without `cut`, or a group that you made again in place of `set` |
 | Good on `desktop`, bad on `phone` | Quality 1 has no contact shadow, no reflections and no light shafts. Do not depend on them |
 | The model is not there | In play the file comes some frames later. A capture waits for it, so look at `models.problem` |

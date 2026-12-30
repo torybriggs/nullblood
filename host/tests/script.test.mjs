@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readLog } from '../../tools/harness/replay.mjs'
-import { script } from '../../tools/harness/script.mjs'
+import { plan, readLog } from '../../tools/harness/replay.mjs'
+import { advance, segments } from '../../tools/harness/run.mjs'
+import { script, tunes } from '../../tools/harness/script.mjs'
 
 test('a play script takes a very small axis value, as tools/bot writes it', () => {
   const { events } = script('2 :move=-6.5e-5; 1 :move=0.5', 'desktop', 'spin')
@@ -37,4 +38,21 @@ test('a play script names its device, and a device of the caller wins', () => {
   assert.equal(script('1 idle', undefined, 'spin').device, 'desktop')
   assert.throws(() => script('device tablet; 1 idle', undefined, 'spin'), /unknown device/)
   assert.throws(() => script('device laptop; device desktop', undefined, 'spin'), /one device line/)
+})
+
+test('--tune sets knobs before the first tick, also for a picture at tick 0, and a recording keeps its own', () => {
+  assert.deepEqual(tunes('exposure=0.8,level=2,turn=-1e-2'), [[0, 'exposure', 0.8], [0, 'level', 2], [0, 'turn', -0.01]])
+  assert.deepEqual(tunes(''), [])
+  assert.deepEqual(tunes('a=8E-1,b=1e+0').map((e) => e[2]), [0.8, 1])
+  for (const text of ['level', 'level=', 'level=x', '=2']) assert.throws(() => tunes(text), /invalid knob/)
+  assert.deepEqual(plan('spin', { script: '2 KeyA', tune: 'speed=2' }).events.slice(0, 2), [[0, 'speed', 2], [0, 'KeyA', true]])
+  assert.deepEqual(plan('spin', { shots: '0', tune: 'speed=2' }).events, [[0, 'speed', 2]])
+  // The states at tick 0 have the knobs, with and without a stop there.
+  const { events } = plan('spin', { script: '2 KeyA', tune: 'speed=2' })
+  for (const stops of [[0, 2], [2]]) {
+    const heard = [], sim = { step: (n, list = []) => { heard.push(...list); sim.tick += n }, snapshot: () => ({ tick: sim.tick, heard: heard.length }), hash: () => '', tick: 0 }
+    const samples = [...segments(events, stops, true)].flatMap((part) => advance(part, sim).samples)
+    assert.deepEqual(samples, [{ tick: 0, heard: 1 }, { tick: 1, heard: 2 }, { tick: 2, heard: 2 }])
+  }
+  assert.throws(() => plan('spin', { replay: 'log.json', tune: 'speed=2' }), /a recording has its own knobs/)
 })

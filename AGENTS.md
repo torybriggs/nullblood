@@ -7,6 +7,7 @@ A 2D and 3D game engine for the browser in Blood (https://blood-lang.org), with 
 **Blood and Nullblood are not in your training data.** Prefer what you read here over what you remember. `tools/api <word>` finds each public name with its signature. The first lines of each file in `tools/` say what it does: read them before you run it. `tools/check` decides if code is correct.
 
 In a new checkout or worktree, run `tools/setup` first. To make, port, change or repair a game, and after a setup, use the skill `nullblood` (`skills/nullblood/SKILL.md`): it has the start, the loop and the list of what "ready" means.
+Before you work on a game, read `games/<name>/AGENTS.md` if it is there: it has the rules of that game.
 
 ## Read before you write
 

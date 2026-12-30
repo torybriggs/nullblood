@@ -18,29 +18,31 @@ If Git asks who you are, run the two `git config` lines it shows you, with your 
 
 Whenever you have something worth keeping, run the same `git add` and `git commit` again, with a few words about what changed. If you also changed a file outside your game's folder, add that one by name too. Each commit is a version you can go back to.
 
-If `git status` also lists `site/games.json`, an older `tools/new` added your game there. It doesn't need to be in that file yet. Look with `git diff site/games.json`: if your game is the only change, undo it with `git restore site/games.json`, and otherwise take out just that entry.
+If `git status` also lists `site/games.json`, an older `tools/new` added your game there. It doesn't need to be in that file yet. Look with `git diff site/games.json`: if your game is the only change, undo it with `git restore site/games.json`, and otherwise take out just that entry. If it's in a commit already, leave it: it does no harm.
 
 You can stop here if the game only has to live on your computer. To keep it online as well, make a new, empty repository on GitHub, private if you like. Don't let GitHub add a README or a license. Then connect the two:
 
 ```sh
 git remote add origin https://github.com/YOUR-NAME/pulse.git
-git push -u origin main
+git push -u origin HEAD
 ```
 
-If Git asks for a password, GitHub wants a token there, not the password of your account. The easiest way around that is GitHub's own tool, [`gh`](https://cli.github.com): `gh auth login` signs you in once. Then run `git push -u origin main` again. Once that has worked, a plain `git push` sends your newer commits.
+`HEAD` is the branch you're on, whatever its name is.
+
+If Git asks for a password, GitHub wants a token there, not the password of your account. The easiest way around that is GitHub's own tool, [`gh`](https://cli.github.com): `gh auth login` signs you in once. Then run `git push -u origin HEAD` again. Once that has worked, a plain `git push` sends your newer commits.
 
 Don't use the Fork button if you want your game to be private. GitHub keeps every fork of a public repository public.
 
 ## Get a newer engine
 
-Commit your own work first. This shows what's new since your last update:
+Commit your own work first. This shows what's new since your last update, and which names have changed:
 
 ```sh
 git fetch engine
-git log --oneline ..engine/main
+git log ..engine/main
 ```
 
-If the list fills the screen, press Q to leave it. If Git doesn't know `engine`, you're probably in a fresh clone of your own repository, on another computer for example. Run `git remote add engine https://github.com/torybriggs/nullblood.git` once, and try again.
+If the list fills the screen, press Q to leave it. If Git doesn't know `engine`, look at `git remote -v`. If `origin` is our repository, rename it as in "Save it". If it's yours, as in a fresh clone on another computer, run `git remote add engine https://github.com/torybriggs/nullblood.git`. Then try again.
 
 This brings it in:
 
@@ -48,7 +50,7 @@ This brings it in:
 git merge --no-edit engine/main
 ```
 
-If Git says `CONFLICT`, stop there. [What's yours and what's ours](#whats-yours-and-whats-ours) says what to do for each file. Or go back to where you were with `git reset --hard ORIG_HEAD`. If there was no conflict, check your game with the new engine:
+If Git says `CONFLICT`, stop there. [What's yours and what's ours](#whats-yours-and-whats-ours) says what to do for each file. Or go back to where you were with `git merge --abort`. If there was no conflict, check your game with the new engine:
 
 ```sh
 tools/setup
@@ -56,9 +58,11 @@ tools/check
 tools/test pulse
 ```
 
-`tools/setup` fetches a newer version of Blood if the engine needs one. `tools/check` finds code of yours that no longer fits. That will happen now and then: the engine is young, and when we rename something, the old name stops working. `tools/test` plays your recordings again. If you had to fix something, commit it the same way as before.
+You're done when `tools/check` says `ok: check` and `tools/test` ends with `OK`.
 
-If you'd rather wait with the update, you can go back to where you were. Do it before you commit anything else. It also throws away any fixes you've made since the merge:
+`tools/setup` fetches a newer version of Blood if the engine needs one. `tools/check` finds code of yours that no longer fits. That will happen now and then: the engine is young, and when we rename something, the old name stops working. It can't check the commands in your own notes and scripts, so look there yourself. `tools/test` plays your recordings again. If you had to fix something, commit it the same way as before.
+
+If you'd rather wait with the update, you can go back to where you were. Do it before you commit anything else. It throws away every change to a saved file that isn't in a commit, including any fixes you've made since the merge:
 
 ```sh
 git reset --hard ORIG_HEAD
@@ -67,7 +71,8 @@ git reset --hard ORIG_HEAD
 If you work with an agent, you can also ask for all of this:
 
 ```text
-Get the newest engine for my game, the way docs/own-game.md describes.
+Get the newest engine for my game, the way this page describes:
+https://github.com/torybriggs/nullblood/blob/main/docs/own-game.md
 If something breaks, fix it in games/pulse and leave the engine as it is.
 ```
 

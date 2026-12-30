@@ -54,14 +54,14 @@ again. Do not change them in each frame.
 | --- | --- | --- |
 | `eye`, `target` | (0, 2, 8), 0 | It looks from `eye` to `target` |
 | `fov` | 0.8 | Vertical. On a tall phone screen use more, or move `eye` back |
-| `roll`, `near` | 0.0, 0.1 | There is no far limit |
+| `roll`, `near` | 0.0, 0.1 | There is no far limit. Nothing nearer than `near` shows, and the shadow maps start there |
 
 | `Sun` | Default | |
 | --- | --- | --- |
 | `to` | (0.5, 0.7, 0.4) | Points **to** the sun. A low `y` gives long shadows and red light |
 | `color`, `power` | 1, 6.0 | The air makes a low sun weak and red. `power: 0.0` is no sun |
 | `width` | 0.012 | More gives softer shadows |
-| `reach` | 80.0 | Shadows end here. Make it as small as the scene permits: shadows get sharper |
+| `reach` | 80.0 | Shadows end here, in meters from the eye, not from the target. They fade over the last 12 %. Make it as small as the scene permits: shadows get sharper. A camera that is farther away than this has none: "A camera that is far away" in `skills/nullblood/references/draw-3d.md` |
 | `maps` | 3 | The most shadow maps. Each one draws the scene again. Quality 2 and 3 have 3, quality 1 has 2, quality 0 has 1 |
 | `shadow` | true | |
 
@@ -76,7 +76,7 @@ again. Do not change them in each frame.
 
 | `Fog` | Default | |
 | --- | --- | --- |
-| `density` | 0.0 | Per meter. 0.01 is mist, 0.05 is thick |
+| `density` | 0.0 | Per meter, from the eye. 0.01 is mist, 0.05 is thick |
 | `falloff`, `base` | 0.12, 0.0 | It gets thin above the height `base` |
 | `color`, `from_sky` | 1, 1.0 | `from_sky: 1.0`: `color` multiplies the sky light. `0.0`: `color` is the fog color |
 | `glow` | 1.0 | Light around the sun |

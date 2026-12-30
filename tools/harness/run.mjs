@@ -63,8 +63,14 @@ export async function nodeGame({ game, device, seed, quality, scale, screen, sav
 // This function also runs inside Chrome. Each segment ends at a requested tick.
 export function advance({ start, stop, events, trace, initial }, sim = window.nullblood) {
   const samples = []
-  if (trace && initial && stop > 0) samples.push(sim.snapshot())
   let at = start, index = 0
+  // The knobs of tick 0 belong to the start, so the first state and the first picture have them.
+  if (initial) {
+    const knobs = []
+    while (events[index]?.[0] === 0 && events[index].length === 3 && typeof events[index][2] === 'number') knobs.push(events[index++].slice(1))
+    if (knobs.length) sim.step(0, knobs)
+  }
+  if (trace && initial && stop > 0) samples.push(sim.snapshot())
   function changes() {
     const list = []
     while (events[index]?.[0] === at) list.push(events[index++].slice(1))
@@ -87,10 +93,11 @@ export function advance({ start, stop, events, trace, initial }, sim = window.nu
 }
 
 export function* segments(events, stops, trace = false) {
+  const knob = (e) => e?.[0] === 0 && e.length === 3 && typeof e[2] === 'number'
   let start = 0, index = 0, initial = true
   for (const stop of stops) {
     const from = index
-    while (events[index]?.[0] < stop || (stop === stops.at(-1) && events[index]?.[0] === stop)) index++
+    while (events[index]?.[0] < stop || (stop === stops.at(-1) && events[index]?.[0] === stop) || (stop === 0 && knob(events[index]))) index++
     yield { start, stop, events: events.slice(from, index), trace, initial }
     start = stop
     initial = false
