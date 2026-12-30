@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { bindInput } from '../input.js'
+import { bindInput, releases } from '../input.js'
 
 const window = new EventTarget()
 globalThis.addEventListener = window.addEventListener.bind(window)
@@ -146,7 +146,16 @@ test('with no lock the left button is a contact and the other buttons are keys',
   mouse('pointerup', 0)
   const at = [1, 0.5, 0.5, 100, 100]
   // The cursor, the right button, the left button down and up in moves, and the end of the right button.
-  assert.deepEqual(take(), [[...at, false], ['MouseRight', true], [...at, true], [...at, false], ['MouseRight', false]])
+  assert.deepEqual(take(), [[...at, false, true], ['MouseRight', true], [...at, true, true], [...at, false, true], ['MouseRight', false]])
+})
+
+test('a finger and a pen are no mouse, and the first tap or click of the page says what it was', () => {
+  const { canvas, input, take } = mousePage({ requestPointerLock: undefined })
+  for (const pointerType of ['touch', 'pen']) canvas.dispatchEvent(Object.assign(new Event('pointerdown'), { pointerType, pointerId: 5, clientX: 50, clientY: 50 }))
+  assert.deepEqual(take(), [[5, 0.5, 0.5, 100, 100, true], [5, 0.5, 0.5, 100, 100, true]])
+  input.press({ x: 0.5, y: 0.5, mouse: true })
+  input.press({ x: 0.5, y: 0.5, mouse: false })
+  assert.deepEqual(take().map((e) => e.slice(5)), [[true, true], [false, true], [true], [false]])
 })
 
 test('the wheel gives steps', () => {
@@ -178,4 +187,13 @@ test('a press from before the game is a short tap or a short key', () => {
   input.press({ x: 0.2, y: 0.8 })
   input.press({ code: 'Space' })
   assert.deepEqual(take(), [[1, 0.2, 0.8, 100, 100, true], [1, 0.2, 0.8, 100, 100, false], ['Space', true], ['Space', false]])
+})
+
+test('a contact of the mouse that the page ends is still one of the mouse, also in a snapshot', () => {
+  const { mouse, input, take } = mousePage({ requestPointerLock: undefined })
+  mouse('pointerdown', 1)
+  input.releaseAll()
+  assert.deepEqual(take().filter((e) => typeof e[0] === 'number').map((e) => e.slice(5)), [[true, true], [false, true]])
+  const p = { id: 1, at: { x: 0.5, y: 0.5 }, held: true }
+  assert.deepEqual(releases({ down: [], named: [], pointers: [{ ...p, mouse: true }, p], width: 9, height: 9 }).slice(2).map((e) => e.slice(5)), [[false, true], [false]])
 })

@@ -33,7 +33,7 @@ echo 'ok listed=0 failed=0'
 `, 0o755)
   const run = (...args) => {
     rmSync(join(home, 'calls'), { force: true })
-    const r = spawnSync(join(dir, 'tools/native-tests'), args, { env: { ...process.env, HOME: home, TOOL_SELF: '1', CPU_SLOTS: join(home, 'slots'), ICHOR_CPU: '', CPU_COUNT: '3' }, encoding: 'utf8' })
+    const r = spawnSync(join(dir, 'tools/native-tests'), args, { env: { ...process.env, MAC_HEAT: '/dev/null', ICHOR_HEAT: '/dev/null', HOME: home, TOOL_SELF: '1', CPU_SLOTS: join(home, 'slots'), ICHOR_CPU: '', CPU_COUNT: '3' }, encoding: 'utf8' })
     const calls = existsSync(join(home, 'calls')) ? readFileSync(join(home, 'calls'), 'utf8').trim().split(/\s+/).sort() : []
     return { code: r.status, text: r.stdout + r.stderr, calls }
   }

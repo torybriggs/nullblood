@@ -134,7 +134,10 @@ export function film(game, name) {
 /** The games whose real figure can stand on the stage: `pub struct Real` in `motions.blood`. */
 export const hasReal = game => /^pub struct Real\b/m.test(readFileSync(join(root, 'games', game, 'motions.blood'), 'utf8'))
 
-/** Builds `dist/motionreal<game>`. The seed of the page is the number of the motion, then the view, then the height in centimetres. */
+/** The seed of the page of `buildReal`: the view, then the height in centimetres (four digits), then the number of the motion. That is last, because it has no limit. */
+const realSeed = (n, view, high) => view + Math.min(Math.round(high * 100), 9999) * 10 + n * 100000
+
+/** Builds `dist/motionreal<game>`. Its seed is a `realSeed`. */
 function buildReal(game) {
   smallGame(`motionreal${game}`, [game], `pub struct World { seed: u32, t: u32 = 0 }
 impl nullblood.Sim for World {
@@ -146,10 +149,10 @@ pub struct Picture { stage: nullblood.act.Stage, real: ${game}.Real }
 impl nullblood.View<World> for Picture {
     fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
         let all = ${game}.motions()
-        let take = all[(w.seed % 100).to_u64()]
+        let take = all[(w.seed / 100000).to_u64()]
         let film = nullblood.act.Film {}
         ${game}.motion(take.name, mut film)
-        let stage = nullblood.act.Stage.open(mut gpu, film, take.from, w.seed / 100 % 10, (w.seed / 1000).to_f32() * 0.01, ${LOW})
+        let stage = nullblood.act.Stage.open(mut gpu, film, take.from, w.seed % 10, (w.seed / 10 % 10000).to_f32() * 0.01, ${LOW})
         let real = ${game}.Real.open(mut stage.s, take.name)
         Picture { stage: move stage, real: move real }
     }
@@ -169,7 +172,7 @@ export const LOW = 0.22
 export async function realPictures(game, name, at, view, high, size) {
   const { openGame } = await import('./browser.mjs')
   const takes = takesOf(game), n = takes.findIndex(t => t.name === name), { from } = takes[n]
-  const { browser, page, errors } = await openGame(`motionreal${game}`, { size, scale: 1.5, query: `paused&seed=${n + view * 100 + Math.round(high * 100) * 1000}&quality=2` })
+  const { browser, page, errors } = await openGame(`motionreal${game}`, { size, scale: 1.5, query: `paused&seed=${realSeed(n, view, high)}&quality=2` })
   try {
     // Cloth and smooth edges need the pictures before.
     const lead = Math.min(from, 40)

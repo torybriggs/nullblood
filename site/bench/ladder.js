@@ -14,7 +14,7 @@ const BUDGET = 16.7
  */
 export async function particles() {
   const { createDecoder } = await import('/spin/gpu.js')
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }) ?? await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
   const names = ['maxStorageBufferBindingSize', 'maxBufferSize']
   const device = await adapter.requestDevice({
     requiredFeatures: ['timestamp-query'].filter((f) => adapter.features.has(f)),
@@ -93,7 +93,7 @@ function newShader() {
 
 /** Does the browser compile pipelines at the same time? Each part runs two times, in turns, to show the noise. */
 export async function compiler() {
-  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
+  const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }) ?? await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })
   const device = await adapter.requestDevice()
   const COUNT = 8
   const make = () => {

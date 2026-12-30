@@ -8,11 +8,13 @@ import { pack, records, unpack } from '../visit.js'
 import { gather, keepBuild } from '../../tools/lib/visits.mjs'
 
 const finger = (tick, id, x, down = true, width = 951) => [tick, id, x, 0.5, width, 537, down]
-const events = [[0, ':lost', true], finger(3, 1, 0.1), finger(4, 1, 0.12345), finger(4, 2, 0.9), finger(5, 1, 0.2), [5, 'KeyW', true], finger(6, 1, 0.3, true, 537), finger(7, 1, 0.3, true, 537), finger(9, 1, 0.3, false, 537), finger(9, 2, 0.8), [9, 'screen', [1, 2, 3, 0, 0, 0, 0]]]
+const events = [[0, ':lost', true], finger(3, 1, 0.1), finger(4, 1, 0.12345), finger(4, 2, 0.9), finger(5, 1, 0.2), [5, 'KeyW', true], finger(6, 1, 0.3, true, 537), finger(7, 1, 0.3, true, 537), finger(9, 1, 0.3, false, 537), finger(9, 2, 0.8), [9, 'screen', [1, 2, 3, 0, 0, 0, 0]],
+  [...finger(10, 1, 0.4), true], [...finger(11, 1, 0.5), true], finger(12, 1, 0.5)] // The mouse, and then a finger with the same number.
 
 test('a packed log gives the same events, and a move is short', () => {
   assert.deepEqual(unpack(pack(events)), events)
   assert.deepEqual(pack(events)[2], [4, 1, 0.12345, 0.5])
+  assert.deepEqual(pack(events).slice(-3).map((e) => e.length), [8, 4, 7])
 })
 
 test('each part of a long visit can be read alone, and a part that comes two times counts one time', () => {

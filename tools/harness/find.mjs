@@ -34,7 +34,7 @@ export async function explain(info, events, tick) {
   return {
     tick, seconds: +(tick / 60).toFixed(2), hash: sim.hash(),
     changed: all.length > 1 ? changes(all[0].state, state) : [],
-    down: [...input.down, ...input.named.map((s) => `:${s.name}=${s.value}`), ...input.pointers.map((p) => `finger ${p.id} at ${p.at.x.toFixed(2)},${p.at.y.toFixed(2)}`)],
+    down: [...input.down, ...input.named.map((s) => `:${s.name}=${s.value}`), ...input.pointers.map((p) => `${p.mouse ? 'mouse' : 'finger'} ${p.id} at ${p.at.x.toFixed(2)},${p.at.y.toFixed(2)}`)],
     lastInput: events.filter((e) => e[0] < tick).slice(-4),
   }
 }

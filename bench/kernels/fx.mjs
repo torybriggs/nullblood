@@ -20,7 +20,7 @@ try {
   await page.goto('http://localhost/')
   console.log(browser.version(),await page.evaluate(async () => {
     const {createDecoder} = await import('/gpu.js')
-    const adapter = await navigator.gpu.requestAdapter()
+    const adapter = await navigator.gpu.requestAdapter() ?? await navigator.gpu.requestAdapter()
     const timed = adapter.features.has('timestamp-query')
     const device = await adapter.requestDevice({requiredFeatures: timed ? ['timestamp-query'] : []})
     // Retain the benchmark texture only for a read after the timed draws.

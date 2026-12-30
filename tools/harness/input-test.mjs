@@ -37,12 +37,18 @@ try {
   const touchPoints = [{ id: 1, x: 40, y: 240 }, { id: 2, x: 300, y: 300 }]
   await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints })
   const fingers = await page.evaluate(() => { nullblood.step(); return nullblood.snapshot().input.pointers })
-  assert.equal(fingers.length, 2)
+  assert.deepEqual(fingers.map((p) => p.mouse), [undefined, undefined])
   assert.ok(Math.abs(fingers[1].at.px - 300) < 0.01, `finger at ${fingers[1].at.px}`)
   await client.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+  // The mouse in the same run: a move and a press before a tick, and the release after it.
+  await page.mouse.move(100, 200)
+  await page.mouse.down()
+  const clicked = await page.evaluate(() => { nullblood.step(); return nullblood.snapshot().input.pointers.at(-1) })
+  assert.deepEqual([clicked.mouse, clicked.held], [true, true])
+  await page.mouse.up()
   const log = await page.evaluate(() => { nullblood.step(); return nullblood.log() })
   assert.deepEqual(log.final.input.pointers, [])
-  assert.deepEqual(log.events.map(e => e[0]), [...Array(10).fill(0), 1, 1, 1, 1, 1, 1]) // Each cancelled finger is `:lost` on, `:lost` off, and up.
+  assert.deepEqual(log.events.map(e => e[0]), [...Array(10).fill(0), 1, 1, 1, 1, 1, 1, 1, 1, 2]) // The mouse: two and one. Each cancelled finger is `:lost` on, `:lost` off, and up.
   // Play the recorded browser events again, including the cancel between ticks.
   const node = await nodeGame({ ...log, device: 'phone' })
   const replay = advance({ start: 0, stop: log.ticks, events: log.events }, node)
@@ -65,5 +71,5 @@ try {
   })
   assert.deepEqual(pad, [[':padX=-0.81', true], ['PadA', true], ['PadLeft', true], [':padX=0', true], ['PadA', false], ['PadLeft', false]])
   assert.deepEqual(errors, [])
-  console.log(`Spin input, tick 1, idle ${empty.hash}, both arrows ${both.hash}, Ctrl, blur, two contacts, replay and gamepad mock passed`)
+  console.log(`Spin input, tick 1, idle ${empty.hash}, both arrows ${both.hash}, Ctrl, blur, two contacts, the mouse, replay and gamepad mock passed`)
 } finally { await browser.close() }

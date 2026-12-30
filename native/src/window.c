@@ -257,6 +257,7 @@ static void report(const char *place) {
 static bool open_window(void) {
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // A touch is a touch, and not a mouse too.
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+    SDL_SetHint(SDL_HINT_PEN_TOUCH_EVENTS, "0"); // A pen comes as a mouse only. `input.c` knows it by its number.
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) return false;
     SDL_Rect room = {0, 0, 1280, 800};
     SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &room);

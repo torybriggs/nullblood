@@ -53,7 +53,7 @@ export async function openPort(query) {
 
 /** The calibration needs a device. The original has none, so both games use this one. */
 async function clockOf() {
-  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }) ?? await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
   if (!adapter?.features.has('timestamp-query')) return undefined
   const device = await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] })
   const calibration = createCalibration(device)

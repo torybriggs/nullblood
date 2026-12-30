@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF']) process.env[name] = '/dev/null' // These tests run in a proof, and beside a quiet window.
+for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF', 'ICHOR_HEAT', 'MAC_HEAT']) process.env[name] = '/dev/null' // These tests run in a proof, beside a quiet window, and on a warm computer.
+process.env.DISK_FREE = '1000'
 const cpu = fileURLToPath(new URL('../../tools/cpu', import.meta.url))
 
 function machine(t, more = { CPU_COUNT: '1' }) {
@@ -53,6 +54,75 @@ test('two jobs while a proof runs, and none starts in a quiet window that has no
   mark('quiet', `${soon} 999999`) // A dead owner holds no window.
   await until(() => lines().includes('+c'))
   free(); await end()
+})
+test('no job starts on a hot computer. It says so at once, it starts a while after the heat, and the job that runs goes on', async (t) => {
+  const { dir, job, lines, until, free, end } = machine(t, { CPU_COUNT: '2' })
+  const heat = join(dir, 'heat'), says = (level) => writeFileSync(heat, `${level}\n`)
+  await job('one', 'a')
+  says(2)
+  let text = ''
+  const child = spawn(cpu, ['sh', '-c', `echo +b >> ${join(dir, 'log')}`], { cwd: dir, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '2', TOOL_SELF: '1', MAC_HEAT: heat, ICHOR_HEAT: join(dir, 'hot'), HEAT_WAIT: '4', ICHOR_CPU: '' }, stdio: ['ignore', 'ignore', 'pipe'] })
+  t.after(() => child.kill('SIGKILL'))
+  child.stderr.on('data', (d) => { text += d })
+  const over = new Promise((done) => child.on('exit', done))
+  await until(() => text.includes('is hot'))
+  await new Promise((go) => setTimeout(go, 3000))
+  assert.deepEqual(lines(), ['+a'])
+  assert.equal(text.match(/is hot/g).length, 1)
+  const from = Date.now()
+  says(1)
+  await until(() => lines().includes('+b'))
+  assert.ok(Date.now() - from > 1000, 'the first cool moment is not the end')
+  assert.equal(await over, 0)
+  free(); await end()
+  assert.deepEqual(lines(), ['+a', '+b', '-a'])
+})
+test('a computer with no answer about its heat is not hot', (t) => {
+  const { dir } = machine(t)
+  for (const answer of ['', 'com.apple.system.thermalpressurelevel', '1']) {
+    writeFileSync(join(dir, 'heat'), answer)
+    assert.equal(spawnSync(cpu, ['echo', 'ran'], { cwd: dir, encoding: 'utf8', timeout: 8000, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '1', TOOL_SELF: '1', ICHOR_CPU: '', MAC_HEAT: join(dir, 'heat') } }).stdout, 'ran\n')
+  }
+})
+test('a failed question about the heat gives no level', (t) => {
+  const { dir } = machine(t), os = fileURLToPath(new URL('../../tools/lib/os.sh', import.meta.url))
+  const level = (says) => {
+    writeFileSync(join(dir, 'notifyutil'), `#!/bin/sh\necho '${says}'\n`, { mode: 0o755 })
+    return spawnSync('sh', ['-euc', `. "${os}"; heat_level`], { encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).stdout.trim()
+  }
+  assert.equal(level('com.apple.system.thermalpressurelevel: Failed with code 9'), '')
+  assert.equal(level('Failed with code 9'), '')
+  assert.equal(level('com.apple.system.thermalpressurelevel 2'), process.platform === 'darwin' ? '2' : '')
+})
+test('a full disk stops a new job with the reason, and the limit is a value of git', (t) => {
+  const { dir } = machine(t)
+  const run = (free, limit) => spawnSync(cpu, ['echo', 'ran'], { cwd: dir, encoding: 'utf8', env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '1', TOOL_SELF: '1', ICHOR_CPU: '', DISK_WAIT: '1', DISK_FREE: free,
+    ...(limit && { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'nullblood.freeDisk', GIT_CONFIG_VALUE_0: limit }) } })
+  const stopped = run('39', '40')
+  assert.deepEqual([stopped.status, stopped.stdout], [1, ''])
+  assert.match(stopped.stderr, /^The disk has 39 GB free, and a heavy job needs 40 GB\. Make space with `tools\/clean`.*\nSTOP: /)
+  assert.deepEqual(readdirSync(join(dir, 'slots.queue')), []) // It leaves no ticket for the jobs behind it.
+  assert.equal(run('40', '40').stdout, 'ran\n')
+  assert.equal(run('4', 'much').status, 1) // A wrong limit is the usual one: 5 GB.
+  assert.equal(run('5', 'much').stdout, 'ran\n')
+})
+test('a job that the disk stops waits behind no other job, and it holds no other job', async (t) => {
+  const { dir, job, lines, until, free, end } = machine(t)
+  await job('one', 'a')
+  const heat = join(dir, 'heat')
+  writeFileSync(heat, '3\n')
+  const env = { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '1', TOOL_SELF: '1', ICHOR_CPU: '' }
+  // Also on a hot computer, and behind a job that runs.
+  const stopped = spawnSync(cpu, ['echo', 'ran'], { cwd: dir, encoding: 'utf8', env: { ...env, DISK_FREE: '4', DISK_WAIT: '1', MAC_HEAT: heat } })
+  assert.deepEqual([stopped.status, stopped.stdout], [1, ''])
+  const child = spawn(cpu, ['true'], { cwd: dir, env: { ...env, DISK_FREE: '4', DISK_WAIT: '60' }, stdio: ['ignore', 'ignore', 'pipe'] })
+  t.after(() => child.kill('SIGKILL'))
+  await new Promise((go) => child.stderr.once('data', go))
+  await job('two', 'b')
+  free()
+  await until(() => lines().includes('-b'))
+  assert.equal(child.exitCode, null)
+  await end()
 })
 test('--list shows who runs and who waits, with the folder and the command', async (t) => {
   const { dir, job, free, end } = machine(t)

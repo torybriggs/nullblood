@@ -8,8 +8,8 @@ const PART = 1000
 export function pack(events) {
   const last = new Map()
   return events.map((e) => {
-    if (e.length !== 7) return e
-    const [tick, id, x, y, width, height, down] = e, size = [width, height, down].join()
+    if (e.length < 7) return e
+    const [tick, id, x, y, ...rest] = e, size = rest.join()
     if (last.get(id) === size) return [tick, id, x, y]
     last.set(id, size)
     return e
@@ -20,7 +20,7 @@ export function pack(events) {
 export function unpack(events) {
   const last = new Map()
   return events.map((e) => {
-    if (e.length === 7) last.set(e[1], e.slice(4))
+    if (e.length >= 7) last.set(e[1], e.slice(4))
     return e.length === 4 ? [...e, ...last.get(e[1])] : e
   })
 }

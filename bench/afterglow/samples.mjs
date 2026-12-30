@@ -10,7 +10,7 @@ const server = spawn(join(root, 'tools/serve'), [`${port}`], { stdio: 'ignore' }
 process.once('exit', () => server.kill())
 await new Promise((r) => setTimeout(r, 400))
 const rows = await withSafari(async ({ open, run }) => { await open(`http://localhost:${port}/bench/`); await new Promise((r) => setTimeout(r, 1000)); return run(FRAMES + `
-const ad = await navigator.gpu.requestAdapter(), d = await ad.requestDevice(); let err = ''; d.addEventListener('uncapturederror', (e) => { err ||= e.error.message })
+const ad = await navigator.gpu.requestAdapter() ?? await navigator.gpu.requestAdapter(), d = await ad.requestDevice(); let err = ''; d.addEventListener('uncapturederror', (e) => { err ||= e.error.message })
 const W = 1902, H = 1074
 const code = (io, use, loops) => \`struct O { @builtin(position) p: vec4f, \${io} }
 @vertex fn v(@builtin(vertex_index) i: u32) -> O { var o: O; let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); o.p = vec4f(q * 2.0 - 1.0, 0.05, 1.0); \${use[0]} return o; }

@@ -29,9 +29,11 @@ w.clock.world.slow_motion(80, 24, 14)            // 80/256 of the speed, hold, e
 ```blood
 let dt = p.time.advance(w.clock.fx.seconds(alpha))
 while w.events.next(mut p.reader) is .Some(e) { .. }      // each reader sees each event one time
-let part = w.clock.world.shown(alpha)                     // mix the last two places of a body. In a hit stop it shows the contact
+let part = w.clock.world.shown(alpha)                     // mix the last two places of a body, or a pose from a time: `t - 1 + part`
 ```
 
+- `Track.shown` shows the contact in a hit stop, and it stays there until the next step. On a slow layer it can go above 1, by less than the speed. The last movement then goes on until the next step is there, so slow motion is even. A body that lands can be a little too low in one of these pictures.
+  Do not cut a place or a pose at 1: the picture would wait and then jump. Cut a value that must not go too far, such as a color.
 - `Spring1`, `Spring2`, `Spring3`, `SpringAngle`: set `to`, call `step(SNAPPY, dt)`, add to `v` for a kick. Presets: `SNAPPY`, `SMOOTH`, `BOUNCY`, `HEAVY`.
 - `Tween` (`go`, `step`, `value`), `Ease` (31 curves), `RollUp` for a score, `Flash` for a hit object.
 - `Squash` (`set`, `land(speed)`, `scale2`, `scale3`): scale the drawing about the feet.

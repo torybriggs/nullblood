@@ -51,7 +51,7 @@ for (const block of [agent, terminal.join('\n')]) for (const file of block === a
 
 const WORLD = `@derive(std.Json)
 pub struct World {
-    seed: u32, t: u32 = 0, score: u32 = 0, ended: u32 = 0, best: u32 = 0, record: bool = false, kept: u32 = 0, x: f32 = 0.0, y: f32 = 0.0, yaw: f32 = 0.0, speed: f32 = 0.0, paused: bool = false
+    seed: u32, t: u32 = 0, score: u32 = 0, ended: u32 = 0, best: u32 = 0, record: bool = false, kept: u32 = 0, x: f32 = 0.0, y: f32 = 0.0, yaw: f32 = 0.0, speed: f32 = 0.0, paused: bool = false, glass: bool = false
 }`
 const TICK = `    fn tick(mut w: World, input: nullblood.Input) { w.t += 1; w.x += 3.0 * nullblood.DT * input.axis("move", .ArrowLeft, .ArrowRight, 0.0) }`
 const OPEN = `    fn open(seed: u32) -> World { World { seed } }\n    fn state(w: World) -> str { std.json.encode(w) }`

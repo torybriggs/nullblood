@@ -1,6 +1,6 @@
 # Input, touch and phone screens
 
-Contents: actions and axes, gamepads, the mouse, rumble, in a play script, limits, controls on the glass, the phone screens.
+Contents: actions and axes, gamepads, the mouse, rumble, in a play script, limits, controls on the glass, finger or mouse, the phone screens.
 
 ## Actions and axes
 
@@ -23,6 +23,7 @@ if input.away() { w.paused = true }                               // the page wa
 - `pressed` is true for one tick. A press during a hit stop is lost, if you do not keep it: `nullblood.feel.Latch` and `Buffer`.
 - Two actions on one region both fire. Give a button on the screen its own region, and leave that region out of the others.
 - `input.pointers` has each contact: `start`, `previous`, `at` with `x, y` (parts of the screen, 0 to 1) and `px, py` (CSS px). A released contact stays one tick.
+  `mouse` is true for the left button of a mouse, and false for a finger or a pen.
 - Keys are the names of `KeyboardEvent.code`: `.KeyW`, `.ShiftLeft`, `.Digit1`, `.F1`, `.Slash`, `.Numpad5`. The list: `Key` in `engine/core/input.blood`.
 - **M and P belong to the page:** M turns the sound off, and P opens the pause of the engine. A game that uses one of them says so with `Asks { letters: false }`, and then it gets both.
 - Do not use Control as a game key in a browser: Control and W together close the page on Windows and Linux.
@@ -70,12 +71,26 @@ In a play script: `20 mouseX=-8` moves the mouse 8 px in each of the 20 ticks, `
 
 ## Controls on the glass
 
-- The rules do not know the type of the device. Show the touch controls after the first contact, and hide them after the first key.
 - A button has 44 CSS px or more. `tools/screen <game>` finds each button and measures it. Keep it inside the insets of `canvas.safe`. The page has its own buttons in the top left and the bottom right corner,
   48 px in each direction. They hide in play and return after 4 s with no input, so keep these two corners free.
 - Act at the touch down, not at the release.
 - A stick that starts where the thumb lands is better than a fixed stick. Draw it under the thumb.
 - The play must be possible with one hand on `phone`, or the title says that it needs two.
+
+**A finger or the mouse?** A laptop with a touch screen has both, so do not guess it from the size of the screen. Each contact says what it is. Change when the player takes the other one:
+
+```blood tick
+if input.any_pressed() || input.on_mouse(false, []) { w.glass = false } // a key, a click or a held mouse that moves: hide the buttons
+if input.newest() is .Some(p) && !p.mouse { w.glass = true }     // a finger: show them
+for p in input.pointers {
+    if p.mouse && p.held { w.x = p.at.x }                         // the mouse aims at its own place
+}
+```
+
+- A game that holds the mouse asks for it only without the buttons: `Asks { mouse: !w.glass }`. So a click hides the buttons first, and then the browser gives the mouse.
+- A mouse that moves with no button gives no contact, only `input.cursor`. So the buttons go away at the first click, not at the first move.
+- A region of `action`, `stick` and `drag` also takes a click. A player with a mouse can use the buttons while they show.
+- In a play script a gesture is a finger. With `mouse` at its end it is the mouse: `1 tap .5,.8 mouse`, `40 drag .2,.7 .4,.6 mouse`. In Blood: `controls.pointer(1, x, y, width, height, true, true)`.
 
 A page with a few views has one button for them, at the top beside the corner. It shows an eye and the name of the view. It works with a finger, the mouse and a key.
 Examples: `games/labcrowd` and `games/labland`.

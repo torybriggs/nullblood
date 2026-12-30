@@ -7,6 +7,8 @@
 # `driver_gb` is all memory of the graphics driver in GB, and `mac_memory` is the part of the line of `memory` that only a Mac has.
 # `changed_at FILE` is the time of its last change, and `now_ms` is the time in ms: in one second many jobs can ask, and the number
 # of a process says nothing about their order.
+# `heat_level` is how hard the system holds the computer back because of heat: 0 is normal, 1 is moderate, 2 is heavy, and 3 and 4 are worse.
+# `pmset -g therm` said nothing at level 2 (M3 Max, 2026-12-30). Linux has no simple source for all computers, so it says nothing.
 # `lock_path NAME` is the path of a lock or of a folder with slots: `gpu.lock`, `cpu`. Each account of the computer has its own.
 # `git config nullblood.locks /tmp/our-` is another start of all names, and `git config nullblood.gpuLock FILE` shares the GPU with another project.
 lock_path() {
@@ -29,6 +31,7 @@ Darwin*)
   driver_gb() { ioreg -r -c IOAccelerator -d 1 2>/dev/null | sed -nE 's/.*"Alloc system memory"=([0-9]+).*/\1/p' | awk '{ s += $1 } END { printf "%.1f", s / 2 ^ 30 }'; }
   mac_memory() { echo "driver=$(driver_gb) compressor=$(vm_stat 2>/dev/null | awk '/page size of/ { page = $8 } /occupied by compressor/ { printf "%.1f", $5 * page / 2 ^ 30 }') "; }
   processor_used() { iostat -n 0 -w "$1" -c 2 | tail -n 1 | awk '{ print 100 - $3 }'; }
+  heat_level() { notifyutil -g com.apple.system.thermalpressurelevel 2>/dev/null | awk '$1 == "com.apple.system.thermalpressurelevel" { print $2 }' || true; } # "Failed with code 9" is no level.
   load_now() { sysctl -n vm.loadavg | cut -d' ' -f2; }
   changed_at() { stat -f '%Sm' -t '%m-%d %H:%M' "$1"; }
   now_ms() { perl -MTime::HiRes=time -e 'printf "%d", 1000 * time'; }
@@ -50,6 +53,7 @@ Darwin*)
   driver_gb() { echo 0; }
   mac_memory() { :; }
   processor_used() { { head -n 1 /proc/stat; sleep "$1"; head -n 1 /proc/stat; } | awk '{ all = 0; for (i = 2; i <= 9; i++) all += $i; idle = $5 + $6; if (NR == 1) { a = all; b = idle } else print (all > a ? int(100 - 100 * (idle - b) / (all - a)) : 0) }'; }
+  heat_level() { :; }
   load_now() { cut -d' ' -f1 /proc/loadavg; }
   changed_at() { date -r "$1" '+%m-%d %H:%M'; }
   now_ms() { date +%s%3N; }

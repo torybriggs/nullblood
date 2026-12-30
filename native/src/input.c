@@ -65,7 +65,7 @@ static void range(Range *r, const char *name, float value) {
 // ---- Mouse and touch ----
 
 typedef struct { bool down; float x, y; } Contact;
-enum { MOUSE = 1, FIRST_FINGER = 2, FINGERS = 10 };
+enum { MOUSE = 1, PEN = 2, FIRST_FINGER = 3, FINGERS = 10 };
 static Contact contacts[FIRST_FINGER + FINGERS];
 static SDL_FingerID fingers[FINGERS];
 static bool mouse_held;
@@ -75,7 +75,7 @@ static float points_wide = 1, points_high = 1;
 
 static void contact(int id, float x, float y, bool down) {
     contacts[id] = (Contact){down, x, y};
-    game_pointer(id, x, y, points_wide, points_high, down);
+    game_pointer(id, x, y, points_wide, points_high, down, id == MOUSE);
 }
 
 static void mouse_button(int button, bool down) {
@@ -175,7 +175,9 @@ void input_event(SDL_Window *window, const SDL_Event *e) {
         break;
     case SDL_EVENT_KEY_UP: key(e->key.scancode, false); break;
     case SDL_EVENT_MOUSE_MOTION:
-        if (!mouse_held) contact(MOUSE, e->motion.x / w, e->motion.y / h, contacts[MOUSE].down);
+        // A pen is a finger for the game, as in the browser, also while the game holds the mouse.
+        if (e->motion.which == SDL_PEN_MOUSEID) contact(PEN, e->motion.x / w, e->motion.y / h, contacts[PEN].down);
+        else if (!mouse_held) contact(MOUSE, e->motion.x / w, e->motion.y / h, contacts[MOUSE].down);
         else {
             motion("mouseX", e->motion.xrel * points);
             motion("mouseY", e->motion.yrel * points);
@@ -183,7 +185,8 @@ void input_event(SDL_Window *window, const SDL_Event *e) {
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (e->button.button == SDL_BUTTON_LEFT && !mouse_held) contact(MOUSE, e->button.x / w, e->button.y / h, e->button.down);
+        if (e->button.which == SDL_PEN_MOUSEID) { if (e->button.button == SDL_BUTTON_LEFT) contact(PEN, e->button.x / w, e->button.y / h, e->button.down); }
+        else if (e->button.button == SDL_BUTTON_LEFT && !mouse_held) contact(MOUSE, e->button.x / w, e->button.y / h, e->button.down);
         else mouse_button(e->button.button, e->button.down);
         break;
     case SDL_EVENT_MOUSE_WHEEL: motion("wheel", -e->wheel.y); break; // SDL: up is positive. The game: 1 is one step down.

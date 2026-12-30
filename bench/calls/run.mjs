@@ -16,7 +16,7 @@ if (process.argv.includes('--build')) {
 const { browser, page, errors } = await openGame('spin') // For the host modules and the secure page.
 const result = await page.evaluate(async () => {
   const { createDecoder } = await import('/spin/gpu.js')
-  const adapter = await navigator.gpu.requestAdapter()
+  const adapter = await navigator.gpu.requestAdapter() ?? await navigator.gpu.requestAdapter()
   const device = await adapter.requestDevice()
   device.addEventListener('uncapturederror', (e) => console.error(e.error.message))
   // Keep the objects that the decoder makes, so the direct calls use the same ones.

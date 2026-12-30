@@ -101,6 +101,13 @@ test('a worker answers each job, also with no GPU, with no device and with a bad
   }
 })
 
+test('a worker asks a second time for the GPU: Chrome on Linux gives nothing directly after its start', async () => {
+  let asked = 0
+  const device = { createShaderModule: () => 'S', createPipelineLayout: () => 'L', createRenderPipelineAsync: async () => { asked += 10 }, destroy() {} }
+  await compiler({ requestAdapter: async () => ++asked === 1 ? null : { requestDevice: async () => device } }, job, { end: true })
+  assert.equal(asked, 12)
+})
+
 test('a worker makes each part one time, compiles the pipeline and destroys its device', async () => {
   const log = []
   const device = { createShaderModule: () => { log.push('shader'); return 'S' }, createPipelineLayout: () => { log.push('layout'); return 'L' }, createRenderPipelineAsync: async (d) => { log.push(JSON.stringify(d)) }, destroy: () => log.push('destroy') }

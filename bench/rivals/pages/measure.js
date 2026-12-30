@@ -34,7 +34,7 @@ export async function measure({ frame, device, info }) {
   await done()
   // Serial pass: CPU update + submit + GPU completion, with no frame overlap.
   const serial = await run(async () => { const a = performance.now(); frame(i++); await done(); return performance.now() - a }, 300, 4000)
-  const a = await navigator.gpu.requestAdapter()
+  const a = await navigator.gpu.requestAdapter() ?? await navigator.gpu.requestAdapter()
   return {
     ...info, firstFrameMs: +firstFrameMs.toFixed(1),
     adapter: { vendor: a.info.vendor, architecture: a.info.architecture, fallback: a.info.isFallbackAdapter },

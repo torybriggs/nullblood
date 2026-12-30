@@ -14,7 +14,7 @@ test('the locks are neutral, a setting moves them, and two holders of one path w
   t.after(() => { for (const job of jobs) try { process.kill(-job.pid, 'SIGKILL') } catch {} rmSync(dir, { recursive: true, force: true }) })
   mkdirSync(join(repo, 'tools'), { recursive: true })
   for (const name of ['gpu', 'lib']) cpSync(join(tools, name), join(repo, 'tools', name), { recursive: true })
-  const env = { ...process.env, TOOL_SELF: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', QUIET_WAIT: '0', ICHOR_QUIET: join(dir, 'quiet'), ICHOR_PROOF: join(dir, 'proof') }
+  const env = { ...process.env, TOOL_SELF: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', QUIET_WAIT: '0', MAC_HEAT: '/dev/null', ICHOR_HEAT: '/dev/null', ICHOR_QUIET: join(dir, 'quiet'), ICHOR_PROOF: join(dir, 'proof') }
   // A hook of git gives its own repository to its children.
   for (const name of Object.keys(env)) if (/^GPU_|^ICHOR_GPU|^GIT_(?!CONFIG_)/.test(name)) delete env[name]
   const git = (...args) => assert.equal(spawnSync('git', args, { cwd: repo, env }).status, 0)

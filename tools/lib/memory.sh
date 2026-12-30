@@ -1,7 +1,8 @@
 #!/bin/sh
 # The memory of this computer, one line in GB: `. tools/lib/os.sh; . tools/lib/memory.sh; memory`, or `sh tools/lib/memory.sh`.
 # `disk` is the free disk. `driver` is all memory of the graphics driver. `footprint` and the Activity Monitor do not show the canvases and buffers in it.
-disk_gb() { df -k "$HOME" | awk 'NR == 2 { printf "%.0f", $4 / 1048576 }'; }
+disk_gb() { df -Pk "$HOME" 2>/dev/null | awk 'NR == 2 { printf "%d", $4 / 1048576 }'; }
+free_disk() { echo "${DISK_FREE:-$(disk_gb)}"; }
 memory() {
   echo "$(mac_memory)swap=$(swap_used | awk '{ printf "%.1f", $1 }') free=$(memory_free)% disk=$(disk_gb)GB"
 }
@@ -26,6 +27,50 @@ free_memory() { echo "${MAC_FREE:-$(memory_free)}"; }
 tight() { echo "$(free_memory) ${MAC_SWAP:-$(swap_used)}" | awk '{ exit !($1 < 40 || $2 > 4) }'; }
 browsers() { if tight; then echo 1; else echo 3; fi; }
 jobs_now() { if tight || proof || full "$1"; then echo 2; else echo 3; fi; }
+# May a new heavy job start? No on a hot computer, and no on a full disk. The jobs that run go on. `git config nullblood.freeDisk 40` is another limit
+# for the disk, in GB. It says the reason one time. Heat ends by itself, so the caller waits. A full disk does not: after DISK_WAIT seconds the job stops.
+# MAC_HEAT is a file with the level in place of that of the system, and DISK_FREE is a false number, for a test.
+heat() {
+  level=$(if [ -n "${MAC_HEAT:-}" ]; then cat "$MAC_HEAT"; else heat_level; fi 2>/dev/null || true)
+  case $level in '' | *[!0-9]*) echo 0 ;; *) echo "$level" ;; esac
+}
+# Hot from level 2 until 10 s after it (HEAT_WAIT). The file has the time of the last look at that level, for all jobs together.
+HEAT=${ICHOR_HEAT:-$(lock_path heat)}
+hot() {
+  now=$(date +%s)
+  if [ "$(heat)" -ge 2 ]; then echo "$now" 2>/dev/null > "$HEAT" || true; return 0; fi
+  { read -r last < "$HEAT"; } 2>/dev/null || last=0
+  [ $((now - ${last:-0})) -lt "${HEAT_WAIT:-10}" ]
+}
+cool() {
+  hot || return 0
+  [ -n "${said_hot:-}" ] || echo 'The computer is hot, so no new heavy job starts. This one waits until it is cooler. `tools/cpu --list` and `tools/gpu --list` show the jobs that run.' >&2
+  said_hot=1
+  return 1
+}
+# answer AGE QUESTION: asks `cool` or `may_start`. A look costs 40 ms, so an answer holds for 2 s, and a yes holds for AGE seconds.
+looked=0 good=
+answer() {
+  age=$(($(date +%s) - looked))
+  if [ $age -lt 2 ] || { [ -n "$good" ] && [ $age -lt "$1" ]; }; then [ -n "$good" ]; return; fi
+  looked=$(date +%s) good=
+  ! "$2" || good=1
+  [ -n "$good" ]
+}
+disk_limit() { limit=$(setting nullblood.freeDisk || true); case $limit in '' | *[!0-9]*) echo 5 ;; *) echo "$limit" ;; esac; }
+may_start() {
+  left=$(free_disk) limit=$(disk_limit)
+  if [ "${left:-$limit}" -lt "$limit" ]; then # No answer from the system is no reason to stop.
+    if [ -z "${full_since:-}" ]; then
+      full_since=$(date +%s)
+      echo "The disk has $left GB free, and a heavy job needs $limit GB. Make space with \`tools/clean\`, or set another limit: \`git config nullblood.freeDisk 5\`. This job stops in ${DISK_WAIT:-10} s." >&2
+    fi
+    [ $(($(date +%s) - full_since)) -lt "${DISK_WAIT:-10}" ] || { echo "STOP: the disk still has only $left GB free." >&2; exit 1; }
+    return 1
+  fi
+  full_since=
+  cool
+}
 # A quiet window is for measurements: `tools/gpu --quiet`. In it no processor job starts, and no proof. A proof that runs goes to its end first.
 # After a window there is none for 5 minutes, so that merges and builds continue. The file of a window or of a proof has its end and its owner, and it counts only while both hold.
 QUIET=${ICHOR_QUIET:-$(lock_path quiet)} PROOF=${ICHOR_PROOF:-$(lock_path proof)}

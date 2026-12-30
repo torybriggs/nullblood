@@ -15,7 +15,7 @@ export function readLog(file, game) {
   let last = 0
   for (const e of log.events) {
     const key = e.length === 3 && typeof e[1] === 'string' && e[1].length <= 64
-    const pointer = e.length === 7 && Number.isInteger(e[1]) && e.slice(2, 6).every(Number.isFinite) && e[4] > 0 && e[5] > 0
+    const pointer = (e.length === 7 || (e.length === 8 && typeof e[6] === 'boolean')) && Number.isInteger(e[1]) && e.slice(2, 6).every(Number.isFinite) && e[4] > 0 && e[5] > 0
     const valid = ((key || pointer) && typeof e.at(-1) === 'boolean') || (key && Number.isFinite(e[2]))
       || (e.length === 3 && e[1] === 'screen' && e[2]?.length === 7 && e[2].every(Number.isFinite))
     if (!valid || !Number.isInteger(e[0]) || e[0] < last || e[0] > log.ticks) {

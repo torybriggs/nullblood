@@ -19,7 +19,7 @@
     X(void, draw, (uint64_t, float)) \
     X(void, resize, (uint64_t, const float *, size_t)) \
     X(void, key, (uint64_t, const uint8_t *, size_t, bool)) \
-    X(void, pointer, (uint64_t, uint32_t, float, float, float, float, bool)) \
+    X(void, pointer, (uint64_t, uint32_t, float, float, float, float, bool, bool)) \
     X(bool, tune, (uint64_t, const uint8_t *, size_t, float)) \
     X(void, result, (uint64_t, uint32_t, const uint32_t *, size_t)) \
     X(void, pace_start, (uint64_t, float)) \
@@ -119,8 +119,8 @@ void game_pulse(const char *code) { game_key(code, true); game_key(code, false);
 void game_result(uint32_t id, const uint32_t *words, size_t count) { CALL(result, handle, id, words, count); }
 void game_pace_start(float ms) { CALL(pace_start, handle, ms); }
 void game_recall(const char *saved, size_t size) { CALL(recall, handle, (const uint8_t *)saved, size); }
-void game_pointer(uint32_t id, float x, float y, float width, float height, bool down) {
-    CALL(pointer, handle, id, x, y, width, height, down);
+void game_pointer(uint32_t id, float x, float y, float width, float height, bool down, bool mouse) {
+    CALL(pointer, handle, id, x, y, width, height, down, mouse);
 }
 
 bool game_tune(const char *name, float value) {

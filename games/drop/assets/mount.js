@@ -131,7 +131,7 @@ async function start(element, { program = '../game.wasm', piece = 1, rest = REST
 
   const file = fetch(new URL(program, import.meta.url), { signal }).then((r) => { if (!r.ok) throw Error(`${program}: ${r.status}`); return r.arrayBuffer() })
   file.catch(() => {}) // The wait below reports it.
-  const adapter = await navigator.gpu.requestAdapter()
+  const adapter = await navigator.gpu.requestAdapter() ?? await navigator.gpu.requestAdapter()
   signal.throwIfAborted()
   if (!adapter) throw Error('no GPU')
   const device = await adapter.requestDevice({ requiredFeatures: timing && adapter.features.has('timestamp-query') ? ['timestamp-query'] : [] })
@@ -227,7 +227,7 @@ function touch(place, game, hover, turns) {
   const free = (e) => hover && e.pointerType === 'mouse'
   const send = (e, down) => {
     const { left, top, width, height } = place.getBoundingClientRect()
-    if (width && height) game.pointer(1, (e.clientX - left) / width, (e.clientY - top) / height, width, height, down)
+    if (width && height) game.pointer(1, (e.clientX - left) / width, (e.clientY - top) / height, width, height, down, !hover && e.pointerType === 'mouse')
   }
   place.addEventListener('pointerenter', (e) => { if (free(e) && held === undefined) { held = e.pointerId; over = true; send(e, true) } })
   place.addEventListener('pointerleave', (e) => { if (free(e) && held === e.pointerId) { held = undefined; over = false; send(e, false) } })

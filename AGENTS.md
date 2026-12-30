@@ -63,7 +63,7 @@ Each step must pass before the next one. Say in your report which of them you ra
 - The engine and the games are pure packages: `Dep { name: "nullblood" }`, with no `allow_ffi` and no `ffi:`.
 - `web/` and `dist/` are generated. Edit `games/<name>/`, then `tools/build`.
 - A Blood block in `skills/nullblood` says where it belongs (` ```blood draw `), and `tools/native-tests --documents` compiles it. A changed public name of the engine changes these pages in the same commit.
-- Put `tools/cpu` before each heavy processor job; `tools/test` does it itself. One heavy job at a time. `tools/cpu --list` and `tools/gpu --list` show whose job runs.
+- Put `tools/cpu` before each heavy processor job; `tools/test` does it itself. It waits when the computer is too hot, and it stops when the disk is almost full. One heavy job at a time. `tools/cpu --list` and `tools/gpu --list` show whose job runs.
 - A measurement needs the GPU alone: `tools/gpu <command>`, one minute or less. `tools/shot` and `tools/play` share it by themselves, so a time from them is not valid.
 - Open WebKit with `withSafari` in `tools/lib/safari.mjs`, not with `safaridriver`: the driver leaves the memory of each test page in the Safari of the person at the Mac.
 - Mobile web is a first-class target: a modern iPhone. A game must fit its small screen and one thumb (`docs/devices.md`).

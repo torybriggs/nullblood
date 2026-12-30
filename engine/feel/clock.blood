@@ -2,14 +2,14 @@
 ///
 /// The step size never changes. A slow layer runs fewer ticks, so its rules stay exact:
 /// `if w.clock.world.steps { move everything }`.
-/// A view must blend two steps with `Track.alpha`, and a camera must move in each tick. Without
+/// A view must blend two steps with `Track.shown`, and a camera must move in each tick. Without
 /// this, slow motion looks like lost frames.
 namespace nullblood.feel
 
 /// Full speed. Speeds are parts of 256, so that they add up without a rounding error.
 pub const FULL: u32 = 256
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Track {
     /// True if this layer runs in this tick.
     pub steps: bool = true
@@ -23,11 +23,18 @@ pub struct Track {
     ease: u32 = 0
     eased: u32 = 0
     part: u32 = 0
+    /// A stop came after the last step, so the picture is at the end of that step already. Not in the JSON when it is not so.
+    @std.Json(omit_empty: true) ahead: Option<bool> = .None
 }
 
 /// Stops the layer for `ticks`. A longer stop wins; stops do not add up.
 /// Light hit 3, hit 6, heavy hit 10, kill 12 to 20.
-pub fn Track.stop(mut t: Track, ticks: u32) { if ticks > t.freeze { t.freeze = ticks } }
+pub fn Track.stop(mut t: Track, ticks: u32) {
+    if ticks > t.freeze {
+        t.freeze = ticks
+        t.ahead = .Some(true)
+    }
+}
 
 /// Slow motion: speed `slow` (of 256) for `hold` ticks, and then back to full speed in `ease` ticks.
 pub fn Track.slow_motion(mut t: Track, slow: u32, hold: u32, ease: u32) {
@@ -46,8 +53,15 @@ pub fn Track.rate(t: Track) -> u32 {
     t.speed * now / FULL
 }
 
-pub fn Track.tick(mut t: Track) {
+/// How far this layer goes in the next tick. After slow motion a part of a step is left. At full speed it goes away in at most 8 ticks,
+/// and there is still one step in each tick. If it stayed, each later picture would be that part ahead of the last step.
+priv fn Track.pace(t: Track) -> u32 {
     let rate = t.rate()
+    if rate == FULL { FULL - std.num.min(t.part, FULL / 8) } else { rate }
+}
+
+pub fn Track.tick(mut t: Track) {
+    let rate = t.pace()
     if t.freeze > 0 { t.freeze -= 1 }
     else if t.hold > 0 { t.hold -= 1 }
     else if t.eased > 0 { t.eased -= 1 }
@@ -58,23 +72,28 @@ pub fn Track.tick(mut t: Track) {
     t.time += rate.to_u64()
     t.part += rate
     t.steps = t.part >= FULL
-    if t.steps { t.part -= FULL }
+    if t.steps {
+        t.part -= FULL
+        t.ahead = .None
+    }
 }
 
-/// The part of the next step of this layer that has passed. Use it in `draw` in place of `alpha`.
+/// The part of the next step of this layer that has passed. In a stop it stands one step before the contact, so most pictures use `Track.shown`.
 pub fn Track.alpha(t: Track, alpha: f32) -> f32 {
-    (t.part.to_f32() + alpha * t.rate().to_f32()) / FULL.to_f32()
+    (t.part.to_f32() + alpha * t.pace().to_f32()) / FULL.to_f32()
 }
 
-/// `Track.alpha` for a picture that shows the contact: in a stop it is 1, so the picture stands at the tick that called `stop`, and not one tick before it.
+/// Where the picture is between the last two steps of this layer. Use it in `draw` in place of `alpha`, for a mix of two states and for a pose from a time (`t - 1 + shown`).
+/// A stop shows the contact: from the tick that called `stop` until the next step it is 1.
+/// On a slow layer a step can end between two ticks. Then this goes above 1, by less than the speed, and the last movement goes on until the next step is there: a cut at 1 would wait and then jump.
+/// So a body that lands can be a little too low in one picture of slow motion. Cut the value yourself where it must not go too far, such as a color.
 pub fn Track.shown(t: Track, alpha: f32) -> f32 {
-    if t.freeze > 0 || !t.steps && t.rate() == FULL { return 1.0 }
-    std.f32.min(t.alpha(alpha), 1.0)
+    if t.ahead is .Some(_) { 1.0 } else { t.alpha(alpha) }
 }
 
 /// The time of this layer in seconds, for `ViewTime.advance`.
 pub fn Track.seconds(t: Track, alpha: f32) -> f64 {
-    (t.time.to_f64() + (alpha * t.rate().to_f32()).to_f64()) / (FULL * nullblood.TICK_RATE).to_f64()
+    (t.time.to_f64() + (alpha * t.pace().to_f32()).to_f64()) / (FULL * nullblood.TICK_RATE).to_f64()
 }
 
 /// The four layers. A hit stops `world`, and shake and sparks go on in `fx`.

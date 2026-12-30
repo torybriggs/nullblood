@@ -60,7 +60,7 @@ For an empty shader cache on a Mac, start the program in an app with a new `CFBu
 | `open SEED QUALITY WIDTH HEIGHT SCALE [TOP RIGHT BOTTOM LEFT]` | A new run. Width and height are pixels. |
 | `step TICKS` | Moves the game. The clock stands still between two commands. |
 | `key CODE 1` or `key CODE 0` | A key goes down or up. The names are those of `Input`. |
-| `pointer ID X Y WIDTH HEIGHT DOWN` | A contact. X and Y are 0 to 1. |
+| `pointer ID X Y WIDTH HEIGHT DOWN [MOUSE]` | A contact. X and Y are 0 to 1. `MOUSE` is 1 for the mouse. |
 | `draw ALPHA`, then `shot FILE.png` | Draws and writes the picture. |
 | `snap` | The tick, the input, the full state and a hash of all commands so far. |
 | `bench FRAMES` | Times of the processor and of the full frame. |

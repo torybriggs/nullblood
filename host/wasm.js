@@ -122,8 +122,8 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
     step: (ticks) => guard(() => e.nullblood_step(game, ticks)),
     ticks: () => guard(() => Number(e.nullblood_ticks(game))),
     dropped: () => guard(() => Number(e.nullblood_dropped(game))),
-    pointer: (id, x, y, width, height, down) =>
-      guard(() => e.nullblood_pointer(game, id, x, y, width, height, down ? 1 : 0)),
+    pointer: (id, x, y, width, height, down, mouse) =>
+      guard(() => e.nullblood_pointer(game, id, x, y, width, height, down ? 1 : 0, mouse ? 1 : 0)),
     draw: (alpha = 0) => guard(() => e.nullblood_draw(game, alpha)),
     /** Counts one displayed frame of `ms` and gives the scale of the 3D picture. 0 only reads it. `engine/gfx/pace.blood` */
     pace: (ms = 0) => guard(() => e.nullblood_pace(game, ms)),

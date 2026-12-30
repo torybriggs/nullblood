@@ -22,6 +22,16 @@ test('a motion of the mouse comes in each tick and has no release', () => {
   ])
 })
 
+test('a gesture is a finger, or the mouse if it says so, and a recording can have both', () => {
+  const { events } = script('1 tap .5,.8; 2 drag .1,.2 .3,.2 mouse+hold .9,.9', 'desktop', 'spin')
+  assert.deepEqual(events.map((e) => [e[1], ...e.slice(6)]), [[1, true], [1, false], [1, true, true], [2, true], [1, true, true], [1, false, true], [2, false]])
+  for (const text of ['1 tap mouse', '2 drag .1,.2 mouse', '1 tap .5,.8 pen']) assert.throws(() => script(text, 'desktop', 'spin'), /bad gesture/)
+  const file = join(mkdtempSync(join(tmpdir(), 'nullblood-')), 'log.json')
+  const read = (list) => { writeFileSync(file, JSON.stringify({ version: 2, game: 'spin', ticks: 3, events: list })); return readLog(file, 'spin').events }
+  assert.deepEqual(read(events), events)
+  assert.throws(() => read([[0, 1, 0.5, 0.5, 9, 9, true, 'mouse']]), /bad event/)
+})
+
 test('an old recording has no key that the engine did not know at that time', () => {
   const file = join(mkdtempSync(join(tmpdir(), 'nullblood-')), 'log.json')
   const events = [[0, 'F2', true], [0, 'KeyA', true], [1, ':jump', true], [1, 'speed', 2], [2, 'MouseLeft', true]]

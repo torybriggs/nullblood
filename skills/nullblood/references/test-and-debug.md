@@ -24,6 +24,7 @@ expect player.y > 10
 ```
 
 - There are three gestures. `tap` and `hold` take one place. `drag` takes two places and 2 ticks or more. `hold` without a place is an error.
+  A gesture is a finger. With `mouse` at its end it is the mouse: `1 tap .5,.8 mouse`.
 - **Each line lifts the finger, but not a key.** A key or a name that is in two lines, one directly after the other, stays down: one long press. For two presses put a line between them:
   `2 jump; 4 idle; 2 jump`.
 - The next line is a new touch, also at the same place. So a script cannot show one finger that changes direction in one touch. Test that

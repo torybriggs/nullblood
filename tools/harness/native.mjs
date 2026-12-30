@@ -9,10 +9,10 @@ import { copyGame } from '../lib/packages.mjs'
 import { DEVICES } from '../lib/files.mjs'
 
 function change([tick, ...e]) {
-  const touch = e.length === 6
+  const touch = typeof e[0] === 'number'
   const [id, x, y, width, height] = touch ? e : [0, 0, 0, 0, 0]
   const tune = !touch && typeof e[1] === 'number'
-  return { tick, id, x, y, width, height, name: touch ? '' : e[0], down: e.at(-1) === true, tune, value: tune ? e[1] : 0 }
+  return { tick, id, x, y, width, height, name: touch ? '' : e[0], down: e[touch ? 5 : 1] === true, mouse: touch && e[6] === true, tune, value: tune ? e[1] : 0 }
 }
 
 export function native({ game, seed, ticks, device, size: own }, events, expected) {
@@ -28,7 +28,7 @@ export function native({ game, seed, ticks, device, size: own }, events, expecte
 @derive(std.Json)
 priv struct ReplayChange {
     tick: u32, id: u32, x: f32, y: f32, width: f32, height: f32
-    name: str, down: bool, tune: bool, value: f32
+    name: str, down: bool, mouse: bool, tune: bool, value: f32
 }
 
 test "replay recorded input in native Blood" {
@@ -47,7 +47,7 @@ test "replay recorded input in native Blood" {
                 world.knobs(mut k)
                 assert k.found
             } else if event.width > 0.0 {
-                input.pointer(event.id, event.x, event.y, event.width, event.height, event.down)
+                input.pointer(event.id, event.x, event.y, event.width, event.height, event.down, event.mouse)
             } else { input.set(event.name, event.down) }
             index += 1
         }

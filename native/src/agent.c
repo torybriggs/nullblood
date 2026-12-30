@@ -59,14 +59,14 @@ static void shot(const char *file) {
 static void run(char *line) {
     char word[2048], text[256];
     double value, x, y, w, h; // A wasm host reads a number as a double and then makes it a float.
-    unsigned a, b, down;
+    unsigned a, b, down, mouse = 0;
     int used = 0;
     if (sscanf(line, "%31s %n", word, &used) < 1) return;
     char *rest = line + used;
 #define IS(name, count) (!strcmp(word, name) && (count))
     if (IS("step", sscanf(rest, "%u", &a) == 1)) game_step(a);
     else if (IS("key", sscanf(rest, "%255s %u", text, &down) == 2)) game_key(text, down);
-    else if (IS("pointer", sscanf(rest, "%u %lf %lf %lf %lf %u", &a, &x, &y, &w, &h, &down) == 6)) game_pointer(a, x, y, w, h, down);
+    else if (IS("pointer", sscanf(rest, "%u %lf %lf %lf %lf %u %u", &a, &x, &y, &w, &h, &down, &mouse) >= 6)) game_pointer(a, x, y, w, h, down, mouse);
     else if (IS("tune", sscanf(rest, "%255s %lf", text, &value) == 2)) { if (!game_tune(text, value)) host_fail("no knob %s", text); }
     else if (IS("open", true)) {
         Screen s = {0};

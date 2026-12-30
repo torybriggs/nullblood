@@ -57,7 +57,8 @@ async function start() {
   const asked = query.get('quality') ?? QUALITY[wish - 1] ?? (isHandheld() ? 'medium' : 'high')
   const quality = QUALITY.includes(asked) ? QUALITY.indexOf(asked) : Number(asked) || 0
   const debugStart = debugText(location.search, location.pathname.split('/').at(-2))
-  const adapter = await here(navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }))
+  const ask = () => here(navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }))
+  const adapter = await ask() ?? await ask() // Chrome on Linux gives nothing directly after its start.
   if (!adapter) { noWebGPU(); return }
   // A device gives only what the page asks for. A renderer must also work without these.
   const requiredFeatures = ['timestamp-query', ...FEATURES].filter((f) => adapter.features.has(f))

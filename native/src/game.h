@@ -28,7 +28,7 @@ void game_resize(const Screen *screen);
 void game_key(const char *code, bool down);
 /// A signal of the host, such as `:lost`: down and up.
 void game_pulse(const char *code);
-void game_pointer(uint32_t id, float x, float y, float width, float height, bool down);
+void game_pointer(uint32_t id, float x, float y, float width, float height, bool down, bool mouse);
 bool game_tune(const char *name, float value);
 void game_result(uint32_t id, const uint32_t *words, size_t count);
 void game_pace_start(float ms);

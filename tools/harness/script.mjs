@@ -104,7 +104,7 @@ export function script(source, device, game, size) {
     const next = new Set()
     let id = 0
     for (const token of (m[2] || '-').split(/\s*\+\s*/)) {
-      const [kind, start, end, extra] = token.split(/\s+/)
+      const [kind, ...words] = token.split(/\s+/)
       if (!['tap', 'hold', 'drag'].includes(kind)) {
         for (const code of keys(token, names)) {
           if (MOTION.test(code)) for (let i = 0; i < n; i++) events.push([ticks + i, code, true])
@@ -112,17 +112,19 @@ export function script(source, device, game, size) {
         }
         continue
       }
-      if (extra || !!end !== (kind === 'drag') || (end && n < 2)) throw Error(`bad gesture "${token}"`)
+      const mouse = words.at(-1) === 'mouse' ? [!!words.pop()] : [] // The last value of the event: true, or nothing for a finger.
+      const [start, end, extra] = words
+      if (!start || extra || !!end !== (kind === 'drag') || (end && n < 2)) throw Error(`bad gesture "${token}"`)
       const a = point(start, width, height), b = end ? point(end, width, height) : a
       id++
-      events.push([ticks, id, ...a, width, height, true])
+      events.push([ticks, id, ...a, width, height, true, ...mouse])
       if (end) {
         for (let i = 1; i < n; i++) {
           const at = a.map((v, j) => v + (b[j] - v) * i / (n - 1))
-          events.push([ticks + i, id, ...at, width, height, true])
+          events.push([ticks + i, id, ...at, width, height, true, ...mouse])
         }
       }
-      events.push([ticks + (kind === 'tap' ? 1 : n), id, ...b, width, height, false])
+      events.push([ticks + (kind === 'tap' ? 1 : n), id, ...b, width, height, false, ...mouse])
     }
     for (const code of held) if (!next.has(code)) events.push([ticks, code, false])
     for (const code of next) if (!held.has(code)) events.push([ticks, code, true])

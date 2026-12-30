@@ -24,7 +24,7 @@ export async function device() {
     if (now > last) timerStepMs = Math.min(timerStepMs, now - last)
     last = now
   }
-  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
+  const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }) ?? await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
   const limits = {}
   if (adapter) for (const key in adapter.limits) if (typeof adapter.limits[key] === 'number') limits[key] = adapter.limits[key]
   const info = adapter?.info

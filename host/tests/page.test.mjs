@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
+import { runInNewContext } from 'node:vm'
 
 const heard = {}
 globalThis.addEventListener = (type, f) => { heard[type] ??= f }
@@ -33,9 +35,11 @@ test('the first tap of the wait counts and shows a ring, but not a tap on a butt
   tap(10, 10, true)
   assert.equal(firstTap(), undefined)
   assert.equal(ring.hidden, true)
+  heard.pointerdown({ clientX: 9, clientY: 9, button: 2, target: {} }) // The right button is no tap.
+  assert.equal(firstTap(), undefined)
   tap(50, 80)
   tap(100, 20)
-  assert.deepEqual(firstTap(), { x: 0.25, y: 0.8 })
+  assert.deepEqual(firstTap(), { x: 0.25, y: 0.8, mouse: false })
   assert.deepEqual([ring.hidden, ring.style], [false, { left: '100px', top: '20px' }])
   ready()
   tap(8, 8)
@@ -83,4 +87,15 @@ test('M turns the sound off, but not in a game that takes the letters', () => {
   followMenu({}) // A build from before `Asks.letters`.
   press()
   assert.deepEqual(muted, [true, false])
+})
+
+test('the site asks two times for the GPU, and says at once that there is none', async () => {
+  const source = readFileSync(new URL('../../site/support.js', import.meta.url), 'utf8')
+  for (const [answers, yes, most] of [[[null, {}], true, 2], [[null, null], false, 2], [undefined, false, 0], [[{}], true, 1]]) {
+    let asked = 0
+    const why = { hidden: true }, gpu = answers && { requestAdapter: async () => answers[asked++] }
+    const world = { navigator: { gpu }, isSecureContext: true, document: { querySelector: () => why, body: { classList: { add() {} } } } }
+    assert.equal(await runInNewContext(`${source}\ndrawable`, world), yes)
+    assert.deepEqual([asked, why.hidden], [most, yes])
+  }
 })

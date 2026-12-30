@@ -1,5 +1,6 @@
 // Browser events have no time in the game. They affect the next tick.
-// [code, down], [knob, value], ['screen', the list of `game.open`] or [id, x, y, width, height, down]. x and y are fractions.
+// [code, down], [knob, value], ['screen', the list of `game.open`] or [id, x, y, width, height, down].
+// x and y are fractions. A contact of the mouse has one value more: true.
 export function applyInput(game, event) {
   if (typeof event[0] === 'number') game.pointer(...event)
   else if (typeof event[1] === 'number') game.tune(...event)
@@ -10,7 +11,7 @@ export function applyInput(game, event) {
 /** The events after which no key, signal or finger is down. `input` is the one of a snapshot. */
 export const releases = ({ down, named, pointers, width, height }) => [
   [':lost', true], [':lost', false], ...down.map((code) => [code, false]), ...named.map((s) => [`:${s.name}`, false]),
-  ...pointers.filter((p) => p.held).map((p) => [p.id, p.at.x, p.at.y, width, height, false]),
+  ...pointers.filter((p) => p.held).map((p) => [p.id, p.at.x, p.at.y, width, height, false, ...(p.mouse ? [true] : [])]),
 ]
 
 /** The signals that add up until the tick. */
@@ -156,13 +157,15 @@ export function bindInput(canvas, game, { record = new URLSearchParams(location.
     const { left: x, top, width, height } = canvas.getBoundingClientRect()
     if (!width || !height) return
     const point = [id, place((e.clientX - x) / width), place((e.clientY - top) / height), width, height]
-    if (down) pointers.set(id, point)
+    const kind = mouse ? [true] : []
+    if (down) pointers.set(id, [point, kind])
     else pointers.delete(id)
-    send([...point, down])
+    send([...point, down, ...kind])
   }
   for (const type of ['pointerdown', 'pointermove', 'pointerup']) canvas.addEventListener(type, pointer)
   function release(id) {
-    if (pointers.has(id)) send([...pointers.get(id), false])
+    const [point, kind] = pointers.get(id) ?? []
+    if (point) send([...point, false, ...kind])
     pointers.delete(id)
   }
   for (const type of ['lostpointercapture', 'pointercancel']) canvas.addEventListener(type, e => {
@@ -258,10 +261,10 @@ export function bindInput(canvas, game, { record = new URLSearchParams(location.
     /** No input reaches the game after this. */
     close() { closed = true },
     poll, key, rumble, releaseAll,
-    /** A short press from before the game was open: { code } or { x, y } as fractions of the page. */
-    press({ code, x, y }) {
+    /** A short press from before the game was open: { code } or { x, y, mouse } as fractions of the page. */
+    press({ code, x, y, mouse }) {
       const { width, height } = canvas.getBoundingClientRect()
-      for (const down of [true, false]) send(code ? [code, down] : [1, x, y, width, height, down])
+      for (const down of [true, false]) send(code ? [code, down] : [1, x, y, width, height, down, ...(mouse ? [true] : [])])
     },
     tune: (name, value) => send([name, value]),
     /** The page has a new size, or a new safe area. */

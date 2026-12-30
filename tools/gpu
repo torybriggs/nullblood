@@ -9,6 +9,7 @@
 # Captures go first, in the order of their arrival. A measurement runs when no capture runs or waits, or when it waited for more than 2 minutes:
 # then it goes next, new captures wait, and the captures that run come to their end. The captures that waited then go before the next old measurement.
 # Three captures run together, or one while the Mac has little free memory or much swap (`browsers` in lib/memory.sh). GPU_SHARE is another number.
+# No job starts while the computer is hot: `cool` in lib/memory.sh. A measurement on a warm one (thermal pressure level 1) runs, and says that its times do not count.
 # GPU_FIRST=1 puts a job before all others, a measurement too. Use it only if everyone who waits agrees.
 # Known faults, all rare:
 # - A capture that ends pauses for 10 s in `regroup`. Another one takes the lock of the group and joins. Then the first removes the lock: two owners.
@@ -45,6 +46,7 @@ asked=$((arrival / 1000))
 [ -z "${GPU_FIRST:-}" ] || arrival=0000000000
 ticket="$queue/$arrival-$(printf '%010d' $$)-$$"
 if [ -n "$still" ]; then
+  until answer 2 cool; do sleep 1; done # Before the window, because heat can take all its time.
   ask_quiet; ticket="$queue/0000000000-quiet-$arrival-$$"
 fi
 kind=measure
@@ -133,6 +135,8 @@ trap 'exit 143' TERM
 
 turns=0
 while :; do
+  # Before all other waits, so that the reason comes at once.
+  answer 10 cool || { sleep 0.5; continue; }
   [ $((turns % 10)) -ne 0 ] || [ -z "$share" ] || together=${GPU_SHARE:-$(browsers)} together=${together:-1}
   turns=$((turns + 1))
   # Drop tickets and locks that belong to dead processes.
@@ -152,6 +156,9 @@ while :; do
   [ -n "$first" ] || first=$(cd "$queue" && grep -lx share -- * 2>/dev/null | sort | head -n 1)
   [ -n "$first" ] || first=$(ls "$queue" | sort | head -n 1)
   if [ "$queue/$first" = "$ticket" ]; then
+    was=$looked
+    answer 2 cool || continue
+    [ "$looked" = "$was" ] || continue # The look took time, and another ticket can be first now.
     joined=
     if [ -z "$share" ]; then ! take || joined=1; else
       group
@@ -167,6 +174,7 @@ if [ -n "$still" ] && before_end "$QUIET"; then hold "$QUIET" "$ends" $$; calm; 
 waited=$(( $(date +%s) - asked ))
 got=$(date +%s)
 [ $waited -lt 3 ] || echo "waited $waited s for the GPU" >&2
+warm=$(heat)
 
 # Run the job in the background so a signal stops it now and frees the lock.
 # A background job ignores INT and reads no stdin, so both signals send TERM.
@@ -183,6 +191,7 @@ trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 130' INT
 status=0
 wait "$child" || status=$?
 held=$(( $(date +%s) - got ))
+[ -n "$share" ] || [ "$warm$(heat)" = 00 ] || echo 'tools/gpu: WARNING: the computer was warm during this job, and it then works more slowly. So its times do not count. Run it again when it is cooler.' >&2
 [ $status -eq 0 ] || [ $held -lt "${GPU_LIMIT:-180}" ] || echo "tools/gpu: stopped this job after $held s: that is the limit for one job. Split it, or set GPU_LIMIT=600 if nobody else uses the GPU." >&2
 [ $held -le 60 ] || echo "tools/gpu: this job of $tree held the GPU for $held s, and all others waited. Keep a job below 60 s: split it." >&2
 # One line for each job, to see who waits for whom: the end, share or alone, seconds of wait, seconds of hold, the job.

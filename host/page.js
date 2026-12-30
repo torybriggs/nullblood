@@ -53,8 +53,8 @@ let waits = true // The first picture is not on the screen yet.
 let early // The first tap or key before the game is open.
 /** A tap or a key during the wait counts: the game starts with it. A ring at that place says so at once. */
 function hear(e) {
-  if (!waits || e.repeat || e.metaKey || e.ctrlKey || e.target.closest?.('a, button')) return
-  early ??= e.code ? { code: e.code } : { x: e.clientX / innerWidth, y: e.clientY / innerHeight }
+  if (!waits || e.button > 0 || e.repeat || e.metaKey || e.ctrlKey || e.target.closest?.('a, button')) return
+  early ??= e.code ? { code: e.code } : { x: e.clientX / innerWidth, y: e.clientY / innerHeight, mouse: e.pointerType === 'mouse' }
   const ring = document.querySelector('#tap')
   if (!ring) return
   if (!e.code) Object.assign(ring.style, { left: `${e.clientX}px`, top: `${e.clientY}px` })

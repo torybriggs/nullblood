@@ -69,7 +69,8 @@ let draws = true
 
 async function work({ wish, end, job, method, json, texts }) {
   if (wish) {
-    try { device = await (await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' })).requestDevice(wish) } catch {}
+    const ask = () => navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }) // Two times, as in `main.js`.
+    try { device = await (await ask() ?? await ask()).requestDevice(wish) } catch {}
     return
   }
   if (end) { device?.destroy(); close(); return }

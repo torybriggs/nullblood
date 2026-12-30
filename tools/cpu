@@ -5,6 +5,7 @@
 # A job waits while less than 25 % of the memory is free. If no other heavy job runs it starts anyhow, so that the work never stops.
 # A build after a small change is a fast build: it has three slots of its own, and it runs on the fast cores with 4 workers. Slumberfell after one new
 # number: 2 s, and 5 s in a slot of the heavy jobs (M3 Max). `tools/build GAME` and `blood build` are fast when their store is not empty.
+# No job starts while the computer is hot (thermal pressure level 2), or when the disk has too little free space (`may_start` in lib/memory.sh). The second one is an error after 10 s.
 # `ffmpeg` uses these slots too, with two threads in the lower class: a sheet from a clip needs a few seconds.
 # The first build of a game in a checkout is heavy: 16 s for Slumberfell, 22 s of the processor.
 # Three fast builds without a pause beside the proof of a merge (30 s, M3 Max with 16 cores, 2026-12-28): the use of the processor went from
@@ -43,7 +44,8 @@ mkdir -p "$slots" "$slots.queue"
 mine=
 asked=$(now_ms)
 # The name of a ticket: how many jobs of this checkout run or wait before it, the time, the process. A job counts again while it waits.
-ticket="$slots.queue/new-$asked-$$"
+unplaced="$slots.queue/new-$asked-$$"
+ticket=$unplaced
 echo "$PWD" > "$ticket"
 place() {
   before=$({ grep -lxF "$PWD" "$slots"/*/home; grep -lxF "$PWD" "$slots.queue"/* | sed 's|.*/[a-z0-9]*-\([0-9]*-[0-9]*\)$|\1|' | awk -v me="$asked-$$" '$0 < me'; } 2>/dev/null | wc -l)
@@ -57,6 +59,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 turn=0
 while [ -z "$mine" ]; do
+  # Before all other waits, so that the reason comes at once. Without a place the job stops no other one: a checkout can have a lower limit for the disk.
+  if ! answer 10 may_start; then
+    [ "$ticket" = "$unplaced" ] || { mv "$ticket" "$unplaced"; ticket=$unplaced; }
+    turn=0; sleep 0.5; continue
+  fi
   if [ "$slots" != "$main-merge" ] && ! proof && quiet; then sleep 1; continue; fi
   [ $((turn % 4)) -ne 0 ] || { place; count=${CPU_COUNT:-$(jobs_now "$slots.busy")}; count=${count:-1}; }
   turn=$((turn + 1))
@@ -64,6 +71,9 @@ while [ -z "$mine" ]; do
   [ -z "$first" ] || kill -0 "${first##*-}" 2>/dev/null || { rm -f "$slots.queue/$first"; continue; }
   [ "$slots.queue/$first" = "$ticket" ] || { sleep 0.5; continue; }
   if [ "$(free_memory)" -lt 25 ] && busy; then sleep 1; continue; fi
+  was=$looked
+  answer 2 may_start || continue
+  [ "$looked" = "$was" ] || continue # The look took time, and another ticket can be first now.
   running=0
   for s in "$slots"/[1-9]; do
     owner=$(cat "$s/pid" 2>/dev/null || true)

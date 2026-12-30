@@ -27,6 +27,13 @@ test('each call between the host and a game is in both hosts', () => {
   assert.deepEqual(given.filter((name) => !read('native/glue/glue.c').includes(name)), [])
 })
 
+test('a contact has the same values in both hosts, and the desktop host knows the mouse', () => {
+  const count = (text) => text.split(',').length
+  const web = read('host/wasm.js').match(/e\.nullblood_pointer\(([^)]+)\)/)[1], native = read('native/src/game.c').match(/X\(void, pointer, \(([^)]+)\)/)[1]
+  assert.equal(count(web), count(native))
+  assert.match(read('native/src/input.c'), /game_pointer\(.*, id == MOUSE\)/)
+})
+
 test('each signal of the player and each optional part of the GPU has the same name and place', () => {
   const web = read('host/input.js')
   const signals = all(web, /(?:pulse|motion)\(['"]:?(\w+)/g).filter((name) => name !== 'Escape') // The browser takes Escape for its full screen and gives it back.
