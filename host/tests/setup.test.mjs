@@ -12,7 +12,7 @@ const BREW = 'for p in llvm/bin/clang lld/bin/wasm-ld; do mkdir -p "$HOMEBREW_PR
 const INSTALLER = `echo "installer $*" >> "$LOG"; mkdir -p "$HOME/.blood/toolchains/v${version}"; : > "$HOME/.blood/toolchains/v${version}/blood"; chmod +x "$HOME/.blood/toolchains/v${version}/blood"`
 
 /** A new computer. `programs` replaces a false program, and `undefined` takes it away. The links keep the Node and the clang of this computer out of the test. */
-function computer(t, programs = {}) {
+function computer(t, programs = {}, tools = []) {
   const dir = mkdtempSync(join(tmpdir(), 'nullblood-setup-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const file = (path, text) => { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), text) }
@@ -23,12 +23,14 @@ function computer(t, programs = {}) {
   }
   mkdirSync(join(dir, 'links'))
   for (const name of ['sh', 'cat', 'chmod', 'cut', 'dirname', 'mkdir', 'mktemp', 'rm', 'sed', 'sleep']) symlinkSync(['/bin', '/usr/bin'].map((d) => join(d, name)).find(existsSync), join(dir, 'links', name))
+  for (const name of tools) symlinkSync(process.env.PATH.split(':').map((d) => join(d, name)).find(existsSync), join(dir, 'links', name))
   for (const [name, text] of Object.entries(all)) program(name === 'brew' ? 'brew/bin/brew' : `bin/${name}`, text)
-  for (const path of ['tools/setup', 'tools/lib/help.sh', 'tools/lib/os.sh', 'tools/lib/blood.sh', 'workspace.blood', 'package-lock.json']) cpSync(join(root, path), join(dir, 'clone', path), { recursive: true })
+  for (const path of ['tools/setup', 'tools/lib/help.sh', 'tools/lib/os.sh', 'tools/lib/blood.sh', 'tools/lib/official.sh', 'workspace.blood', 'package-lock.json']) cpSync(join(root, path), join(dir, 'clone', path), { recursive: true })
   const env = { HOME: join(dir, 'home'), LOG: join(dir, 'log'), HOMEBREW_PREFIX: join(dir, 'brew'), TMPDIR: dir, PATH: `${join(dir, 'bin')}:${join(dir, 'links')}` }
   return {
-    program,
-    setup: (...args) => { const { status, stdout, stderr } = spawnSync(join(dir, 'clone/tools/setup'), args, { env, encoding: 'utf8' }); return { status, stdout, stderr } },
+    program, file, env,
+    clone: join(dir, 'clone'),
+    setup: (...args) => { const { status, stdout, stderr } = spawnSync(join(env.CHECKOUT ?? join(dir, 'clone'), 'tools/setup'), args, { env, encoding: 'utf8' }); return { status, stdout, stderr } },
     log: () => existsSync(env.LOG) ? readFileSync(env.LOG, 'utf8').trim().split('\n').map((l) => l.replace(/-o .*/, '-o FILE')) : [],
   }
 }
@@ -108,4 +110,41 @@ test('setup stops when an installer fails, and does not go on to the next one', 
   const net = computer(t, { curl: 'exit 6' }), b = net.setup()
   assert.equal(b.status, 1)
   assert.match(b.stderr, /cannot get the installer of Blood/)
+})
+
+test('setup brings your own rules to a second worktree, says so, and never changes a file that is there', (t) => {
+  const c = computer(t, {}, ['git', 'cp', 'cmp']), tree = c.clone + '/../tree'
+  const git = (...args) => { const r = spawnSync('git', ['-C', c.clone, '-c', 'user.name=t', '-c', 'user.email=t', ...args], { env: { ...c.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim() }
+  c.file('clone/.gitignore', 'AGENTS.local.md\nCLAUDE.local.md\nnode_modules/\n')
+  git('init', '-q'); git('add', '.'); git('commit', '-qm', 'one'); git('worktree', 'add', '-q', tree)
+  c.file('clone/AGENTS.local.md', 'mine')
+  assert.doesNotMatch(c.setup().stdout, /local\.md/) // The main checkout has nothing to bring.
+  c.env.CHECKOUT = tree
+  const mine = join(tree, 'AGENTS.local.md'), look = c.setup('--look')
+  assert.match(look.stdout, /AGENTS\.local\.md of the main checkout is not here/)
+  assert.equal(existsSync(mine), false)
+  const first = c.setup()
+  assert.match(first.stdout, /AGENTS\.local\.md: copied from the main checkout/)
+  assert.doesNotMatch(first.stdout, /CLAUDE/) // There is none.
+  assert.deepEqual([first.status, readFileSync(mine, 'utf8')], [0, 'mine'])
+  assert.doesNotMatch(c.setup().stdout, /local\.md/)
+  writeFileSync(mine, 'other')
+  assert.match(c.setup().stdout, /AGENTS\.local\.md is not the same as in the main checkout/)
+  assert.equal(readFileSync(mine, 'utf8'), 'other')
+  // A link to nothing is a file of the person too: a copy would write through it.
+  rmSync(mine); symlinkSync(join(tree, 'gone'), mine)
+  assert.match(c.setup().stdout, /is not the same/)
+  assert.equal(existsSync(join(tree, 'gone')), false)
+  // The main checkout keeps the file in Git, and this worktree is older: it gets the file with a merge, not from setup.
+  rmSync(mine)
+  c.file('clone/.gitignore', 'node_modules/\n')
+  git('add', '-A'); git('commit', '-qm', 'two')
+  assert.doesNotMatch(c.setup().stdout, /local\.md/)
+  // Now this worktree has it in Git too. It stays away when a person deleted it.
+  git('-C', tree, 'reset', '-q', '--hard', git('rev-parse', 'HEAD'))
+  assert.equal(readFileSync(mine, 'utf8'), 'mine')
+  rmSync(mine)
+  const last = c.setup()
+  assert.doesNotMatch(last.stdout, /local\.md/)
+  assert.deepEqual([last.status, existsSync(mine)], [0, false])
 })

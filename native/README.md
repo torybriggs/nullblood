@@ -26,7 +26,7 @@ native/build --host shelf knell          # the Mac: .build/native/mac/
 .build/native/mac/nullblood              # the start screen
 .build/native/mac/nullblood knell        # one game in a window
 native/check knell                       # needs dist/knell: tools/build knell
-native/pictures knell --at 120,600
+native/pictures knell --shots 120,600
 native/build --target linux --host shelf knell && LINUX_HOST=mybox native/linux
 ```
 

@@ -41,10 +41,10 @@ Choose the rules before you write code: one core mechanic and one or two that su
 
 ```sh
 tools/new hop             # or: tools/new hop 3d
-tools/check && tools/test hop --shot 0,30 --device phone
+tools/check && tools/test hop --shots 0,30 --device phone
 ```
 
-It also adds the game to `site/games.json`, under `hidden` until it is ready (`references/ship.md`, step 5).
+It makes the folder `games/hop` and changes no other file. The gallery shows the game after you give it a card (`references/ship.md`, step 5).
 The person can watch: `tools/start hop` opens the game, and the page follows each change of the code.
 
 The name has lowercase letters and digits only. The start is good when the last line says `OK` and the picture shows the game.
@@ -53,11 +53,13 @@ The name has lowercase letters and digits only. The start is good when the last 
 
 1. Write the rules first, and a play script that proves them. `tools/play <game> --headless --script FILE` needs no GPU.
    `tools/check` gives the errors of the code.
-2. Run `tools/test <game> --shot <tick> --device phone`. It builds, tests, plays and takes the picture. Continue only after `OK`.
+2. Run `tools/test <game> --shots <tick> --device phone`. It builds, tests, plays and takes the picture. Continue only after `OK`.
    This picture has no input, so it shows the title. For the play use `tools/play <game> --script FILE --shots 300 --sheet .build/look.png`.
 3. Open the picture `.build/<game>/shot.png` (`shot-<tick>.png` for more than one tick) and look at it. Write down the worst thing that you see, then repair that thing. The tests cannot see a dark,
    empty or ugly picture. Look also at `--device desktop`.
 4. Commit, if the person you work for lets you. Then take the next change.
+
+Keep all of the game in its own folder. Then a newer engine merges with no conflict: `docs/own-game.md` has the steps, and the files that are shared.
 
 To work on one moment, stay in it: `tools/session` steps, draws, goes back and tries again in one open run, and `reload` brings your changed
 code to the same tick (`references/test-and-debug.md`).
@@ -85,7 +87,7 @@ A fault that you do not understand after one try: use `tools/play --explain`, `-
 
 ## Traps that cost agents the most time
 
-- **A shader fault is invisible to `tools/check` and to the tests in Blood.** Only a browser compiles WGSL: a capture, `--shot` or a golden picture. After a shader change capture
+- **A shader fault is invisible to `tools/check` and to the tests in Blood.** Only a browser compiles WGSL: a capture, `--shots` or a golden picture. After a shader change capture
   `--quality 1` and `--quality 2`: they are different shaders.
 - **`tools/shot` takes the 3D quality from the device**: 1 for a phone profile, 2 for `desktop`. A picture can be good in one only.
 - **A picture that is black** has no error. Look first at the camera, then at the winding of your own triangles, then at the light.
@@ -96,5 +98,5 @@ A fault that you do not understand after one try: use `tools/play --explain`, `-
 - **`move` is a reserved word** in Blood and in WGSL.
 - **Run `tools/check` and `blood test` one after the other** in one worktree. The second one stops the first with `superseded`.
 - **The GPU and the processor are shared.** A capture, a build and a test can each wait some minutes for other agents: `tools/cpu --list` and `tools/gpu --list` show the line.
-  Use `--headless` for the rules, take captures in groups (`--shot 0,60,300`), and write the next part of the code while you wait.
+  Use `--headless` for the rules, take captures in groups (`--shots 0,60,300`), and write the next part of the code while you wait.
 - **`web/` and `dist/` are generated.** Edit `games/<name>/`.

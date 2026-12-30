@@ -2,7 +2,7 @@
 
 If you want to make a game, start with the [game guide](../skills/nullblood/SKILL.md). It covers drawing, input, physics, sound, saves, testing and shipping, one page each. It's written as a skill for coding agents, but every page works as a normal manual.
 
-New here? [Your first game](first-game.md) takes you from nothing to a small game you can win.
+New here? [Your first game](first-game.md) takes you from nothing to a small game you can win. [Keep your own game](own-game.md) shows how to save it in your own repository, and how to get a newer engine.
 
 The pages here are about the engine itself.
 

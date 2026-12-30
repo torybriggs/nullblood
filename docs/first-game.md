@@ -218,3 +218,7 @@ when I come back, and make the disc crack a little on every miss.
 ```
 
 Your agent works from the same guides that are on this site.
+
+## Keep it
+
+So far your game is only a folder inside our repository. [Keep your own game](own-game.md) shows how to save it in a repository of your own, private if you like, and how to get a newer engine later.

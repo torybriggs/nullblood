@@ -38,7 +38,7 @@ function text(file) {
   }
 }
 
-for (const file of ['AGENTS.md', 'README.md', first, skill + '/SKILL.md', ...globSync('skills/second-nature/{SKILL,mechanics}.md'), ...pages, ...globSync('docs/{r3d,feel,devices,architecture,blood-cookbook,publish}.md')]) text(file)
+for (const file of ['AGENTS.md', 'README.md', first, 'docs/own-game.md', skill + '/SKILL.md', ...globSync('skills/second-nature/{SKILL,mechanics}.md'), ...pages, ...globSync('docs/{r3d,feel,devices,architecture,blood-cookbook,publish}.md')]) text(file)
 const head = /^---\nname: (.+)\ndescription: (.+)\n---\n/.exec(read(skill + '/SKILL.md'))
 if (!head || head[1] !== basename(skill) || head[2].length > 1024) fault(skill, 'SKILL.md needs the name of its folder and a description of 1024 characters or less')
 if (read(skill + '/SKILL.md').split('\n').length > 500) fault(skill, 'SKILL.md has more than 500 lines')

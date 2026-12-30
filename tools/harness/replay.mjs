@@ -40,6 +40,7 @@ export function plan(game, o) {
   const quality = uint(o.quality ?? saved?.quality ?? (device.startsWith('phone') ? 1 : 2), 'quality', 0, 3)
   const scale = Number(o.scale ?? (o.device ? null : saved?.scale) ?? Math.min(2, DEVICES[device][2]))
   if (!(scale > 0 && scale <= 4)) throw Error('scale must be in (0,4]')
+  if (o.at !== undefined && !/^\d+$/.test(o.at)) throw Error(`--at takes one tick, and the run stops there. For the moments use --shots ${o.at}`)
   const shots = shotTicks(o.at ?? o.shots, log.ticks)
   const ticks = o.at === undefined ? Math.max(log.ticks, shots.at(-1)) : shots[0]
   if (saved && ticks > saved.ticks) throw Error('shot beyond the replay')

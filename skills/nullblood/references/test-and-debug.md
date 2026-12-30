@@ -50,7 +50,7 @@ Open the sheet and look. A sheet shows the order of things. One picture at full 
 
 ```sh
 tools/screen hop --built                                              # the start and each stored script, on the four phone screens
-tools/screen hop --built --devices phone --play FILE --at 60,600   # one screen, two moments. `--all` lists the good texts and buttons too
+tools/screen hop --built --devices phone --play FILE --shots 60,600   # one screen, two moments. `--all` lists the good texts and buttons too
 ```
 
 It measures all text that the canvas draws, and it finds each area that a finger can press, also one that nobody drew. A line is a fault:

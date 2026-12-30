@@ -41,7 +41,7 @@ Three things on the gallery are real 3D scenes of the engine that answer a finge
 - **The head** (`games/head`) is the sleeping giant of Slumberfell, from the same distance field as in the game. The page makes its mesh when a
   visitor comes near. The cut goes through the finger, and gold holds the broken stone together.
 - **The jump** (`games/leap`) is in the label of the skills. One tap starts the same small jump two times: a plain box, and a drop with the patterns of `skills/second-nature`.
-  It is a flat picture that shows a guide, so the rules below about the object and the words are not for it. Make its still with `tools/shot leap --built --frames 60 --size 840x460 --draw 40`: its springs need the frames before.
+  It is a flat picture that shows a guide, so the rules below about the object and the words are not for it. Make its still with `tools/shot leap --built --shots 60 --size 840x460 --draw 40`: its springs need the frames before.
 - A piece does at least three of these: it is a real object, it answers a finger, it tells the idea (nothing, the mesh, then the gold), it proves what the engine can do.
 - The cut stays on the object. One side is always a mesh, and one side is always the world.
 - It has no words, and it takes no tap or scroll from the page. It draws only while a part of it is on the screen, and it gives its memory back when it is far away.

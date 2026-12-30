@@ -11,7 +11,7 @@ This page is for a place and its light. For one figure or one object, use the sq
 2. **One picture with both.**
 
    ```sh
-   tools/shot slumberfell --built --frames 60 --draw 24 --quality 2 --size 1280x720 --tune photo=8.6 --beside TARGET.jpg --out .build/start.png
+   tools/shot slumberfell --built --shots 60 --draw 24 --quality 2 --size 1280x720 --tune photo=8.6 --beside TARGET.jpg --out .build/start.png
    ```
 
    It writes `.build/start-beside.png`: the target above, the game below. `--beside sheet.jpg@0,333,1331,333` takes one part of a sheet (x, y, width, height in pixels).

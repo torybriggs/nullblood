@@ -8,7 +8,7 @@ Thanks for looking. Nullblood is a small project that changes quickly, so please
 - **Want to change something?** Describe the problem in an issue and wait for a reply. We close pull requests that don't start from an issue we've agreed on, even good ones. It saves you from building something that's about to be replaced.
 - **Security problem?** Don't open an issue. Follow [SECURITY.md](.github/SECURITY.md).
 
-Your own game doesn't have to live here. Copy or fork the repository and make whatever you like with it.
+Your own game doesn't have to live here. [Keep your own game](docs/own-game.md) shows how to have it in a repository of your own and still get newer versions of the engine.
 
 ## Set up
 

@@ -84,7 +84,7 @@ tools/start hop
 The rules are in `world.blood` and the drawing is in `view.blood`. Change something and watch the page. Then test it. The pictures from this command land in `.build/hop/`:
 
 ```sh
-tools/test hop --shot 0,30
+tools/test hop --shots 0,30
 ```
 
 Files in `plays/` hold the input for a run, step by step. They work as tests, and you can also watch one as a sheet of pictures:
@@ -92,6 +92,8 @@ Files in `plays/` hold the input for a run, step by step. They work as tests, an
 ```sh
 tools/play hop --script games/hop/plays/win.play --shots every:10 --sheet .build/hop.png
 ```
+
+To keep the game in a repository of your own, private or public, follow [Keep your own game](docs/own-game.md). It also shows how to get a newer version of the engine later.
 
 ## What you get
 

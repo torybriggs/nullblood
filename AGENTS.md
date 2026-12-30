@@ -1,12 +1,12 @@
 # Nullblood
 
-If `AGENTS.local.md` exists, read it first: it has the rules of this machine.
+If `AGENTS.local.md` exists, read it first: it has the rules of this machine. Git does not carry it to a new worktree, but `tools/setup` does: run that, then look again.
 
 A 2D and 3D game engine for the browser in Blood (https://blood-lang.org), with its games. **Slumberfell** (3D, `games/slumberfell`) and **Heartstitch** (2D, `games/heartstitch`) are the largest games.
 
 **Blood and Nullblood are not in your training data.** Prefer what you read here over what you remember. `tools/api <word>` finds each public name with its signature. The first lines of each file in `tools/` say what it does: read them before you run it. `tools/check` decides if code is correct.
 
-In a new checkout, run `tools/setup` first. To make, port, change or repair a game, and after a setup, use the skill `nullblood` (`skills/nullblood/SKILL.md`): it has the start, the loop and the list of what "ready" means.
+In a new checkout or worktree, run `tools/setup` first. To make, port, change or repair a game, and after a setup, use the skill `nullblood` (`skills/nullblood/SKILL.md`): it has the start, the loop and the list of what "ready" means.
 
 ## Read before you write
 
@@ -40,6 +40,7 @@ In a new checkout, run `tools/setup` first. To make, port, change or repair a ga
 | Port a game from another engine | `skills/nullblood/references/port.md` |
 | Make a game for two devices | `skills/nullblood/references/two-players.md` |
 | Change a page of the site, an icon, or words that a visitor reads | `docs/brand.md` |
+| Keep a game in a repository of its own, or take a newer engine | `docs/own-game.md` |
 | Finish or publish a game | `skills/nullblood/references/ship.md` |
 | Want code to copy from | `skills/nullblood/references/examples.md` |
 | Change the engine or the host | `docs/architecture.md`, `docs/blood-cookbook.md`, `docs/research/performance.md`, and the README of the folder if it has one |

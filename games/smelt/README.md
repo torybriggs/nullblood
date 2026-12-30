@@ -4,7 +4,7 @@ A 2D game in Blood on Nullblood. Each pixel is a cell of a real material: rock, 
 
 ```sh
 tools/play smelt --device phone --script '30 idle; 3300 auto' --shots 30,250,1000,1900,2700,3260   # the pilot
-tools/shot smelt --tune bench=1 --frames 60,260 --out .build/storm.png                                      # the storm
+tools/shot smelt --tune bench=1 --shots 60,260 --out .build/storm.png                                      # the storm
 node bench/smelt/careless.mjs 1 12 382 580                                                              # a player that does not know the way
 node bench/smelt/rivals.mjs 1 600                                                                      # Blood, JavaScript and C, equal digests
 tools/score S7                                                                                         # the score in the browser

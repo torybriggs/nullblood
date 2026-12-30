@@ -21,8 +21,8 @@ tools/motion --list                                  # all motions of all games
 tools/motion slumberfell.run                                # build, then one strip: .build/motion/slumberfell.run.png
 tools/motion slumberfell.strike1 --built                    # no build: 1 s
 tools/motion slumberfell.strike1 --before                   # rows of the last different result below: did it become better?
-tools/motion slumberfell.strike1 --ref clip.webm@1.20-1.85  # the same moments of a clip above. A folder of pictures works too: with --at and as many pictures, one for each tick
-tools/motion slumberfell.strike1 --at 0,3,5,6,7,8,10,14,20  # these ticks. Without it, a strike gets more pictures near its hit
+tools/motion slumberfell.strike1 --ref clip.webm@1.20-1.85  # the same moments of a clip above. A folder of pictures works too: with --shots and as many pictures, one for each tick
+tools/motion slumberfell.strike1 --shots 0,3,5,6,7,8,10,14,20  # these ticks. Without it, a strike gets more pictures near its hit
 tools/motion slumberfell.strike1 --slow                     # and a clip: one time at real speed, then at a quarter
 tools/motion slumberfell.strike1 --real                     # and rows with the real figure from the GPU. After a change, do not add --built: it shows the old figure
 tools/motion slumberfell.strike1 --real --ref FOLDER --pair # only the real person and the real figure: the picture for a person who decides

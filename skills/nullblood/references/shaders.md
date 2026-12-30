@@ -135,8 +135,8 @@ and make size-dependent textures and passes again in `resize`. `Gpu.stage` write
 Only a browser compiles WGSL. The levels have different shaders, and these commands check 1 and 2 only. A capture shows a fault of the code at once, but a wrong picture only if the look is visible:
 
 ```sh
-tools/shot <game> --frames 60 --device phone --out .build/phone.png            # quality 1
-tools/shot <game> --built --frames 60 --device desktop --out .build/desktop.png    # quality 2
+tools/shot <game> --shots 60 --device phone --out .build/phone.png            # quality 1
+tools/shot <game> --built --shots 60 --device desktop --out .build/desktop.png    # quality 2
 ```
 
 `tools/shaders <game>` compiles all shaders of a built game at quality 1 and 2 in some seconds, with no picture. `tools/merge` runs it for each
