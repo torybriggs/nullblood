@@ -1,0 +1,113 @@
+namespace nullblood
+
+/// It keeps the tick and the value of each change of its two controls.
+@derive(std.Json)
+priv struct Wall { t: u32 = 0, presses: Vec<u32> = [], lengths: Vec<u32> = [], ways: Vec<f32> = [], turn: f32 = 0.0 }
+
+impl Sim for Wall {
+    fn open(_seed: u32) -> Wall { Wall {} }
+    fn tick(mut w: Wall, input: Input) {
+        w.t += 1
+        if input.pressed(.Space) { w.presses.push(w.t); w.lengths.push(0) }
+        if input.held(.Space) { w.lengths[w.lengths.len() - 1] += 1 }
+        let way = input.axis("move", .Unbound, .Unbound, 0.0)
+        if w.ways.is_empty() || w.ways[w.ways.len() - 1] != way { w.ways.push(way) }
+        w.turn += input.axis("mouseX", .Unbound, .Unbound, 0.0)
+    }
+    fn state(w: Wall) -> str { std.json.encode(w) }
+}
+
+/// It taps for one tick, each 60 ticks. It goes right, then left, and turns the mouse one time.
+priv struct Tapper { taps: u32 }
+impl Bot<Wall> for Tapper {
+    fn input(mut b: Self, _w: Wall, tick: u32, mut controls: Input) {
+        controls.key(.Space, tick % 60 == 0 && tick < b.taps * 60)
+        controls.signal("move", if tick < 40 { 1.0 } else if tick < 80 { -0.5 } else { 0.0 })
+        if tick == 5 { controls.signal("mouseX", 7.0) }
+    }
+    fn done(b: Self, w: Wall) -> bool { w.t >= b.taps * 60 + 60 }
+}
+
+priv fn played(taps: u32, seed: u32) -> Wall {
+    let (w, bot) = (Wall {}, Hands.of(move Tapper { taps }, seed))
+    assert solve(mut w, mut bot, 100000)
+    w
+}
+
+test "the hands of a person press late, hold for 4 ticks or more, and sometimes press two times" {
+    let w = played(1000, 3)
+    let (quick, late, twice): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..w.presses.len() {
+        let after = (w.presses[i] - 1) % 60
+        assert after >= 12
+        if after <= 17 { quick += 1 } else if i > 0 && w.presses[i] - w.presses[i - 1] == 8 { twice += 1 } else { late += 1 }
+        assert w.lengths[i] >= 4
+    }
+    // One press of 40 is late, and one of 40 comes two times. No press is lost.
+    assert w.presses.len().to_u32() == 1000 + twice
+    assert quick + late == 1000
+    assert late > 10 && late < 45 && twice > 10 && twice < 45
+}
+
+test "the hands keep the order and the size of a value, and the same seed gives the same hands" {
+    let (a, b, c) = (played(20, 1), played(20, 1), played(20, 2))
+    assert a.ways == [0.0f32, 1.0, -0.5, 0.0] || a.ways == [0.0f32, 1.0, 0.0, 1.0, -0.5, 0.0]
+    assert a.turn == 7.0
+    assert a.presses == b.presses && a.presses != c.presses
+}
+
+/// It does quick things: two taps close together, a tap that ends in its own tick, and a turn from right to left in one tick.
+priv struct Quick {}
+impl Bot<Wall> for Quick {
+    fn input(mut _b: Self, _w: Wall, tick: u32, mut controls: Input) {
+        controls.key(.Space, tick == 0 || tick == 12)
+        if tick == 60 { controls.key(.Space, true); controls.key(.Space, false) }
+        controls.signal("move", if tick < 30 { 1.0 } else if tick < 60 { -1.0 } else { 0.0 })
+        if tick == 90 { controls.signal("move", 0.7); controls.signal("move", 0.0) }
+    }
+    fn done(_b: Self, w: Wall) -> bool { w.t >= 200 }
+}
+
+test "the hands lose no quick press and no turn" {
+    for seed in 0..60u32 {
+        let (w, bot) = (Wall {}, Hands.of(move Quick {}, seed))
+        assert solve(mut w, mut bot, 1000)
+        assert w.presses.len() >= 3
+        for l in w.lengths { assert l >= 4 }
+        let turns = w.ways.len()
+        // The rest comes back, and the short tap of `move` is there too.
+        assert w.ways.contains(-1.0) && w.ways[turns - 2] == 1.0 && w.ways[turns - 1] == 0.0
+    }
+}
+
+/// Counts what a finger does.
+priv struct Glass { t: u32 = 0, downs: Vec<u32> = [], ups: Vec<u32> = [], way: f32 = 0.0, width: f32 = 0.0 }
+impl Sim for Glass {
+    fn open(_seed: u32) -> Glass { Glass {} }
+    fn tick(mut g: Glass, input: Input) {
+        for p in input.pointers {
+            if p.pressed { g.downs.push(g.t) }
+            if !p.held { g.ups.push(g.t); g.way = p.at.px - p.start.px }
+        }
+        g.width = input.width
+        g.t += 1
+    }
+    fn state(_g: Glass) -> str { "{}" }
+}
+
+/// A swipe of 10 ticks, and a tap that ends in its own tick.
+priv struct Swiper {}
+impl Bot<Glass> for Swiper {
+    fn input(mut _b: Self, _g: Glass, tick: u32, mut controls: Input) {
+        if tick <= 10 { controls.pointer(1, 0.2 + tick.to_f32() * 0.05, 0.5, 400.0, 600.0, tick < 10) }
+        if tick == 30 { controls.pointer(2, 0.5, 0.5, 400.0, 600.0, true); controls.pointer(2, 0.5, 0.5, 400.0, 600.0, false) }
+    }
+    fn done(_b: Self, g: Glass) -> bool { g.t >= 60 }
+}
+
+test "a touch of the hands comes late, and its way is the same" {
+    let (g, bot) = (Glass {}, Hands.of(move Swiper {}))
+    assert solve(mut g, mut bot, 100)
+    assert g.downs == [14u32, 44] && g.ups == [24u32, 44]
+    assert g.width == 400.0
+}

@@ -14,6 +14,8 @@ Contents: what goes where, sound and music, pictures on surfaces, sprites and sh
 | Sound that the synth can make | No file | `docs/audio/README.md` |
 | Recorded sound, a voice, a song | `games/<game>/assets/` | `audio.file`, see below |
 
+A game that needs another game (`Dep` in `package.blood`) gets the files of both. If the code names one file that is different in the two games, the build stops and says so.
+
 The rules cannot read a file, because its arrival is at another tick in each run. If one file has both (a level with textures and walls), write
 a converter script that makes two results: a `.blood` file for the rules, and a file in `assets/` for the picture. Keep the converter in `games/<game>/`.
 

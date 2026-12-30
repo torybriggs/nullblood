@@ -67,6 +67,8 @@ weight. So use both as layers of one `Sound`. `games/slumberfell/sound_strike.bl
 1. Find recordings with the license CC0. Read the license on the page of the source. Keep the files out of the repository.
 2. Write one line for each take in `games/<game>/assets/cuts.txt`: `<set> <file> [from=s] [to=s] [gain=dB] [note=MIDI] [af=filters]`. Use 4 takes or more in a set.
 3. `tools/cuts <game> <folder of the recordings>` trims them, gives them one level, and writes `assets/cuts.m4a` and `sound_cuts.blood`.
+   With a line `bank <name>`, the takes after it go into `assets/<name>.m4a`. Files load one after the other, in the order in which the game asks for them. So put the
+   steps and the strikes in a small first bank, and the rest in a second one. The takes of one set are in one bank, and the table says in which.
 4. Write each source, author and page in `assets/LICENSE.md`.
 5. For wind, water or a crowd, write a line `loop <name> <file> from=s to=s [fade=s] [gain=dB] [af=filters]`. The end goes over into the start in `fade`
    seconds, so the loop has no seam. It becomes `assets/<name>.m4a` in stereo, and the program prints the `audio.file(...)` call with its two numbers.
@@ -102,7 +104,7 @@ audio.note(b.low_drum(bar, 0.3), 0.6)                                  // below 
 ```
 
 - The other names are `bow(.Bass | .Cello | .Viola | .Violin, midi, seconds, force)`, `horns`, `short`, `kettle` and `hand_drum`: `tools/api Band`.
-- The file is `engine/audio/band.m4a`, 0.89 MB. `tools/build` puts it only into a game that calls `.band()` or a `sleeper_` function. It needs 14 MB of memory.
+- The file is `engine/audio/band.m4a`, 0.89 MB. `tools/build` puts it only into a game that calls `.band()` or a `sleeper_` function, or that needs such a game. It needs 14 MB of memory.
 - It loads after the first touch, so it never holds the first picture. Until it is there, the synth plays the same notes: `File.or(recording, synth)`.
 - `audio.phrase()` says that a phrase of the tune starts. The players take the place of the synth only there. The `sleeper_` functions call it.
 - `tools/cuts --band <folder>` makes the file from `engine/audio/band.txt`. The source is VSCO 2 Community Edition of Versilian Studios, CC0 1.0. Its license

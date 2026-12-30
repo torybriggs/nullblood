@@ -105,7 +105,19 @@ tools/bot hop 'Pilot {}' --seed 1 --out games/hop/plays/win.play       # then ad
 let it use only what a player sees, and let it decide each 200 ms, not each tick. `tools/bot` records keys and names, no pointers. For a game with
 touch only, write a small search in the folder of the game: `open` and `play` of `tools/harness/hunt.mjs` run lines of a script, `game.copy()` and `game.back(at)` go back to a
 moment. Try some gestures, keep the best one, and print the lines as a play script. Make a second bot that
-is blind: a fixed rhythm or constant input. If it wins gold, the medal has no value. A bot with small errors shows if the level is fair.
+is blind: a fixed rhythm or constant input. If it wins gold, the medal has no value.
+
+**A bot has no hands.** It presses in the tick in which it decides, and a person needs 200 to 280 ms. `nullblood.Hands.of(move bot, seed)` puts the hands of a person around your bot:
+each press comes 12 to 17 ticks late and lasts 4 ticks or more, and one of 20 goes wrong. It comes later still, or two times. A touch comes 14 ticks late, and its place is exact:
+a real thumb is less exact. The same seed gives the same hands.
+
+```sh
+tools/bot hop 'Pilot {}' --hands 1        # does it still win? Try some seeds of the hands
+```
+
+- It wins with the seeds 1 to 5: a person has the time to win.
+- It loses: a person sees a danger before it comes, so let the bot look 14 ticks ahead too. Does it still lose? Then the warning is too short.
+- A press comes in the game and nothing happens: the rule lost it. A jump that a person presses just before the ground must count (`skills/second-nature/SKILL.md`).
 
 A bot that knows the way never does the strange thing. One of our trial games passed all its tests and had these five faults. Ask each question of your game, and write a test for each "I do not know":
 
@@ -130,6 +142,13 @@ test "the runner comes to the door" {
     let w = World.open(1)
     let bot = Runner {}
     assert nullblood.solve(mut w, mut bot, 600)
+}
+
+test "the runner comes to the door with the hands of a person" {
+    for seed in 1..=5u32 {
+        let (w, bot) = (World.open(1), nullblood.Hands.of(move Runner {}, seed))
+        assert nullblood.solve(mut w, mut bot, 600)
+    }
 }
 
 test "120 random keys do not leave the room" {

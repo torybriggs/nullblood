@@ -3,7 +3,18 @@ namespace nullblood.audio
 
 /// The limiter sees a peak this many samples before it goes out (2 ms).
 priv const LOOK: u64 = 96
-priv const CEILING: f32 = 0.84
+priv const CEILING: f32 = 0.8
+
+/// The last 8 samples of one side. A speaker draws a smooth line through the samples, and its top is often between two of them.
+@derive(Copy)
+priv struct Wave { a: f32 = 0.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 0.0, e: f32 = 0.0, f: f32 = 0.0, g: f32 = 0.0, h: f32 = 0.0 }
+
+@inline
+priv fn Wave.push(w: Wave, x: f32) -> Wave { Wave { a: w.b, b: w.c, c: w.d, d: w.e, e: w.f, f: w.g, g: w.h, h: x } }
+
+/// The level halfway between the two samples in the middle: half of a sinc with a soft end.
+@inline
+priv fn Wave.between(w: Wave) -> f32 { ((w.d + w.e) * 0.6165 - (w.c + w.f) * 0.1524 + (w.b + w.g) * 0.0465 - (w.a + w.h) * 0.0105).abs() }
 
 pub struct Master {
     level: f32 = 1.0
@@ -14,6 +25,8 @@ pub struct Master {
     dc_l: f32 = 0.0
     dc_r: f32 = 0.0
     line: Vec<f32>
+    left: Wave = Wave {}
+    right: Wave = Wave {}
     head: u64 = 0
     gain: f32 = 1.0
     goal: f32 = 1.0
@@ -45,7 +58,9 @@ pub fn Master.finish(mut m: Master, mut left: [f32], mut right: [f32]) {
         m.dc_r += (right[i] - m.dc_r) * 0.00236
         let l = warm((left[i] - m.dc_l) * m.level)
         let r = warm((right[i] - m.dc_r) * m.level)
-        let peak = std.num.max(l.abs(), r.abs())
+        m.left = m.left.push(l)
+        m.right = m.right.push(r)
+        let peak = std.num.max(std.num.max(l.abs(), r.abs()), std.num.max(m.left.between(), m.right.between()))
         let need = if peak > CEILING { CEILING / peak } else { 1.0 }
         if need <= m.goal {
             m.goal = need
@@ -57,8 +72,8 @@ pub fn Master.finish(mut m: Master, mut left: [f32], mut right: [f32]) {
         }
         m.gain += (m.goal - m.gain) * (if m.goal < m.gain { 0.052 } else { 0.01 })
         let at = m.head * 2
-        left[i] = limit(m.line[at] * m.gain, -0.891, 0.891)
-        right[i] = limit(m.line[at + 1] * m.gain, -0.891, 0.891)
+        left[i] = limit(m.line[at] * m.gain, -CEILING, CEILING)
+        right[i] = limit(m.line[at + 1] * m.gain, -CEILING, CEILING)
         m.line[at] = l
         m.line[at + 1] = r
         m.head = (m.head + 1) % LOOK

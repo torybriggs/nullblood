@@ -1,0 +1,90 @@
+/// A bot with the hands of a person: `Hands.of(move Pilot {})` plays as `Pilot`, but each press comes 200 to 280 ms after the bot wants it and
+/// lasts 4 ticks or more. One of twenty goes wrong: it comes later still, or the finger presses two times. A touch and a motion of the mouse come 233 ms
+/// late, and their place is exact. The same `seed` gives the same hands.
+///
+/// A bot that wins only without them is faster than a player.
+namespace nullblood
+
+/// A change that comes to the game at tick `at`. A signal has a name, and a key has none.
+priv struct Act { at: u32, key: Key, name: str, value: f32 }
+/// One key or signal: its value after the last act, and the tick of that act.
+priv struct Grip { key: Key, name: str, value: f32 = 0.0, last: u32 = 0 }
+
+/// A contact of the screen, for tick `at`.
+priv struct Touch { at: u32, p: Pointer, width: f32, height: f32 }
+
+pub struct Hands<B> { pub bot: B, r: feel.Rand, wanted: Input, now: u32 = 0, acts: Vec<Act> = [], grips: Vec<Grip> = [], touches: Vec<Touch> = [] }
+
+pub fn Hands.of<B>(move bot: B, seed: u32 = 1) -> Hands<B> { Hands { bot, r: feel.Rand.stream(seed, 0x68616e64), wanted: Input.new() } }
+
+/// The shortest press of a finger, in ticks.
+priv const TOUCH: u32 = 4
+/// How late a movement comes, in ticks. It is always the same, so the way of a finger keeps its form.
+priv const LATE: u32 = 14
+
+impl<S, B: Bot<S>> Bot<S> for Hands<B> {
+    fn input(mut h: Hands<B>, sim: S, tick: u32, mut controls: Input) {
+        Bot.input<B>(mut h.bot, sim, tick, mut h.wanted)
+        h.plan()
+        for a in h.acts {
+            if a.at > h.now { continue }
+            if a.key == .Unbound { controls.signal(a.name.clone(), a.value) } else { controls.key(a.key, a.value != 0.0) }
+        }
+        for t in h.touches {
+            if t.at > h.now { continue }
+            if t.p.pressed { controls.pointer(t.p.id, t.p.start.x, t.p.start.y, t.width, t.height, true) }
+            controls.pointer(t.p.id, t.p.at.x, t.p.at.y, t.width, t.height, t.p.held)
+        }
+        let now = h.now
+        h.acts.retain { a => a.at > now }
+        h.touches.retain { t => t.at > now }
+        h.wanted.end_tick()
+        h.now += 1
+    }
+    fn done(h: Hands<B>, sim: S) -> bool { Bot.done<B>(h.bot, sim) }
+}
+
+/// Compares what the bot wants with what the fingers do, and plans the difference. A press that ends in the same tick is a press too.
+priv fn Hands.plan<B>(mut h: Hands<B>) {
+    for p in h.wanted.pointers { h.touches.push(Touch { at: h.now + LATE, p, width: h.wanted.width, height: h.wanted.height }) }
+    let wants: Vec<Want> = []
+    for key in h.wanted.down { wants.push(Want { key, name: "", value: 1.0, fresh: h.wanted.pressed(key) }) }
+    for key in h.wanted.fresh { if !h.wanted.held(key) { wants.push(Want { key, name: "", value: 1.0, fresh: true }) } }
+    for s in h.wanted.named {
+        // A motion of the mouse is a sum of small parts: each part keeps its size and comes late.
+        if adds(s.name) { h.acts.push(Act { at: h.now + LATE, key: .Unbound, name: s.name.clone(), value: s.value }) } else if s.value != 0.0 || s.pressed {
+            wants.push(Want { key: .Unbound, name: s.name.clone(), value: if s.value == 0.0 { 1.0 } else { s.value }, fresh: s.pressed })
+        }
+    }
+    for g in h.grips { if !wants.any({ w => w.key == g.key && w.name == g.name }) { wants.push(Want { key: g.key, name: g.name.clone(), value: 0.0, fresh: false }) } }
+    for w in wants {
+        let i: u64 = 0
+        while i < h.grips.len() && (h.grips[i].key != w.key || h.grips[i].name != w.name) { i += 1 }
+        if i == h.grips.len() { h.grips.push(Grip { key: w.key, name: w.name.clone() }) }
+        if w.fresh { h.follow(i, 0.0) }
+        h.follow(i, w.value)
+    }
+}
+
+/// What the bot wants of one key or signal. `fresh`: it is a new press.
+priv struct Want { key: Key, name: str, value: f32, fresh: bool }
+
+/// Plans the way of grip `i` to `value`. The game sees each value for a tick or more. A finger makes about 8 presses in a second: one that is
+/// too busy leaves a press out.
+priv fn Hands.follow<B>(mut h: Hands<B>, i: u64, value: f32) {
+    let (key, name, was, last) = (h.grips[i].key, h.grips[i].name.clone(), h.grips[i].value, h.grips[i].last)
+    if value == was || was == 0.0 && last > h.now + 24 { return }
+    let at = std.num.max(h.now + 12 + h.r.below(6), last + if value == 0.0 { TOUCH } else if was == 0.0 { 2 } else { 1 })
+    if was == 0.0 {
+        let slip = h.r.below(40)
+        if slip == 0 { at += 6 + h.r.below(12) }
+        if slip == 1 {
+            h.acts.push(Act { at, key, name: name.clone(), value })
+            h.acts.push(Act { at: at + TOUCH, key, name: name.clone(), value: 0.0 })
+            at += 2 * TOUCH
+        }
+    }
+    h.acts.push(Act { at, key, name, value })
+    h.grips[i].value = value
+    h.grips[i].last = at
+}

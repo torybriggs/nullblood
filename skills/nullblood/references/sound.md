@@ -56,12 +56,12 @@ Add the same movement one or two octaves higher: a `.Triangle` layer from 400 to
 - Measure a walk, a fight and the loudest moment, each one with `settings.music=0`, with `settings.sound=0`, and with both. In a fight the strikes stay above the music.
 - **Measure a full run before you change the master** (`audio.levels`). A walk is quiet, and a fight is not. A strike already touches the limiter. So more master makes the steps louder, but not the strike, and the strike loses its force.
   Compare three values on the same run. A full run near -20 LUFS and a boss fight near -16 LUFS are the values of the two showcase games.
-- The limiter holds the samples at -1.5 dBFS. The peaks between two samples can go to 0 dBFS. That is a known limit of `engine/audio/master.blood`.
+- The limiter holds the samples at -1.9 dBFS, and it also looks halfway between two samples. The loudest showcase run has a true peak of -0.6 dBTP. Hard noise at full level can still go above 0. `truePeak` of `tools/listen` is the number of your game.
 - A room comes from the numbers too. Play one strike in each room, and look at each 0.1 s of the fall. If two rooms differ by less than 3 dB after 0.3 s, a person cannot tell them apart.
 
 ## The files on a slow network
 
-- Ask for the files in the order of need: steps and strikes, then the wind, then the players of the music.
+- Ask for the files in the order of need: steps and strikes, then the wind, then the players of the music. `bank` in `cuts.txt` makes more than one file of takes: "A recording and the synth in one sound" in `docs/audio/README.md`.
 - `tools/listen --net 1.5` gives the sound of that start. The time of each file: `docs/audio/README.md`, `slow.mjs`.
 - Let the wind play alone first. Then the players are here for the first note.
 

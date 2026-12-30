@@ -2,11 +2,12 @@
 // Make one file of short recordings for a game: tools/cuts <game> <folder of the recordings>
 // It reads games/<game>/assets/cuts.txt. Each line is one take: <set> <file in the folder> [from=s] [to=s] [gain=dB] [note=MIDI note of a pitched take] [af=filters of ffmpeg]
 // A line `loop <name> <file> from=s to=s [fade=s] [gain=dB] [af=...]` is a loop with no seam: wind, water, a crowd. It becomes assets/<name>.m4a in stereo.
-// It trims each take, gives all takes the same level, and writes assets/cuts.m4a and the table games/<game>/sound_cuts.blood.
+// A line `bank <name>`: the takes after it go into assets/<name>.m4a, so that a game can load its steps and strikes first. A set is in one bank.
+// It trims each take, gives all takes the same level, and writes assets/cuts.m4a (or the banks) and the table games/<game>/sound_cuts.blood.
 // tools/cuts --band <folder of the recordings> does the same for the band of the engine: engine/audio/band.txt -> band.m4a and band_cuts.blood.
 // The recordings stay out of the repository. Their source and license go into assets/LICENSE.md: only CC0 or our own.
 import { execFileSync } from 'node:child_process'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { root } from './lib/files.mjs'
@@ -73,23 +74,42 @@ function take(line) {
 }
 
 const lines = readFileSync(join(home, list), 'utf8').split('\n').map((l) => l.replace(/#.*/, '').trim()).filter(Boolean)
-lines.filter((l) => l.startsWith('loop ')).forEach(loop)
-const takes = lines.filter((l) => !l.startsWith('loop ')).map(take)
-if (!takes.length) process.exit()
-const sets = {}, parts = []
-let at = GAP
-for (const t of takes) {
-  (sets[t.set] ??= []).push(`Cut { from: ${at.toFixed(4)}, long: ${(t.x.length / RATE).toFixed(3)}, peak: ${t.peak.toFixed(3)}${t.note ? `, midi: ${Number(t.note).toFixed(2)}` : ''} }`.replace(/(\d\.\d*?)0+(?=[,\s])/g, (m, d) => (d.endsWith('.') ? d + '0' : d)))
-  parts.push([Math.round(at * RATE), t.x])
-  at = (Math.ceil((at + t.x.length / RATE + GAP) * 1000)) / 1000
+const loops = lines.filter((l) => /^loop\s/.test(l)), names = loops.map((l) => l.split(/\s+/)[1])
+/** The lines of each file. The first file is `cuts.m4a`, and a line `bank <name>` starts another one. All names are good before the first file is written. */
+const banks = new Map(), where = {}
+let into = file
+for (const line of lines.filter((l) => !loops.includes(l))) {
+  const name = !band && /^bank\s+([\w-]+)$/.exec(line)?.[1], [set] = line.split(/\s+/)
+  if (name) { into = `assets/${name}.m4a`; continue }
+  if ((where[set] ??= into) !== into) throw Error(`the takes of "${set}" are in two banks, ${where[set]} and ${into}. One table has one file`)
+  if (!banks.has(into)) banks.set(into, [])
+  banks.get(into).push(line)
 }
-const all = new Int16Array(Math.round(at * RATE))
-for (const [from, x] of parts) for (let i = 0; i < x.length; i++) all[from + i] = Math.round(Math.max(-1, Math.min(1, x[i])) * 32767)
-// AAC from the encoder of macOS: browsers give it back with the same first sample as FLAC. Short blows get 128 kbit/s, and long notes 48.
-const pcm = join(tmpdir(), `nullblood-cuts-${process.pid}.wav`)
-execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', '-', pcm], { input: Buffer.from(all.buffer) })
-execFileSync('afconvert', ['-f', 'm4af', '-d', 'aac', '-b', band ? '48000' : '128000', '-q', '127', pcm, join(home, file)])
-rmSync(pcm)
-writeFileSync(join(home, table), `/// Where each take is in \`${file}\`. \`tools/cuts\` makes this file from \`${list}\`: do not edit it.\nnamespace ${space}\n\n${
-  Object.entries(sets).map(([set, cuts]) => `const CUT_${set.toUpperCase()}: [${type}; ${cuts.length}] = [\n    ${cuts.map((c) => type.replace('Cut', c)).join('\n    ')}\n]`).join('\n\n')}\n`)
-console.log(`${takes.length} takes, ${at.toFixed(1)} s: ${Object.entries(sets).map(([k, v]) => `${k} ${v.length}`).join(', ')}`)
+const both = names.find((n) => banks.has(`assets/${n}.m4a`))
+if (both) throw Error(`a loop and a bank have the name ${both}: both would be ${both}.m4a`)
+loops.forEach(loop)
+if (!banks.size) process.exit()
+
+/** Writes one file. The answer has its part of the table. */
+function write(file, takes) {
+  const sets = {}, parts = []
+  let at = GAP
+  for (const t of takes) {
+    (sets[t.set] ??= []).push(`Cut { from: ${at.toFixed(4)}, long: ${(t.x.length / RATE).toFixed(3)}, peak: ${t.peak.toFixed(3)}${t.note ? `, midi: ${Number(t.note).toFixed(2)}` : ''} }`.replace(/(\d\.\d*?)0+(?=[,\s])/g, (m, d) => (d.endsWith('.') ? d + '0' : d)))
+    parts.push([Math.round(at * RATE), t.x])
+    at = (Math.ceil((at + t.x.length / RATE + GAP) * 1000)) / 1000
+  }
+  const all = new Int16Array(Math.round(at * RATE))
+  for (const [from, x] of parts) for (let i = 0; i < x.length; i++) all[from + i] = Math.round(Math.max(-1, Math.min(1, x[i])) * 32767)
+  // AAC from the encoder of macOS: browsers give it back with the same first sample as FLAC. Short blows get 128 kbit/s, and long notes 48.
+  const pcm = join(tmpdir(), `nullblood-cuts-${process.pid}.wav`)
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 's16le', '-ar', String(RATE), '-ac', '1', '-i', '-', pcm], { input: Buffer.from(all.buffer) })
+  execFileSync('afconvert', ['-f', 'm4af', '-d', 'aac', '-b', band ? '48000' : '128000', '-q', '127', pcm, join(home, file)])
+  rmSync(pcm)
+  console.log(`${file}: ${takes.length} takes, ${at.toFixed(1)} s, ${Math.round(statSync(join(home, file)).size / 1000)} kB: ${Object.entries(sets).map(([k, v]) => `${k} ${v.length}`).join(', ')}`)
+  const note = banks.size > 1 ? `/// In \`${file}\`.\n` : ''
+  return Object.entries(sets).map(([set, cuts]) => `${note}const CUT_${set.toUpperCase()}: [${type}; ${cuts.length}] = [\n    ${cuts.map((c) => type.replace('Cut', c)).join('\n    ')}\n]`)
+}
+
+const consts = [...banks].flatMap(([file, list]) => write(file, list.map(take)))
+writeFileSync(join(home, table), `/// Where each take is in ${[...banks.keys()].map((f) => `\`${f}\``).join(', ')}. \`tools/cuts\` makes this file from \`${list}\`: do not edit it.\nnamespace ${space}\n\n${consts.join('\n\n')}\n`)

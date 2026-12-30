@@ -38,7 +38,7 @@ export function folders(all, dir) {
 export const closure = (all, dir) => folders(all, dir).flatMap((d) => all.get(d).files)
 
 /** Runs `read` in the root of the repository: the patterns of this file start there. */
-function atRoot(read) {
+export function atRoot(read) {
   const here = process.cwd()
   process.chdir(root)
   try { return read() } finally { process.chdir(here) }
