@@ -33,21 +33,28 @@ export function plan(game, o) {
   if (o.tune && o.replay) throw Error('a recording has its own knobs: use --tune with --script')
   if (o.headless && o.compare) throw Error('--compare needs Chrome, remove --headless')
   const saved = o.replay && readLog(o.replay, game)
-  const size = o.size === undefined ? saved?.size : sizeOf(o.size)
+  // The rules can read the screen (`Input.screen`), so a replay has the one of its recording, with each turn. `--size` and `--device` give another one for the full run.
+  // An old recording does not say its start: then they give only that.
+  const own = !saved?.start?.screen || (o.size === undefined && o.device === undefined), was = own ? saved?.start?.screen : undefined
+  const size = was ? [Math.round(was[0] / was[2]), Math.round(was[1] / was[2])] : o.size !== undefined ? sizeOf(o.size) : o.device ? undefined : saved?.size
   const log = saved || script(o.script ?? (o.shots ? '' : '60 idle'), o.device, game, size)
   const device = o.device ?? log.device ?? 'desktop'
   if (!Object.hasOwn(DEVICES, device)) throw Error('unknown device ' + device)
   const seed = uint(o.seed ?? saved?.seed ?? '1', 'seed')
   if (saved && seed !== saved.seed) throw Error('replay must use the saved seed')
   const quality = uint(o.quality ?? saved?.quality ?? (device.startsWith('phone') ? 1 : 2), 'quality', 0, 3)
-  const scale = Number(o.scale ?? (o.device ? null : saved?.scale) ?? Math.min(2, DEVICES[device][2]))
+  const scale = Number(o.scale ?? was?.[2] ?? (o.device ? null : saved?.scale) ?? Math.min(2, DEVICES[device][2]))
   if (!(scale > 0 && scale <= 4)) throw Error('scale must be in (0,4]')
   if (o.at !== undefined && !/^\d+$/.test(o.at)) throw Error(`--at takes one tick, and the run stops there. For the moments use --shots ${o.at}`)
   const shots = shotTicks(o.at ?? o.shots, log.ticks)
   const ticks = o.at === undefined ? Math.max(log.ticks, shots.at(-1)) : shots[0]
   if (saved && ticks > saved.ticks) throw Error('shot beyond the replay')
-  const events = saved ? log.events : [...tunes(o.tune), ...log.events.filter(e => e[0] < ticks)]
-  return { saved: ticks === log.ticks ? saved : null, shots, events, expects: o.at === undefined ? log.expects ?? [] : [], info: { game, seed, device, ...size && { size }, scale, quality, ticks, debug: saved?.debug } }
+  const sized = ([w, h, dpr = 1, ...safe]) => [Math.round(w / dpr * scale), Math.round(h / dpr * scale), scale, ...safe]
+  const screen = was && o.scale === undefined ? was : sized(was ?? [...(size ?? DEVICES[device].slice(0, 2)), 1, 0, 0, 0, 0])
+  const start = { screen, saved: saved?.start?.saved ?? '', debug: saved?.start?.debug ?? saved?.debug ?? '' }
+  const turn = ([tick, name, to]) => own ? [[tick, name, o.scale === undefined ? to : sized(to)]] : []
+  const events = saved ? log.events.flatMap((e) => e[1] === 'screen' ? turn(e) : [e]) : [...tunes(o.tune), ...log.events.filter(e => e[0] < ticks)]
+  return { saved: ticks === log.ticks ? saved : null, shots, events, expects: o.at === undefined ? log.expects ?? [] : [], info: { game, seed, device, ...size && { size }, start, scale, quality, ticks } }
 }
 
 function delta(a, b, path = '', changes = [], most = 6) {

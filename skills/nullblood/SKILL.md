@@ -36,6 +36,7 @@ You see the game through play scripts and captures. A script holds input for a n
 ## Start a game
 
 Choose the rules before you write code: one core mechanic and one or two that support it, with `skills/second-nature/mechanics.md`.
+If the player earns, buys or keeps something from round to round, plan that too: `skills/second-nature/loops.md`.
 
 `tools/new` copies a starter. It has a title, a score, an end card, a restart, sound, a bot test and two play scripts:
 

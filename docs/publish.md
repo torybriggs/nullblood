@@ -102,8 +102,10 @@ gallery and all games work without a network. The file `sw.js` does this. It is 
   with a network: an iPhone can give it a storage of its own.
 - Tested in Chrome and in the WebKit of Playwright. **Not tested on an iPhone**: the test window of Safari cannot save files.
   So test it one time: open the gallery, wait a minute, set the airplane mode, then open the gallery and a game.
-- A host that changes the HTML, for example to add its own script, gives a different hash. Then there is no copy, and all the rest works.
-  On your own Cloudflare domain, Rocket Loader, Web Analytics and Bot Fight Mode can do this.
+- A host that changes the HTML in each answer gives a different hash. Then there is no copy, and all the rest works.
+  Web Analytics of Cloudflare is no problem: it adds its script only to a page that a visitor opens, so the copy stays complete
+  and a new version replaces it. We did not test the other functions of Cloudflare that change pages, for example Rocket Loader.
+- With Web Analytics on, test the site with `tools/pack-check --at ADDRESS/ --web-analytics`. Without that option, its script is a fault.
 - **To take the site away for good**, first upload a copy from `tools/pack --online` and keep it for some weeks. It removes
   the saved copy at the next visit. Without this step, a phone that has the copy can still open the games.
 

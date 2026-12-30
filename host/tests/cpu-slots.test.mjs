@@ -41,6 +41,22 @@ function order(lines) {
 }
 
 describe('tools/cpu', { concurrency: 7 }, () => {
+test('on Linux a swap in compressed memory is no sign of little memory, and a swap on the disk is', (t) => {
+  const { dir } = machine(t), lib = join(cpu, '../lib'), swaps = join(dir, 'swaps')
+  mkdirSync(join(dir, 'bin')); writeFileSync(join(dir, 'bin/uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 })
+  const tight = (free, ...lines) => {
+    writeFileSync(swaps, ['Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority', ...lines].join('\n') + '\n')
+    const { status, stdout, stderr } = spawnSync('sh', ['-c', `. "${lib}/os.sh"; . "${lib}/memory.sh"; if tight; then echo yes; else echo no; fi`],
+      { encoding: 'utf8', env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, SWAPS: swaps, MAC_FREE: free } })
+    assert.equal(status, 0, stderr)
+    return stdout.trim()
+  }
+  const zram = '/dev/zram0                              partition\t16777212\t9437184\t\t100', disk = '/dev/nvme0n1p3                          partition\t16777212\t5242880\t\t-2'
+  assert.equal(tight('60', zram), 'no')
+  assert.equal(tight('60', zram, disk), 'yes')
+  assert.equal(tight('60'), 'no')
+  assert.equal(tight('30', zram), 'yes')
+})
 test('two jobs while a proof runs, and none starts in a quiet window that has no proof', async (t) => {
   const { dir, job, lines, until, free, end } = machine(t, { MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9', ICHOR_QUIET: 'QUIET', ICHOR_PROOF: 'PROOF' })
   const soon = Math.round(Date.now() / 1000) + 60, mark = (name, text) => writeFileSync(join(dir, name), text + '\n')

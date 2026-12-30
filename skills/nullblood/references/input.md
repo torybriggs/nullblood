@@ -96,7 +96,7 @@ A page with a few views has one button for them, at the top beside the corner. I
 Examples: `games/labcrowd` and `games/labland`.
 
 ```blood tick
-let views = nullblood.ui.Switch.of(input.width, input.height)
+let views = nullblood.ui.Switch.of(input.screen.width, input.screen.height)
 if views.pressed(input, .Space) { w.score += 1 }                  // the next view. The word in a play script is `:view`
 w.yaw += views.drag(input).x * 0.006                              // as `input.drag`, but not for a finger on the button
 ```
@@ -114,8 +114,23 @@ p.c.end_over(mut g)                                               // after `Scen
 Sizes and the traps of the phone: `docs/devices.md`. The profiles of `--device`: `phone` 382 × 580, `phone-land` 594 × 368,
 `phone-large` 669 × 743, `phone-large-land` 951 × 537, `desktop` 1920 × 1080.
 
-A rotation or a split screen changes the size during play, and `View.resize` runs. The world continues. So all places and limits are in world units. The one use of `input.width` and
-`input.height` in the rules is `camera.world_at` for a contact. **Both are 0 until the first contact or the first move of the mouse**, and a player with keys only never gives one. So a
-rule that divides by them needs a value for 0. The picture knows the size from the start: `gpu.width / gpu.dpr` and `canvas.hud_size()`.
+A rotation or a split screen changes the size during play, and `View.resize` runs. The world continues. So all places and limits are in world units.
+
+**There are two sizes in `Input`. Do not mix them:**
+
+- `input.screen` is the screen now, in CSS px, from the first tick on: `width`, `height`, and `safe` (what a notch or a home bar covers: top, right, bottom, left).
+  Use it when a rule plans a layout, such as the columns of an inventory: a player with only a gamepad never gives a contact.
+- `input.width` and `input.height` belong to the last contact. **Both are 0 until the first contact or the first move of the mouse**, and after a turn of the phone they are old until the
+  next one. Their one use is `camera.world_at` for a contact.
+
+```blood tick
+let columns = (std.f32.max(input.screen.width - input.screen.safe[1] - input.screen.safe[3], 0.0) / 72.0).floor().clamp(3.0, 8.0)
+if input.pressed(.ArrowDown) { w.score += columns.to_u32() }      // one row down
+```
+
+The size can change in each tick. So keep the thing that the player selected, not its column. A test or a bot that gives no screen has 0: then plan the smallest layout, as `clamp` does here.
+A test gives one with `nullblood.Input.at(382.0, 580.0)`, and a bot with `nullblood.solve(mut w, mut bot, 3600, nullblood.Screen { width: 382.0, height: 580.0 })`.
+A recording and a play script have the screen of their run, so a replay plans the same layout. In a match of two devices only `pad` sees a screen: the one of its own device.
+The picture has the same size: `gpu.width / gpu.dpr` and `canvas.hud_size()`.
 
 A game cannot put text on the clipboard: there is no call for it. For your own work the debug menu has "Copy settings" (`menu.md`), and `tools/play` prints the state.

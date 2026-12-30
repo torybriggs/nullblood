@@ -1,5 +1,5 @@
 // The packages of the workspace, and the files that decide what each one does: its own files and the files of all packages that it needs.
-import { cpSync, globSync, readFileSync, statSync } from 'node:fs'
+import { constants, cpSync, globSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { root } from './files.mjs'
 
@@ -48,7 +48,10 @@ export function atRoot(read) {
 export const newest = (game) => atRoot(() => closure(packages(), `games/${game}`)
   .filter((f) => f.endsWith('.blood') && !f.endsWith('_tests.blood')).map((f) => [f, statSync(f).mtime]).sort((a, b) => b[1] - a[1])[0])
 
-/** Copies a game with the engine and each other game that it needs, for a native test beside its rules. */
-export const copyGame = (game, to) => atRoot(() => {
-  for (const d of [...folders(packages(), `games/${game}`), 'package.lock']) cpSync(d, join(to, d), { recursive: true, filter: (p) => !p.endsWith('.png') })
+/** Copies the packages in the folders `dirs`, and all that they need, into another workspace: a game with the engine, for a test or a page of its own. */
+export const copyPackages = (dirs, to) => atRoot(() => {
+  const all = packages()
+  for (const d of new Set([...dirs.flatMap((dir) => folders(all, dir)), 'package.lock'])) {
+    cpSync(d, join(to, d), { recursive: true, mode: constants.COPYFILE_FICLONE, filter: (p) => !p.endsWith('.png') })
+  }
 })

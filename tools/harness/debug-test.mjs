@@ -92,8 +92,8 @@ try {
   await playing()
   for (const key of ['F1', 'ArrowDown', 'Space', 'F1', 'Space', 'F1', 'F1', 'Space']) { await page.keyboard.press(key, { delay: 60 }); await page.waitForTimeout(100) }
   const log = await page.evaluate(() => nullblood.log())
-  assert.ok(log.final.state.started && log.debug)
-  const again = await nodeGame({ ...log, screen: log.events.findLast((e) => e[1] === 'screen')?.[2] ?? log.start?.screen, device: 'phone' })
+  assert.ok(log.final.state.started && log.start.debug)
+  const again = await nodeGame(log)
   assert.deepEqual(advance({ start: 0, stop: log.ticks, events: log.events }, { ...again, draw: undefined }).snapshot.state, log.final.state)
 
   // `?debug=0` turns it off for this device.

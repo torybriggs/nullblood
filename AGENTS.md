@@ -25,7 +25,8 @@ Before you work on a game, read `games/<name>/AGENTS.md` if it is there: it has 
 | Move a character, collide, throw or break things | `skills/nullblood/references/physics.md` |
 | Make a figure walk, wave, look, speak or show a face, or draw a crowd | `skills/nullblood/references/characters.md` |
 | Make a motion that looks alive: a strike, a run, a jump, from a reference and with `tools/motion` | `skills/nullblood/references/motion.md` |
-| Plan the rules of a game, or make it more fun to play again | `skills/second-nature/mechanics.md` |
+| Plan the rules of a round, or make a person want one more round | `skills/second-nature/mechanics.md` |
+| Plan upgrades, money, unlocks or progress over days, or people stop after the first minutes | `skills/second-nature/loops.md` |
 | Decide how a game moves and feels, or review it | `skills/second-nature/SKILL.md`, the calls: `docs/feel.md` |
 | Show the player where to go, what is dangerous or what a thing does, or use less text on the screen | `skills/nullblood/references/guide-the-player.md` |
 | Keep a best score, progress or an option, or obey the settings of the player | `skills/nullblood/references/save.md` |

@@ -168,6 +168,7 @@ priv fn draw_all(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, dot: Sprite, map: Ti
     c.hud()
     let _ = c.text("Score", 10.0, 10.0, Type { size: 20.0 })
     let _ = c.number(-1234567, 10.0, 40.0, Type { size: 20.0 })
+    c.clip(Area { x: 10.0, y: 60.0, w: 120.0, h: 30.0 })
     let _ = c.text_box("Où est la clé ? Elle est cachée là-bas.", 10.0, 60.0, 120.0, Type { size: 20.0, align: .Center }, 2)
     c.cover(Cover { amount: 0.5 })
     c.end(mut gpu)
@@ -182,6 +183,97 @@ test "the menu takes the dark cover away" {
     assert c.cover is .Some(now) && now.amount == 0.25
     c.fade_hud(0.0)
     assert c.cover is .None
+}
+
+/// The scissors (19) and the draws (12) of the frame: x, y, width and height, or the number of shapes and the first one.
+priv fn cuts(gpu: nullblood.gfx.Gpu) -> Vec<Vec<u32>> {
+    let found: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    while at < gpu.words.len() {
+        let head = gpu.words[at]
+        if (head & 255) == 19 { found.push([gpu.words[at + 1], gpu.words[at + 2], gpu.words[at + 3], gpu.words[at + 4]]) }
+        if (head & 255) == 12 && gpu.words[at + 1] == 4 { found.push([gpu.words[at + 2], gpu.words[at + 4]]) }
+        at += (head >> 8).to_u64()
+    }
+    found
+}
+
+test "a clip cuts the HUD at whole pixels of a phone" {
+    let gpu = nullblood.gfx.Gpu.new(1179, 2556, 1)
+    gpu.set_screen([1179.0, 2556.0, 3.0, 0.0, 0.0, 0.0, 0.0])
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    let screen: [u32; 4] = [0, 0, 1179, 2556]
+    // The rectangle, and its pixels. The last three have no room on the screen.
+    let areas: [(Area, [u32; 4]); 6] = [
+        (Area { x: 10.0, y: 20.1, w: 100.0, h: 50.3 }, [30, 60, 300, 151])
+        (Area { x: -20.0, y: 800.0, w: 50.0, h: 9000.0 }, [0, 2400, 90, 156])
+        (Area { x: -50.0, y: -50.0, w: 9000.0, h: 9000.0 }, screen)
+        (Area { x: 10.0, y: 10.0, w: 0.0, h: 50.0 }, [30, 30, 0, 150])
+        (Area { x: 10.0, y: 10.0, w: 50.0, h: -50.0 }, [30, 30, 150, 0])
+        (Area { x: 500.0, y: 10.0, w: 50.0, h: 50.0 }, [1179, 30, 0, 150])
+    ]
+    for (a, pixels) in areas {
+        gpu.clear()
+        c.begin(gpu, Camera {})
+        c.hud()
+        c.circle(0.0, 0.0, 4.0, Style {})
+        c.push(70.0, 70.0, 1.0)
+        c.clip(a)
+        c.circle(0.0, 0.0, 4.0, Style {})
+        c.circle(0.0, 0.0, 4.0, Style {})
+        c.pop()
+        c.unclip()
+        c.circle(0.0, 0.0, 4.0, Style {})
+        c.end_over(mut gpu)
+        let empty = pixels[2] == 0 || pixels[3] == 0
+        let wanted: Vec<Vec<u32>> = if empty { [[1, 0], [1, 3]] } else { [[1, 0], pixels.to_vec(), [2, 1], screen.to_vec(), [1, 3]] }
+        assert cuts(gpu) == wanted
+    }
+}
+
+priv fn dot(mut c: Canvas, layer: u64) {
+    c.on(layer)
+    c.circle(0.0, 0.0, 4.0, Style {})
+}
+
+test "a clip holds on each layer, ends with the next hud, and a frame without one has the same draws" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    let screen: [u32; 4] = [0, 0, 640, 360]
+    let part: [u32; 4] = [10, 10, 20, 20]
+    c.begin(gpu, Camera {})
+    c.hud()
+    c.clip(Area { x: 10.0, y: 10.0, w: 20.0, h: 20.0 })
+    c.unclip()
+    for n in [0u64, 1, 0, 1] { dot(mut c, n) }
+    gpu.clear()
+    c.end_over(mut gpu)
+    let plain: Vec<Vec<u32>> = [[2, 0], [2, 2]]
+    assert c.runs.is_empty() && cuts(gpu) == plain
+
+    c.begin(gpu, Camera {})
+    c.hud()
+    dot(mut c, 0)
+    c.clip(Area { x: 10.0, y: 10.0, w: 20.0, h: 20.0 })
+    for n in [1u64, 0, 1] { dot(mut c, n) }
+    c.hud()
+    dot(mut c, 1)
+    gpu.clear()
+    c.end_over(mut gpu)
+    let both: Vec<Vec<u32>> = [[1, 0], part.to_vec(), [1, 1], screen.to_vec(), part.to_vec(), [2, 2], screen.to_vec(), [1, 4]]
+    assert cuts(gpu) == both
+
+    // The menu takes the HUD of the game away, with its clips, and draws its own. The debug menu leaves the right half free.
+    c.fade_hud(0.0)
+    c.hud()
+    dot(mut c, 0)
+    c.clip(Area { x: 300.0, y: 10.0, w: 40.0, h: 20.0 })
+    dot(mut c, 0)
+    gpu.lens.free = [320.0, 0.0, 320.0, 360.0]
+    gpu.clear()
+    c.end_over(mut gpu)
+    let half: Vec<Vec<u32>> = [[320, 0, 320, 360], [1, 0], [320, 10, 20, 20], [1, 1], [320, 0, 320, 360]]
+    assert cuts(gpu) == half
 }
 
 @budget(max_heap_allocs: 0)

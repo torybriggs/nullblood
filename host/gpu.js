@@ -291,7 +291,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
       if (started !== epoch) return
     }
     loading = null
-    for (const b of buffers) run(...b, true)
+    for (const b of buffers) typeof b === 'function' ? b() : run(...b, true)
   }
 
   /**
@@ -480,6 +480,8 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
 
   return {
     run, load, finish, reset, close,
+    /** Does `work` after the pictures that wait for a pipeline, or now: a canvas with another size does not fit them. */
+    after: (work) => { if (loading) loading.buffers.push(work); else work() },
     /** True while a frame waits for a pipeline. The game must not run then. */
     waits: () => loading !== null,
     /** True if a pipeline compiled since the last call. In Safari that stops the pictures, so their times say nothing about the game. */

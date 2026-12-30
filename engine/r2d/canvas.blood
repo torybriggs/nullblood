@@ -32,6 +32,8 @@ const WAY_PLAIN: u32 = 1
 const WAY_PLAIN_SOLID: u32 = 2
 const WAY_IMAGE: u32 = 3
 const WAY_IMAGE_SOLID: u32 = 4
+/// In the HUD, a run is a clip: `WAY_CLIP + n` draws inside `clips[n]`, and `WAY_ANY` draws everywhere.
+const WAY_CLIP: u32 = 1
 /// A smaller shape does not change the pipeline: the change costs more than the pixels.
 const BIG: f32 = 8192.0
 
@@ -137,6 +139,9 @@ pub struct Canvas {
     plates: Vec<Plate> = []
     /// The pipeline of the last shape in each layer.
     ways: [u32; 16] = [0; 16]
+    /// The clips of this frame in pixels (x, y, width, height), and the way of the next shapes in the HUD.
+    clips: Vec<[u32; 4]> = []
+    clipped: u32 = WAY_ANY
     /// Square pixels for each square world unit, times 4.
     area: f32 = 4.0
     /// Many images of one kind follow, so each one counts as large.
@@ -202,6 +207,8 @@ pub fn Canvas.begin(mut c: Canvas, gpu: nullblood.gfx.Gpu, camera: Camera) {
     c.runs.clear()
     c.meshes.clear()
     c.plates.clear()
+    c.clips.clear()
+    c.clipped = WAY_ANY
     c.ways = [WAY_ANY; 16]
     c.area = 4.0 * camera.scale(c.width, c.height).pow(2.0)
     for i in 0..LAYERS { c.buckets[i].clear() }
@@ -213,8 +220,9 @@ pub fn Canvas.on(mut c: Canvas, n: u64) {
     c.layer = c.base + std.num.min(n, if c.base == 0 { WORLD_LAYERS - 1 } else { HUD_LAYERS - 1 })
 }
 
-/// The next shapes go to the HUD. It is drawn at full resolution after the post effects.
+/// The next shapes go to the HUD. It is drawn at full resolution after the post effects. It ends a `push` and a `clip`.
 pub fn Canvas.hud(mut c: Canvas) {
+    c.clipped = WAY_ANY
     c.base = WORLD_LAYERS
     c.layer = WORLD_LAYERS
     c.frame = Frame {}
@@ -222,10 +230,32 @@ pub fn Canvas.hud(mut c: Canvas) {
     c.stack.clear()
 }
 
+/// The next shapes of the HUD, on each of its layers, draw only inside `a`, until `unclip`, `hud` or another `clip`.
+/// For a list that a finger moves, or a part of a sprite. `a` is in points of the screen: `push` does not move it.
+/// The edges are hard and lie on whole pixels. It costs one more draw for each layer that has shapes in the clip, and one for the shapes after it.
+pub fn Canvas.clip(mut c: Canvas, a: Area)
+    requires c.base == WORLD_LAYERS
+{
+    let (x, y) = (c.pixel(a.x, c.width), c.pixel(a.y, c.height))
+    let (right, bottom) = (c.pixel(a.x + a.w, c.width), c.pixel(a.y + a.h, c.height))
+    c.clipped = WAY_CLIP + c.clips.len().to_u32()
+    c.clips.push([x, y, std.num.max(right, x) - x, std.num.max(bottom, y) - y])
+}
+
+/// The next shapes of the HUD draw everywhere again.
+pub fn Canvas.unclip(mut c: Canvas) { c.clipped = WAY_ANY }
+
+/// The pixel line at `at` points, on a canvas with `size` pixels.
+priv fn Canvas.pixel(c: Canvas, at: f32, size: f32) -> u32 { std.num.clamp((at * c.dpr).round(), 0.0, size).to_u32() }
+
 /// Multiplies the opacity of all that is in the HUD now by `k`. What comes after it is not changed. The menu clears the screen for
 /// itself with it, and a title can go away while the buttons of the game come.
 pub fn Canvas.fade_hud(mut c: Canvas, k: f32) {
     if c.cover is .Some(cover) { c.cover(Cover { amount: cover.amount * k, ..cover }) }
+    if k <= 0.0 {
+        c.runs.retain { r => r.layer < WORLD_LAYERS }
+        for layer in WORLD_LAYERS..LAYERS { c.ways[layer] = WAY_ANY }
+    }
     for layer in WORLD_LAYERS..LAYERS {
         if k <= 0.0 {
             c.buckets[layer].clear()
@@ -439,7 +469,7 @@ fn Canvas.put(mut c: Canvas, kind: u32, x: f32, y: f32, w: f32, h: f32, s: Style
 @inline
 priv fn Canvas.store(mut c: Canvas, kind: u32, x: f32, y: f32, size: u32, ax: u32, by: u32, s: Style, p0: u32, p1: u32) {
     let way = if c.layer < WORLD_LAYERS { way_of(kind, s, p0) } else { WAY_ANY }
-    if c.layer < WORLD_LAYERS { c.choose(way, size) }
+    if c.layer < WORLD_LAYERS { c.choose(way, size) } else if c.ways[c.layer] != c.clipped { c.turn_to(c.clipped) }
     // All pipelines read a negative softness as solid, so the border does not depend on the order.
     let soft = if way == WAY_PLAIN_SOLID || way == WAY_IMAGE_SOLID { -1.0 } else { s.soft }
     let ramp: u32 = match s.gradient { .None => 0, .Vertical => 0x10, .Horizontal => 0x20, .Radial => 0x30 }
@@ -483,6 +513,11 @@ priv fn Canvas.choose(mut c: Canvas, best: u32, size: u32) {
             way = WAY_ANY
         }
     }
+    c.turn_to(way)
+}
+
+/// The next shapes of this layer are a new run.
+fn Canvas.turn_to(mut c: Canvas, way: u32) {
     c.ways[c.layer] = way
     c.runs.push(Run { layer: c.layer, first: (c.buckets[c.layer].len() / STRIDE).to_u32(), way })
 }

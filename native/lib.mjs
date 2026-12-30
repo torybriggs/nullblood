@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEVICES, root } from '../tools/lib/files.mjs'
+import { root } from '../tools/lib/files.mjs'
 import { applyInput } from '../host/input.js'
 import { loadGame } from '../host/wasm.js'
 
@@ -18,23 +18,20 @@ export function shelf() {
   return [...show, ...games, ...made].filter((game) => !game.open)
 }
 
-const screenOf = ({ device, scale }) => {
-  const [w, h] = DEVICES[device]
-  return [Math.round(w * scale), Math.round(h * scale), scale, 0, 0, 0, 0]
-}
-
-/** What a host does in a run: `['open', ...]`, `['event', e]`, `['step', n]`, `['draw', alpha]`, `['snap']`, `['shot', file]`. `looks` are ticks. */
-export function acts({ seed, quality, device, scale, ticks }, events, looks = [], look = ['snap']) {
-  const list = [['open', seed, quality, ...screenOf({ device, scale })], ['pace', -1], ['draw', 0]]
+/** What a host does in a run: `['open', ...]`, `['event', e]`, `['step', n]`, `['draw', alpha]`, `['snap']`, `['shot', file]`. `looks` are ticks. At the last tick the input comes first, as in `tools/play`. */
+export function acts({ seed, quality, ticks, start }, events, looks = [], look = ['snap']) {
+  const list = [['open', seed, quality, ...start.screen], ['pace', -1], ['draw', 0]]
   const stops = [...new Set([...looks, ...events.map((e) => e[0]), ticks])].filter((t) => t <= ticks).sort((a, b) => a - b)
   let at = 0, index = 0
   for (const stop of stops) {
     if (stop > at) list.push(['step', stop - at])
     at = stop
-    if (looks.includes(at)) list.push(typeof look === 'function' ? look(at) : look)
+    const see = () => { if (looks.includes(at)) list.push(typeof look === 'function' ? look(at) : look) }
+    if (at < ticks) see()
     const from = index
     for (; events[index]?.[0] === at; index++) list.push(['event', events[index].slice(1)])
     if (at === ticks && index > from) list.push(['step', 0])
+    if (at === ticks) see()
   }
   list.push(['draw', 0], ['snap'])
   return list
@@ -43,6 +40,7 @@ export function acts({ seed, quality, device, scale, ticks }, events, looks = []
 const line = ([name, ...rest]) => {
   if (name !== 'event') return [name, ...rest].join(' ')
   const [event] = rest
+  if (event[0] === 'screen') return ['resize', ...event[1]].join(' ')
   const kind = typeof event[0] === 'number' ? 'pointer' : typeof event[1] === 'number' ? 'tune' : 'key'
   return [kind, ...event.map((v) => typeof v === 'boolean' ? +v : v)].join(' ')
 }

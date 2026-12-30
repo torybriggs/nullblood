@@ -2,10 +2,11 @@
 import { spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, extname, join, resolve } from 'node:path'
-import { stores } from './blood.mjs'
+import { stores, workspace } from './blood.mjs'
 import { root, TYPES } from './files.mjs'
 import { ANGLES, anglesOf } from './likeness.mjs'
 import { bloodEnv } from './os.mjs'
+import { copyPackages } from './packages.mjs'
 
 const GAME = 'modelsheet'
 const DRAWS = 16 // The smooth edges of quality 2 need the pictures before.
@@ -63,28 +64,34 @@ impl nullblood.View<World> for Picture {
 `, file)
 }
 
-/** Builds `dist/<name>`, a page around parts of `games`. `code` has a `World` and a `Picture`. */
+/**
+ * Builds `dist/<name>`, a page around parts of `games`. `code` has a `World` and a `Picture`. Its package is in a workspace of its own with a copy
+ * of the engine and the games: another command can read the packages of `web/` at the same time, and a half package there is a fault for it.
+ */
 export function smallGame(name, games, code, file) {
-  const web = join(root, 'web', name)
+  const place = join(root, '.build/small', name), web = join(place, 'web', name)
+  rmSync(place, { recursive: true, force: true })
   mkdirSync(web, { recursive: true })
   try {
+    copyPackages(['host/web', ...games.map((game) => `games/${game}`)], place)
+    writeFileSync(join(place, 'workspace.blood'), workspace('engine', 'games/*', 'host/web', 'web/*'))
     const template = part => readFileSync(join(root, 'host/web', part + '.blood.in'), 'utf8').replaceAll('@GAME@', name)
     writeFileSync(join(web, 'package.blood'), template('package')
       .replace(`Dep { name: "${name}" }`, `${games.map(g => `Dep { name: "${g}" }`).join('\n        ')}\n        Dep { name: "math", source: .Blood, caps: [] }`))
     writeFileSync(join(web, 'exports.blood'), template('exports').replaceAll(`${name}.World`, `${name}.web.World`).replaceAll(`${name}.Picture`, `${name}.web.Picture`))
     writeFileSync(join(web, 'sheet.blood'), `namespace ${name}.web\n\n${code}`)
-    build(name, file)
-  } finally { rmSync(web, { recursive: true, force: true }) } // tools/check must not see it.
+    build(name, place, file)
+  } finally { rmSync(place, { recursive: true, force: true }) }
 }
 
-function build(name, file) {
+function build(name, place, file) {
   const made = join(root, 'dist', '.' + name)
-  const db = join(stores(), name)
+  const db = join(stores(), `small-${name}`) // A store belongs to one workspace.
   mkdirSync(db, { recursive: true })
   mkdirSync(made, { recursive: true })
   const env = bloodEnv({ BLOOD_DB: db })
   const r = spawnSync(join(root, 'tools/cpu'), ['blood', 'build', `${name}.web`, '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '--symbols', '-o', join(made, 'game.wasm')],
-    { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' })
+    { cwd: place, env, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' })
   if (r.status !== 0) { console.error(r.stdout + r.stderr); process.exit(1) }
   const dist = join(root, 'dist', name)
   for (const f of readdirSync(join(root, 'host'))) if (f.endsWith('.js')) copyFileSync(join(root, 'host', f), join(made, f))

@@ -3,7 +3,7 @@
 # `chrome_path` is Google Chrome, or on Linux also Chromium. It prints nothing if there is none.
 # `with_lock FILE COMMAND...` waits for the lock of a file, and COMMAND takes the place of this program. `try_lock` does not wait and comes back.
 # `low_class COMMAND...` starts a command behind the other programs.
-# `memory_free` is a percent, `swap_used` is GB, `processor_used SECONDS` is a percent, and `load_now` is the load of the last minute.
+# `memory_free` is a percent, `swap_used` is the swap on the disk in GB, `processor_used SECONDS` is a percent, and `load_now` is the load of the last minute.
 # `driver_gb` is all memory of the graphics driver in GB, and `mac_memory` is the part of the line of `memory` that only a Mac has.
 # `changed_at FILE` is the time of its last change, and `now_ms` is the time in ms: in one second many jobs can ask, and the number
 # of a process says nothing about their order.
@@ -49,7 +49,8 @@ Darwin*)
   try_lock() { flock -o -n "$@"; }
   low_class() { "$@"; } # `polite` in memory.sh is enough.
   memory_free() { awk '/^MemTotal/ { all = $2 } /^MemAvailable/ { print int(100 * $2 / all) }' /proc/meminfo; }
-  swap_used() { awk '/^SwapTotal/ { all = $2 } /^SwapFree/ { print (all - $2) / 1048576 }' /proc/meminfo; }
+  # Swap in zram is compressed memory. Linux fills it early, and `MemAvailable` counts what is left, so it is no sign of little memory.
+  swap_used() { awk 'NR > 1 && $1 !~ /\/zram[0-9]+$/ { used += $4 } END { print used / 1048576 }' "${SWAPS:-/proc/swaps}" 2>/dev/null; } # SWAPS is a false list for a test.
   driver_gb() { echo 0; }
   mac_memory() { :; }
   processor_used() { { head -n 1 /proc/stat; sleep "$1"; head -n 1 /proc/stat; } | awk '{ all = 0; for (i = 2; i <= 9; i++) all += $i; idle = $5 + $6; if (NR == 1) { a = all; b = idle } else print (all > a ? int(100 - 100 * (idle - b) / (all - a)) : 0) }'; }

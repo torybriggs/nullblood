@@ -3,6 +3,7 @@
 // The server is `python3 -m http.server`: a subfolder, no cross-origin headers, no compression, no ranges.
 // `tools/pack-check chrome` runs one part: chrome, safari, editor (the level editor) or offline (the copy without a network). Default: all, at the same time.
 // `--at http://127.0.0.1:8000/folder/` tests a server that runs already and gives the same copy, with all parts but `offline`.
+// `--web-analytics` is for a site on Cloudflare that has its Web Analytics on: the pages may then get that one script and send its record. All else stays a fault.
 // Chrome plays each game live and Safari plays 60 ticks of each game. Pictures: .build/pack-check/.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -18,7 +19,8 @@ import { checkEditor, checkEditorInSafari } from './lib/pack-editor.mjs'
 import { CHROME } from './lib/os.mjs'
 import { withSafari } from './lib/safari.mjs'
 
-const { values: { at }, positionals: names } = args(import.meta.url, { allowPositionals: true, options: { at: { type: 'string' } } })
+const { values: { at, 'web-analytics': analytics }, positionals: names } = args(import.meta.url, { allowPositionals: true, options: { at: { type: 'string' }, 'web-analytics': { type: 'boolean' } } })
+if (analytics && !at) { console.error('--web-analytics is only for a site: give its address with --at'); process.exit(2) }
 const top = join(root, '.build/pack'), out = join(root, '.build/pack-check')
 mkdirSync(out, { recursive: true })
 const shown = gamesOf(readFileSync(join(top, 'nullblood/index.html'), 'utf8')), games = shown.map((g) => g.id)
@@ -41,6 +43,12 @@ const absent = (list) => list.filter(({ id, name }) => navigator.gpu ? ![...docu
 
 let bad = 0
 const check = (ok, text) => { if (!ok) { bad++; console.error(`FAILED ${text}`) } }
+/** The copy needs nothing but its own files. */
+const inside = (request) => {
+  const url = request.url(), method = request.method()
+  return /^(data|blob):/.test(url) || (method === 'GET' && url.startsWith(base)) ||
+    (analytics && (method === 'GET' ? url.startsWith('https://static.cloudflareinsights.com/beacon.min.js') : method === 'POST' && url.split('?')[0] === new URL('/cdn-cgi/rum', base).href))
+}
 const save = (name, url) => writeFileSync(join(out, `${name}.png`), Buffer.from(url.split(',')[1], 'base64'))
 
 /** Runs in the page: the mean light of a picture, 0 to 255. A black scene gives no GPU error, so the two browsers are compared. */
@@ -85,9 +93,9 @@ async function chrome() {
     const [width, height, scale] = DEVICES[device]
     const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: scale > 1 })
     const page = await context.newPage()
-    page.on('pageerror', (e) => check(/ViewTransition/.test(e.message), `${name}: ${e.message}`))
+    page.on('pageerror', (e) => check(/ViewTransition|^Transition was aborted/.test(e.message), `${name}: ${e.message}`))
     page.on('response', (r) => check(r.ok() || r.status() === 304, `${name}: ${r.status()} ${r.url()}`))
-    page.on('request', (r) => check(/^(data|blob):/.test(r.url()) || (r.url().startsWith(base) && r.method() === 'GET'), `${name}: a request leaves the pack: ${r.method()} ${r.url()}`))
+    page.on('request', (r) => check(inside(r), `${name}: a request leaves the pack: ${r.method()} ${r.url()}`))
     return page
   }
   try {
@@ -188,7 +196,10 @@ const safari = () => withSafari(async ({ open, run }) => {
   check(again?.length === 0, `a return to a game in Safari: ${again ? again.join(' ') : 'it does not start again'}`)
 }, 150)
 
-/** A server for the copy that can go away and come back, and that can have other files. The copy is in a folder, and `/` is the page of another person. */
+/**
+ * A server for the copy that can go away and come back, and that can have other files. The copy is in a folder, and `/` is the page of another person.
+ * As Cloudflare with its Web Analytics, it adds a script to a page that a visitor opens, and not to a file that a program asks for. The copy must stay clean.
+ */
 async function network() {
   const site = join(top, 'nullblood'), changed = new Map()
   const read = (path) => changed.get(path) ?? readFileSync(join(site, path))
@@ -199,7 +210,8 @@ async function network() {
     path = path.slice('nullblood/'.length)
     if (!path || path.endsWith('/')) path += 'index.html'
     if (!changed.has(path) && !existsSync(join(site, path))) return response.writeHead(404).end()
-    response.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream' }).end(read(path))
+    const added = path.endsWith('.html') && request.headers.accept?.includes('text/html') ? '<script>window.added = true</script>' : ''
+    response.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'cache-control': 'public, max-age=0, must-revalidate' }).end(Buffer.concat([Buffer.from(read(path)), Buffer.from(added)]))
   })
   const { port } = await new Promise((done) => server.listen(0, '127.0.0.1', () => done(server.address())))
   const on = () => new Promise((done) => server.listen(port, '127.0.0.1', done))
@@ -240,7 +252,7 @@ async function copy(name, engine, options) {
     const others = ['ichor-other', 'nullblood-/-1', 'nullblood-/other/-1', 'the-page'] // The copies of other folders and pages of this server. They stay.
     const keys = () => page.evaluate(async (others) => (await caches.keys()).filter((key) => !others.includes(key)), others)
     const title = async () => { await page.goto(`${home}${games[0]}/?quality=low`); return page.title() }
-    const visit = async () => { await page.goto(home); await page.evaluate(settled) }
+    const visit = async () => { await page.goto(home); good(await page.evaluate(() => window.added), 'the server did not add its script'); await page.evaluate(settled) }
     await page.goto(new URL('/', home).href)
     await page.evaluate(() => { localStorage['the-page'] = 'mine'; sessionStorage['the-page'] = 'mine' })
     await visit()
@@ -248,6 +260,7 @@ async function copy(name, engine, options) {
     await page.goto(home)
     const lost = await page.evaluate(absent, shown)
     good(!lost, `offline: the gallery does not have ${lost}`)
+    good(!await page.evaluate(() => window.added), 'offline: the script of the server is in the copy')
     const missing = await page.evaluate(async (paths) => {
       const all = await Promise.all(paths.map((p) => fetch(p).then((r) => r.ok, () => false)))
       return paths.filter((_, i) => !all[i])
@@ -294,7 +307,7 @@ async function copy(name, engine, options) {
 }
 
 async function editor() {
-  const more = { base, out, check, without: 'heartstitch' }
+  const more = { base, out, check, inside, without: 'heartstitch' }
   await Promise.all([checkEditor(more), checkEditorInSafari(more)])
 }
 

@@ -24,6 +24,7 @@ c.seep = 1.0                                                          // light f
 c.ambient = NIGHT; c.air = 0.05                                       // base light, and light in the air
 c.post = nullblood.post.Settings { agx: false, bloom: 0.2, vignette: 0.5 }
 c.hud()                                                               // the next shapes are the HUD; c.safe has the insets
+c.clip(nullblood.r2d.Area { x, y, w, h })                                 // the next shapes of the HUD only show in it, until c.unclip()
 let width = c.text("NULLBLOOD", x, y, nullblood.r2d.Type { size: 40.0, weight: 0.06, track: 0.2, align: .Center })
 c.number(score, x, y, nullblood.r2d.Type {})                              // no allocation
 c.text_fit("NOUVEAU RECORD", x, y, room, t)                           // one line that gets smaller to fit

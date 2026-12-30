@@ -83,8 +83,11 @@ async function start() {
   // A turn by 180 degrees moves the safe area but keeps the size.
   let moved = false
   for (const type of ['resize', 'orientationchange']) addEventListener(type, () => { moved = true })
+  let told // The screen of a replay. The canvas then has that size, not the size of the page.
+  const obey = ([width, height]) => Object.assign(canvas, { width, height })
   /** Fits the canvas to the page. The answer is true if the size or the safe area can be different. */
   const fit = () => {
+    if (told) return false
     const turned = moved
     moved = false
     const width = Math.max(1, Math.round(canvas.clientWidth * scale))
@@ -170,6 +173,7 @@ async function start() {
     game.open(seed, quality, begun.screen, caps, begun.debug)
     game.paceStart(firstMs)
     controls.reset(seed)
+    if (begun.debug) game.draw(0) // The rows of the debug menu come from the first picture.
     if (start.saved) game.recall(start.saved)
   }
   // Another page can save while this one loads. Then this one writes nothing more, and it loads again when it is up.
@@ -177,7 +181,6 @@ async function start() {
   const loaded = here(decoder.load(() => {
     if (follow?.last) {
       reset(follow.last.seed, follow.last.start)
-      if (begun.debug) game.draw(0) // The rows of the debug menu come from the first picture.
       quiet = true
       follow.replay(controls, game)
       controls.resize(screen())
@@ -329,7 +332,7 @@ async function start() {
   async function still() {
     for (let i = 0; i < 9; i++) { // A game that makes a pipeline in each frame is never done.
       await decoder.finish()
-      if (fit()) game.resize(screen())
+      if (fit()) controls.resize(screen())
       game.draw(0)
       if (!decoder.waits() && !decoder.loads()) return
       await decoder.arrive() // The next picture shows the files. A file can ask for the pictures in it.
@@ -339,20 +342,27 @@ async function start() {
   window.nullblood = {
     /**
      * A new run. It does not write over the save of the player. `start.saved` is the text of a save: without it, the save is empty.
-     * `start.screen` is the screen of another device, as `game.open` in `wasm.js` takes it.
+     * `start.screen` is the screen of another device, as `game.open` in `wasm.js` takes it. The canvas has that size until the next `reset`,
+     * or until a `screen` event of `step` gives another one.
      */
     reset(seed, start) {
       save = undefined
+      told = start?.screen
+      if (told) obey(told); else fit()
       reset(seed, start)
     },
-    /** Gives the canvas the size of the page. A `screen` event then tells the game. The live loop does both itself. */
+    /** Gives the canvas the size of the page, but not in a run that has a screen of its own (`reset`, `step`). A `screen` event then tells the game. The live loop does both itself. */
     fit,
-    step: controls.step,
+    step(ticks, events = []) {
+      const turn = events.findLast((e) => e[0] === 'screen')
+      if (turn) { told = turn[1]; decoder.after(() => obey(turn[1])) }
+      controls.step(ticks, events)
+    },
     draw: (alpha = 0) => game.draw(alpha),
     /** A page that draws with `step` and `draw` gives the time of each displayed frame here. The live loop does it itself. */
     pace: (ms) => game.pace(ms),
     key: controls.key,
-    log: () => ({ ...controls.log(), ...(begun.debug ? { debug: begun.debug } : {}), game: env.game, quality, scale, hash: game.hash(), final: game.snapshot() }),
+    log: () => ({ ...controls.log(), game: env.game, quality, scale, start: begun, hash: game.hash(), final: game.snapshot() }),
     /** The game state. `tune` lists the values that `nullblood.tune(name, value)` can change. */
     state: () => ({ ...JSON.parse(game.state()), tune: game.knobs() }),
     tune: controls.tune,

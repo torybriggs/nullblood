@@ -28,8 +28,8 @@ const listen = () => {
   }
 }
 
-/** `base`: the address of the gallery. `check(ok, text)` takes each answer. `without`: a game with levels and no editor. */
-export async function checkEditor({ base, out, check: all, without }) {
+/** `base`: the address of the gallery. `check(ok, text)` takes each answer. `inside(request)`: the copy may ask for it. `without`: a game with levels and no editor. */
+export async function checkEditor({ base, out, check: all, inside, without }) {
   const browser = await openChrome()
   const open = async (name, options) => {
     const page = await (await browser.newContext({ acceptDownloads: true, ...options })).newPage()
@@ -37,7 +37,7 @@ export async function checkEditor({ base, out, check: all, without }) {
     await page.addInitScript(listen)
     page.on('pageerror', (e) => check(false, e.message))
     page.on('response', (r) => check(r.ok() || r.status() === 304, `${r.status()} ${r.url()}`))
-    page.on('request', (r) => check(/^(data|blob):/.test(r.url()) || (r.url().startsWith(base) && r.method() === 'GET'), `a request leaves the pack: ${r.method()} ${r.url()}`))
+    page.on('request', (r) => check(inside(r), `a request leaves the pack: ${r.method()} ${r.url()}`))
     const text = () => page.evaluate(() => nullblood.edit.level.text())
     const settle = () => page.evaluate(async () => { for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame) })
     const kept = () => page.evaluate((key) => localStorage[key], KEY)

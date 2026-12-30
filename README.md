@@ -55,6 +55,7 @@ A skill is a set of guides that a coding agent reads before it starts a job. Thi
 | --- | --- |
 | A game, from the first idea to a finished page | [nullblood](skills/nullblood/SKILL.md), the main skill. It has the steps and a list of what "ready" means. Its [27 guides](skills/nullblood/references) go into drawing, input, physics, saves and more |
 | Rules that make people want another round | [Mechanics](skills/second-nature/mechanics.md): 20 ideas for the rules, how to choose, and which ones clash |
+| Upgrades, money and progress worth coming back to | [Loops](skills/second-nature/loops.md): what a player earns, spends and keeps, and how to spot an economy that doesn't work |
 | Jumps, hits and a camera that feel right | [Second Nature](skills/second-nature/guide.md), a guide by [Sunil Pai](https://secondnature.sunilpai.dev) (MIT) with 139 patterns. [engine/feel](engine/feel) has the engine parts that go with it |
 | A run or a sword swing that doesn't look stiff | [Motion](skills/nullblood/references/motion.md): compare it with a clip of a real person, moment by moment |
 | A 3D character that matches its drawings | [Likeness](skills/nullblood/references/likeness.md): the same grid over the drawings and the model, from eight sides |

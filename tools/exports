@@ -1,24 +1,46 @@
-#!/bin/sh
-# Generate web/<game>, the web package of one game: tools/exports <game>.
-# The exports need the concrete types: `<game>.World` (nullblood.Sim) and `<game>.Picture` (nullblood.View<World>).
-# A game without one of them gives exit code 3: its rules can be tested before it has a picture.
-set -eu
-. "$(dirname "$0")/lib/help.sh"
-cd "$(dirname "$0")/.."
-game=${1:?Usage: tools/exports <game>}
-for type in World Picture; do
-  grep -qE "^pub (struct|enum) $type\b" "games/$game"/*.blood 2>/dev/null && continue
-  rm -f "web/$game/package.blood" "web/$game/exports.blood"
-  echo "note: games/$game has no \`pub struct $type\`, so it has no web page. \`blood test $game\` can test its rules." >&2
-  exit 3
-done
-mkdir -p "web/$game"
-files='package exports'
-# A game for two players has the exports of the link too.
-if grep -qs 'impl nullblood.duel.Duel for World' "games/$game"/*.blood; then files="$files duel"; else rm -f "web/$game/duel.blood"; fi
-# A game with levels has the exports of the editor.
-if grep -qs 'impl nullblood.level.Stage for World' "games/$game"/*.blood; then files="$files level"; else rm -f "web/$game/level.blood"; fi
-for file in $files; do
-  new=$(sed "s/@GAME@/$game/g" "host/web/$file.blood.in")
-  [ "$new" = "$(cat "web/$game/$file.blood" 2>/dev/null)" ] || printf '%s\n' "$new" > "web/$game/$file.blood"
-done
+#!/usr/bin/env node
+// Make the web packages of games in `web/`: tools/exports [GAME...] [--all]
+// It makes those of the named games, or of all games. Each time it also renews the packages that are there: all of them are members of
+// the workspace, so one old package after an update is a fault in the tests of every other game. `tools/cpu blood ...` calls it for that.
+// The exports need the concrete types: `<game>.World` (nullblood.Sim) and `<game>.Picture` (nullblood.View<World>).
+// A named game without one of them gives exit code 3: its rules can be tested before it has a picture.
+// It writes only what is different. A package without a game stays: `tools/motion` and `tools/model` make one for a short time.
+import { existsSync, globSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname } from 'node:path'
+import { args } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+
+const { values: o, positionals: named } = args(import.meta.url, { allowPositionals: true, options: { all: { type: 'boolean' }, help: { type: 'boolean' } } })
+process.chdir(root)
+const names = (dir) => globSync(`${dir}/*/package.blood`).map((f) => basename(dirname(f)))
+const games = new Set(names('games')), templates = Object.fromEntries(['package', 'exports', 'duel', 'level'].map((f) => [f, readFileSync(`host/web/${f}.blood.in`, 'utf8')]))
+const read = (file) => existsSync(file) ? readFileSync(file, 'utf8') : ''
+
+/** Makes the package of one game. It gives the name of the type that the game does not have. */
+function make(game) {
+  const web = `web/${game}`, code = globSync(`games/${game}/*.blood`).map((f) => readFileSync(f, 'utf8')).join('\n')
+  const missing = ['World', 'Picture'].find((type) => !new RegExp(`^pub (struct|enum) ${type}\\b`, 'm').test(code))
+  const wanted = {
+    package: !missing, exports: !missing,
+    duel: !missing && code.includes('impl nullblood.duel.Duel for World'), // A game for two players has the exports of the link too.
+    level: !missing && code.includes('impl nullblood.level.Stage for World'), // A game with levels has the exports of the editor.
+  }
+  for (const [name, on] of Object.entries(wanted)) {
+    const file = `${web}/${name}.blood`
+    if (!on) { rmSync(file, { force: true }); continue }
+    const text = templates[name].replaceAll('@GAME@', game)
+    if (text === read(file)) continue
+    mkdirSync(web, { recursive: true })
+    writeFileSync(`${file}.${process.pid}`, text) // In one step: another command can read the workspace now.
+    renameSync(`${file}.${process.pid}`, file)
+  }
+  return missing
+}
+
+for (const game of names('web')) if (games.has(game)) make(game)
+for (const game of o.all ? games : named) {
+  const missing = make(game)
+  if (!missing) continue
+  console.error(`note: games/${game} has no \`pub struct ${missing}\`, so it has no web page. \`blood test ${game}\` can test its rules.`)
+  if (!o.all) process.exitCode = 3
+}

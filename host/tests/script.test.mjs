@@ -1,3 +1,4 @@
+import { acts } from '../../native/lib.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
@@ -76,6 +77,33 @@ test('--size is the page of the touches and of the run, and a recording keeps it
   const file = join(mkdtempSync(join(tmpdir(), 'nullblood-')), 'log.json')
   writeFileSync(file, JSON.stringify({ version: 2, ...info, ticks: 1, events }))
   assert.deepEqual(plan('spin', { replay: file }).info.size, [500, 400])
+})
+
+test('a replay has the start and each turn of its recording, and --size, --device or --scale give another screen', () => {
+  const tall = [764, 1160, 2, 59, 0, 34, 0], wide = [1188, 736, 2, 0, 59, 21, 59]
+  const file = join(mkdtempSync(join(tmpdir(), 'nullblood-')), 'log.json')
+  const events = [[3, 'KeyA', true], [5, 'screen', wide]]
+  writeFileSync(file, JSON.stringify({ version: 2, game: 'spin', seed: 4, quality: 1, scale: 2, ticks: 9, start: { screen: tall, saved: 'best=7', debug: 'on' }, events }))
+  const own = plan('spin', { replay: file })
+  assert.deepEqual([own.info.start, own.info.size, own.events], [{ screen: tall, saved: 'best=7', debug: 'on' }, [382, 580], events])
+  const large = plan('spin', { replay: file, scale: '3' })
+  assert.deepEqual([large.info.start.screen, large.events[1][2]], [[1146, 1740, 3, 59, 0, 34, 0], [1782, 1104, 3, 0, 59, 21, 59]])
+  const other = plan('spin', { replay: file, size: '500x400' })
+  assert.deepEqual([other.info.start.screen, other.events], [[1000, 800, 2, 0, 0, 0, 0], [events[0]]])
+  // A copy of a replay keeps the size, and --device is still another screen.
+  writeFileSync(file, JSON.stringify({ version: 2, ...own.info, ticks: 9, events: own.events }))
+  assert.deepEqual(plan('spin', { replay: file, device: 'phone' }).info.start.screen.slice(0, 3), [764, 1160, 2])
+  // An old recording has no start: --device gives it, and the turn stays.
+  writeFileSync(file, JSON.stringify({ version: 2, game: 'spin', seed: 4, quality: 1, scale: 2, ticks: 9, events }))
+  const old = plan('spin', { replay: file, device: 'phone' })
+  assert.deepEqual([old.info.start.screen.slice(0, 3), old.events], [[764, 1160, 2], events])
+  assert.deepEqual(plan('spin', { script: '1 idle', size: '501x401', scale: '1.5' }).info.start.screen, [752, 602, 1.5, 0, 0, 0, 0])
+})
+
+test('the desktop host gets the input of the last tick before its picture', () => {
+  const start = { screen: [100, 100, 1, 0, 0, 0, 0] }, turn = ['screen', [200, 100, 1, 0, 0, 0, 0]]
+  const names = acts({ seed: 1, quality: 1, ticks: 2, start }, [[1, 'KeyA', true], [2, ...turn]], [1, 2]).slice(3)
+  assert.deepEqual(names, [['step', 1], ['snap'], ['event', ['KeyA', true]], ['step', 1], ['event', turn], ['step', 0], ['snap'], ['draw', 0], ['snap']])
 })
 
 test('--shots takes a part of a long run', () => {

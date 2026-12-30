@@ -12,3 +12,5 @@ export const stores = (kind = 'build') =>
   join(homedir(), '.cache/ichor', kind, createHash('sha1').update(`${root.replace(/\/$/, '')}\n${version}\n`).digest('hex').slice(0, 12))
 /** The text of `workspace.blood` for a copy of some packages. */
 export const workspace = (...members) => `Workspace { members: ${JSON.stringify(members)}, toolchain: "${version}" }\n`
+/** For each test, in ms. The usual limit of Blood is 30 s. That is too short on a full or hot Mac: there the longest tests need 45 s (2026-12-30). */
+export const TEST_LIMIT = '120000'

@@ -118,20 +118,11 @@ export async function createSession({ game, seed = 1, device = 'desktop', qualit
         const c = await chrome.catch((e) => { chrome = undefined; throw e })
         const events = sim.past.events()
         if (c.age !== age) {
-          await c.page.setViewportSize(css(start.screen))
-          await c.page.evaluate(([seed, start]) => { nullblood.fit(); nullblood.reset(seed, start) }, [seed, { screen: start.screen, saved, debug }])
+          await c.page.evaluate(([seed, start]) => nullblood.reset(seed, start), [seed, { screen: start.screen, saved, debug }])
           Object.assign(c, { age, tick: 0, at: 0 })
         }
-        const run = async (tick, end) => {
-          await c.page.evaluate(follow, { from: c.tick, stop: tick, draw: Math.max(0, stop - LOOKS), events: events.slice(c.at, end) })
-          Object.assign(c, { tick, at: end })
-        }
-        for (const [i, [tick, name, size]] of events.entries()) if (i >= c.at && name === 'screen') { // The page gets the new size first.
-          await run(tick, i)
-          await c.page.setViewportSize(css(size))
-          await c.page.evaluate(() => nullblood.fit())
-        }
-        await run(stop, events.length)
+        await c.page.evaluate(follow, { from: c.tick, stop, draw: Math.max(0, stop - LOOKS), events: events.slice(c.at) })
+        Object.assign(c, { tick: stop, at: events.length })
         const [image, hash] = await c.page.evaluate(async () => [await nullblood.capture(), nullblood.hash()])
         const picture = out ?? join(folder, `${stop}.png`)
         writeFileSync(picture, Buffer.from(image.split(',')[1], 'base64'))
@@ -146,7 +137,7 @@ export async function createSession({ game, seed = 1, device = 'desktop', qualit
     /** The run as a file for `tools/play --replay`. */
     save({ out }) {
       const { hash, ...final } = { ...sim.snapshot(), hash: sim.hash() }
-      writeFileSync(out, JSON.stringify({ version: 2, game, seed, quality, scale: start.screen[2], device, ticks: tick(), events: sim.past.events(), hash, final }) + '\n')
+      writeFileSync(out, JSON.stringify({ version: 2, game, seed, quality, scale: start.screen[2], device, start: { screen: start.screen, saved, debug }, ticks: tick(), events: sim.past.events(), hash, final }) + '\n')
       return { ...now(), out }
     },
     close: closeChrome,

@@ -71,7 +71,7 @@ tick and tells what the player did.
 
 ```blood tick
     let rows: [nullblood.ui.Row; 2] = [.Button, .Slider { at: w.score, of: 10 }]
-    let page = nullblood.ui.Page.of(input.width, input.height, [0.0; 4], 2)
+    let page = nullblood.ui.Page.of(input.screen.width, input.screen.height, input.screen.safe, 2)
     let list = nullblood.ui.List {}
     match list.tick(input, rows, page) {
         .Press { .. } => w.t = 0

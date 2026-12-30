@@ -10,6 +10,13 @@ import { uint } from './script.mjs'
 export function prepare({ count, video, sheet, crop = [0, 0, 1], wide = 960 }) {
   const canvas = document.querySelector('canvas')
   const aspect = canvas.height / canvas.width
+  /** Draws the part `from` of a picture into the place `to` (left, top, width, height). After a turn of the phone it keeps its form, in the middle. */
+  const put = (ctx, source, from, [x, y, w, h]) => {
+    const same = Math.abs(canvas.height / canvas.width - aspect) < 1e-6, k = Math.min(w / from[2], h / from[3])
+    const [wide, high] = same ? [w, h] : [from[2] * k, from[3] * k]
+    if (!same) ctx.clearRect(x, y, w, h)
+    ctx.drawImage(source, ...from, x + (w - wide) / 2, y + (h - high) / 2, wide, high)
+  }
   function surface(width, height) {
     const s = document.createElement('canvas')
     s.width = width
@@ -48,9 +55,9 @@ export function prepare({ count, video, sheet, crop = [0, 0, 1], wide = 960 }) {
       grid.fillStyle = '#8de3d1'
       grid.font = 'bold 15px monospace'
       grid.fillText('TICK ' + tick, x + 10, y + 19)
-      grid.drawImage(source, x, y + 28, w, h)
+      put(grid, source, [0, 0, canvas.width, canvas.height], [x, y + 28, w, h])
     }
-    if (frame) clip.drawImage(source, crop[0] * canvas.width, crop[1] * canvas.height, crop[2] * canvas.width, crop[2] * canvas.height, 0, 0, clip.canvas.width, clip.canvas.height)
+    if (frame) put(clip, source, [crop[0] * canvas.width, crop[1] * canvas.height, crop[2] * canvas.width, crop[2] * canvas.height], [0, 0, clip.canvas.width, clip.canvas.height])
     return {
       flat: index >= 0 && flat,
       jpg: frame && clip.canvas.toDataURL('image/jpeg', 0.94),

@@ -127,6 +127,8 @@ Mistake: hidden help. The leader feels it as a fault of the game. Nullblood: cal
 Claim has a softer form, a prize for both: the idol rises at about the same distance from the two players, so the one who is behind can also win its flood.
 
 ## One more round
+These four are about the next round. `loops.md` has what a player earns, spends and keeps from one round or day to the next.
+
 ### 14. The true distance (manners)
 Decides: one more run, or stop here?
 Build: on the end card one line with three marks: this run, the best run, the goal. The retry is below it.

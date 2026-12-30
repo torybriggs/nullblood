@@ -47,7 +47,7 @@ try {
   const log = await page.evaluate(() => nullblood.log())
   assert.ok(pressed >= 10 && log.events.filter((e) => e[1] === 'Space').length === pressed + 1, `${pressed} events, then ${log.events.length}`)
   assert.ok(log.ticks >= before, `tick ${log.ticks} after ${before}`)
-  assert.deepEqual(advance({ start: 0, stop: log.ticks, events: log.events }, { ...await nodeGame({ ...log, screen: log.events.findLast((e) => e[1] === 'screen')[2] }), draw: undefined }).snapshot.state, log.final.state)
+  assert.deepEqual(advance({ start: 0, stop: log.ticks, events: log.events }, { ...await nodeGame(log), draw: undefined }).snapshot.state, log.final.state)
   assert.deepEqual(await page.evaluate(() => nullblood.snapshot().input.down), [])
   assert.equal((await fetch(`${origin}/live?game=nothing`)).status, 404)
   assert.equal((await fetch(`${origin}/live?game=kite`, { headers: { 'sec-fetch-site': 'cross-site' } })).status, 403)

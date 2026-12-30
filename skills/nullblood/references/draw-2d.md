@@ -1,6 +1,6 @@
 # Draw in 2D
 
-Contents: the camera and layers, shapes and style, lamps and shadows, title, hint and end card, long text and languages, large forms, images and crowds, rules for a clear picture.
+Contents: the camera and layers, a clip for the HUD, shapes and style, lamps and shadows, title, hint and end card, long text and languages, large forms, images and crowds, rules for a clear picture.
 
 `nullblood.r2d.Canvas` draws shapes, sprites, tiles, text and lamps. All calls and limits: `engine/r2d/README.md`. Each shape on one
 page: `games/lab2d/chart.blood`. A full scene with lamps: `games/lamplighter/hall.blood`.
@@ -27,9 +27,38 @@ p.c.end(mut g)
   of the screen.
 - `safe` has the top, right, bottom and left insets of the phone.
 - A tap in the world: `camera.world_at(input.width, input.height, point.px, point.py)`. Put the camera values in `World`, because the
-  tick needs them. Do this only when there is a point: a test with no screen has the width 0, and then the result is not a number.
+  tick needs them. Do this only when there is a point: before the first contact the width is 0, and then the result is not a number.
 - `p.c.unit()` makes text larger on a large screen. `nullblood.r2d.SMALL_TEXT * p.c.unit()` is the smallest text.
 - A text call gives its width. Write `let _ =` when you do not need it.
+
+## A clip: a list that moves, or a part of a sprite
+
+`clip` cuts the next shapes of the HUD to a rectangle, until `unclip`.
+
+```blood draw
+p.c.hud()
+let list = nullblood.r2d.Area { x: 20.0, y: 80.0, w: 200.0, h: 120.0 } // the left, the top, the width and the height, in points
+let (step, moved): (f32, f32) = (44.0, 30.0)                               // `moved`: how far a finger moved the list, from `World`
+p.c.clip(list)
+for i in 0..40u32 {
+    let y = list.y - moved + (i.to_f32() + 0.5) * step
+    if y < list.y - step || y > list.y + list.h + step { continue } // a row that nobody sees costs nothing
+    let _ = p.c.text("ROW ${i + 1}", list.x + 12.0, y, nullblood.r2d.Type { size: 18.0 })
+}
+p.c.unclip()
+let full: f32 = 0.4                                               // a moon that is 40% full, from the bottom
+p.c.clip(nullblood.r2d.Area { x: 240.0, y: 80.0 + 60.0 * (1.0 - full), w: 60.0, h: 60.0 * full })
+p.c.circle(270.0, 110.0, 30.0, nullblood.r2d.Style.of(nullblood.r2d.GOLD)) // a `sprite` goes the same way
+p.c.unclip()
+```
+
+- The edges are hard: they lie on whole pixels of the screen. For a soft edge draw a band with a gradient over the end of the list.
+- It is a rectangle of the screen. `push` does not move or turn it. A new `clip` takes the place of the old one, and `hud()` ends it.
+- It is for the HUD only: a call before `hud()` stops the game. In the world, a higher layer covers what must not show.
+- A part outside the screen and a size of 0 are correct: what is outside does not show.
+- It changes the picture, not the rules. A row that is cut off still gets a tap, so the rule must also ask if the finger is in the list.
+- Each clip costs one more draw for each layer that has shapes in it, and one for the shapes after it. A picture without a clip costs the same as before.
+  So use one clip for a full list, not one for each row.
 
 ## Shapes and style
 
