@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
 import { loadGame } from '../../host/wasm.js'
+import { noGpu } from '../lib/nogpu.mjs'
 import { DEVICES, root } from '../lib/files.mjs'
 
 const [game, old, now = join(root, 'dist', game ?? '', 'game.wasm')] = process.argv.slice(2)
@@ -24,6 +25,7 @@ async function record(file, quality, [width, height], scale, bits) {
   const list = []
   let moment = 'open'
   const g = await loadGame(readFileSync(file), (memory, at, count, staging, floats) => {
+    noGpu(memory, at, count)
     list.push([moment, new Uint32Array(memory, at, count).slice(), new Uint32Array(memory, staging, floats).slice()])
   })
   const screen = (w, h) => [Math.round(w * scale), Math.round(h * scale), scale, 0, 0, 0, 0]

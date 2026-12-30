@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadGame } from '../host/wasm.js'
+import { noGpu } from './lib/nogpu.mjs'
 import { args } from './lib/args.mjs'
 import { openChrome } from './lib/browser.mjs'
 import { root } from './lib/files.mjs'
@@ -22,6 +23,7 @@ const FULL = [0b11111, ...Array(8).fill(1 << 28)]
 async function shaders(name, wasm) {
   const found = new Map()
   const submit = (memory, at, count) => {
+    noGpu(memory, at, count)
     const u = new Uint32Array(memory, at, count)
     for (let i = 0; i < count && u[i] >>> 8; i += u[i] >>> 8) {
       if ((u[i] & 255) !== CREATE || u[i + 2] !== SHADER) continue
@@ -38,15 +40,21 @@ async function shaders(name, wasm) {
 }
 
 const start = performance.now(), all = new Map()
+let bad = 0
 const whole = [] // The games of this run: they are good if all their shaders are.
 for (const game of games) {
-  const wasm = readFileSync(join(dist, game, 'game.wasm')), key = textKey('shaders of 2 ' + textKey(wasm))
+  const wasm = readFileSync(join(dist, game, 'game.wasm')), key = textKey('shaders of 3 ' + textKey(wasm))
   if (known(key)) continue
-  whole.push(key)
-  for (const [code, name] of await shaders(game, wasm)) if (!all.has(code)) all.set(code, name)
+  try {
+    for (const [code, name] of await shaders(game, wasm)) if (!all.has(code)) all.set(code, name)
+    whole.push(key)
+  } catch (e) {
+    if (!e.told && !e.trap) throw e
+    bad++
+    console.log(`FAIL ${game}: ${e.message}`)
+  }
 }
 const open = [...all].filter(([code]) => !known(textKey('shader ' + code)))
-let bad = 0
 if (open.length) {
   const browser = await openChrome(['--enable-unsafe-webgpu'])
   try {

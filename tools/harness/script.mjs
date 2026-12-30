@@ -59,6 +59,13 @@ function keys(token, names) {
   return [':' + token]
 }
 
+/** `--size 960x540`: the width and the height of the page in CSS pixels. */
+export function sizeOf(text) {
+  const size = text.split('x').map((n) => uint(n, 'size', 1, 8192))
+  if (size.length !== 2) throw Error('use --size WxH, such as --size 960x540')
+  return size
+}
+
 /** `--tune exposure=0.8,level=2` as events before the first tick: `[0, knob, value]`. The game refuses a name that it does not have. */
 export function tunes(text = '') {
   return text.split(',').filter(Boolean).map((pair) => {
@@ -135,5 +142,12 @@ export function shotTicks(text, ticks) {
     for (let i = 0; i < ticks; i += step) list.push(i)
     return [...list, ticks]
   }
-  return [...new Set(text.split(',').map(t => uint(t, 'shot tick')))].sort((a, b) => a - b)
+  return [...new Set(text.split(',').flatMap(t => {
+    const [, from, to, step = '1'] = /^(\d+)-(\d+)(?::(\d+))?$/.exec(t) ?? []
+    if (!from) return uint(t, 'shot tick')
+    const list = [], end = uint(to, 'shot tick', +from), by = uint(step, 'shot interval', 1)
+    if ((end - from) / by > 10000) throw Error('use a larger shot interval')
+    for (let i = +from; i <= end; i += by) list.push(i)
+    return list
+  }))].sort((a, b) => a - b)
 }

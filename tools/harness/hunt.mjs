@@ -4,6 +4,7 @@ import { basename, join } from 'node:path'
 import { DEVICES, root } from '../lib/files.mjs'
 import { applyInput } from '../../host/input.js'
 import { loadGame } from '../../host/wasm.js'
+import { noGpu } from '../lib/nogpu.mjs'
 import { holds } from './replay.mjs'
 import { bindings, physical, script } from './script.mjs'
 
@@ -23,7 +24,7 @@ export function luck(seed) {
 
 /** One game in Node with its picture, and a way back to an earlier moment. */
 export async function open(game, device, seed) {
-  const g = await loadGame(readFileSync(join(root, 'dist', game, 'game.wasm')), () => {})
+  const g = await loadGame(readFileSync(join(root, 'dist', game, 'game.wasm')), noGpu)
   const [w, h, dpr] = DEVICES[device], scale = Math.min(2, dpr)
   g.open(seed, 1, [w * scale, h * scale, scale, 0, 0, 0, 0])
   return {

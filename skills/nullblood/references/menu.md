@@ -56,6 +56,7 @@ The sound of the menu is `View.menu`. Without it the menu sounds like wood: `nul
 
 ## What the player gets
 
+- P opens the pause and M turns the sound off, in each game. Does your game need these two letters? `Asks { letters: false }` gives both to it. Escape and the button of the sound stay.
 - Open: the button, Escape, P, Start on a gamepad, and a page that goes away. At a title only the button, Escape and Back open it.
 - Move: arrows, WASD, the cross, the left stick, a finger or the mouse. A held direction repeats. Escape, Backspace or B goes back.
 - The settings stay on the device: `nullblood.Settings` in `skills/nullblood/references/save.md`. The engine applies the sound. Your picture must multiply
@@ -127,7 +128,7 @@ Your game can add places and acts, one row for each call:
 - `fn spot(mut w: World, mut s: nullblood.Save)` keeps the place of the hero over "Reload now": the same calls as in `saves`, for the place and the view only.
 - `Panel` is in the World part of the code, so do not read `gpu` there. The values of the picture never change the World.
 
-For a script: `--query debug=on=1` gives the menu to `tools/shot` and `tools/play`, and `--query "debug=bloom=2;shadows=0.5"` sets values. No tool reads
+For a script: `--query debug=on=1` gives the menu to `tools/shot`, and `--query "debug=bloom=2;shadows=0.5"` sets values. No tool reads
 the values that a person saved.
 
 ## Tests

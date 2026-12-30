@@ -19,7 +19,7 @@ A motion from memory looks like a machine. A motion from a reference, compared p
 ```sh
 tools/motion --list                                  # all motions of all games
 tools/motion slumberfell.run                                # build, then one strip: .build/motion/slumberfell.run.png
-tools/motion slumberfell.strike1 --built                    # no build: 1 s
+tools/motion slumberfell.strike1 --built                    # no build: 1 s. It shows the last build of `tools/motion`, not of `tools/build`, and says so when a source is newer
 tools/motion slumberfell.strike1 --before                   # rows of the last different result below: did it become better?
 tools/motion slumberfell.strike1 --ref clip.webm@1.20-1.85  # the same moments of a clip above. A folder of pictures works too: with --shots and as many pictures, one for each tick
 tools/motion slumberfell.strike1 --shots 0,3,5,6,7,8,10,14,20  # these ticks. Without it, a strike gets more pictures near its hit
@@ -46,6 +46,7 @@ The lines below it are facts, not opinions. A number can be right and the motion
 - **STRAIGHT** for many ticks: a leg or an arm like a stick. A leg is nearly straight for a moment only: when it pushes off.
 - **A jump** of a joint that no hit explains: the pose changed without a way between. 10 cm in one tick is a lot for a foot, and a strike has 50 cm at the tip of a staff.
 - **The speed of the tip** is not highest at the hit, or it is still high after it.
+- **No foot on the floor** in most ticks while the body moves: a line with `!`. The slip is then 0 or small, because it counts only feet on the floor. The feet are too high, or the body glides.
 - **Ticks in the air** while the body stands: the feet float. In a roll this number has no value: the back carries, and the tool knows only feet.
 
 ## The stage of a game

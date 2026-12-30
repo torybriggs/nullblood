@@ -24,6 +24,7 @@ if input.away() { w.paused = true }                               // the page wa
 - Two actions on one region both fire. Give a button on the screen its own region, and leave that region out of the others.
 - `input.pointers` has each contact: `start`, `previous`, `at` with `x, y` (parts of the screen, 0 to 1) and `px, py` (CSS px). A released contact stays one tick.
 - Keys are the names of `KeyboardEvent.code`: `.KeyW`, `.ShiftLeft`, `.Digit1`, `.F1`, `.Slash`, `.Numpad5`. The list: `Key` in `engine/core/input.blood`.
+- **M and P belong to the page:** M turns the sound off, and P opens the pause of the engine. A game that uses one of them says so with `Asks { letters: false }`, and then it gets both.
 - Do not use Control as a game key in a browser: Control and W together close the page on Windows and Linux.
 
 ## Gamepads and the mouse
@@ -99,4 +100,7 @@ Sizes and the traps of the phone: `docs/devices.md`. The profiles of `--device`:
 `phone-large` 669 × 743, `phone-large-land` 951 × 537, `desktop` 1920 × 1080.
 
 A rotation or a split screen changes the size during play, and `View.resize` runs. The world continues. So all places and limits are in world units. The one use of `input.width` and
-`input.height` in the rules is `camera.world_at` for a contact.
+`input.height` in the rules is `camera.world_at` for a contact. **Both are 0 until the first contact or the first move of the mouse**, and a player with keys only never gives one. So a
+rule that divides by them needs a value for 0. The picture knows the size from the start: `gpu.width / gpu.dpr` and `canvas.hud_size()`.
+
+A game cannot put text on the clipboard: there is no call for it. For your own work the debug menu has "Copy settings" (`menu.md`), and `tools/play` prints the state.

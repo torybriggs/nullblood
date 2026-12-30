@@ -192,7 +192,7 @@ async function start() {
     load.open = performance.now()
     onLeave(() => { if (!isStopped()) save?.flush(game) }) // Before this there is no game to ask.
   }, progress).then(() => { if (!isStopped()) save?.started() }, (e) => {
-    if (!save?.failed(e.trap && !isStopped())) throw e
+    if (!save?.failed((e.trap || e.told) && !isStopped())) throw e
     console.error(`The game starts again without its save: ${e.message}`)
     helpers?.end()
     location.reload()

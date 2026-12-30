@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { DEVICES } from '../lib/files.mjs'
 import { newRecord } from '../lib/old.mjs'
-import { uint, script, shotTicks, tunes } from './script.mjs'
+import { uint, script, shotTicks, sizeOf, tunes } from './script.mjs'
 import { hash } from '../../host/wasm.js'
 
 /** The keys of a version 1 log that the engine knew at that time. It ignored all others. */
@@ -33,7 +33,8 @@ export function plan(game, o) {
   if (o.tune && o.replay) throw Error('a recording has its own knobs: use --tune with --script')
   if (o.headless && o.compare) throw Error('--compare needs Chrome, remove --headless')
   const saved = o.replay && readLog(o.replay, game)
-  const log = saved || script(o.script ?? (o.shots ? '' : '60 idle'), o.device, game)
+  const size = o.size === undefined ? saved?.size : sizeOf(o.size)
+  const log = saved || script(o.script ?? (o.shots ? '' : '60 idle'), o.device, game, size)
   const device = o.device ?? log.device ?? 'desktop'
   if (!Object.hasOwn(DEVICES, device)) throw Error('unknown device ' + device)
   const seed = uint(o.seed ?? saved?.seed ?? '1', 'seed')
@@ -46,7 +47,7 @@ export function plan(game, o) {
   const ticks = o.at === undefined ? Math.max(log.ticks, shots.at(-1)) : shots[0]
   if (saved && ticks > saved.ticks) throw Error('shot beyond the replay')
   const events = saved ? log.events : [...tunes(o.tune), ...log.events.filter(e => e[0] < ticks)]
-  return { saved: ticks === log.ticks ? saved : null, shots, events, expects: o.at === undefined ? log.expects ?? [] : [], info: { game, seed, device, scale, quality, ticks, debug: saved?.debug } }
+  return { saved: ticks === log.ticks ? saved : null, shots, events, expects: o.at === undefined ? log.expects ?? [] : [], info: { game, seed, device, ...size && { size }, scale, quality, ticks, debug: saved?.debug } }
 }
 
 function delta(a, b, path = '', changes = [], most = 6) {

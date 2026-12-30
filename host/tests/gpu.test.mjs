@@ -1,5 +1,6 @@
 // node --test host/tests/gpu.test.mjs
 // Control the completion order of the device promises, including errors after reset.
+import { noGpu } from '../../tools/lib/nogpu.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setImmediate as settle } from 'node:timers/promises'
@@ -477,4 +478,17 @@ test('with `oneByOne`, a reset during a compile starts no pipeline of the old ga
   await settle()
   assert.deepEqual([f.waiting.length, f.errors], [1, []])
   await loaded.catch(() => {})
+})
+
+test('a game that stops says why, also while the page still loads, and no command number stands before the text', () => {
+  const reason = 'r3d: this scene has a skin'
+  const bytes = new TextEncoder().encode(reason), data = new Uint32Array(Math.ceil(bytes.length / 4))
+  new Uint8Array(data.buffer).set(bytes)
+  const stop = [((2 + data.length) << 8) | 31, bytes.length, ...data]
+  assert.throws(() => fixture().run(buffer, stop), { message: reason })
+  const f = maker({ timing: false })
+  f.host.load(() => { assert.throws(() => f.run(stop), { message: reason }) })
+  // The tools without a GPU hear it too.
+  const words = new Uint32Array([(1 << 8) | 28, ...stop])
+  assert.throws(() => noGpu(words.buffer, 0, words.length), { message: reason })
 })

@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 // Play a script or a recording, with pictures, states and checks: tools/play GAME [options]
 //   [--headless] [--script '60 right; 1 jump; 30 right+jump; 10 tap .5,.8' | FILE]
-//   [--device desktop|phone-large-land|...] [--seed N] [--quality 0..3] [--scale N] [--built]
+//   [--device desktop|phone-large-land|...] [--size 960x540] [--seed N] [--quality 0..3] [--scale N] [--built]
 //   [--tune exposure=0.8,level=2]  (sets knobs before the first tick: docs/feel.md. A recording keeps them)
-//   [--shots 0,30,60|every:6] [--sheet FILE.png] [--state FILE.json] [--frames DIR] [--video FILE.mp4]
+//   [--shots 0,30,60|every:6|600-1200:6] [--sheet FILE.png] [--state FILE.json] [--frames DIR] [--video FILE.mp4] [--video-width 1920]
 //   [--eye x,y,z,x,y,z,fov]  (a game with levels: from this place to this target)
 //   [--crop left,top,width]  (a part of the picture for the video, from 0 to 1)
 //   [--clean]  (no words and no numbers of the game in the picture)
 //   [--record FILE.json] [--replay FILE.json] [--compare] [--native]
+// It prints the state at the end. The states of the shots go to --state, or to .build/GAME/state.json.
+// A run with pictures can hold the GPU for 180 s. Take many pictures in parts: --shots 0-900:2, then --shots 902-1800:2. A long video needs a shorter script.
+// Triangles and draw calls: tools/mesh GAME --at N --script ...
 // The run stops at one tick: [--at N | --until 'score >= 3; won == true' | --against OLD.wasm] [--explain]
+import { resolve } from 'node:path'
 import { args, help } from './lib/args.mjs'
 import { advance, segments, build, nodeGame, save, underGPU } from './harness/run.mjs'
 import { media } from './harness/media.mjs'
@@ -17,7 +21,7 @@ import { against, explain, until } from './harness/find.mjs'
 
 async function main() {
   const options = {}
-  for (const key of ['script', 'device', 'seed', 'quality', 'scale', 'shots', 'sheet', 'state', 'video', 'frames', 'crop', 'eye', 'record', 'replay', 'tune', 'at', 'until', 'against']) options[key] = { type: 'string' }
+  for (const key of ['script', 'device', 'seed', 'quality', 'scale', 'shots', 'sheet', 'state', 'size', 'video', 'video-width', 'frames', 'crop', 'eye', 'record', 'replay', 'tune', 'at', 'until', 'against']) options[key] = { type: 'string' }
   for (const key of ['headless', 'built', 'compare', 'native', 'explain', 'clean']) options[key] = { type: 'boolean' }
   const { positionals, values: o } = args(import.meta.url, { options, allowPositionals: true })
   if (positionals.length !== 1) throw Error(`give one game\n${help(import.meta.url)}`)
@@ -43,7 +47,9 @@ async function main() {
     }
   }
   const { saved, shots, events, expects, info } = plan(game, o)
-  const { device, seed, quality, scale, ticks } = info
+  const { device, size, seed, quality, scale, ticks } = info
+  const into = o.state ?? `.build/${game}/state.json`
+  for (const name of ['replay', 'record']) if (o[name] && resolve(o[name]) === resolve(into)) throw Error(`--${name} and the states of the pictures have the same file, ${into}: give --state another one`)
   if (o.headless && (o.sheet || o.video || o.frames)) throw Error('remove --headless to capture images')
   if (!o.headless && !o.sheet && !o.frames && !o.video) o.sheet = `.build/${game}/${o.at === undefined ? 'sheet' : `at-${o.at}`}.png`
   build(game, o.built)
@@ -80,20 +86,27 @@ async function main() {
     }
   } else {
     const { openGame } = await import('./lib/browser.mjs')
-    const session = await openGame(game, { device, query: `paused&seed=${seed}&quality=${quality}&scale=${scale}`, init: o.clean ? `(${noHud})()` : undefined })
+    const session = await openGame(game, { device, size, query: `paused&seed=${seed}&quality=${quality}&scale=${scale}`, init: o.clean ? `(${noHud})()` : undefined })
     const { page, browser } = session
     errors = session.errors
     try {
       if (o.eye) await page.evaluate((list) => nullblood.eye(list), o.eye.split(',').map(Number))
       const capture = await media(page, shots, o)
+      let taken = 0
       try {
         for (const part of parts) {
           accept(part, await page.evaluate(advance, part))
           await page.evaluate(() => nullblood.idle())
           const flat = await capture.take(part.stop, !!o.video && part.stop < ticks && !(part.stop % 2))
           if (flat) errors.push(`picture at tick ${part.stop} has only one color: a fault of the picture, or a lost GPU`)
+          if (shots.includes(part.stop)) taken++
         }
-      } finally { await capture.finish() }
+      } catch (e) {
+        await capture.finish().catch(() => {}) // An unfinished video must not hide the first fault.
+        if (!/has been closed/.test(e.message)) throw e
+        throw Error(`the browser went away after ${taken} of ${shots.length} pictures, at tick ${final?.tick ?? 0} of ${ticks}. A job can hold the GPU for ${process.env.GPU_LIMIT || 180} s. Take fewer or smaller pictures (--size, --scale), or take them in parts: --shots 0-900:2, then --shots 902-1800:2. The run itself takes time too, and a video has all of it: for that use a shorter script`)
+      }
+      await capture.finish()
       await page.evaluate(() => nullblood.idle())
       gpuErrors = await page.evaluate(() => nullblood.errors)
       perf = await page.evaluate(() => nullblood.perf())
@@ -104,7 +117,7 @@ async function main() {
   if (o.native) report.native = 'matched'
   if (both) report.compared = ticks + 1
   if (o.explain) report.explain = await explain(info, events, ticks)
-  if (o.state) save(o.state, JSON.stringify(report, null, 2) + '\n')
+  save(into, JSON.stringify(report, null, 2) + '\n')
   if (saved?.final) {
     const { hash, ...snapshot } = final
     compare(saved.final, snapshot, 'Live vs replay')
@@ -112,7 +125,7 @@ async function main() {
   if (saved?.hash && saved.hash !== final.hash) throw Error(`hash at tick ${ticks}: expected ${saved.hash}, got ${final.hash}`)
   if (o.record) save(o.record, JSON.stringify({ version: 2, ...info, events, hash: final.hash, trace }) + '\n')
   checkExpectations(expects, final)
-  console.log(JSON.stringify({ ...report, shots: o.state ? o.state : states, sheet: o.sheet, video: o.video }))
+  console.log(JSON.stringify({ ...report, shots: into, sheet: o.sheet, video: o.video }))
   if (errors.length || gpuErrors.length) process.exitCode = 1
 }
 
@@ -126,4 +139,9 @@ function noHud() {
   }
 }
 
-main().catch(error => { console.error(`play: ${error.message}`); process.exitCode = 1 })
+main().catch(error => {
+  // The rules can run as a native test, and only that one knows the line.
+  const rules = /^Blood trap/.test(error.message) && /App\.step/.test(error.message)
+  console.error(`play: ${error.message}${rules ? '\nThis is in the rules. The same command with --native in place of the pictures gives the file and the line.' : ''}`)
+  process.exitCode = 1
+})

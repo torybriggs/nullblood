@@ -128,6 +128,8 @@ export function numbers(film) {
     out.jumps.push(worst)
   }
   out.jumps.sort((a, b) => b.cm - a.cm)
+  const lowest = frames.map(f => Math.min(...Object.values(f.feet).flat().map(p => p[1]))) // Each foot is a heel and a toe.
+  out.floor = { off: lowest.filter(y => y >= DOWN).length, of: frames.length, cm: Math.min(...lowest) * 100 }
   const centres = frames.map(centre)
   if (centres[0]) {
     out.balance = { ahead: 0, behind: 0 }

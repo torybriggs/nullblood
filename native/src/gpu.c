@@ -452,7 +452,7 @@ static WGPURenderPassEncoder begin_render(uint32_t id) {
 }
 
 /// The number of operands that a command needs at least. A text has its length as its last operand.
-static const uint8_t OPERANDS[31] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4};
+static const uint8_t OPERANDS[32] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1};
 
 static bool left_out(uint32_t id) { return id < link_count && links[id].shared && links[id].shared->left_out; }
 
@@ -593,6 +593,7 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
                 part->file = text_copy(u + i + 6);
                 break;
             }
+            case 31: text = text_at(u + i + 1, &size); host_stop("%.*s", (int)size, text); gpu_cut(); break;
             case 28: case 29: break; // No pipeline is late here.
             // Letters that the font of the engine does not have. This host has no fonts, so it answers "no ink" and half of the size as the width.
             case 30: memcpy(&size_of_letter, &b, 4); later(a)->advance = size_of_letter / 2; break;

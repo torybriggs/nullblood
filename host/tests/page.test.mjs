@@ -11,7 +11,7 @@ const back = { click: () => log.push('gallery') }
 globalThis.document = { hidden: false, addEventListener: (type, f) => { heard[type] = f }, querySelector: (what) => what === '.back' ? back : what === '#tap' ? ring : {}, querySelectorAll: () => [], body: { dataset: {} } }
 globalThis.location = { set href(to) { log.push(to) } }
 globalThis.fetch = async (url) => { log.push(`look ${url}`); if (url === '../lost/') throw Error('no network'); return { ok: url === '../heartstitch/' } }
-const { countHidden, firstTap, followMenu, leave, pictureCounts, ready } = await import('../page.js')
+const { bindMute, countHidden, firstTap, followMenu, leave, pictureCounts, ready } = await import('../page.js')
 
 test('a game opens another game of the site, and all that is not there is the gallery', async () => {
   const went = async (next) => { log.length = 0; await leave(next); return log.join(', ') }
@@ -67,4 +67,20 @@ test('after a start in the background only a very long first picture sets the fi
   assert.equal(pictureCounts(140, 3000, 3000), true) // A very slow device must still get a small picture.
   assert.equal(pictureCounts(140, 0, 500), false) // Hidden during the measurement.
   assert.equal(pictureCounts(140, 3000, 3500), false)
+})
+
+test('M turns the sound off, but not in a game that takes the letters', () => {
+  const muted = [], keys = [], { addEventListener: add } = globalThis, { querySelector } = document
+  globalThis.addEventListener = (type, f) => { if (type === 'keydown') keys.push(f) }
+  document.querySelector = () => ({ setAttribute() {}, addEventListener() {} })
+  try { bindMute((off) => muted.push(off)) } finally { globalThis.addEventListener = add; document.querySelector = querySelector }
+  const press = () => keys[0]({ code: 'KeyM' })
+  followMenu({ letters: false })
+  press()
+  assert.deepEqual(muted, [])
+  followMenu({ letters: true })
+  press()
+  followMenu({}) // A build from before `Asks.letters`.
+  press()
+  assert.deepEqual(muted, [true, false])
 })

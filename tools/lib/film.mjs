@@ -1,10 +1,11 @@
 // The motions of a game as numbers, for tools/motion: it builds a small WebAssembly file around `<game>.motion` and runs it in Node.
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { stores } from './blood.mjs'
 import { root } from './files.mjs'
 import { bloodEnv } from './os.mjs'
+import { newest } from './packages.mjs'
 import { smallGame } from './sheet.mjs'
 
 /** The games with `pub fn motions() -> Vec<nullblood.act.Take>`. */
@@ -84,6 +85,13 @@ pub fn number(handle: u64, i: u32) -> f32 {
     })
     if (r.status !== 0) { console.error(r.stdout + r.stderr); process.exit(1) }
   } finally { rmSync(web, { recursive: true, force: true }) }
+}
+
+/** The newest source that is not in the last build, with the time of that build. `null`: the build has all. */
+export function stale(game, real) {
+  const old = [wasm(game), ...real ? [join(root, 'dist', `motionreal${game}`, 'game.wasm')] : []].filter(f => existsSync(f)).map(f => statSync(f).mtime).sort((a, b) => a - b)[0]
+  const [file, time] = newest(game)
+  return old && time > old ? [file, old] : null
 }
 
 const made = {}

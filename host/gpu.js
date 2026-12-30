@@ -333,7 +333,8 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     for (let i = 0; i < count; i += u[i] >>> 8) {
       if (u[i] >>> 8 === 0) throw Error(`bad length 0 at word ${i} of ${count}`)
       const op = u[i] & 255
-      if (op === 1) create(u[i + 1], u[i + 2], readText(memory, at, u, i + 3))
+      if (op === 31) stop(readText(memory, at, u, i + 1))
+      else if (op === 1) create(u[i + 1], u[i + 2], readText(memory, at, u, i + 3))
       else if (op === 8 || op === 29) loading.needs.add(links.get(u[i + 1])?.first)
       else if (op === 27 && pending.has(links.get(u[i + 1])?.first)) loading.needs.add(links.get(u[i + 2])?.first)
       else if (op === 24) loading.files.push(file(readText(memory, at, u, i + 2)).done)
@@ -346,6 +347,9 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     copy.set(new Uint32Array(memory, staging, stagingCount), count)
     loading.buffers.push([copy.buffer, 0, count, count * 4, stagingCount])
   }
+
+  /** The game says why it stops (`Gpu.stop`). The text needs no place in the commands. */
+  const stop = (reason) => { throw Object.assign(Error(reason), { told: true }) }
 
   /** The text whose length is word `i` of `u`, which starts at byte address `at`. */
   const readText = (memory, at, u, i) => text.decode(new Uint8Array(memory, at + i * 4 + 4, u[i]))
@@ -436,6 +440,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
           case 27: pass.setPipeline(objects[a] ?? get(b)); break
           case 28: setQuiet(a === 0); break
           case 30: sendLetters(a, new Float32Array(u.buffer, u.byteOffset + (i + 2) * 4, 1)[0], c, readText(memory, at, u, i + 4)); break
+          case 31: stop(readText(memory, at, u, i + 1)); break
           case 29: break // `early` and `hold` have waited for it.
           default: throw Error('unknown command')
         }
@@ -444,6 +449,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
       timer.resolve(open())
       flush()
     } catch (e) {
+      if (e.told) throw e
       const where = i < count ? `command ${u[i] & 255} at word ${i} of ${count}` : 'submit'
       for (const r of reads) r.free()
       throw Error(`${where}${label && ` in pass "${label}"`}: ${e.message}`, { cause: e })

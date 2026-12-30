@@ -1,6 +1,7 @@
 // The packages of the workspace, and the files that decide what each one does: its own files and the files of all packages that it needs.
-import { globSync, readFileSync, statSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { cpSync, globSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { root } from './files.mjs'
 
 /** Without the folders `out/`: a benchmark writes them again during a proof, so a file in the list could go away. */
 export const files = (...patterns) => globSync(patterns).filter((f) => !f.includes('/out/') && statSync(f).isFile()).sort()
@@ -19,8 +20,8 @@ export function packages() {
   return all
 }
 
-/** The files of the package in the folder `dir` and of all that it needs. */
-export function closure(all, dir) {
+/** The folder `dir` of a package and the folders of all that it needs. */
+export function folders(all, dir) {
   const folder = new Map([...all].map(([dir, p]) => [p.name, dir])), seen = new Set(), next = [dir]
   for (const d of next) {
     if (seen.has(d)) continue
@@ -30,5 +31,24 @@ export function closure(all, dir) {
       next.push(folder.get(name))
     }
   }
-  return [...seen].sort().flatMap((d) => all.get(d).files)
+  return [...seen].sort()
 }
+
+/** The files of the package in the folder `dir` and of all that it needs. */
+export const closure = (all, dir) => folders(all, dir).flatMap((d) => all.get(d).files)
+
+/** Runs `read` in the root of the repository: the patterns of this file start there. */
+function atRoot(read) {
+  const here = process.cwd()
+  process.chdir(root)
+  try { return read() } finally { process.chdir(here) }
+}
+
+/** The newest source that decides what a game does: its path and its time. */
+export const newest = (game) => atRoot(() => closure(packages(), `games/${game}`)
+  .filter((f) => f.endsWith('.blood') && !f.endsWith('_tests.blood')).map((f) => [f, statSync(f).mtime]).sort((a, b) => b[1] - a[1])[0])
+
+/** Copies a game with the engine and each other game that it needs, for a native test beside its rules. */
+export const copyGame = (game, to) => atRoot(() => {
+  for (const d of [...folders(packages(), `games/${game}`), 'package.lock']) cpSync(d, join(to, d), { recursive: true, filter: (p) => !p.endsWith('.png') })
+})

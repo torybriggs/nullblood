@@ -26,6 +26,8 @@ a warm phone is slower. Find the heaviest moment first: the most enemies, the la
 - Draw near and opaque things first, and the sky last. The GPU then skips what is hidden. A `Scene` does this for its groups in the order in which you
   make them.
 - One group for all copies of a mesh. `s.mesh_levels([near, far])` gives less detail far away.
+- Count before you guess: `tools/mesh <game> --at 600 --script FILE` prints the draw calls and the triangles of that moment, and `--without 'grass|trees'` counts without these.
+  It leaves out the shadow maps and the glass. For one model alone: `tools/model`.
 - Large clear layers are the most expensive thing on a phone: smoke, glow and fog cards that cover the screen. Use few and small ones.
 - A small `range` for lamps, a small `reach` for the sun.
 - `Scene.open_plain` for a style with no reflections and no contact shadows. In Safari a scene always has 1 sample. See `shaders.md`.

@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEVICES, root } from '../lib/files.mjs'
 import { loadGame } from '../../host/wasm.js'
+import { noGpu } from '../lib/nogpu.mjs'
 
 /** The limits: the part of the frames that can ask, and the MB in one minute. An exception says why. Make it smaller after a repair. */
 const LIMIT = { frames: 0.01, mb: 0.5 }
@@ -16,7 +17,7 @@ const LIMITS = {
 
 const game = process.argv[2]
 const FROM = 600, TO = FROM + 3600
-const g = await loadGame(readFileSync(join(root, 'dist', game, 'game.wasm')), () => {})
+const g = await loadGame(readFileSync(join(root, 'dist', game, 'game.wasm')), noGpu)
 const [width, height] = DEVICES['phone-large-land']
 g.open(1, 1, [width, height, 1, 0, 0, 0, 0])
 g.draw(0)

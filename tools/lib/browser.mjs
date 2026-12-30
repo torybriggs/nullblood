@@ -24,6 +24,9 @@ export const stillSign = (page) => page.addInitScript(() => {
   document.adoptedStyleSheets = [style]
 })
 
+/** Playwright puts the name of its call before a fault of the page, and the stack of the page after it. */
+export const plain = (message) => message.replace(/^page\.evaluate: (Error: )?/, '').split('\n    at ')[0]
+
 /** `limit` is the longest wait for the page in ms: a dead page must not hold the GPU. A measurement (`UNLIMITED`) holds it alone, so it waits less. `size` is [width, height] in CSS pixels in place of the device size. `flags` are more Chrome flags. `query` is the page query, such as `paused&seed=3`. `init` is code that runs before the page. The files come from disk, so no port is in use. `dist` is the folder of the builds. `file` is another build of the game. `scale` is the number of pixels for one CSS pixel: above 1 the page has a touch screen, as a phone. With `origin`, they come from that server. */
 export async function openGame(game, { device = 'desktop', size, scale: dpr, file, query = 'paused', flags = [], limit = flags.includes(UNLIMITED[0]) ? 20000 : 60000, init, origin, dist = join(root, 'dist') } = {}) {
   game = folderOf(dist, game)
@@ -56,7 +59,7 @@ export async function openGame(game, { device = 'desktop', size, scale: dpr, fil
     const open = page.goto(`${origin ?? 'http://localhost'}/${game}/index.html?${query}${/(^|&)pace=/.test(query) ? '' : '&pace=0'}`, { timeout: 0 }).then(() => page.evaluate(() => window.ready))
     await Promise.race([open, late])
     return { browser, page, errors }
-  } catch (e) { await browser.close(); throw shaderFault(errors) ?? e } finally { clearTimeout(timer) }
+  } catch (e) { await browser.close(); throw shaderFault(errors) ?? Object.assign(e, { message: plain(e.message) }) } finally { clearTimeout(timer) }
 }
 
 /** Parses `ArrowRight@10-40,Space@5`: down before tick 10 and up before tick 40. No end means "stays down". */

@@ -150,7 +150,7 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
     /** What the game wants from the page now (`Sim.asks`). */
     asks() {
       const bits = guard(() => e.nullblood_asks(game))
-      return { mouse: (bits & 1) > 0, menu: (bits & 2) > 0, open: (bits & 4) > 0, leaves: (bits & 8) > 0, debug: (bits & 32) > 0, next: bits & 16 ? answer : '' }
+      return { mouse: (bits & 1) > 0, menu: (bits & 2) > 0, open: (bits & 4) > 0, leaves: (bits & 8) > 0, debug: (bits & 32) > 0, letters: !(bits & 64), next: bits & 16 ? answer : '' }
     },
     key: (code, down) => guard(() => e.nullblood_key(game, scratch, write(code), down ? 1 : 0)),
   }

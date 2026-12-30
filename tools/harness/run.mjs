@@ -5,6 +5,7 @@ import { root, DEVICES } from '../lib/files.mjs'
 import { gpuLock } from '../lib/os.mjs'
 import { applyInput } from '../../host/input.js'
 import { loadGame } from '../../host/wasm.js'
+import { noGpu } from '../lib/nogpu.mjs'
 
 export function save(path, data) {
   mkdirSync(dirname(path), { recursive: true })
@@ -40,9 +41,9 @@ export async function underGPU(extra = [], share = false) {
 }
 
 /** `screen`, `saved` and `debug` start the game as a player had it. `wrap` can put something around the game of `loadGame`, such as the time machine of `host/past.js`. */
-export async function nodeGame({ game, device, seed, quality, scale, screen, saved, debug = '' }, { file = join(root, 'dist', game, 'game.wasm'), wrap = (g) => g } = {}) {
-  const [w, h] = DEVICES[device] ?? []
-  const instance = wrap(await loadGame(readFileSync(file), () => {}))
+export async function nodeGame({ game, device, size, seed, quality, scale, screen, saved, debug = '' }, { file = join(root, 'dist', game, 'game.wasm'), wrap = (g) => g } = {}) {
+  const [w, h] = size ?? DEVICES[device] ?? []
+  const instance = wrap(await loadGame(readFileSync(file), noGpu))
   instance.open(seed, quality, screen ?? [Math.round(w * scale), Math.round(h * scale), scale, 0, 0, 0, 0], undefined, debug)
   if (debug) instance.draw(0) // The rows of the debug menu come from the first picture.
   if (saved) instance.recall(saved)

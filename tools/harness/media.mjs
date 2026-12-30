@@ -4,9 +4,10 @@ import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { once } from 'node:events'
 import { save } from './run.mjs'
+import { uint } from './script.mjs'
 
-/** `crop` is a part of the picture for the video: its left side, its top and its width, each from 0 to 1. */
-export function prepare({ count, video, sheet, crop = [0, 0, 1] }) {
+/** `crop` is a part of the picture for the video: its left side, its top and its width, each from 0 to 1. `wide`: the pixels of the video from left to right. */
+export function prepare({ count, video, sheet, crop = [0, 0, 1], wide = 960 }) {
   const canvas = document.querySelector('canvas')
   const aspect = canvas.height / canvas.width
   function surface(width, height) {
@@ -21,7 +22,7 @@ export function prepare({ count, video, sheet, crop = [0, 0, 1] }) {
   const h = Math.round(w * aspect)
   if (sheet && w < 80) throw Error('too many shots for one sheet')
   const grid = sheet && surface(w * cols, (h + 28) * rows)
-  const clip = video && surface(960, 2 * Math.round(480 * aspect))
+  const clip = video && surface(2 * Math.round(wide / 2), 2 * Math.round(wide * aspect / 2))
   const probe = surface(128, 128)
   const flatOf = (source) => {
     probe.drawImage(source, 0, 0, 128, 128)
@@ -62,7 +63,7 @@ export function prepare({ count, video, sheet, crop = [0, 0, 1] }) {
 const bytes = url => Buffer.from(url.split(',')[1], 'base64')
 
 export async function media(page, shots, o) {
-  await page.evaluate(prepare, { count: shots.length, sheet: !!o.sheet, video: !!o.video, crop: o.crop?.split(',').map(Number) })
+  await page.evaluate(prepare, { count: shots.length, sheet: !!o.sheet, video: !!o.video, wide: o['video-width'] && uint(o['video-width'], 'width of the video', 2, 3840), crop: o.crop?.split(',').map(Number) })
   let ff, done, error
   if (o.video) {
     mkdirSync(dirname(o.video), { recursive: true })

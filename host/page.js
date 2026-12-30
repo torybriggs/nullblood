@@ -114,19 +114,21 @@ export function hideControls() {
   const up = (id) => { held.delete(id); busy() }
   addEventListener('pointerdown', (e) => { if (e.target.localName === 'canvas') down(e.pointerId) })
   for (const type of ['pointerup', 'pointercancel']) addEventListener(type, (e) => { if (held.has(e.pointerId)) up(e.pointerId) })
-  addEventListener('keydown', (e) => { if (e.code !== 'KeyM') down(e.code) })
+  addEventListener('keydown', (e) => { if (e.code !== 'KeyM' || !letters) down(e.code) })
   addEventListener('keyup', (e) => { if (held.has(e.code)) up(e.code) })
   addEventListener('blur', () => { held.clear(); busy() })
 }
 
 /** A game with a menu of its own shows the way back there. While the menu is open, the sound button is in the right top corner. The debug menu hides all buttons of the page. */
-export function followMenu({ menu, open, debug, leaves, next }) {
+export function followMenu({ menu, open, debug, leaves, next, letters: ours = true }) {
   const { dataset } = document.body
   for (const [name, on] of [['menu', menu], ['open', open], ['debug', debug]]) if (on !== name in dataset) { if (on) dataset[name] = ''; else delete dataset[name] }
   if (leaves && !leaving) leave(next)
   leaving = leaves
+  letters = ours
 }
 let leaving = false
+let letters = false // The key M belongs to the page, not to the game (`Asks.letters`). Before the first picture nobody knows, so M does nothing.
 
 /** Goes to the game `next` of this site. Without a name, or if the site has no such game, it goes to the gallery. */
 export async function leave(next) {
@@ -144,7 +146,7 @@ export function bindBack() {
   })
 }
 
-/** The sound button and the M key. All games on this site keep the same choice. */
+/** The sound button and the M key, if the game does not take it. All games on this site keep the same choice. */
 export function bindMute(mute) {
   const button = document.querySelector('.sound')
   const saved = 'nullblood.muted'
@@ -158,7 +160,7 @@ export function bindMute(mute) {
   if (off) set(off)
   const turn = () => { off = !off; set(off) }
   button.addEventListener('click', () => { turn(); button.blur() }) // Without the blur, Space would press the button again.
-  addEventListener('keydown', (e) => { if (e.code === 'KeyM' && !e.repeat && !e.metaKey && !e.ctrlKey) turn() })
+  addEventListener('keydown', (e) => { if (e.code === 'KeyM' && letters && !e.repeat && !e.metaKey && !e.ctrlKey) turn() })
 }
 
 // CSS stops the scroll, the zoom of a double tap and the selection. Safari also zooms with two fingers.

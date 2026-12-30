@@ -23,7 +23,7 @@ s.sky = nullblood.r3d.Sky { clouds: 0.4 }
 s.fog = nullblood.r3d.Fog { density: 0.01 }
 s.lights.push(nullblood.r3d.Light { at, color, power: 9.0, range: 8.0 })                 // at most 64
 s.draw(mut gpu)                                                                      // `resize` on a new canvas size
-s.draw_extra(mut gpu, nullblood.r3d.skin_part)                                           // in its place with a skin, a dense mesh or probes
+s.draw_extra(mut gpu, nullblood.r3d.skin_part)                                           // in its place with a skin. A dense mesh needs `dense_part`, and probes `probe_part`. For more than one: `engine/r3d/extra.blood`
 ```
 
 ## All fields

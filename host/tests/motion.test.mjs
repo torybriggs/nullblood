@@ -73,3 +73,10 @@ test('the pictures are in order, inside the motion, and more of them are near a 
   }
   assert.ok(choose(14, 60, 20, false).filter(t => Math.abs(t - 20) <= 4).length >= 6)
 })
+
+test('a body with no foot on the floor has no slip, and the numbers say how often', () => {
+  const float = (high) => numbers(toView(film(20, t => ({ ...stand, ankle: [0, high], at: 0.02 * t })))).floor
+  assert.equal(float(0.1).off, 0)
+  assert.deepEqual([float(0.15).off, float(0.15).of], [20, 20])
+  assert.ok(Math.abs(float(0.15).cm - 5) < 1e-6)
+})

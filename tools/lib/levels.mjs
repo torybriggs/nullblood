@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstat, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { loadGame } from '../../host/wasm.js'
+import { noGpu } from './nogpu.mjs'
 import { root as here, takesMerges } from './files.mjs'
 import { readBody } from './telemetry.mjs'
 
@@ -29,7 +30,7 @@ function ownNames() {
 /** What the reader of the game finds wrong in a text: `[{ line, text }]`. It is the reader that the page has, from the same build. */
 async function faultsOf(root, game, text) {
   const bytes = await readFile(join(root, 'dist', game, 'game.wasm')).catch(() => { throw no(409, `build the game first: tools/build ${game}`) })
-  const module = await loadGame(bytes, () => {})
+  const module = await loadGame(bytes, noGpu)
   if (!module.exports.nullblood_level_check) throw no(409, `${game} has no levels: build it again`)
   return JSON.parse(module.told('nullblood_level_check', text))
 }

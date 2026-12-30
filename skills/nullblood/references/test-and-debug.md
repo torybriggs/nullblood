@@ -24,7 +24,9 @@ expect player.y > 10
 ```
 
 - There are three gestures. `tap` and `hold` take one place. `drag` takes two places and 2 ticks or more. `hold` without a place is an error.
-- Each line lifts the finger at its end. The next line is a new touch, also at the same place. So a script cannot show one finger that changes direction in one touch. Test that
+- **Each line lifts the finger, but not a key.** A key or a name that is in two lines, one directly after the other, stays down: one long press. For two presses put a line between them:
+  `2 jump; 4 idle; 2 jump`.
+- The next line is a new touch, also at the same place. So a script cannot show one finger that changes direction in one touch. Test that
   in Blood with `controls.pointer` (below).
 - A script for touch controls names its phone screen with `device`, because the places of the buttons depend on the size. An option `--device` wins.
 - `tools/prove` runs all scripts of all games, and `tools/merge` runs it before each merge. A script that fails keeps the branch away from `main`.
@@ -33,6 +35,7 @@ expect player.y > 10
   a different end means that something outside of `World` changed the rules.
 - An unknown name stops the script with an error. The names come from the text of `input.action("...")` and `input.axis("...")` in the source. Put `:` before
   a name that is not there as text.
+- `--size 500x400` is another page than those of `--device`. A recording keeps it.
 - `jump`, `space`, `left`, `right`, `up`, `down`, `enter`, `esc` and `shift` also send their key.
 
 ## Look at a run
@@ -44,6 +47,11 @@ tools/play hop --script FILE --video .build/run.mp4                             
 tools/play hop --headless --script FILE --tune jump=12,speed=3                      # other values of knobs (`docs/feel.md`), from the first tick
 tools/play hop --script FILE --shots 60 --state .build/run.json --compare           # Chrome and Node give the same run
 ```
+
+`tools/play` prints the state at the end. The states of all `--shots` are in `.build/<game>/state.json`, or in the file of `--state`.
+A run with pictures can hold the GPU for 180 s. That is about 2,000 pictures of a 3D game, so take more in parts: `--shots 0-1800:2`, then `--shots 1802-3600:2`.
+The run itself takes time too: with a large scene or a long video, use a smaller `--size` or a shorter script. A video is
+960 pixels wide: `--video-width 1920` with `--size 1920x1080` gives a large one. How many triangles and draw calls a moment has: `tools/mesh hop --at 600 --script FILE`.
 
 Open the sheet and look. A sheet shows the order of things. One picture at full size shows faults of the drawing.
 

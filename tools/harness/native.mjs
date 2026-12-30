@@ -1,11 +1,12 @@
 // Make the failing game a native test without writing to the game package.
 // Pass data as JSON to Blood. No script text is interpreted as Blood code.
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { workspace } from '../lib/blood.mjs'
-import { DEVICES, root } from '../lib/files.mjs'
+import { copyGame } from '../lib/packages.mjs'
+import { DEVICES } from '../lib/files.mjs'
 
 function change([tick, ...e]) {
   const touch = e.length === 6
@@ -14,14 +15,11 @@ function change([tick, ...e]) {
   return { tick, id, x, y, width, height, name: touch ? '' : e[0], down: e.at(-1) === true, tune, value: tune ? e[1] : 0 }
 }
 
-export function native({ game, seed, ticks, device }, events, expected) {
-  const size = DEVICES[device]?.slice(0, 2) ?? [1280, 720]
+export function native({ game, seed, ticks, device, size: own }, events, expected) {
+  const size = own ?? DEVICES[device]?.slice(0, 2) ?? [1280, 720]
   const scratch = mkdtempSync(join(tmpdir(), 'nullblood-replay-'))
-  const copy = dir => cpSync(join(root, dir), join(scratch, dir), { recursive: true, filter: p => !p.endsWith('.png') })
   try {
-    copy('engine')
-    copy('package.lock')
-    copy('games/' + game)
+    copyGame(game, scratch)
     writeFileSync(join(scratch, 'workspace.blood'), workspace('engine', 'games/*'))
     const json = JSON.stringify(events.map(change)).replaceAll('#', '\\u0023')
     const check = expected === undefined ? '' : `assert menu.over(world.state()) == std.json.decode<str>(r#"${JSON.stringify(expected).replaceAll('#', '\\u0023')}"#)?`
@@ -55,7 +53,7 @@ test "replay recorded input in native Blood" {
         }
         if tick == count { break }
         let asks = nullblood.Sim.asks<World>(world)
-        match menu.tick(input, asks.pause, width, height, [0.0; 4], mut settings, asks.easy, asks.fresh) {
+        match menu.tick(input, asks.pause, width, height, [0.0; 4], mut settings, asks.easy, asks.fresh, asks.letters) {
             .Go => world.tick(input)
             .Again => nullblood.Sim.again<World>(mut world)
             .Fresh => nullblood.Sim.fresh<World>(mut world)

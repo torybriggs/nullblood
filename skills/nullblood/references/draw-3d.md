@@ -173,7 +173,7 @@ fn add_screen(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, at: math.Vec
 
 ## Your own mesh
 
-A prop, a building or a creature: `model.md`. This is for single triangles.
+A prop, a building or a creature: `model.md`. This is for single triangles. How many triangles and draw calls a picture has: `tools/mesh <game>`.
 
 `Shape` takes vertices and triangles. The front of a triangle is counterclockwise. In `quad(a, b, c, d)`, `a b` is the lower side from
 left to right and `c d` is above it, seen from the front. A wrong order makes the face invisible, with no error.

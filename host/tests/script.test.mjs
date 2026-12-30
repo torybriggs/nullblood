@@ -56,3 +56,20 @@ test('--tune sets knobs before the first tick, also for a picture at tick 0, and
   }
   assert.throws(() => plan('spin', { replay: 'log.json', tune: 'speed=2' }), /a recording has its own knobs/)
 })
+
+test('--size is the page of the touches and of the run, and a recording keeps it', () => {
+  const { info, events } = plan('spin', { script: '1 tap 250,100px', size: '500x400' })
+  assert.deepEqual(info.size, [500, 400])
+  assert.deepEqual(events[0].slice(2, 6), [0.5, 0.25, 500, 400])
+  assert.equal('size' in plan('spin', { script: '1 idle' }).info, false)
+  for (const size of ['500', '0x4', '5x5x5', 'a']) assert.throws(() => plan('spin', { script: '1 idle', size }))
+  const file = join(mkdtempSync(join(tmpdir(), 'nullblood-')), 'log.json')
+  writeFileSync(file, JSON.stringify({ version: 2, ...info, ticks: 1, events }))
+  assert.deepEqual(plan('spin', { replay: file }).info.size, [500, 400])
+})
+
+test('--shots takes a part of a long run', () => {
+  assert.deepEqual(plan('spin', { script: '20 idle', shots: '3,10-16:3' }).shots, [3, 10, 13, 16])
+  assert.deepEqual(plan('spin', { script: '20 idle', shots: '4-6' }).shots, [4, 5, 6])
+  for (const shots of ['6-4', '4-6:0', '4-']) assert.throws(() => plan('spin', { script: '20 idle', shots }))
+})
