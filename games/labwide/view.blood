@@ -1,0 +1,153 @@
+/// Draws the cave: a painting far behind, three layers of cells, plants, animals and lamps with shadows.
+namespace labwide
+
+const NIGHT: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x080a16)
+const STONE: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x55608c)
+const MOSS: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x3f8a72)
+const WARM: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xffb255)
+const COLD: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x6fd0ff)
+
+pub struct Picture {
+    c: nullblood.r2d.Canvas
+    back: [nullblood.r2d.Sprite; 3]
+    rock: [nullblood.r2d.Sprite; 4]
+    plants: [nullblood.r2d.Sprite; 3]
+    beast: nullblood.r2d.Sprite
+    paintings: Vec<nullblood.r2d.Plate> = []
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(512)
+        let back = [cell(mut atlas, 1.0, 0.26), cell(mut atlas, 2.0, 0.23), cell(mut atlas, 3.0, 0.29)]
+        let rock = [cell(mut atlas, 4.0, 0.9), cell(mut atlas, 5.0, 0.8), cell(mut atlas, 6.0, 1.0), cell(mut atlas, 7.0, 0.86)]
+        let plants = [plant(mut atlas, 1.0), plant(mut atlas, 2.0), plant(mut atlas, 3.0)]
+        let beast = atlas.paint(48, 48) { x, y =>
+            let body = 1.0 - std.f32.hypot(x, y * 1.5 + 0.2)
+            let eye = std.f32.hypot(x.abs() - 0.3, y - 0.05)
+            if eye < 0.13 { NIGHT } else if body > 0.0 { nullblood.r2d.Color.hex(0xd98a9c).times(0.6 + 0.6 * body) } else { nullblood.r2d.CLEAR }
+        }
+        let c = nullblood.r2d.Canvas.open(mut g, atlas)
+        c.ambient = nullblood.r2d.Color { r: 0.20, g: 0.22, b: 0.36 }
+        c.air = 0.05
+        c.parallax[0] = 0.5
+        c.post = nullblood.post.Settings { agx: false, bloom: 0.25, vignette: 0.3 }
+        let p = Picture { c: move c, back, rock, plants, beast }
+        // The words after `?` make each one a file of its own for the host, which keeps what it decoded.
+        for i in 0..w.paintings { p.paintings.push(p.c.load_plate(mut g, "far.webp?$i.webp", 1024, 1024)) }
+        p
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.c.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let (x, y) = (std.f32.lerp(w.from_x, w.x, alpha), std.f32.lerp(w.from_y, w.y, alpha))
+        p.c.begin(g, nullblood.r2d.Camera { x, y, see_w: WIDE.to_f32(), see_h: HIGH.to_f32() })
+        p.far(w)
+        p.cells(w)
+        let (x0, y0, x1, y1) = p.c.bounds()
+        if w.near == 0 { p.things(w, 0, w.screens, alpha) } else {
+            let (a, b, c, d) = w.around(x0 - 7.0, y0 - 7.0, x1 + 7.0, y1 + 7.0)
+            for row in b..d { for col in a..c { p.things(w, row * w.across + col, row * w.across + col + 1, alpha) } }
+        }
+        p.c.on(7)
+        p.c.circle(x, y, 0.28, nullblood.r2d.Style.neon(WARM.times(2.4), 0.5))
+        p.c.light(nullblood.r2d.Light { x, y, radius: 9.0, color: WARM.times(1.3), size: 0.3, height: 1.6 })
+        p.c.end(mut g)
+    }
+}
+
+/// A stone with a light upper edge.
+priv fn cell(mut atlas: nullblood.r2d.Atlas, seed: f32, light: f32) -> nullblood.r2d.Sprite {
+    atlas.paint(48, 48) { x, y =>
+        let grain = nullblood.draw.noise(x * 4.0 + seed * 17.0, y * 4.0 + seed * 5.0)
+        let edge = std.f32.max(x.abs(), y.abs())
+        let tone = light * (0.55 + 0.4 * grain + 0.14 * y) * (if edge > 0.9 { 0.55 } else { 1.0 })
+        STONE.times(tone)
+    }
+}
+
+/// Leaves that lean to all sides from one root.
+priv fn plant(mut atlas: nullblood.r2d.Atlas, seed: f32) -> nullblood.r2d.Sprite {
+    atlas.paint(64, 64) { x, y =>
+        let up = (y + 1.0) * 0.5
+        let leaf: f32 = 0.0
+        for i in 0..5 {
+            let lean = (i.to_f32() - 2.0) * (0.24 + 0.07 * seed)
+            let off = (x - lean * up * up * 1.6).abs()
+            leaf = std.f32.max(leaf, 1.0 - off / (0.12 * (1.0 - up * 0.9)))
+        }
+        if leaf > 0.0 { MOSS.times(0.35 + 0.6 * up + 0.2 * leaf) } else { nullblood.r2d.CLEAR }
+    }
+}
+
+/// The paintings stand side by side, and each has its own texture. With none the back is one color.
+priv fn Picture.far(mut p: Picture, w: World) {
+    p.c.on(0)
+    let (x0, y0, x1, y1) = p.c.bounds()
+    p.c.rect((x0 + x1) * 0.5, (y0 + y1) * 0.5, x1 - x0 + 1.0, y1 - y0 + 1.0, nullblood.r2d.Style { fill: NIGHT, solid: true })
+    let n = w.paintings
+    if n == 0 { return }
+    let size: f32 = 24.0
+    for row in (y0 / size).floor().to_i32()..(y1 / size).ceil().to_i32() {
+        for col in (x0 / size).floor().to_i32()..(x1 / size).ceil().to_i32() {
+            let which = ((col + row * 7 + 7000000) % n.to_i32()).to_u64()
+            p.c.plate(p.paintings[which], (col.to_f32() + 0.5) * size, (row.to_f32() + 0.5) * size, size, size, nullblood.r2d.Style {})
+        }
+    }
+}
+
+/// The cells in view, and a box for each row of rock, which stops the light.
+priv fn Picture.cells(mut p: Picture, w: World) {
+    p.c.on(1)
+    let cols = (w.across * WIDE).to_i32()
+    let (x0, y0, x1, y1) = p.c.bounds()
+    let (a, b) = (std.num.max(x0.floor().to_i32(), 0), std.num.min(x1.ceil().to_i32(), cols))
+    let (c, d) = (std.num.max(y0.floor().to_i32(), 0), std.num.min(y1.ceil().to_i32(), (w.down * HIGH).to_i32()))
+    let lit = nullblood.r2d.Style { lit: true }
+    for row in c..d {
+        let start: i32 = -1
+        for col in a..b + 1 {
+            let solid = col < b && w.solid(col, row)
+            if solid && start < 0 { start = col }
+            if !solid && start >= 0 {
+                p.c.block_rect((start + col).to_f32() * 0.5, row.to_f32() + 0.5, (col - start).to_f32(), 1.02, 0.0, 0.5)
+                start = -1
+            }
+            if col == b { continue }
+            let (x, y, at) = (col.to_f32() + 0.5, row.to_f32() + 0.5, row.to_u64() * cols.to_u64() + col.to_u64())
+            if solid {
+                p.c.on(3)
+                p.c.sprite(p.rock[(w.rock[at] - 1).to_u64()], x, y, 1.02, 1.02, lit)
+            } else {
+                p.c.on(1)
+                p.c.sprite(p.back[(w.back[at] - 1).to_u64()], x, y, 1.02, 1.02, lit)
+            }
+            if w.front[at] > 0 {
+                p.c.on(6)
+                p.c.sprite(p.plants[0], x, y, 1.3, 1.3, nullblood.r2d.Style { fill: MOSS.times(0.5), lit: true })
+            }
+        }
+    }
+}
+
+/// The things of the screens `a` to `b`, without `b`.
+priv fn Picture.things(mut p: Picture, w: World, a: u32, b: u32, alpha: f32) {
+    let lit = nullblood.r2d.Style { lit: true }
+    p.c.on(4)
+    for i in (a * PLANTS).to_u64()..(b * PLANTS).to_u64() {
+        let t = w.plants[i]
+        p.c.sprite(p.plants[t.kind.to_u64()], t.x, t.y, t.size, t.size, lit)
+    }
+    p.c.on(5)
+    for i in (a * FOLK).to_u64()..(b * FOLK).to_u64() {
+        let f = w.folk[i]
+        p.c.sprite(p.beast, std.f32.lerp(f.from, f.x, alpha), f.y + (f.beat * 7.0).sin().abs() * 0.12, 0.8, 0.8, lit)
+    }
+    for i in (a * LAMPS).to_u64()..(b * LAMPS).to_u64() {
+        let l = w.lamps[i]
+        let color = COLD.mix(WARM, l.warm)
+        p.c.circle(l.x, l.y, 0.12, nullblood.r2d.Style.neon(color.times(2.0), 0.25))
+        p.c.light(nullblood.r2d.Light { x: l.x, y: l.y, radius: l.size, color: color.times(0.9), size: 0.2, height: 1.2 })
+    }
+}

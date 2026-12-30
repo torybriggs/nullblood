@@ -15,8 +15,8 @@ pub struct Models {
     thin: [Option<nullblood.r3d.Look>; 2] = [.None, .None]
     layout: nullblood.gfx.BindLayout
     group: nullblood.gfx.BindGroup
-    colors: Shelf
-    data: Shelf
+    colors: nullblood.gfx.Shelf
+    data: nullblood.gfx.Shelf
     files: Vec<File>
     bodies: Vec<BodyParts>
     /// What is wrong with a file. It is empty if all is well.
@@ -25,9 +25,6 @@ pub struct Models {
 
 @derive(Copy, Eq)
 pub struct Body { index: u32 }
-
-/// An array of pictures with one size.
-struct Shelf { texture: nullblood.gfx.Texture, side: u32, layers: u32, used: u32 = 0, mips: nullblood.gfx.Mips }
 
 struct File {
     name: str
@@ -44,7 +41,7 @@ struct File {
 struct ScenePaint { material: nullblood.r3d.MaterialId, layers: math.Vec4, holes: bool, two_sided: bool }
 
 @derive(Copy)
-struct Wait { answer: nullblood.gfx.Readback, layer: u32, color: bool }
+struct Wait { layer: u32, color: bool }
 
 struct BodyParts { file: u64, draws: Vec<PartDraw>, made: bool }
 
@@ -58,8 +55,8 @@ pub fn Models.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, color
     assert colors > 0 && colors <= 31 && data > 0 && data <= 31
     let size = if side > 0 { side } else { gpu.graphics.photo_size }
     if size == gpu.graphics.photo_size { gpu.lens.uses |= nullblood.debug.DETAIL }
-    let color_shelf = Shelf.open(mut gpu, "rgba8unorm-srgb", size, colors)
-    let data_shelf = Shelf.open(mut gpu, "rgba8unorm", size, data)
+    let color_shelf = nullblood.gfx.Shelf.open(mut gpu, "rgba8unorm-srgb", size, colors)
+    let data_shelf = nullblood.gfx.Shelf.open(mut gpu, "rgba8unorm", size, data)
     let pixel = nullblood.gfx.STAGE_FRAGMENT
     let layout = gpu.bind_layout("models", [
         nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.texture(1, pixel, "float", "2d-array")
@@ -85,15 +82,17 @@ pub fn Models.body(mut m: Models, mut gpu: nullblood.gfx.Gpu, file: str) -> Body
 
 /// Takes the files and the pictures that came. Call it in each `draw`.
 pub fn Models.update(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene) {
+    m.colors.update(mut gpu)
+    m.data.update(mut gpu)
     for i in 0..m.files.len() {
         if gpu.result(m.files[i].answer) is .Some(words) { m.take(mut gpu, mut s, i, bytes_of(words)) }
         let k: u64 = 0
         while k < m.files[i].waits.len() {
             let w = m.files[i].waits[k]
-            let .Some(words) = gpu.result(w.answer) else { k += 1; continue }
+            let (ready, bad) = if w.color { (m.colors.ready(w.layer), m.colors.bad(w.layer)) } else { (m.data.ready(w.layer), m.data.bad(w.layer)) }
+            if !ready && !bad { k += 1; continue }
             let _ = m.files[i].waits.swap_remove(k) catch { NotFound { .. } => w }
-            if words[0] == 0 { m.report(mut gpu, i, "The browser cannot read a picture.") }
-            else if w.color { m.colors.fill(mut gpu, w.layer) } else { m.data.fill(mut gpu, w.layer) }
+            if bad { m.report(mut gpu, i, "The browser cannot read a picture.") }
         }
     }
     for b in 0..m.bodies.len() {
@@ -178,17 +177,16 @@ priv fn Models.take(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.
 priv fn Models.layer(mut m: Models, mut gpu: nullblood.gfx.Gpu, file: u64, images: [Picture], image: Option<u32>, color: bool, mut known: Vec<(u32, bool, u32)>) -> u32 {
     let .Some(index) = image else { return 0 }
     for (i, c, layer) in known { if i == index && c == color { return layer } }
-    let (texture, used, layers) = if color { (m.colors.texture, m.colors.used, m.colors.layers) } else { (m.data.texture, m.data.used, m.data.layers) }
-    if used == layers {
+    let p = images[index.to_u64()]
+    let name = m.files[file].name
+    let place = if color { m.colors.load(mut gpu, name, p.from, p.size) } else { m.data.load(mut gpu, name, p.from, p.size) }
+    let .Some(layer) = place else {
         m.report(mut gpu, file, "There is no room for its pictures. `Models.open` sets the number.")
         return 0
     }
-    if color { m.colors.used += 1 } else { m.data.used += 1 }
-    let p = images[index.to_u64()]
-    let answer = gpu.load_part(texture, used, m.files[file].name, p.from, p.size)
-    m.files[file].waits.push(Wait { answer, layer: used, color })
-    known.push((index, color, used + 1))
-    used + 1
+    m.files[file].waits.push(Wait { layer, color })
+    known.push((index, color, layer + 1))
+    layer + 1
 }
 
 /// Makes the meshes and the groups of a body.
@@ -232,12 +230,6 @@ priv fn Models.thin_look(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullb
     m.thin[k] = .Some(look)
     look
 }
-
-priv fn Shelf.open(mut gpu: nullblood.gfx.Gpu, format: str, side: u32, layers: u32) -> Shelf {
-    Shelf { texture: nullblood.r3d.shelf(mut gpu, format, side, layers), side, layers, mips: nullblood.gfx.Mips.open(mut gpu, format) }
-}
-
-priv fn Shelf.fill(s: Shelf, mut gpu: nullblood.gfx.Gpu, layer: u32) { s.mips.fill(mut gpu, s.texture, nullblood.gfx.mip_count(s.side, s.side), layer) }
 
 priv fn bytes_of(words: [u32]) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(words.len() * 4)

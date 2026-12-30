@@ -260,6 +260,7 @@ typedef struct Answer {
     char *file;        // a file, or a picture that goes in `texture`.
     WGPUTexture texture;
     uint32_t layer, offset, bytes;
+    bool gone;         // The game destroyed `texture` before the picture came.
     float advance;     // Or letters with no ink, and their width.
 } Answer;
 static Answer *answers, **answers_end = &answers;
@@ -309,8 +310,11 @@ static void put_file(WGPUTexture texture, uint32_t layer, const char *file) {
 
 static void answer_file(Answer *a) {
     size_t size = 0;
-    uint8_t *bytes = load(a->file, &size);
-    if (!bytes) return;
+    uint8_t *bytes = a->gone ? NULL : load(a->file, &size);
+    if (!bytes) {
+        if (a->texture) game_result(a->id, &(uint32_t){0}, 1);
+        return;
+    }
     if (!a->texture) { // Blood reads whole words. `SDL_LoadFile` puts a 0 after the last byte only.
         size_t count = (size + 3) / 4;
         uint32_t *words = calloc(count + 1, 4);
@@ -614,7 +618,10 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
     clock_sent();
     for (size_t i = 0; i < dead_count; i++) {
         if (dead[i]->kind == BUFFER) wgpuBufferDestroy(dead[i]->object);
-        else if (dead[i]->kind == TEXTURE) wgpuTextureDestroy(dead[i]->object);
+        else if (dead[i]->kind == TEXTURE) {
+            for (Answer *a = answers; a; a = a->next) if (a->texture == dead[i]->object) a->gone = true;
+            wgpuTextureDestroy(dead[i]->object);
+        }
         if (!--dead[i]->ids) { desc_free(dead[i]->kind, dead[i]->object); free(dead[i]); numbers.objects--; }
     }
     free(dead);

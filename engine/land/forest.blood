@@ -51,8 +51,9 @@ const TREE_CARDS: [u32; 12] = [320, 250, 196, 154, 120, 94, 74, 58, 46, 38, 30, 
 const TREE_FAR: f32 = 400.0
 /// Cards of a tree in the shadow map of each cascade. A far cascade has large texels.
 const DARK_CARDS: [u32; 3] = [150, 56, 26]
+/// Meters. A land with more than `TREE_CELLS` of them has larger ones.
 const TREE_CELL: f32 = 32.0
-const TREE_CELLS: u32 = 40
+const TREE_CELLS: f32 = 16384.0
 
 @derive(Copy)
 priv struct Span { first: u32 = 0, count: u32 = 0 }
@@ -70,8 +71,10 @@ pub struct Forest {
     /// Two triangles of each card, then the triangles of the wood. A corner that triangles share runs one time.
     corners: nullblood.gfx.Buffer
     needles: [bool; 8]
+    /// Meters. Groups of trees that are farther away do not draw. Set it where the haze hides them: a forest of many kilometers costs much more without it.
+    pub reach: f32 = 1.0e9
     trees: Vec<Tree>
-    /// The trees of each cell of 32 m: first, count.
+    /// The trees of each cell with trees: first, count.
     cells: Vec<(u32, u32)>
     /// Middle and radius of each cell with its crowns.
     balls: Vec<math.Vec4>
@@ -91,20 +94,13 @@ pub fn Forest.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale:
     let storage = nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
     // The trees in the order of their cells.
     let sorted = Vec.with_capacity<Tree>(trees.len())
-    let cells = Vec.with_capacity<(u32, u32)>((TREE_CELLS * TREE_CELLS).to_u64())
-    let bins: Vec<Vec<u32>> = []
-    for _ in 0..TREE_CELLS * TREE_CELLS { bins.push([]) }
-    for i in 0..trees.len() {
-        let t = trees[i]
-        let most = TREE_CELLS.to_f32() - 1.0
-        let c = std.f32.clamp((t.x / TREE_CELL + TREE_CELLS.to_f32() * 0.5).floor(), 0.0, most).to_u64()
-        let r = std.f32.clamp((t.z / TREE_CELL + TREE_CELLS.to_f32() * 0.5).floor(), 0.0, most).to_u64()
-        bins[r * TREE_CELLS.to_u64() + c].push(i.to_u32())
-    }
+    let cells: Vec<(u32, u32)> = []
+    let bins = bins_of(trees)
     let rand = nullblood.feel.Rand.stream(7, 12)
     let balls = Vec.with_capacity<math.Vec4>(bins.len())
     let values = Vec.with_capacity<f32>(trees.len() * 8)
     for bin in bins {
+        if bin.is_empty() { continue }
         cells.push((sorted.len().to_u32(), bin.len().to_u32()))
         balls.push(ball_of(trees, bin))
         for i in bin {
@@ -180,6 +176,30 @@ pub fn Forest.open(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, vale:
     }
 }
 
+/// The trees of each cell of a grid around all of them, row by row. The cells of a very large land are larger, so that their number has a limit.
+fn bins_of(trees: [Tree]) -> Vec<Vec<u32>> {
+    let (left, right, near, far): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for i in 0..trees.len() {
+        let t = trees[i]
+        if i == 0 { left = t.x; right = t.x; near = t.z; far = t.z }
+        left = std.f32.min(left, t.x)
+        right = std.f32.max(right, t.x)
+        near = std.f32.min(near, t.z)
+        far = std.f32.max(far, t.z)
+    }
+    let cell = TREE_CELL
+    while ((right - left) / cell + 1.0) * ((far - near) / cell + 1.0) > TREE_CELLS { cell *= 2.0 }
+    let (first, row) = ((left / cell).floor(), (near / cell).floor())
+    let wide = ((right / cell).floor() - first).to_u64() + 1
+    let bins: Vec<Vec<u32>> = []
+    for _ in 0..wide * (((far / cell).floor() - row).to_u64() + 1) { bins.push([]) }
+    for i in 0..trees.len() {
+        let (c, r) = (((trees[i].x / cell).floor() - first).to_u64(), ((trees[i].z / cell).floor() - row).to_u64())
+        bins[r * wide + c].push(i.to_u32())
+    }
+    bins
+}
+
 priv fn kind_of(t: Tree) -> u64 { std.num.min(t.kind.to_u64(), KINDS - 1) }
 
 priv fn ball_of(trees: [Tree], some: [u32]) -> math.Vec4 {
@@ -227,7 +247,8 @@ fn Forest.select(mut f: Forest, mut gpu: nullblood.gfx.Gpu, s: nullblood.r3d.Sce
     }
     for c in 0..f.cells.len() {
         let (from, count) = f.cells[c]
-        if count == 0 || !seen.sees(f.balls[c].x, f.balls[c].y, f.balls[c].z, f.balls[c].w) { continue }
+        let ball = f.balls[c]
+        if count == 0 || std.f32.hypot(ball.x - eye.x, ball.z - eye.z) - ball.w > f.reach || !seen.sees(ball.x, ball.y, ball.z, ball.w) { continue }
         for i in from..from + count {
             let t = f.trees[i.to_u64()]
             if !seen.sees(t.x, t.y + t.height * 0.5, t.z, t.radius + t.height * 0.55) { continue }

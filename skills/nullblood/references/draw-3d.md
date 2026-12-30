@@ -24,6 +24,8 @@ s.set(ring, spots[0..6])                                          // each frame 
 - Trees, bushes, grass, flags and wind are ready: `plants.md`. Fire, smoke, sparks, rain, snow and words in the world too: `effects.md`.
 - One group for all copies of a mesh. For thousands use `s.fill(group, count) { mut out => ... }` with `Instance.write`.
 - Give a group its largest list one time in `open`. Later growth takes time in a frame.
+- A group stays as long as the scene. Meshes and groups that come and go with a place are in a zone: `s.open_zone()`, `s.free_zone(zone)`, in
+  `large-worlds.md`.
 - The middle of a `box`, `sphere` or `cylinder` is at its position. So half of a box is below the floor at y = 0.
 - A small dust or spark casts no shadow: `s.group(mesh, list, look, false)`.
 - `shape.add(other, at, turn, size)` joins parts to one mesh. Do that for a thing that moves as one.

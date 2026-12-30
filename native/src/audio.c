@@ -9,6 +9,7 @@ void nullblood_audio_reset(uint64_t synth);
 void nullblood_audio_feed(uint64_t synth, const uint8_t *commands, size_t size);
 uint32_t nullblood_audio_wanted(uint64_t synth, char *name, size_t space);
 void nullblood_audio_give(uint64_t synth, const char *name, size_t length, uint32_t rate, uint32_t channels, uint32_t frames, const int16_t *samples, size_t count);
+uint32_t nullblood_audio_arrived(uint64_t synth);
 void nullblood_audio_render(uint64_t synth, float *left, size_t left_count, float *right, size_t right_count);
 
 enum { QUANTUM = 128, RATE = 48000, PART = 32768 }; // `PART` is that of `engine/audio/tape.blood`.
@@ -17,6 +18,7 @@ static SDL_Mutex *lock;    // For the values below.
 static uint8_t *queue;     // Commands: the length in 4 bytes, then the bytes. Length 0 is a reset. `IS_PART` in the length is a part of a sound file, and `IS_GAME` is a change of the game.
 static size_t queued, space;
 static float peak;
+static uint32_t came[64], came_count; // Sound files that are here in full, for the game.
 
 // ---- A synth knows a file by its name only, and two games can have the same name. So each game has a synth of its own, which keeps its files. ----
 
@@ -44,6 +46,24 @@ static void push(const uint8_t *bytes, uint32_t size) {
     if (size) SDL_memcpy(to + 4, bytes, size);
 }
 
+/// Puts a part with its samples in the queue.
+static void push_part(const Part *part, const int16_t *samples) {
+    uint32_t bytes = sizeof *part + part->count * 2, mark = bytes | IS_PART;
+    uint8_t *to = reserve(bytes + 4);
+    SDL_memcpy(to, &mark, 4);
+    SDL_memcpy(to + 4, part, sizeof *part);
+    SDL_memcpy(to + 4 + sizeof *part, samples, part->count * 2);
+}
+
+/// Tells the synth that a file does not come, so the game can ask again: a part with 0 channels.
+static void lose(const Wish *wish) {
+    Part part = {.game = wish->game, .count = 1};
+    SDL_strlcpy(part.name, wish->name, sizeof part.name);
+    SDL_LockMutex(lock);
+    push_part(&part, (int16_t[1]){0});
+    SDL_UnlockMutex(lock);
+}
+
 /// Reads one file, in a thread of its own.
 static int load(void *data) {
     Wish *wish = data;
@@ -51,20 +71,16 @@ static int load(void *data) {
     uint8_t *raw = NULL, *samples = NULL;
     uint32_t raw_size;
     int size;
-    if (!SDL_LoadWAV(wish->file, &from, &raw, &raw_size)) { host_fail("assets/%s: %s", wish->name, SDL_GetError()); SDL_free(wish); return 0; }
+    if (!SDL_LoadWAV(wish->file, &from, &raw, &raw_size)) { host_fail("assets/%s: %s", wish->name, SDL_GetError()); lose(wish); SDL_free(wish); return 0; }
     to = (SDL_AudioSpec){SDL_AUDIO_S16, SDL_min(from.channels, 2), from.freq};
-    if (!SDL_ConvertAudioSamples(&from, raw, raw_size, &to, &samples, &size)) host_fail("assets/%s: %s", wish->name, SDL_GetError());
+    if (!SDL_ConvertAudioSamples(&from, raw, raw_size, &to, &samples, &size)) { host_fail("assets/%s: %s", wish->name, SDL_GetError()); lose(wish); }
     else {
         Part part = {.game = wish->game, .rate = to.freq, .channels = to.channels, .frames = size / 2 / to.channels};
         SDL_strlcpy(part.name, wish->name, sizeof part.name);
         SDL_LockMutex(lock);
         for (uint32_t at = 0; at < part.frames; at += PART) {
             part.count = SDL_min(PART, part.frames - at) * part.channels;
-            uint32_t bytes = sizeof part + part.count * 2, mark = bytes | IS_PART;
-            uint8_t *to_part = reserve(bytes + 4);
-            SDL_memcpy(to_part, &mark, 4);
-            SDL_memcpy(to_part + 4, &part, sizeof part);
-            SDL_memcpy(to_part + 4 + sizeof part, (int16_t *)samples + (size_t)at * part.channels, part.count * 2);
+            push_part(&part, (int16_t *)samples + (size_t)at * part.channels);
         }
         SDL_UnlockMutex(lock);
     }
@@ -88,6 +104,17 @@ static void follow_wishes(void) {
     }
 }
 
+/// Keeps the files that the synth has now. A game that is not on the screen asks again when it comes back.
+static void follow_arrivals(uint32_t game) {
+    SDL_LockMutex(lock);
+    while (came_count < SDL_arraysize(came)) { // The synth keeps the others for the next call.
+        uint32_t id = nullblood_audio_arrived(rooms[game].synth);
+        if (!id) break;
+        if (game == now) came[came_count++] = id;
+    }
+    SDL_UnlockMutex(lock);
+}
+
 static void take(const uint8_t *bytes, uint32_t length) {
     if (length & IS_GAME) {
         uint32_t next;
@@ -104,10 +131,12 @@ static void take(const uint8_t *bytes, uint32_t length) {
         SDL_memcpy(samples, bytes + sizeof part, part.count * 2);
         nullblood_audio_give(rooms[part.game].synth, part.name, SDL_strlen(part.name), part.rate, part.channels, part.frames, samples, part.count);
         SDL_free(samples);
+        follow_arrivals(part.game);
         return;
     }
     nullblood_audio_feed(rooms[now].synth, bytes, length);
     follow_wishes();
+    follow_arrivals(now);
 }
 
 static void SDLCALL render(void *unused, SDL_AudioStream *to, int more, int total) {
@@ -186,6 +215,14 @@ void audio_reset(const char *assets) {
 
 void audio_pause(bool pause) {
     if (stream) (pause ? SDL_PauseAudioStreamDevice : SDL_ResumeAudioStreamDevice)(stream);
+}
+
+uint32_t audio_arrived(void) {
+    if (!stream) return 0;
+    SDL_LockMutex(lock);
+    uint32_t id = came_count ? came[--came_count] : 0;
+    SDL_UnlockMutex(lock);
+    return id;
 }
 
 float audio_peak(void) {

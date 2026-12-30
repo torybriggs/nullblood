@@ -1,0 +1,203 @@
+/// Draws the land: as meshes of the scene, or with `nullblood.land`. Stones and animals are groups of the scene in both.
+namespace labvast
+
+/// In the mode `near`, the picture has the lots to this distance.
+const REACH: f32 = 320.0
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    /// The land as meshes: one group for each lot, and its instance.
+    ground: Vec<nullblood.r3d.Group> = []
+    shown: Vec<bool> = []
+    earth: nullblood.r3d.MaterialId
+    /// The trees as meshes, one group for each kind.
+    trees: Vec<nullblood.r3d.Group> = []
+    bark: nullblood.r3d.MaterialId
+    stones: nullblood.r3d.Group
+    stone: nullblood.r3d.MaterialId
+    herd: nullblood.r3d.Group
+    fur: nullblood.r3d.MaterialId
+    vale: Option<Vale> = .None
+    /// The lots, the number of stones that are gone and the mode of the last picture.
+    seen: Lots = Lots {}
+    taken: u32 = 0xffff_ffff
+    near: u32 = 9
+}
+
+/// The parts of `nullblood.land`.
+struct Vale {
+    vale: nullblood.land.Vale
+    terrain: nullblood.land.Terrain
+    forest: nullblood.land.Forest
+    turf: nullblood.land.Turf
+    air: nullblood.land.Air
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = if w.vale && !g.graphics.screen { nullblood.r3d.Scene.open_plain(mut g, true, 1, false, true) } else { nullblood.r3d.Scene.open(mut g, false, w.vale) }
+        s.grade.smooth = w.vale && !g.graphics.screen
+        let earth = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5F6B35), second: nullblood.r3d.rgb(0x7D7044), mottle: 0.8, rough: 0.95, finish: .Stone, size: 3.0 })
+        let bark = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x4F6B2C), second: nullblood.r3d.rgb(0x8A7A32), mottle: 0.7, rough: 0.9, finish: .Stone, size: 0.8 })
+        let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x9A958A), second: nullblood.r3d.rgb(0x5F5B52), mottle: 0.7, rough: 0.9, finish: .Stone, size: 0.4 })
+        let fur = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xA0683A), second: nullblood.r3d.rgb(0x6B4426), mottle: 0.4, rough: 0.9 })
+        let rock = s.mesh_levels([nullblood.r3d.sphere(1.0, 14), nullblood.r3d.sphere(1.0, 8), nullblood.r3d.sphere(1.0, 5)])
+        let stones = s.group(rock, [])
+        let body = nullblood.r3d.Shape.new()
+        body.add(nullblood.r3d.sphere(0.55, 12), v(0.0, 1.0, 0.0))
+        body.add(nullblood.r3d.sphere(0.45, 12), v(0.55, 1.1, 0.0))
+        body.add(nullblood.r3d.sphere(0.26, 10), v(1.05, 1.7, 0.0))
+        for (x, z) in [(-0.3f32, 0.2f32), (-0.3f32, -0.2f32), (0.6f32, 0.2f32), (0.6f32, -0.2f32)] { body.add(nullblood.r3d.cylinder(0.07, 0.9), v(x, 0.45, z)) }
+        let herd = s.group(s.mesh(body), [])
+        let p = Picture { s: move s, earth, bark, stone, fur, stones, herd }
+        if w.vale { p.vale = .Some(Vale.open(mut p.s, mut g, w)) } else { p.meshes(w) }
+        p.s.exposure = 0.95
+        p
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.s.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, _alpha: f32) {
+        let eye = v(w.x, w.height(w.x, w.z) + 3.2, w.z)
+        let to = w.x + w.way * 12.0
+        p.s.camera = nullblood.r3d.Camera { eye, target: v(to, w.height(to, w.z) + 1.8, 30.0 * (to * 0.02).sin()), fov: 0.9 }
+        p.s.time = w.tick.to_f32() * nullblood.DT
+        p.things(w)
+        if p.vale is .None { p.s.draw(mut g); return }
+        let whole = std.mem.take(mut p.vale)
+        if whole is .Some(l) { p.vale = .Some(l.draw(mut p.s, mut g, w, eye)) }
+    }
+}
+
+/// A mesh for the land of each lot, and three kinds of trees with four levels.
+priv fn Picture.meshes(mut p: Picture, w: World) {
+    p.s.sun = nullblood.r3d.Sun { to: v(-0.5, 0.5, -0.4), color: v(1.0, 0.86, 0.68), power: 7.0, reach: 90.0 }
+    p.s.sky = nullblood.r3d.Sky { clouds: 0.4, haze: 0.7 }
+    p.s.fog = nullblood.r3d.Fog { density: 0.006, falloff: 0.02, base: 10.0 }
+    for i in 0..w.lots {
+        let at = middle(w, i)
+        let mesh = p.s.mesh(nullblood.r3d.heightfield(LOT, LOT, 64, 64, { x, z => w.height(x + at.x, z + at.z) }))
+        p.ground.push(p.s.place(mesh, nullblood.r3d.Instance { at, material: p.earth }))
+        p.shown.push(true)
+    }
+    for kind in 0u32..3 {
+        let levels: Vec<nullblood.r3d.Shape> = []
+        for n in [16u32, 10, 6, 4] { levels.push(tree(kind, n)) }
+        p.trees.push(p.s.group(p.s.mesh_levels(levels), []))
+    }
+}
+
+priv fn middle(w: World, lot: u32) -> math.Vec3 { v(((lot % w.side).to_f32() + 0.5) * LOT - w.half(), 0.0, ((lot / w.side).to_f32() + 0.5) * LOT - w.half()) }
+
+/// A trunk and some round clouds of leaves. It is 1 m high.
+priv fn tree(kind: u32, n: u32) -> nullblood.r3d.Shape {
+    let out = nullblood.r3d.Shape.new()
+    out.add(nullblood.r3d.cylinder(0.03, 0.6, 0.02, 0.0, n), v(0.0, 0.3, 0.0))
+    let r = nullblood.feel.Rand.stream(kind, 2)
+    for i in 0..9 {
+        let turn = i.to_f32() * 2.4
+        let wide = r.range(0.05, 0.2)
+        out.add(nullblood.r3d.sphere(r.range(0.13, 0.2), n), v(turn.cos() * wide, 0.45 + i.to_f32() * 0.05, turn.sin() * wide))
+    }
+    out
+}
+
+/// Gives the scene its things: all of them one time, or those near the walker when the lots or the stones changed. The herd moves in each picture.
+priv fn Picture.things(mut p: Picture, w: World) {
+    let seen = if w.near == 0 { Lots { c: w.side, d: w.side } } else { w.around(w.x, w.z, REACH) }
+    let herd: Vec<nullblood.r3d.Instance> = []
+    for row in seen.b..seen.d { for col in seen.a..seen.c {
+        let first = ((row * w.side + col) * HERD).to_u64()
+        for i in first..first + HERD.to_u64() {
+            let e = w.herd[i]
+            herd.push(nullblood.r3d.Instance { at: v(e.x, e.y, e.z), turn: math.Quat.from_rotation_y(-e.way - 1.57), material: p.fur })
+        }
+    } }
+    p.s.set(p.herd, herd)
+    let moved = p.near != w.near || p.seen != seen
+    if moved || p.taken != w.count { p.lay_stones(w, seen) }
+    p.taken = w.count
+    if !moved { return }
+    p.seen = seen
+    p.near = w.near
+    if w.vale { return }
+    for kind in 0u32..3 {
+        let list: Vec<nullblood.r3d.Instance> = []
+        for row in seen.b..seen.d { for col in seen.a..seen.c {
+            let first = ((row * w.side + col) * TREES).to_u64()
+            for i in first..first + TREES.to_u64() {
+                let t = w.trees[i]
+                if t.kind == kind { list.push(nullblood.r3d.Instance { at: v(t.x, t.y, t.z), turn: math.Quat.from_rotation_y(t.turn), scale: math.Vec3.splat(t.size), material: p.bark }) }
+            }
+        } }
+        p.s.set(p.trees[kind.to_u64()], list)
+    }
+    for i in 0..w.lots {
+        let (col, row) = (i % w.side, i / w.side)
+        let on = col >= seen.a && col < seen.c && row >= seen.b && row < seen.d
+        if on == p.shown[i.to_u64()] { continue }
+        p.shown[i.to_u64()] = on
+        if on { p.s.set(p.ground[i.to_u64()], [nullblood.r3d.Instance { at: middle(w, i), material: p.earth }]) } else { p.s.set(p.ground[i.to_u64()], []) }
+    }
+}
+
+priv fn Picture.lay_stones(mut p: Picture, w: World, seen: Lots) {
+    let list = Vec.with_capacity<nullblood.r3d.Instance>(((seen.c - seen.a) * (seen.d - seen.b) * STONES).to_u64())
+    for row in seen.b..seen.d { for col in seen.a..seen.c {
+        let first = ((row * w.side + col) * STONES).to_u64()
+        for i in first..first + STONES.to_u64() {
+            if w.gone(i) { continue }
+            let t = w.stones[i]
+            list.push(nullblood.r3d.Instance { at: v(t.x, t.y, t.z), turn: math.Quat.from_rotation_y(t.turn), scale: v(t.size, t.size * 0.7, t.size * 1.2), material: p.stone })
+        }
+    } }
+    p.s.set(p.stones, list)
+}
+
+fn Vale.open(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, w: World) -> Vale {
+    let coarse: u32 = 257
+    let trees = Vec.with_capacity<nullblood.land.Tree>(w.trees.len())
+    for t in w.trees { trees.push(nullblood.land.Tree { x: t.x, y: t.y, z: t.z, radius: t.size * 0.36, height: t.size, kind: t.kind, turn: t.turn }) }
+    let far = Vec.filled<f32>((coarse * coarse).to_u64(), 400.0)
+    let vale = nullblood.land.Vale.open(mut g, nullblood.land.Chart {
+        heights: w.heights.clone(), cells: w.cells, shore: far.clone(), road: move far, coarse, canopy: Vec.filled<u32>(512 * 512, 0xff00_0000), canopy_cells: 512
+    })
+    s.sun.reach = g.graphics.pick([48.0, 48.0, 170.0, 320.0])
+    s.sun.maps = g.graphics.pick([1, 1, 3, 3])
+    Vale {
+        terrain: nullblood.land.Terrain.open(mut s, mut g, vale), forest: nullblood.land.Forest { reach: 1500.0, ..nullblood.land.Forest.open(mut s, mut g, vale, trees, [growth(1), growth(2), growth(3)]) }
+        turf: nullblood.land.Turf.open(mut s, mut g, vale, g.graphics.pick([30000, 56000, 600000, 600000])), air: nullblood.land.Air.open(mut s, mut g, vale), vale: move vale
+    }
+}
+
+/// A crown of 320 cards on a ball, and a trunk.
+priv fn growth(seed: u32) -> nullblood.land.Growth {
+    let r = nullblood.feel.Rand.stream(seed, 5)
+    let cards = Vec.with_capacity<f32>(320 * 8)
+    for i in 0u32..320 {
+        // A step of 197 around a spiral of 320 points: each first part of the list covers the crown.
+        let k = ((i * 197) % 320).to_f32() + 0.5
+        let (up, turn) = (1.0 - k / 160.0, k * 2.39996)
+        let flat = std.f32.max(1.0 - up * up, 0.0).sqrt()
+        let out = v(turn.cos() * flat, up, turn.sin() * flat)
+        let deep = r.range(0.55, 0.95)
+        for x in [out.x * deep, 0.62 + out.y * deep * 0.36, out.z * deep, 0.17, out.x, out.y, out.z, r.unit()] { cards.push(x) }
+    }
+    let wood = nullblood.r3d.Shape.new()
+    wood.add(nullblood.r3d.cylinder(0.05, 0.7, 0.03, 0.0, 8), v(0.0, 0.35, 0.0))
+    nullblood.land.Growth { wood, cards, leaf: 1 }
+}
+
+priv fn Vale.draw(move l: Vale, mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, w: World, eye: math.Vec3) -> Vale {
+    let hour = nullblood.land.Hour { sun_to: v(-0.5, 0.5, -0.4), haze_far: 2500.0 }
+    l.vale.prepare(mut s, mut g, hour, s.time, math.Vec4 { x: eye.x, y: eye.y - 3.0, z: eye.z, w: 0.5 }, math.Vec4.ZERO)
+    l.turf.prepare(mut g, s, w.height(eye.x, eye.z))
+    l.air.fit(mut s, mut g)
+    let (group, air) = (l.vale.group, l.air)
+    s.draw_post(mut g, { mut _g => {} }, { mut g => air.lay_down(mut g, group) }, { mut _g => {} }, { mut s, mut g, m =>
+        nullblood.land.vale_part(s, mut g, m, group, l.terrain, l.turf, mut l.forest, air, 0)
+    })
+    l
+}

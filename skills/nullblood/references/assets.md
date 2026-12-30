@@ -33,7 +33,8 @@ All rules, sizes and formats: "Sound files" in `docs/audio/README.md`. Example: 
 ## Pictures
 
 The page waits for each file that `open` asks for, and so does a capture. A file that is asked for later stops the game until it is
-there, so ask in `open`. A file is resized to its place. A game that uses none of these calls does not download their code.
+there, so ask in `open`. For pictures that come and go during play use `nullblood.gfx.Shelf`: the game does not wait for them, and it can free
+them ("Places that come and go" in `large-worlds.md`). A file is resized to its place. A game that uses none of these calls does not download their code.
 
 ### On surfaces in 3D
 

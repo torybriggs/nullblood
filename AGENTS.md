@@ -33,6 +33,7 @@ Before you work on a game, read `games/<name>/AGENTS.md` if it is there: it has 
 | Give a game its pause and settings, make a menu, or use the debug menu | `skills/nullblood/references/menu.md` |
 | Make sound or music | `skills/nullblood/references/sound.md`, the calls: `docs/audio/README.md` |
 | Build a level from things at free places, or let a person build one | `skills/nullblood/references/levels.md` |
+| Make one large world with no loading screen, or a world gets slow or its save gets large | `skills/nullblood/references/large-worlds.md` |
 | Make the picture match a concept or a photo, or a place looks cheap | `skills/nullblood/references/art.md` |
 | Make a 3D object in code, and see it with `tools/model` | `skills/nullblood/references/model.md` |
 | Make a face, a person or another model look like its concept | `skills/nullblood/references/likeness.md` |

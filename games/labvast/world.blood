@@ -1,0 +1,166 @@
+/// A land of many lots, each 128 m wide. A walker crosses it and takes the stones on the way, so the save has a change for each stone.
+///
+/// The seed gives the lots on one side: `?seed=8` is 8 x 8 lots, about 1 km x 1 km. With a million more, `?seed=1000008`, the land and the
+/// trees come from `nullblood.land`. Without it they are meshes of the scene. So the time to the first picture has the time to make the land.
+namespace labvast
+
+pub const LOT: f32 = 128.0
+pub const TREES: u32 = 40
+pub const STONES: u32 = 160
+pub const HERD: u32 = 8
+const VALE: u32 = 1000000
+
+@derive(Copy)
+pub struct Tree { pub x: f32, pub y: f32, pub z: f32, pub size: f32, pub turn: f32, pub kind: u32 }
+@derive(Copy)
+pub struct Stone { pub x: f32, pub y: f32, pub z: f32, pub size: f32, pub turn: f32 }
+@derive(Copy)
+pub struct Deer { pub x: f32, pub y: f32, pub z: f32, pub way: f32, home_x: f32, home_z: f32 }
+
+pub struct World {
+    pub tick: u64 = 0
+    pub side: u32
+    pub lots: u32
+    /// The land comes from `nullblood.land`.
+    pub vale: bool
+    /// Meters between two heights, and the heights on one side.
+    pub step: f32
+    pub cells: u32
+    pub heights: Vec<f32>
+    /// The things of lot `i` are together: `i * TREES` is the first tree.
+    pub trees: Vec<Tree>
+    pub stones: Vec<Stone>
+    pub herd: Vec<Deer>
+    /// One bit for each stone that the walker took. This is the save.
+    pub taken: Vec<u32>
+    pub count: u32 = 0
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    pub way: f32 = 1.0
+    /// Meters for each second.
+    pub speed: f32 = 6.0
+    /// 0: each tick and each picture works on the full land. 1: only on the lots near the walker.
+    pub near: u32 = 1
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World {
+        let (side, vale) = (std.num.max(seed % VALE, 1), seed >= VALE)
+        let lots = side * side
+        let step: f32 = if vale { 1.0 } else { 2.0 }
+        let cells = (side.to_f32() * LOT / step).to_u32() + (if vale { 0 } else { 1 })
+        let w = World {
+            side, lots, vale, step, cells, heights: Vec.with_capacity<f32>(cells.to_u64() * cells.to_u64())
+            trees: Vec.with_capacity<Tree>((lots * TREES).to_u64()), stones: Vec.with_capacity<Stone>((lots * STONES).to_u64())
+            herd: Vec.with_capacity<Deer>((lots * HERD).to_u64()), taken: Vec.filled<u32>((lots * STONES / 32).to_u64(), 0)
+        }
+        let half = w.half()
+        for row in 0..cells { for col in 0..cells { w.heights.push(shape(col.to_f32() * step - half, row.to_f32() * step - half)) } }
+        for i in 0..lots { w.fill(i) }
+        w.x = 20.0 - half
+        w
+    }
+
+    fn tick(mut w: World, _input: nullblood.Input) {
+        w.tick += 1
+        w.x += w.way * w.speed * nullblood.DT
+        w.z = 30.0 * (w.x * 0.02).sin()
+        if w.x.abs() > w.half() - 20.0 { w.way = 0.0 - w.x.signum() }
+        w.gather()
+        if w.near == 0 { w.walk(0, w.lots) } else {
+            let n = w.around(w.x, w.z, 200.0)
+            for row in n.b..n.d { for col in n.a..n.c { w.walk(row * w.side + col, row * w.side + col + 1) } }
+        }
+    }
+
+    fn state(w: World) -> str {
+        let sum: f32 = 0.0
+        for i in 0..std.num.min(w.herd.len(), 600) { sum += w.herd[i].x }
+        "{\"tick\":${w.tick},\"side\":${w.side},\"vale\":${w.vale},\"trees\":${w.trees.len()},\"stones\":${w.stones.len()},\"herd\":${w.herd.len()},\"taken\":${w.count},\"x\":${w.x},\"z\":${w.z},\"walk\":${sum}}"
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) { s.counts("taken", mut w.taken, 0, 0xffff_ffff) }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.count("near", mut w.near, 0, 1)
+        k.number("speed", mut w.speed, 0.0, 400.0)
+    }
+}
+
+/// The height of the land. It is always above the water of `nullblood.land`, which is at 0.
+priv fn shape(x: f32, z: f32) -> f32 {
+    16.0 + 7.0 * (x * 0.011 + 1.0).sin() * (z * 0.013).cos() + 4.0 * (x * 0.031 + z * 0.017).sin() + 3.0 * nullblood.draw.noise(x * 0.04 + 300.0, z * 0.04 + 300.0)
+}
+
+pub fn World.half(w: World) -> f32 { w.side.to_f32() * LOT * 0.5 }
+
+/// The height at a place, between the four numbers around it.
+pub fn World.height(w: World, x: f32, z: f32) -> f32 {
+    let (half, most) = (w.half(), w.cells.to_f32() - 1.001)
+    let (u, v) = (std.f32.clamp((x + half) / w.step, 0.0, most), std.f32.clamp((z + half) / w.step, 0.0, most))
+    let (i, j) = (u.floor(), v.floor())
+    let at = j.to_u64() * w.cells.to_u64() + i.to_u64()
+    let below = at + w.cells.to_u64()
+    std.f32.lerp(std.f32.lerp(w.heights[at], w.heights[at + 1], u - i), std.f32.lerp(w.heights[below], w.heights[below + 1], u - i), v - j)
+}
+
+priv fn World.fill(mut w: World, lot: u32) {
+    let r = nullblood.feel.Rand.at(8, lot.to_u64(), 0)
+    let (x0, z0) = ((lot % w.side).to_f32() * LOT - w.half(), (lot / w.side).to_f32() * LOT - w.half())
+    for _ in 0..TREES {
+        let (x, z) = (x0 + r.unit() * LOT, z0 + r.unit() * LOT)
+        // The way of the walker stays free.
+        let free = if (z - 30.0 * (x * 0.02).sin()).abs() < 5.0 { z + 10.0 } else { z }
+        w.trees.push(Tree { x, y: w.height(x, free) - 0.2, z: free, size: r.range(5.0, 11.0), turn: r.range(0.0, std.f32.TAU), kind: r.below(3) })
+    }
+    for i in 0..STONES {
+        let (x, z) = (x0 + r.unit() * LOT, z0 + r.unit() * LOT)
+        w.stones.push(Stone { x, y: w.height(x, z), z, size: r.range(0.15, 0.6), turn: r.range(0.0, std.f32.TAU) })
+        // A tenth of them is gone already, as in a world that a player knows well.
+        if r.below(10) == 0 { w.take((lot * STONES + i).to_u64()) }
+    }
+    for _ in 0..HERD {
+        let (x, z) = (x0 + r.unit() * LOT, z0 + r.unit() * LOT)
+        w.herd.push(Deer { x, y: w.height(x, z), z, way: r.range(0.0, std.f32.TAU), home_x: x, home_z: z })
+    }
+}
+
+fn World.take(mut w: World, i: u64) { w.taken[i / 32] |= 1u32 << (i % 32).to_u32() }
+pub fn World.gone(w: World, i: u64) -> bool { (w.taken[i / 32] >> (i % 32).to_u32()) & 1 == 1 }
+
+/// A rectangle of lots: columns `a` to `c` and rows `b` to `d`, without `c` and `d`.
+@derive(Copy, Eq)
+pub struct Lots { pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0, pub d: u32 = 0 }
+
+/// The lots that touch a square around a place.
+pub fn World.around(w: World, x: f32, z: f32, reach: f32) -> Lots {
+    let half = w.half()
+    Lots { a: w.lot(x - reach + half), b: w.lot(z - reach + half), c: std.num.min(w.lot(x + reach + half) + 1, w.side), d: std.num.min(w.lot(z + reach + half) + 1, w.side) }
+}
+priv fn World.lot(w: World, x: f32) -> u32 { std.f32.clamp((x / LOT).floor(), 0.0, w.side.to_f32()).to_u32() }
+
+/// Takes the stones that the walker touches.
+priv fn World.gather(mut w: World) {
+    let n = w.around(w.x, w.z, 3.0)
+    for row in n.b..n.d { for col in n.a..n.c {
+        let first = ((row * w.side + col) * STONES).to_u64()
+        for i in first..first + STONES.to_u64() {
+            let s = w.stones[i]
+            if std.f32.hypot(s.x - w.x, s.z - w.z) > 3.0 || w.gone(i) { continue }
+            w.take(i)
+            w.count += 1
+        }
+    } }
+}
+
+/// One step for the herd of the lots `a` to `b`, without `b`. An animal walks a wide circle around its home, on the land.
+priv fn World.walk(mut w: World, a: u32, b: u32) {
+    for i in (a * HERD).to_u64()..(b * HERD).to_u64() {
+        let d = w.herd[i]
+        d.way += 0.12 * nullblood.DT
+        d.x = d.home_x + 9.0 * d.way.cos()
+        d.z = d.home_z + 9.0 * d.way.sin()
+        d.y = w.height(d.x, d.z)
+        w.herd[i] = d
+    }
+}

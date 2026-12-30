@@ -126,6 +126,26 @@ test('a text that the device refuses waits, and one that is written after a hidd
   assert.equal(save.poll(game, 1002), false)
 })
 
+test('after a refused write the page asks for the text seldom, and says one time that the device is full', () => {
+  const { all, storage } = shelf(), told = []
+  const small = () => ({ ...storage(), setItem: (k, v) => { if (v.length > 10) throw Error('full'); all.set(k, v) } })
+  const save = createSave('x', { storage: small, onFull: (letters) => told.push(letters) })
+  let asked = 0, text = 'a=1\n'
+  const game = { keep: () => { asked++; return text } }
+  assert.equal(save.poll(game, 0), true)
+  text = 'a=1111111111\n'
+  for (let now = 250; now < 10250; now += 16) save.poll(game, now)
+  assert.equal(asked, 3)
+  assert.deepEqual(told, [13])
+  assert.equal(all.get('nullblood/x'), 'a=1\n') // The last save that fits stays.
+  text = 'a=2\n'
+  assert.equal(save.poll(game, 11000), true)
+  assert.equal(all.get('nullblood/x'), 'a=2\n')
+  text = 'a=1111111111\n'
+  save.poll(game, 12000)
+  assert.equal(told.length, 2)
+})
+
 test('a page does not write over the newer save of another page', () => {
   const { all, storage } = shelf({ 'nullblood/x': 'best=50\n' })
   const save = createSave('x', { storage })
@@ -140,4 +160,12 @@ test('a private window has no storage, and nothing fails', () => {
   assert.equal(save.flush({ keep: () => 'best=1\n' }), false)
   assert.equal(save.read(), '')
   assert.equal(save.failed(true), false)
+})
+
+test('the player hears that there is no room also when no save ever worked', () => {
+  const told = [], full = { getItem: () => null, setItem() { throw Error('full') } }
+  const save = createSave('x', { storage: () => full, onFull: (n) => told.push(n) })
+  save.flush({ keep: () => 'best=1\n' })
+  save.flush({ keep: () => 'best=2\n' })
+  assert.deepEqual(told, [7])
 })

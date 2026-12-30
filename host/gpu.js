@@ -9,6 +9,7 @@ const CREATE = [
 ]
 const CANVAS = 1 // The id of the canvas view in `engine/gfx/desc.blood`.
 const text = new TextDecoder()
+const TEXELS = 1 << 20 // The most texels of late pictures that go to the GPU in one frame of play: 4 MB.
 
 /** Blood reads whole words. */
 function padded(bytes) {
@@ -177,7 +178,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     }
   }
 
-  // Files of the game. They stay in memory, so that a reset has them at once.
+  // Files of the game as they came, so that a reset does not load them again. A decoded picture is large: it goes away after its upload.
   const files = new Map()
   const IMAGE = /\.(png|jpe?g|webp)$/i
   const PLAIN = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }
@@ -192,30 +193,44 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
       entry = { content: null }
       entry.done = fetch(`assets/${name}`).then(async (answer) => {
         if (!answer.ok) throw Error(`status ${answer.status}`)
-        if (!IMAGE.test(name)) { entry.content = padded(await answer.arrayBuffer()); return }
-        entry.source = await answer.blob()
-        entry.content = await createImageBitmap(entry.source, PLAIN)
+        if (IMAGE.test(name)) entry.source = await answer.blob()
+        else entry.content = padded(await answer.arrayBuffer())
       }).catch((e) => fail(`assets/${name}: ${e.message}`))
       files.set(name, entry)
     }
     return entry
   }
 
+  /** Decodes a picture at the size of `texture`. */
+  async function decoded(source, { width, height }) {
+    const whole = await createImageBitmap(source, PLAIN)
+    if (whole.width === width && whole.height === height) return whole
+    whole.close()
+    return createImageBitmap(source, sized(width, height))
+  }
+
+  const pictures = new Map() // The decoded pictures that a frame waits for, by name and size.
+
   /** A picture file at the size of `texture`. `content` is empty until it is there, and if the file is bad. */
-  function picture(name, { width, height }) {
-    const entry = file(name)
-    const sizes = entry.sizes ??= new Map()
-    const key = `${width} x ${height}`
-    let it = sizes.get(key)
+  function picture(name, texture) {
+    const key = `${texture.width} x ${texture.height} ${name}`
+    let it = pictures.get(key)
     if (!it) {
+      const entry = file(name)
       it = { content: null }
-      it.done = entry.done.then(async () => {
-        const whole = entry.content
-        it.content = !whole || whole.width === width && whole.height === height ? whole : await createImageBitmap(entry.source, sized(width, height))
-      }).catch((e) => fail(`assets/${name}: ${e.message}`)).then(() => { it.settled = true })
-      sizes.set(key, it)
+      it.done = entry.done.then(async () => { if (entry.source) it.content = await decoded(entry.source, texture) })
+        .catch((e) => fail(`assets/${name}: ${e.message}`)).then(() => {
+          it.settled = true
+          if (pictures.get(key) !== it) it.content?.close() // A reset came first.
+        })
+      pictures.set(key, it)
     }
     return it
+  }
+
+  /** After the frames that used them: the GPU has these pictures now. */
+  function dropPictures() {
+    for (const [key, it] of pictures) if (it.settled) { it.content?.close(); pictures.delete(key) }
   }
 
   /** Gives a file to the game. Never at once: this can run in a call from the game. */
@@ -239,19 +254,54 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     if (content) device.queue.copyExternalImageToTexture({ source: content }, { texture, origin: [0, 0, layer] }, [texture.width, texture.height])
   }
 
-  /** Puts a picture in the bytes of a file in a texture, at the size of the texture. The answer is 1, or 0 for a bad picture. */
+  let limited = false // `limit` sets it: the player sees frames now.
+  let left = TEXELS, over = null // What this frame can still take, and the promise of the next frame.
+  const nextFrame = () => new Promise((done) => { requestAnimationFrame(done); setTimeout(done, 1000) }) // A hidden page has no frames.
+  /** Waits until a frame has room for `texels`. */
+  async function room(texels) {
+    if (!limited) return
+    while (left < texels && over) await over
+    left -= texels
+    over ??= nextFrame().then(() => { left = TEXELS; over = null })
+  }
+
+  let line = Promise.resolve() // One late picture after the other, so only one is in memory as texels.
+
+  /**
+   * Puts a picture in a texture while the game goes on, at the size of the texture. It is `size` bytes of a file, or with 0 the full file, and then no copy
+   * of the file stays here. The answer is 1, or 0 for a bad picture.
+   */
   async function putPart(id, to, layer, offset, size, name) {
     const started = epoch
     const texture = get(to)
-    const entry = file(name)
-    await entry.done
-    const image = entry.content && await createImageBitmap(new Blob([new Uint8Array(entry.content, offset, size)]), sized(texture.width, texture.height)).catch(() => null)
-    const live = started === epoch && objects[to] === texture // The game can destroy it during the wait.
-    if (image && live) {
-      device.queue.copyExternalImageToTexture({ source: image }, { texture, origin: [0, 0, layer] }, [texture.width, texture.height])
-    }
-    image?.close()
-    if (started === epoch) deliver(id, new Uint32Array([image && live ? 1 : 0]).buffer)
+    const live = () => started === epoch && objects[to] === texture // The game can destroy it during the wait.
+    const wrong = (e) => { if (started === epoch) fail(`assets/${name}: ${e.message}`) }
+    const bytes = size ? file(name).done.then(() => files.get(name).content && new Blob([new Uint8Array(files.get(name).content, offset, size)])).catch(wrong)
+      : fetch(`assets/${name}`).then((answer) => { if (!answer.ok) throw Error(`status ${answer.status}`); return answer.blob() }).catch(wrong)
+    const work = line.then(async () => {
+      const source = await bytes
+      const image = source && live() ? await decoded(source, texture).catch((e) => { if (!size) wrong(e) }) : undefined
+      const rows = Math.max(1, Math.floor(TEXELS / texture.width))
+      // A picture of more than one frame goes to a texture that nobody sees, and then all of it at once.
+      const parts = image && limited && rows < texture.height
+      const aside = parts && device.createTexture({ label: 'late picture', size: [texture.width, texture.height], format: texture.format, usage: 1 | 2 | 16 }) // COPY_SRC | COPY_DST | RENDER_ATTACHMENT
+      for (let y = 0; image && y < texture.height; y += rows) {
+        const high = Math.min(rows, texture.height - y)
+        await room(texture.width * high)
+        if (!live()) break
+        device.queue.copyExternalImageToTexture({ source: image, origin: [0, y] }, aside ? { texture: aside, origin: [0, y] } : { texture, origin: [0, y, layer] }, [texture.width, high])
+      }
+      if (aside && live()) {
+        const copy = device.createCommandEncoder()
+        copy.copyTextureToTexture({ texture: aside }, { texture, origin: [0, 0, layer] }, [texture.width, texture.height])
+        device.queue.submit([copy.finish()])
+      }
+      if (aside) aside.destroy()
+      image?.close()
+      if (started === epoch) deliver(id, new Uint32Array([image && live() ? 1 : 0]).buffer)
+    })
+    line = work.catch(() => {})
+    return work
   }
 
   let encoder = null
@@ -292,6 +342,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     }
     loading = null
     for (const b of buffers) typeof b === 'function' ? b() : run(...b, true)
+    dropPictures()
   }
 
   /**
@@ -466,7 +517,10 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     shared = new Map()
     links = new Map()
     pending = new Map()
+    dropPictures()
+    pictures.clear()
     coming.clear()
+    line = Promise.resolve() // A download of the old run can take long.
     setQuiet(false)
     if (!loading?.opening) loading = null // `load` resets first and then fills the new list.
   }
@@ -484,6 +538,8 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     after: (work) => { if (loading) loading.buffers.push(work); else work() },
     /** True while a frame waits for a pipeline. The game must not run then. */
     waits: () => loading !== null,
+    /** From now on a late picture takes only a part of each frame. Before that, and in a capture, it goes to the GPU at once. */
+    limit: () => { limited = true },
     /** True if a pipeline compiled since the last call. In Safari that stops the pictures, so their times say nothing about the game. */
     compiled: () => { const was = compiled; compiled = false; return was || busy > 0 },
     /** True while a file or a picture that the game asked for is on its way. */

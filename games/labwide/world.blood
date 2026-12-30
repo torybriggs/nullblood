@@ -1,0 +1,186 @@
+/// A cave of many screens. A spark flies through it and digs, so the world changes and the save has the changes.
+///
+/// The seed gives the size: `?seed=1024` is a cave of 1,024 screens. A million more adds one painting: `?seed=8001024` has 8 of them.
+/// So the time to the first picture has the time to make the cave. The knob `screens` makes a new cave in a page that plays.
+namespace labwide
+
+/// One screen, in cells, and what stands in it.
+pub const WIDE: u32 = 20
+pub const HIGH: u32 = 12
+pub const PLANTS: u32 = 40
+pub const LAMPS: u32 = 4
+pub const FOLK: u32 = 6
+const PAINTING: u32 = 1000000
+const MOST: u32 = 262144
+
+@derive(Copy)
+pub struct Plant { pub x: f32, pub y: f32, pub size: f32, pub kind: u32 }
+@derive(Copy)
+pub struct Lamp { pub x: f32, pub y: f32, pub size: f32, pub warm: f32 }
+/// A small animal that walks around its home and turns at the rock.
+@derive(Copy)
+pub struct Beast { pub x: f32, pub y: f32, pub from: f32, pub vx: f32, home: f32, beat: f32 }
+
+pub struct World {
+    pub tick: u64 = 0
+    pub screens: u32
+    pub paintings: u32 = 0
+    /// The screens beside and above each other.
+    pub across: u32
+    pub down: u32
+    /// One byte for each cell and layer. Row 0 is at the bottom.
+    pub back: Vec<u8>
+    pub rock: Vec<u8>
+    pub front: Vec<u8>
+    /// The things of screen `i` are together: `i * PLANTS` is the first plant. This order is all that `near` needs.
+    pub plants: Vec<Plant>
+    pub lamps: Vec<Lamp>
+    pub folk: Vec<Beast>
+    /// One bit for each cell that the spark took away. This is the save.
+    pub dug: Vec<u32>
+    pub count: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub from_x: f32 = 0.0
+    pub from_y: f32 = 0.0
+    /// Cells for each second.
+    pub speed: f32 = 12.0
+    /// 0: each tick and each picture works on the full world. 1: only on the screens near the spark.
+    pub near: u32 = 1
+    pub keeps: u32 = 1
+}
+
+impl nullblood.Sim for World {
+    fn open(seed: u32) -> World { World.make(std.num.max(seed % PAINTING, 1), seed / PAINTING) }
+
+    fn tick(mut w: World, _input: nullblood.Input) {
+        w.tick += 1
+        w.from_x = w.x
+        w.from_y = w.y
+        w.fly()
+        w.dig()
+        if w.near == 0 { w.walk(0, w.screens) } else {
+            let (x0, y0, x1, y1) = w.around(w.x - 20.0, w.y - 14.0, w.x + 20.0, w.y + 14.0)
+            for row in y0..y1 { for col in x0..x1 { w.walk(row * w.across + col, row * w.across + col + 1) } }
+        }
+    }
+
+    fn state(w: World) -> str {
+        let sum: f32 = 0.0
+        for i in 0..std.num.min(w.folk.len(), 600) { sum += w.folk[i].x }
+        "{\"tick\":${w.tick},\"screens\":${w.screens},\"paintings\":${w.paintings},\"plants\":${w.plants.len()},\"lamps\":${w.lamps.len()},\"folk\":${w.folk.len()},\"dug\":${w.count},\"x\":${w.x},\"y\":${w.y},\"walk\":${sum}}"
+    }
+
+    fn saves(mut w: World, mut s: nullblood.Save) {
+        if w.keeps == 0 { return }
+        s.counts("dug", mut w.dug, 0, 0xffff_ffff)
+        // The text of a cave of another size: this cave keeps its own start.
+        if w.dug.len() != (w.rock.len() + 31) / 32 { w.dug = World.make(w.screens, 0).dug }
+    }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        let size = w.screens
+        k.count("screens", mut size, 1, MOST)
+        k.count("near", mut w.near, 0, 1)
+        k.count("keeps", mut w.keeps, 0, 1)
+        k.number("speed", mut w.speed, 0.0, 400.0)
+        if size != w.screens { w = World { near: w.near, keeps: w.keeps, speed: w.speed, ..World.make(size, w.paintings) } }
+    }
+}
+
+fn World.make(screens: u32, paintings: u32) -> World {
+    let across = screens.to_f32().sqrt().ceil().to_u32()
+    let down = (screens + across - 1) / across
+    // All rows are full, so each screen has its cells.
+    let screens = across * down
+    let (cols, rows) = (across * WIDE, down * HIGH)
+    let cells = cols.to_u64() * rows.to_u64()
+    let w = World {
+        screens, paintings, across, down
+        back: Vec.filled<u8>(cells, 0), rock: Vec.filled<u8>(cells, 0), front: Vec.filled<u8>(cells, 0)
+        plants: Vec.with_capacity<Plant>((screens * PLANTS).to_u64()), lamps: Vec.with_capacity<Lamp>((screens * LAMPS).to_u64())
+        folk: Vec.with_capacity<Beast>((screens * FOLK).to_u64()), dug: Vec.filled<u32>((cells + 31) / 32, 0)
+        x: 4.0, y: rows.to_f32() * 0.5
+    }
+    w.carve(cols, rows)
+    for i in 0..screens { w.fill(i) }
+    w.from_x = w.x
+    w.from_y = w.y
+    w
+}
+
+/// The rock of the cave. A tenth of it is gone already, as in a world that a player knows well.
+fn World.carve(mut w: World, cols: u32, rows: u32) {
+    for row in 0..rows {
+        let r = nullblood.feel.Rand.at(7, row.to_u64(), 0)
+        for col in 0..cols {
+            let at = row.to_u64() * cols.to_u64() + col.to_u64()
+            let (x, y) = (col.to_f32(), row.to_f32())
+            let deep = nullblood.draw.noise(x * 0.11, y * 0.19) + 0.35 * nullblood.draw.noise(x * 0.37 + 9.0, y * 0.41)
+            let solid = deep > 0.74
+            let pick = r.below(1000)
+            w.back[at] = (1 + pick % 3).to_u8()
+            if solid { w.rock[at] = (1 + pick % 4).to_u8() } else if pick % 9 == 0 { w.front[at] = 1 }
+            if pick >= 900 { w.dug[at / 32] |= 1u32 << (at % 32).to_u32() }
+        }
+    }
+}
+
+priv fn World.fill(mut w: World, screen: u32) {
+    let r = nullblood.feel.Rand.at(8, screen.to_u64(), 0)
+    let (x0, y0) = ((screen % w.across * WIDE).to_f32(), (screen / w.across * HIGH).to_f32())
+    let (wide, high) = (WIDE.to_f32(), HIGH.to_f32())
+    for _ in 0..PLANTS { w.plants.push(Plant { x: x0 + r.unit() * wide, y: y0 + r.unit() * high, size: r.range(0.5, 1.1), kind: r.below(3) }) }
+    for _ in 0..LAMPS { w.lamps.push(Lamp { x: x0 + r.unit() * wide, y: y0 + r.unit() * high, size: r.range(4.0, 7.0), warm: r.unit() }) }
+    for _ in 0..FOLK {
+        let x = x0 + r.unit() * wide
+        w.folk.push(Beast { x, y: y0 + r.unit() * high, from: x, vx: r.range(-2.0, 2.0), home: x, beat: r.unit() * 6.0 })
+    }
+}
+
+/// True if rock is in this cell now.
+pub fn World.solid(w: World, col: i32, row: i32) -> bool {
+    let cols = (w.across * WIDE).to_i32()
+    if col < 0 || row < 0 || col >= cols || row >= (w.down * HIGH).to_i32() { return true }
+    let at = row.to_u64() * cols.to_u64() + col.to_u64()
+    w.rock[at] > 0 && (w.dug[at / 32] >> (at % 32).to_u32()) & 1 == 0
+}
+
+/// The screens that touch a box, as a first and an end: column, row, column, row.
+pub fn World.around(w: World, x0: f32, y0: f32, x1: f32, y1: f32) -> (u32, u32, u32, u32) {
+    (place(x0, WIDE, w.across), place(y0, HIGH, w.down), std.num.min(place(x1, WIDE, w.across) + 1, w.across), std.num.min(place(y1, HIGH, w.down) + 1, w.down))
+}
+priv fn place(x: f32, size: u32, most: u32) -> u32 { std.f32.clamp((x / size.to_f32()).floor(), 0.0, most.to_f32()).to_u32() }
+
+/// Along the cave and back, in long waves.
+fn World.fly(mut w: World) {
+    let (wide, high) = ((w.across * WIDE).to_f32(), (w.down * HIGH).to_f32())
+    let gone = w.speed * w.tick.to_f32() * nullblood.DT
+    let turn = (4.0 + gone) % (2.0 * wide)
+    w.x = if turn < wide { turn } else { 2.0 * wide - turn }
+    w.y = high * 0.5 + (gone * 0.05).sin() * std.f32.min(high * 0.45, 16.0)
+}
+
+fn World.dig(mut w: World) {
+    let cols = w.across * WIDE
+    for row in (w.y - 1.0).floor().to_i32()..(w.y + 2.0).floor().to_i32() {
+        for col in (w.x - 1.0).floor().to_i32()..(w.x + 2.0).floor().to_i32() {
+            if col < 0 || row < 0 || col >= cols.to_i32() || row >= (w.down * HIGH).to_i32() || !w.solid(col, row) { continue }
+            let at = row.to_u64() * cols.to_u64() + col.to_u64()
+            w.dug[at / 32] |= 1u32 << (at % 32).to_u32()
+            w.count += 1
+        }
+    }
+}
+
+/// One step for the animals of the screens `a` to `b`, without `b`.
+fn World.walk(mut w: World, a: u32, b: u32) {
+    for i in (a * FOLK).to_u64()..(b * FOLK).to_u64() {
+        let f = w.folk[i]
+        f.from = f.x
+        f.beat += nullblood.DT
+        let x = f.x + f.vx * nullblood.DT
+        if (x - f.home).abs() > 5.0 || w.solid((x + f.vx.signum() * 0.4).floor().to_i32(), f.y.floor().to_i32()) { f.vx = -f.vx } else { f.x = x }
+        w.folk[i] = f
+    }
+}

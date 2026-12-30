@@ -1,0 +1,258 @@
+namespace nullblood.r3d
+
+test "free ranges join, and the first one that is large enough goes out" {
+    let h = Holes {}
+    h.give(10, 5)
+    h.give(20, 5)
+    h.give(0, 2)
+    assert h.list.len() == 3
+    h.give(15, 5)
+    assert h.list.len() == 2 && h.list[1].0 == 10 && h.list[1].1 == 15
+    assert h.take(3) == .Some(10) && h.take(2) == .Some(0) && h.take(13) is .None && h.take(12) == .Some(13)
+    assert h.list.is_empty()
+}
+
+priv fn play() -> (nullblood.gfx.Gpu, Scene) {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    s.camera = Camera { eye: math.Vec3.new(0.0, 0.0, 8.0), target: math.Vec3.ZERO }
+    s.sun.shadow = false
+    let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {})
+    s.draw(mut gpu)
+    gpu.pace.live = true
+    (move gpu, move s)
+}
+
+/// One frame with only its own commands.
+priv fn frame(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> u64 {
+    gpu.words.clear()
+    gpu.staged = 0
+    s.draw(mut gpu)
+    s.load().0
+}
+
+/// A place with `count` balls, each a mesh of its own, and a mesh with levels.
+priv fn build(mut s: Scene, zone: Zone, count: u32) {
+    for i in 0..count { let _ = s.place(s.mesh(sphere(0.5, 8 + i % 5), zone), Instance {}) }
+    let _ = s.group(s.mesh_levels([sphere(0.5, 16), sphere(0.5, 8)], zone), [Instance {}, Instance { at: math.Vec3.X }])
+}
+
+/// What must not grow with the number of places: ids, instances, packs and the words of the GPU.
+priv fn sizes(s: Scene) -> [u64; 6] {
+    let words: u64 = 0
+    for p in s.zones.packs { words += p.room }
+    [s.meshes.len(), s.batches.len(), s.instances.len(), s.zones.packs.len(), s.zones.list.len(), words]
+}
+
+test "places of different sizes come and go, and nothing grows after the first turn" {
+    let (gpu, s) = play()
+    let first = sizes(s)
+    let calls: Vec<u64> = []
+    let after: Vec<[u64; 6]> = []
+    for _ in 0..4 {
+        for count in [9u32, 30, 4] {
+            let z = s.open_zone()
+            build(mut s, z, count)
+            s.show_zone(z)
+            calls.push(frame(mut s, mut gpu))
+            assert s.zone_ready(z)
+            s.free_zone(z)
+            let _ = frame(mut s, mut gpu)
+            assert s.zones.waits.is_empty() && s.zones.dead.is_empty()
+        }
+        after.push(sizes(s))
+    }
+    assert after[3] == after[0]
+    // The memory of the GPU is as before the first place.
+    assert after[3][5] == first[5]
+    for i in 3..calls.len() { assert calls[i] == calls[i - 3] }
+    // The mesh of the whole scene is there as before.
+    assert frame(mut s, mut gpu) == 1
+}
+
+test "a zone shows in one frame, with all of it, after some frames of one part each" {
+    let (gpu, s) = play()
+    let z = s.open_zone()
+    let _ = s.place(s.mesh(sphere(0.5, 320), z), Instance {})
+    s.show_zone(z)
+    let words = s.zones.waits[0].words.len()
+    assert words > ZONE_WORDS * 2
+    let frames: u64 = 0
+    while !s.zone_ready(z) {
+        assert frame(mut s, mut gpu) == (if s.zone_ready(z) { 2 } else { 1 }) && gpu.staged < ZONE_WORDS + 65536
+        frames += 1
+    }
+    assert frames == (words + ZONE_WORDS - 1) / ZONE_WORDS
+    // The scene keeps no copy.
+    assert s.zones.waits.is_empty() && s.vertices.is_empty() && s.indices.is_empty()
+}
+
+test "a zone does not show before the game says that it made all of it" {
+    let (gpu, s) = play()
+    let z = s.open_zone()
+    build(mut s, z, 3)
+    let _ = frame(mut s, mut gpu)
+    assert !s.zone_ready(z) && s.load().0 == 1
+    build(mut s, z, 3)
+    s.show_zone(z)
+    assert frame(mut s, mut gpu) > 1 && s.zone_ready(z)
+}
+
+test "a hidden zone costs no draw call and no upload, and it is back in one frame" {
+    let (gpu, s) = play()
+    let z = s.open_zone()
+    build(mut s, z, 3)
+    s.show_zone(z)
+    let all = frame(mut s, mut gpu)
+    for _ in 0..2 { let _ = frame(mut s, mut gpu) }      // New instances go to both buffers, one in each frame.
+    let still = (gpu.words.len(), gpu.staged)
+    for _ in 0..2 {
+        s.show_zone(z, false)
+        assert frame(mut s, mut gpu) == 1 && !s.zone_ready(z) && s.blocks.len() == 1
+        s.show_zone(z)
+        assert frame(mut s, mut gpu) == all && s.zone_ready(z)
+        assert (gpu.words.len(), gpu.staged) == still
+    }
+}
+
+test "a small zone takes the memory of its mesh, and small meshes that come one by one share packs" {
+    let (gpu, s) = play()
+    let used = sizes(s)[5]
+    let z = s.open_zone()
+    let _ = s.place(s.mesh(heightfield(1.0, 1.0, 19, 19) { _, _ => 0.0 }, z), Instance {})
+    let words = s.zones.waits[0].words.len()
+    let _ = frame(mut s, mut gpu)
+    assert words * 4 == 19864 && sizes(s)[5] == used + words
+    let many = s.open_zone()
+    for _ in 0..40 {
+        let _ = s.place(s.mesh(sphere(0.5, 8), many), Instance {})
+        let _ = frame(mut s, mut gpu)
+    }
+    let packs: u64 = 0
+    for p in s.zones.packs { if p.live && p.zone == many.index { packs += 1 } }
+    assert packs <= 5
+}
+
+test "a mesh that comes late sends only its own points, also with no zone and in a large scene" {
+    let (gpu, s) = play()
+    for _ in 0..4 { let _ = s.place(s.mesh(sphere(0.5, 256)), Instance {}) }
+    let large = frame(mut s, mut gpu)
+    assert large > 0 && gpu.staged > PACK_WORDS
+    let still = frame(mut s, mut gpu)
+    let rest = gpu.staged
+    for _ in 0..20 {
+        let _ = s.place(s.mesh(sphere(0.5, 64)), Instance {})
+        let words = s.zones.waits[0].words.len()
+        assert frame(mut s, mut gpu) >= still && gpu.staged < rest + words + 4096
+    }
+}
+
+test "a zone that goes during its upload sends nothing more, and its memory goes too" {
+    let (gpu, s) = play()
+    let z = s.open_zone()
+    let _ = s.place(s.mesh(sphere(0.5, 320), z), Instance {})
+    s.show_zone(z)
+    let _ = frame(mut s, mut gpu)
+    s.free_zone(z)
+    assert frame(mut s, mut gpu) == 1 && s.zones.waits.is_empty()
+    let next = s.open_zone()
+    assert next.index == z.index && next != z      // The same place, but the old id is dead.
+    build(mut s, next, 2)
+    s.show_zone(next)
+    let _ = frame(mut s, mut gpu)
+    assert s.zone_ready(next)
+}
+
+test "a group with a mesh of the scene can be in a zone, and the mesh stays" {
+    let (gpu, s) = play()
+    let ball = s.mesh(sphere(0.5, 8))
+    let z = s.open_zone()
+    let _ = s.place(ball, Instance {}, STANDARD, true, z)
+    s.show_zone(z)
+    assert frame(mut s, mut gpu) == 2
+    s.free_zone(z)
+    assert frame(mut s, mut gpu) == 1
+    let _ = s.place(ball, Instance {})
+    assert frame(mut s, mut gpu) == 2
+}
+
+test "the levels of a mesh are neighbors also when single places are free before them" {
+    let (_gpu, s) = play()
+    let (a, b) = (s.open_zone(), s.open_zone())
+    let _ = s.mesh(plane(1.0, 1.0), a)
+    let _ = s.mesh(plane(1.0, 1.0), b)
+    s.free_zone(a)
+    let ball = s.mesh_levels([sphere(0.5, 16), sphere(0.5, 8)], b)
+    assert ball.index == 3 && s.meshes[3].levels == 2 && s.meshes[4].count > 0 && s.meshes[1].count == 0
+}
+
+test "a skin stays correct when zones come and go around it" {
+    let (gpu, s) = play()
+    let z = s.open_zone()
+    build(mut s, z, 3)
+    let shape = sphere(0.5, 8)
+    let skin = s.skin(shape) { _ => hold(0) }
+    let _ = s.place(skin, Instance {})
+    s.free_zone(z)
+    let m = s.meshes[skin.index.to_u64()]
+    assert m.pack == 0 && m.base == shape.count() && m.back == shape.count() && s.vertices.len() == shape.words.len() * 3
+    s.draw_extra(mut gpu, skin_part)
+    assert s.load().0 == 2
+}
+
+test "after a wipe the buffers of all packs go away" {
+    let (gpu, s) = play()
+    let z = s.open_zone()
+    build(mut s, z, 3)
+    s.show_zone(z)
+    let _ = frame(mut s, mut gpu)
+    s.wipe()
+    assert s.zones.dead.len() == 2 && s.zones.packs.is_empty()
+    let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {})
+    assert frame(mut s, mut gpu) == 1 && s.zones.dead.is_empty()
+}
+
+test "a call with the id of a freed zone stops the game with its reason, and does not touch the next zone" {
+    for call in 0u32..5 {
+        let (gpu, s) = play()
+        let old = s.open_zone()
+        let ball = s.mesh(sphere(0.5, 8), old)
+        let group = s.place(ball, Instance {})
+        s.free_zone(old)
+        let next = s.open_zone()
+        assert s.zones.fault == ""
+        let reason = match call {
+            0 => { s.free_zone(old); "free_zone" }
+            1 => { s.show_zone(old); "show_zone" }
+            2 => { let _ = s.mesh(sphere(0.5, 8), old); "mesh" }
+            3 => { let _ = s.place(ball, Instance {}); "Make the mesh again" }
+            _ => { s.set(group, [Instance {}]); "a group of a zone" }
+        }
+        let _ = frame(mut s, mut gpu)
+        assert stops(gpu).contains(reason) && s.zones.list[next.index.to_u64()].live
+    }
+}
+
+test "glass keeps the order of its start when a group gets the place of a freed one" {
+    let (gpu, s) = play()
+    let glass = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).alpha = 0.5; }", true)
+    let ball = s.mesh(sphere(0.5, 8))
+    let first = s.open_zone()
+    let _ = s.place(ball, Instance {}, glass, false, first)
+    let second = s.place(s.mesh(sphere(0.5, 9)), Instance {}, glass)
+    s.show_zone(first)
+    let _ = frame(mut s, mut gpu)
+    s.free_zone(first)
+    let third = s.place(ball, Instance {}, glass)
+    assert third.index < second.index
+    let _ = frame(mut s, mut gpu)
+    let n = s.blocks.len()
+    assert s.blocks[n - 2].mesh == s.batches[second.index.to_u64()].mesh && s.blocks[n - 1].mesh == ball.index
+}
+
+test "an empty level of a mesh draws nothing" {
+    let (gpu, s) = play()
+    s.camera = Camera { eye: math.Vec3.new(0.0, 0.0, 200.0), target: math.Vec3.ZERO }
+    let _ = s.place(s.mesh_levels([sphere(1.0, 32), Shape.new()]), Instance {})
+    assert frame(mut s, mut gpu) == 1
+}

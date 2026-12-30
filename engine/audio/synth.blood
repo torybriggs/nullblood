@@ -20,6 +20,10 @@ pub struct Synth {
     master: Master
     score: Score
     tapes: Vec<Tape> = []
+    /// Files that are here since the last `arrived`.
+    news: Vec<u32> = []
+    /// A file waits for its end: `drop_tapes`.
+    leaving: bool = false
     /// The game marks its phrases.
     phrased: bool = false
     seed: u32
@@ -106,9 +110,16 @@ pub fn Synth.run(mut s: Synth, command: Command, first: u32) {
         }
         .Music { song } => s.score.play(song.clone())
         .Intensity { value } => s.score.goal = value
+        .Free { id } => s.free_tape(id)
         .Hold { on } => s.runs = if on { 0.0 } else { 1.0 }
         .File { id, name, loop_from, loop_to } => {
-            if tape_of(s.tapes, id) is .None { s.tapes.push(Tape { id, name: name.clone(), loop_from, loop_to }) }
+            if tape_of(s.tapes, id) is .Some(i) {
+                s.tapes[i].leaves = false
+                s.tapes[i].loop_from = loop_from
+                s.tapes[i].loop_to = loop_to
+                if s.tapes[i].lost { s.tapes[i].lost = false; s.tapes[i].asked = false }
+                if s.tapes[i].whole() { s.news.push(id) }
+            } else { s.tapes.push(Tape { id, name: name.clone(), loop_from, loop_to }) }
         }
         .Player { music, sound } => {
             s.music = music
@@ -160,6 +171,7 @@ pub fn Synth.render(mut s: Synth, mut left: [f32], mut right: [f32]) {
 }
 
 pub fn Synth.block(mut s: Synth) {
+    if s.leaving { s.drop_tapes() }
     s.play_score()
     for i in 0..BLOCK {
         s.left[i] = 0.0
@@ -181,7 +193,7 @@ pub fn Synth.block(mut s: Synth) {
             s.strands[i].wait -= BLOCK.to_u32()
             continue
         }
-        if s.strands[i].layer.source == .File && !s.has_tape(s.strands[i].layer.file, s.strands[i].layer.from) {
+        if s.strands[i].layer.source == .File && !s.can_play(s.strands[i]) {
             // The file is not here yet. A loop waits for it, and a single sound waits a short time.
             s.strands[i].late += BLOCK.to_f32() / RATE
             if s.strands[i].falling || (s.strands[i].bus == .Effects || s.strands[i].bus == .Notes) && s.strands[i].late > PATIENCE { s.strands[i].live = false }

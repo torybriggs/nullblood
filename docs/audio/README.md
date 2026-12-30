@@ -48,14 +48,17 @@ audio.music(nullblood.audio.Song.of(song, 63.0))            // a song on the bus
 - Call `audio.file` in `hear`, as often as you want: only the first call for a name does something. Ask for all files in the first tick.
   They come after the first touch of the player, one after the other, in the order of your calls: ask for the blows first and for the music last. A single sound waits 0.5 s for its file and is then lost. A loop and a song wait until it is there.
 - Use `.m4a` (AAC) for long sounds: 80 kbit/s is good. Use `.wav` (16 bit) for short ones. Use letters, numbers, `-`, `_` and `.` in the name.
-- The memory is 5.5 MB for each minute and channel, for as long as the page is open. The synth does not stream from the network. So keep a song below
+- `audio.free(file)` gives the memory of a file back. A sound that plays it fades out in 0.03 s, with no click. Call `audio.file` again to get it again.
+- `audio.ready(file)` is true when all of the file is here, so a sound of it starts at once. It is false while the sound is off, for example before the first touch.
+  Use it to select a sound. Never let the game wait for it.
+- The memory is 5.5 MB for each minute and channel, until `free` or the end of the page. The synth does not stream from the network. So keep a song below
   3 minutes, and all files of a game below about 6 minutes.
 - **A loop with no seam:** put one more second of the loop before `loop_from` and a little after `loop_to`. Then the silence that an encoder adds has no effect.
   A song loop needs full bars. `games/labrain/make_sounds.py` does both.
 - A `Song` can have a file and `chords`: then the instruments of the synth play over the recording.
 - The layer of a file has all fields: `let s = door.sound()`, then `s.layers.all[0].filter = .Low`.
 - **License:** only sounds that we made, or CC0. Write the source in `assets/LICENSE.md`.
-- `tools/listen --game` plays the files too. It reads 16-bit WAV, and `afconvert` of the Mac opens the other formats.
+- `tools/listen --game` plays the files too. It reads 16-bit WAV. For the other formats a Mac needs nothing more, and Linux needs `ffmpeg`.
 - A file has a pitch: `detune` is in cents. `from` and `to` are seconds of the file, so the pitch does not change which part plays. `hold` and `decay` shape it.
 - Example: `games/labrain`. On a slow network, `tools/gpu node bench/audio/slow.mjs <game> 1.5` gives the time of each file and the longest picture. A game with no file downloads no file code of its own.
 

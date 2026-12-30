@@ -17,6 +17,7 @@ let glass = s.look(mut gpu, code, true)                                         
 let mark = s.mesh(wall.decal(at, turn, size))                                        // paint on `wall`: a glass look
 let arm = s.skin(shape) { p => nullblood.r3d.hold(0, 1, bend(p)) }                       // one mesh, one pose
 s.pose(arm, [nullblood.r3d.Bone {}, nullblood.r3d.Bone.new(elbow, elbow, turn)])
+let hall = s.open_zone()                                                             // a part that comes and goes during play: see below
 s.camera = nullblood.r3d.Camera { eye, target, fov: 0.9 }
 s.sun = nullblood.r3d.Sun { to, power: 6.0 }
 s.sky = nullblood.r3d.Sky { clouds: 0.4 }
@@ -275,6 +276,25 @@ a menu. Examples: `games/labford` (map and split screen) and
 - In play, a scene without screen passes draws fewer pixels when frames come late (`engine/gfx/pace.blood`). Take the size from
   `frame.size`, not from the canvas. The light of the sky needs 8 frames after a change, and `cut` makes it correct at once.
 - Glass keeps the order of its groups and instances. Sort them back to front.
+
+## Zones
+
+A zone is a part of the scene that comes and goes during play. The other meshes and groups stay as long as the scene.
+
+| Call | |
+| --- | --- |
+| `s.open_zone()` | An empty zone. It is not in the picture |
+| `s.mesh(shape, zone)`, `s.mesh_levels(shapes, zone)` | A mesh of the zone |
+| `s.group(mesh, list, look, shadow, zone)`, `s.place(mesh, one, look, shadow, zone)` | A group of the zone. With a mesh of the zone it is in the zone without the last argument |
+| `s.show_zone(zone)` | All of it is made. It shows from the first frame that has all its meshes on the GPU, and never a part of it |
+| `s.show_zone(zone, false)` | Out of the picture, and still in memory. A hidden zone has no draw call and no shadow, so make it early and show it late |
+| `s.zone_ready(zone)` | True if it is in the picture. The frame is not the same on each device, so no rule of the game can use it |
+| `s.free_zone(zone)` | Gives all memory back. The ids of its meshes and groups are dead: a call with one ends the game and says why |
+
+- During play a frame sends 1 MB of the meshes of zones. In a capture and before the first frame, all of it goes at once.
+- The scene keeps no copy of a mesh after the upload. The only exceptions are skins and dense meshes, which cannot be in a zone.
+- Materials and looks stay with the scene. Pictures: `nullblood.gfx.Shelf`. How to use all of it for one place: `skills/nullblood/references/large-worlds.md`.
+- Example: `games/labplaces`. `bench/worlds/run.mjs places` measures it.
 
 ## Dense meshes
 

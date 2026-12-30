@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { deflateSync, crc32 } from 'node:zlib'
 import { PART, samples as pack } from '../../host/audio.js'
 import { root } from './files.mjs'
-import { needMac } from './os.mjs'
+import { mac, need } from './os.mjs'
 
 export const RATE = 48000
 const QUANTUM = 128
@@ -50,6 +50,8 @@ export async function openSynth(game = 'labaudio', seed = 1, net = Infinity) {
   }
   return {
     feed,
+    /** The files that came since the last call. The page tells them to the game: result 0 of `host/web`. */
+    came() { const ids = []; for (let id; (id = e.nullblood_audio_arrived(synth) >>> 0);) ids.push(id); return ids },
     busy: () => e.nullblood_audio_busy(synth),
     most: () => e.nullblood_audio_most(synth),
     stolen: () => e.nullblood_audio_stolen(synth),
@@ -75,13 +77,14 @@ export async function openSynth(game = 'labaudio', seed = 1, net = Infinity) {
   }
 }
 
-/** A sound file as { rate, sides }. It reads WAV (16 bit). `afconvert` of the Mac makes a WAV from each other format. */
+/** A sound file as { rate, sides }. It reads WAV (16 bit). `afconvert` of the Mac or `ffmpeg` makes a WAV from each other format: the two start at the same sample. */
 export function readSound(file) {
   if (!file.endsWith('.wav')) {
-    needMac('To read a sound that is not WAV')
+    if (!mac) need('ffmpeg')
     const folder = mkdtempSync(join(tmpdir(), 'nullblood-sound-')), wav = join(folder, 'sound.wav')
     try {
-      execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16', file, wav])
+      if (mac) execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16', file, wav])
+      else execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-c:a', 'pcm_s16le', wav])
       return readSound(wav)
     } finally { rmSync(folder, { recursive: true }) }
   }

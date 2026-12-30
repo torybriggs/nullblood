@@ -5,14 +5,19 @@
 /** The value of a line. As in the engine, a line without its end does not count. */
 const field = (text, name) => text.slice(0, text.lastIndexOf('\n') + 1).split('\n').find((row) => row.startsWith(`${name}=`))?.slice(name.length + 1)
 
-/** `calm` and `language`: what the device asks for. They count until the save has its own line. */
-export function createSave(game, { calm = false, language = '', storage = () => localStorage, session = () => sessionStorage } = {}) {
+/**
+ * `calm` and `language`: what the device asks for. They count until the save has its own line.
+ * `onFull(letters)`: this device has no room for the save. It comes one time, and again only after a write that worked.
+ * A private window that takes nothing from the start is no news.
+ */
+export function createSave(game, { calm = false, language = '', onFull = () => {}, storage = () => localStorage, session = () => sessionStorage } = {}) {
   const key = `nullblood/${game}`, trial = `${key}.trial`
+  const opens = () => { try { storage().getItem(key); return true } catch { return false } } // Some browsers permit no storage at all.
   const get = (from, at) => { try { return from().getItem(at) ?? '' } catch { return '' } }
   const set = (to, at, text) => { try { to().setItem(at, text); return true } catch { return false } }
   const lines = (text) => text.startsWith('{') ? fromJson(text) : text
   let given = '', tries = false // The save of this start. `tries`: the last start with this same text failed, so this one goes without it.
-  let last = -Infinity, waiting = '', wrote = false, old = false
+  let last = -Infinity, waiting = '', wrote = false, old = false, refused = false
   return {
     /** The text for the start of the game. */
     read() {
@@ -24,10 +29,13 @@ export function createSave(game, { calm = false, language = '', storage = () => 
     },
     /** The picture quality that the player selected: 1 is low, 4 is ultra. 0 is no choice. */
     quality() { const n = Number(field(lines(get(storage, key)), 'settings.quality')); return n >= 0 && n <= 4 ? Math.floor(n) : 0 },
-    /** Writes a new text of the game, at most 4 times a second. The answer is true if there was one since the last call. */
+    /**
+     * Writes a new text of the game, at most 4 times a second. The answer is true if there was one since the last call.
+     * After a refused write it asks one time in 5 s only: a full text is work, and the next one is refused too.
+     */
     poll(game, now) {
-      if (now - last < 250) return false
-      if (this.flush(game)) last = now
+      if (now - last < (refused ? 5000 : 250)) return false
+      if (this.flush(game) || refused) last = now
       const answer = wrote
       wrote = false
       return answer
@@ -36,8 +44,15 @@ export function createSave(game, { calm = false, language = '', storage = () => 
     flush(game) {
       if (old) return false
       waiting = game.keep() || waiting
-      if (!waiting || !set(storage, key, waiting)) return false
+      if (!waiting) return false
+      if (!set(storage, key, waiting)) {
+        if (!refused && opens()) onFull(waiting.length)
+        refused = true
+        return false
+      }
       waiting = ''
+      if (refused) last = -Infinity // The next `poll` does not wait for the end of the 5 s.
+      refused = false
       return wrote = true
     },
     /** Another page of this game wrote a newer save. This page writes nothing more: load it again. */

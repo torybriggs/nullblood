@@ -123,8 +123,9 @@ const HDR_FORMAT: str = "rgba16float"
 const GRID_FAR: f32 = 300.0
 
 /// `back` is above 0 for a skin: that many vertices before a vertex is its rest place. `dense` is above 0 for a dense mesh.
+/// `pack` - 1 is the pack with its data (`zone.blood`). 0 is `Buffers`, for skins and dense meshes: a compute shader reads those.
 @derive(Copy)
-struct MeshRange { first: u32, count: u32, base: u32, radius: f32, levels: u32 = 1, back: u32 = 0, dense: u32 = 0 }
+struct MeshRange { first: u32, count: u32, base: u32, radius: f32, levels: u32 = 1, back: u32 = 0, dense: u32 = 0, pack: u32 = 0 }
 
 @derive(Copy)
 struct Batch {
@@ -140,6 +141,8 @@ struct Batch {
     dirty: u32 = 0
     /// Instances with a place in the previous frame. The others start with no motion.
     known: u32 = 0
+    zone: u32 = 0
+    live: bool = true
 }
 
 @derive(Copy)
@@ -201,7 +204,8 @@ pub struct Scene {
 
     quality: Quality
     dense_parts: Dense = Dense {}
-    // Geometry and instances: a copy in memory, and the GPU buffers that `flush` fills.
+    zones: Zones = Zones {}
+    // Instances, materials, and the geometry of skins and dense meshes: a copy in memory, and the GPU buffers that `flush` fills.
     vertices: Vec<u32> = []
     indices: Vec<u32> = []
     meshes: Vec<MeshRange> = []
@@ -552,26 +556,24 @@ pub fn Scene.set_material(mut s: Scene, id: MaterialId, m: Material) {
     s.uploaded.materials = 0
 }
 
-pub fn Scene.mesh(mut s: Scene, shape: Shape) -> Mesh {
-    s.meshes.push(MeshRange {
-        first: s.indices.len().to_u32(), count: shape.indices.len().to_u32()
-        base: s.vertices.len().to_u32() / VERTEX_WORDS, radius: shape.radius()
-    })
-    s.vertices.append_copy(shape.words)
-    s.indices.append_copy(shape.indices)
-    Mesh { index: s.meshes.len().to_u32() - 1 }
+/// Its data goes to the GPU at the next `draw`, and the scene keeps no copy. `zone`: it goes away with that zone (`zone.blood`).
+pub fn Scene.mesh(mut s: Scene, shape: Shape, zone: Zone = WHOLE) -> Mesh {
+    let index = s.mesh_places(1)
+    s.meshes[index.to_u64()] = s.store(shape, s.open_place(zone, "mesh"))
+    Mesh { index }
 }
 
 /// One mesh with a lighter shape for each smaller size on the screen, best first: at most 4. The radius of
 /// the object in pixels selects the shape: below 60 the second, below 20 the third, below 7 the fourth.
 ///
 ///     s.mesh_levels([nullblood.r3d.sphere(1.0, 48), nullblood.r3d.sphere(1.0, 20), nullblood.r3d.sphere(1.0, 8)])
-pub fn Scene.mesh_levels(mut s: Scene, shapes: [Shape]) -> Mesh {
-    if shapes.is_empty() { return s.mesh(Shape.new()) }
-    let first = s.meshes.len()
-    for shape in shapes { let _ = s.mesh(shape) }
-    s.meshes[first].levels = std.num.min(shapes.len().to_u32(), 4)
-    Mesh { index: first.to_u32() }
+pub fn Scene.mesh_levels(mut s: Scene, shapes: [Shape], zone: Zone = WHOLE) -> Mesh {
+    if shapes.is_empty() { return s.mesh(Shape.new(), zone) }
+    let first = s.mesh_places(shapes.len().to_u32())
+    let home = s.open_place(zone, "mesh_levels")
+    for i in 0..shapes.len() { s.meshes[first.to_u64() + i] = s.store(shapes[i], home) }
+    s.meshes[first.to_u64()].levels = std.num.min(shapes.len().to_u32(), 4)
+    Mesh { index: first }
 }
 
 /// A mesh that bends: `weigh` gives the bones of each vertex from its rest place. One skin has one pose,
@@ -584,14 +586,16 @@ pub fn Scene.skin(mut s: Scene, shape: Shape, weigh: math.Vec3 -> Hold) -> Mesh 
 
 /// The same with the bones of each vertex in a list, for a model from a file.
 pub fn Scene.skin_with(mut s: Scene, shape: Shape, holds: [Hold]) -> Mesh {
-    let rest = s.vertices.len().to_u32() / VERTEX_WORDS
-    s.vertices.append_copy(shape.words)
-    let mesh = s.mesh(shape)
-    s.vertices.append_copy(shape.words)
     assert shape.count() < 1 << (32 - LOOK_BITS)
-    s.meshes[mesh.index.to_u64()].back = shape.count()
-    s.skins.add(mesh.index, rest, shape, holds)
-    mesh
+    let rest = s.vertices.len().to_u32() / VERTEX_WORDS
+    for _ in 0..3 { s.vertices.append_copy(shape.words) }
+    let index = s.mesh_places(1)
+    s.meshes[index.to_u64()] = MeshRange {
+        first: s.indices.len().to_u32(), count: shape.indices.len().to_u32(), base: rest + shape.count(), radius: shape.radius(), back: shape.count()
+    }
+    s.indices.append_copy(shape.indices)
+    s.skins.add(index, rest, shape, holds)
+    Mesh { index }
 }
 
 /// Bends a skin. Bone 0 is the first one; a bone that is not in the list keeps its place.
@@ -730,16 +734,24 @@ priv fn Scene.shows(s: Scene, kind: u64) -> bool {
     false
 }
 
-/// Copies of one mesh. One group is one draw call, so put equal meshes together.
-pub fn Scene.group(mut s: Scene, mesh: Mesh, instances: [Instance], look: Look = STANDARD, shadow: bool = true) -> Group {
-    s.batches.push(Batch { mesh: mesh.index, look: look.index, first: 0, room: 0, shadow, views: s.seen_in })
-    let g = Group { index: s.batches.len().to_u32() - 1 }
+/// Copies of one mesh. One group is one draw call, so put equal meshes together. A group with a mesh of a zone is in that zone.
+pub fn Scene.group(mut s: Scene, mesh: Mesh, instances: [Instance], look: Look = STANDARD, shadow: bool = true, zone: Zone = WHOLE) -> Group {
+    let own = s.open_place(zone, "group")
+    let (pack, levels) = (s.meshes[mesh.index.to_u64()].pack, s.meshes[mesh.index.to_u64()].levels)
+    if levels == 0 { s.zones.blame("r3d: `group` got a mesh of a zone that `free_zone` gave back. Make the mesh again.") }
+    let home = if pack == 0 { 0 } else { s.zones.packs[pack.to_u64() - 1].zone }
+    if home > 0 && own > 0 && home != own { s.zones.blame("r3d: `group` got a mesh of one zone and another zone. Make the mesh in the zone of the group, or in no zone.") }
+    let batch = Batch { mesh: mesh.index, look: look.index, first: 0, room: 0, shadow, views: s.seen_in, zone: if home > 0 { home } else { own } }
+    let index = s.zones.batches.take(1) ?? s.batches.len().to_u32()
+    if index.to_u64() == s.batches.len() { s.batches.push(batch) } else { s.batches[index.to_u64()] = batch }
+    s.zones.row.push(index)
+    let g = Group { index }
     s.set(g, instances)
     g
 }
 
-pub fn Scene.place(mut s: Scene, mesh: Mesh, one: Instance, look: Look = STANDARD, shadow: bool = true) -> Group {
-    s.group(mesh, [one], look, shadow)
+pub fn Scene.place(mut s: Scene, mesh: Mesh, one: Instance, look: Look = STANDARD, shadow: bool = true, zone: Zone = WHOLE) -> Group {
+    s.group(mesh, [one], look, shadow, zone)
 }
 
 /// Replaces all instances of a group. The number can change.
@@ -769,20 +781,23 @@ priv fn Scene.look_word(s: Scene, g: Group) -> f32 {
 /// Gives a group memory for `count` instances that will change. The answer is the first float.
 priv fn Scene.take(mut s: Scene, g: Group, count: u32) -> u64 {
     let b = s.batches[g.index.to_u64()]
+    if !b.live { s.zones.blame("r3d: a call got a group of a zone that `free_zone` gave back.") }
     if count > b.room {
         let total = s.instances.len().to_u32() / INSTANCE_FLOATS
         if b.room > 0 && b.first + b.room == total {
             // The last group grows in its place.
             b.room = count
         } else {
-            // The old place stays empty, so a group that grows gets spare room.
-            b.first = total
-            b.room = if b.room == 0 { count } else { count + count / 2 }
+            // A group that grows gets spare room, and a later group can use its old place.
+            let room = if b.room == 0 { count } else { count + count / 2 }
+            s.zones.instances.give(b.first, b.room)
+            b.first = s.zones.instances.take(room) ?? total
+            b.room = room
             b.known = 0
             s.arranged = false
         }
         if b.first + b.room > s.most { b = s.compact(g, count) }
-        else { for _ in total..(b.first + b.room) { for _ in 0..INSTANCE_FLOATS { s.instances.push(0.0) } } }
+        else if b.first + b.room > total { for _ in total..(b.first + b.room) { for _ in 0..INSTANCE_FLOATS { s.instances.push(0.0) } } }
     }
     if b.count != count { s.arranged = false }
     b.count = count
@@ -797,6 +812,7 @@ priv fn Scene.take(mut s: Scene, g: Group, count: u32) -> u64 {
 priv fn Scene.compact(mut s: Scene, g: Group, count: u32) -> Batch {
     let made: Vec<f32> = []
     s.arranged = false
+    s.zones.instances = Holes {}
     for i in 0..s.batches.len() {
         let b = s.batches[i]
         if i == g.index.to_u64() { continue }
@@ -851,7 +867,7 @@ priv fn scramble(x: u32) -> u32 {
 }
 
 /// Removes all content: meshes, materials, groups and lamps. Looks and passes stay, so a new level needs no new shader.
-/// All ids from before are dead. Skins and dense meshes have no such removal.
+/// All ids from before are dead, also those of zones. Skins and dense meshes have no such removal.
 pub fn Scene.wipe(mut s: Scene) {
     assert s.skins.list.is_empty() && s.dense_parts.parts.is_empty()
     s.vertices.clear()
@@ -862,6 +878,7 @@ pub fn Scene.wipe(mut s: Scene) {
     s.lights.clear()
     s.materials.clear()
     s.uploaded = Uploaded {}
+    s.zones.wipe()
     s.arranged = false
     s.moved = true
     s.cut = true
@@ -1015,6 +1032,7 @@ priv fn Scene.render(
     extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()
 ) {
     if s.screen is .None && s.needs_screen() { s.open_screen(mut gpu) }
+    s.send_meshes(mut gpu)
     if !s.arranged {
         s.arrange()
         extra(mut s, mut gpu, .Arrange)
@@ -1262,9 +1280,8 @@ fn Scene.draw_batches(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, vi
 }
 
 priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64, start: u64, end: u64) {
-    gpu.vertex_buffer(0, s.buffers.vertices)
-    gpu.index_buffer(s.buffers.indices, true)
     let current: u32 = 0xffff_ffff
+    let pack: u32 = 0xffff_ffff
     let light = stage != .Shadow && stage != .Depth
     // The caller has set the pipeline of the solid meshes for the depth stages.
     let usual = if stage == .Shadow { s.shadow_pass.pipeline.id } else if s.prepass is .Some(p) { p.pipeline.id } else { 0 }
@@ -1292,6 +1309,11 @@ priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage,
             if (light || used != usual) && s.kinds[kind].group is .Some(own) { gpu.bind(2, own) }
         }
         let m = s.meshes[span.mesh.to_u64()]
+        if m.count == 0 { continue }      // An empty level has no buffer.
+        if m.pack != pack {
+            pack = m.pack
+            s.bind_mesh(mut gpu, m)
+        }
         if span.large {
             // The culler has the camera first and then the cascades.
             s.cullers[0].draw(mut gpu, if stage == .Shadow { view.to_u32() + 1 } else { 0 }, span.first)
@@ -1324,10 +1346,10 @@ priv fn Scene.arrange(mut s: Scene) {
 }
 
 priv fn Scene.arrange_blocks(mut s: Scene, holes: bool) {
-    for i in 0..s.batches.len() {
-        let b = s.batches[i]
+    for at in 0..s.zones.row.len() {
+        let b = s.batches[s.zones.row[at].to_u64()]
         let look = s.looks[b.look.to_u64()]
-        if s.kinds[look.kind.to_u64()].form.cut != holes || b.count == 0 || s.meshes[b.mesh.to_u64()].count == 0 { continue }
+        if s.kinds[look.kind.to_u64()].form.cut != holes || b.count == 0 || !s.shows_zone(b.zone) || s.meshes[b.mesh.to_u64()].count == 0 { continue }
         let k = Block { mesh: b.mesh, kind: look.kind, glass: look.glass, shadow: b.shadow && !look.glass, reach: look.reach, first: b.first, count: b.count, views: b.views }
         let n = s.blocks.len()
         if n > 0 && s.blocks[n - 1].same(k) && s.blocks[n - 1].shadow == k.shadow && s.blocks[n - 1].first + s.blocks[n - 1].count == k.first {

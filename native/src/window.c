@@ -317,6 +317,7 @@ int window_run(const char *folder, const WindowOptions *o) {
         if (note) report(note);
         if (last) add_time(&frames, (now - last) / 1e6);
         double passed = last ? (now - last) / 1e9 : 0;
+        for (uint32_t id; (id = audio_arrived());) game_result(0, &id, 1);
         if (!robot_frame(passed, &over)) game_frame(passed);
         Screen s = screen_of();
         wait_draw(&s);

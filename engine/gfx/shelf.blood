@@ -1,0 +1,77 @@
+/// Square pictures of one size in one texture array, for a game that changes its pictures during play. The game does not stop for a file,
+/// and a freed layer takes the next picture, so the memory stays the same.
+///
+///     let shelf = nullblood.gfx.Shelf.open(mut gpu, "rgba8unorm-srgb", 1024, 24)   // In `View.open`. Bind `shelf.texture` as a "2d-array".
+///     let door = shelf.load(mut gpu, "door.webp")                                // At any time: its layer, or `.None` if the shelf is full.
+///     shelf.update(mut gpu)                                                    // First in each `draw`: a capture has no later frame for `ready`.
+///     if shelf.ready(layer) { ... }                                            // Its picture and its smaller levels are there.
+///     shelf.free(layer)                                                        // Nothing draws it now.
+namespace nullblood.gfx
+
+pub struct Shelf {
+    pub texture: Texture
+    side: u32
+    mips: Mips
+    places: Vec<Place>
+}
+
+struct Place { state: PlaceState = .Free, steps: Option<MipSteps> = .None }
+
+@derive(Copy, Eq)
+enum PlaceState {
+    Free
+    Loads(u32)
+    /// The game freed it during its load. A new picture must wait, or the old one can come after it.
+    Leaves(u32)
+    Ready
+    Bad
+}
+
+/// `format`: `rgba8unorm-srgb` for colors, or `rgba8unorm`. A picture of 1024 needs 5.6 MB, and all `layers` have their memory from now on.
+pub fn Shelf.open(mut gpu: Gpu, format: str, side: u32, layers: u32) -> Shelf {
+    let places: Vec<Place> = []
+    for _ in 0..layers { places.push(Place {}) }
+    Shelf { texture: layers_of(mut gpu, format, side, layers), side, mips: Mips.open(mut gpu, format), places: move places }
+}
+
+/// Asks for `games/<name>/assets/<file>`, or for a part of that file. The answer is its layer. It is `.None` if no layer is free.
+pub fn Shelf.load(mut s: Shelf, mut gpu: Gpu, file: str, offset: u32 = 0, bytes: u32 = 0) -> Option<u32> {
+    for i in 0..s.places.len() {
+        if s.places[i].state != .Free { continue }
+        s.places[i].state = .Loads(gpu.load_part(s.texture, i.to_u32(), file, offset, bytes).id)
+        return .Some(i.to_u32())
+    }
+    .None
+}
+
+/// Takes the pictures that came. Call it in each `draw`, outside a pass.
+pub fn Shelf.update(mut s: Shelf, mut gpu: Gpu) {
+    for i in 0..s.places.len() {
+        let (id, leaves) = match s.places[i].state { .Loads(id) => (id, false), .Leaves(id) => (id, true), _ => continue }
+        let .Some(words) = gpu.result(Readback { id }) else { continue }
+        s.places[i].state = if leaves { .Free } else if words[0] == 0 { .Bad } else { .Ready }
+        if s.places[i].state != .Ready { continue }
+        if s.places[i].steps is .None { s.places[i].steps = .Some(s.mips.steps(mut gpu, s.texture, mip_count(s.side, s.side), i.to_u32())) }
+        if s.places[i].steps is .Some(steps) { s.mips.run(mut gpu, steps) }
+    }
+}
+
+/// True if the picture of a layer is there.
+pub fn Shelf.ready(s: Shelf, layer: u32) -> bool { s.places[layer.to_u64()].state == .Ready }
+
+/// True if the browser cannot read the file of a layer.
+pub fn Shelf.bad(s: Shelf, layer: u32) -> bool { s.places[layer.to_u64()].state == .Bad }
+
+/// Gives a layer back. The next picture can use it.
+pub fn Shelf.free(mut s: Shelf, layer: u32) {
+    let at = layer.to_u64()
+    s.places[at].state = match s.places[at].state { .Loads(id) => .Leaves(id), .Leaves(id) => .Leaves(id), _ => .Free }
+}
+
+/// An array of square pictures with all their smaller levels.
+fn layers_of(mut gpu: Gpu, format: str, side: u32, layers: u32) -> Texture {
+    gpu.texture(TextureDesc {
+        label: "pictures $format", size: Extent { width: side, height: side, depth_or_array_layers: layers }, format: format.clone()
+        mip_level_count: mip_count(side, side), usage: TEXTURE_BINDING | TEXTURE_COPY_DST | TEXTURE_TARGET
+    })
+}

@@ -230,7 +230,8 @@ c.plate(far, 0.0, 0.0, 32.0, 18.0, nullblood.r2d.Style {}, 24.0)       // the mi
 - `fill` of the style multiplies its colors. A layer has its place in the order of the calls. World layers only.
 - With a parallax of `k`, the picture needs the size view + (room - view) · `k`. Else a border shows. `past` hides it on a tall screen.
 - Keep it light and with low contrast where the hero is. Draw a dark gradient over its high part, so that beams of light show.
-- One of 1280 x 720 is 30 KB as WebP and 3.7 MB of GPU memory. `far.free(mut g)` gives it back. Example: `games/heartstitch/art/vista.blood`.
+- One of 1280 x 720 is 30 KB as WebP and 3.7 MB of GPU memory. `far.free(mut g)` gives it back. To load one
+  during play, add `true` after the size: the game does not wait for the file, and the plate shows when it is there. Example: `games/heartstitch/art/vista.blood`.
 
 ## Images and crowds
 

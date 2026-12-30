@@ -1,0 +1,270 @@
+/// A zone is a part of a scene that comes and goes during play, for example one place of a large game: its meshes and its groups.
+///
+///     let hall = s.open_zone()                              // Empty, and not in the picture.
+///     let wall = s.mesh(shape, hall)                        // In this frame or in later ones: some meshes for each frame.
+///     let _ = s.place(wall, nullblood.r3d.Instance {})        // A group of its mesh is in the zone too.
+///     let _ = s.place(lamp, one, nullblood.r3d.STANDARD, true, hall)   // A group with a mesh of the whole scene.
+///     s.show_zone(hall)                                     // All of it is made. It shows when the GPU has all of it: `zone_ready`.
+///     s.show_zone(hall, false)                              // Out of the picture, but still in memory.
+///     s.free_zone(hall)                                     // The memory goes back, and all its ids are dead.
+///
+/// During play a frame sends 1 MB of the meshes of zones at most, so the upload does not stop the game. The work to make a shape is
+/// work of the game: spread it over frames. In a capture and before the first frame all of it goes at once.
+/// Materials and looks stay with the scene, so make them one time. Skins and dense meshes cannot be in a zone.
+///
+/// The meshes of a zone are in its own buffers, the packs. The other meshes of the scene are in packs too, for the life of the scene.
+namespace nullblood.r3d
+
+@derive(Copy, Eq)
+pub struct Zone { index: u32, turn: u32 = 0 }
+
+/// What has no other zone: it stays as long as the scene.
+pub const WHOLE: Zone = Zone { index: 0 }
+
+/// Words of a pack: 4 MB. A larger mesh has a pack of its own.
+const PACK_WORDS: u64 = 1 << 20
+/// The smallest pack that starts during play: 16 KB. A game can have a hundred zones with one small mesh each.
+const PACK_LEAST: u64 = 1 << 12
+/// Words of zones that one frame of play sends: 1 MB.
+const ZONE_WORDS: u64 = 1 << 18
+
+/// One GPU buffer with the vertices and then the indices of some meshes, one mesh after the other.
+@derive(Copy)
+struct Pack { zone: u32 = 0, live: bool = false, buffer: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }, room: u64 = 0, used: u64 = 0 }
+
+/// `turn`: how many zones had this place before, so the id of a freed zone is not the id of the next one. `waits`: meshes that are not on the GPU. `pack` + 1 is the pack that takes the next mesh. `words` is the size of all its packs.
+@derive(Copy)
+struct ZoneState { live: bool = true, turn: u32 = 0, shown: bool = false, waits: u32 = 0, pack: u32 = 0, words: u64 = 0 }
+
+/// A mesh on its way to the GPU: the only copy in memory. It is empty after that.
+struct Waiting { zone: u32, pack: u32, at: u64, sent: u64 = 0, words: Vec<u32> }
+
+struct Zones {
+    list: Vec<ZoneState> = [ZoneState { shown: true }]
+    packs: Vec<Pack> = []
+    waits: Vec<Waiting> = []
+    /// Buffers of freed zones. The next frame destroys them.
+    dead: Vec<nullblood.gfx.Buffer> = []
+    /// Places of freed zones in the lists of the scene.
+    meshes: Holes = Holes {}
+    batches: Holes = Holes {}
+    instances: Holes = Holes {}
+    /// The groups in the order of their start, because glass draws in this order. A new group can have the place of a freed one.
+    row: Vec<u32> = []
+    /// A wrong call of the game. The next frame stops with it.
+    fault: str = ""
+}
+
+/// Free ranges of a list, in order. Neighbors are one range.
+struct Holes { list: Vec<(u32, u32)> = [] }
+
+/// The first range with room for `count`.
+fn Holes.take(mut h: Holes, count: u32) -> Option<u32> {
+    for i in 0..h.list.len() {
+        let (first, room) = h.list[i]
+        if room < count { continue }
+        if room == count { let _ = h.list.remove(i) catch { NotFound { .. } => (first, room) } } else { h.list[i] = (first + count, room - count) }
+        return .Some(first)
+    }
+    .None
+}
+
+fn Holes.give(mut h: Holes, first: u32, count: u32) {
+    if count == 0 { return }
+    let i: u64 = 0
+    while i < h.list.len() && h.list[i].0 < first { i += 1 }
+    h.list.insert(i, (first, count)) catch { NotFound { .. } => return }
+    if i + 1 < h.list.len() { h.join(i) }
+    if i > 0 { h.join(i - 1) }
+}
+
+/// Makes one range of range `i` and the next one, if they touch.
+priv fn Holes.join(mut h: Holes, i: u64) {
+    let ((first, count), (next, more)) = (h.list[i], h.list[i + 1])
+    if first + count != next { return }
+    h.list[i] = (first, count + more)
+    let _ = h.list.remove(i + 1) catch { NotFound { .. } => (next, more) }
+}
+
+/// Starts an empty zone.
+pub fn Scene.open_zone(mut s: Scene) -> Zone {
+    for i in 1..s.zones.list.len() {
+        if s.zones.list[i].live { continue }
+        let turn = s.zones.list[i].turn + 1
+        s.zones.list[i] = ZoneState { turn }
+        return Zone { index: i.to_u32(), turn }
+    }
+    s.zones.list.push(ZoneState {})
+    Zone { index: s.zones.list.len().to_u32() - 1 }
+}
+
+/// The place of an open zone. A freed zone gives the scene itself, and the next frame stops the game.
+fn Scene.open_place(mut s: Scene, z: Zone, call: str) -> u32 {
+    if s.zones.has(z) { return z.index }
+    s.zones.blame("r3d: `$call` got a zone that `free_zone` gave back. Open a new one with `s.open_zone()`.")
+    0
+}
+
+fn Zones.has(z: Zones, zone: Zone) -> bool {
+    let i = zone.index.to_u64()
+    i < z.list.len() && z.list[i].live && z.list[i].turn == zone.turn
+}
+
+/// Keeps the first fault of a call that has no `gpu`.
+fn Zones.blame(mut z: Zones, text: str) { if z.fault == "" { z.fault = text.clone() } }
+
+/// The game made all of the zone. It shows from the first frame that has all of it on the GPU, and not a part of it before that.
+/// With `false` it goes out of the picture and stays in memory, so it is back at once with the next call.
+pub fn Scene.show_zone(mut s: Scene, z: Zone, shown: bool = true) {
+    let at = s.open_place(z, "show_zone")
+    if s.zones.list[at.to_u64()].shown == shown { return }
+    s.zones.list[at.to_u64()].shown = shown
+    s.arranged = false
+    s.moved = true
+}
+
+/// True if the zone is in the picture. It is for the picture only: its frame is not the same on each device.
+pub fn Scene.zone_ready(s: Scene, z: Zone) -> bool { s.zones.has(z) && s.shows_zone(z.index) }
+
+fn Scene.shows_zone(s: Scene, zone: u32) -> bool {
+    let z = s.zones.list[zone.to_u64()]
+    z.shown && (zone == 0 || z.waits == 0)
+}
+
+/// Removes the meshes and the groups of a zone and gives their memory back. All their ids are dead: a new mesh can get the same number.
+pub fn Scene.free_zone(mut s: Scene, z: Zone) {
+    if z == WHOLE { s.zones.blame("r3d: `free_zone` got `WHOLE`. What is in no zone stays as long as the scene.") }
+    let zone = s.open_place(z, "free_zone")
+    if zone == 0 { return }
+    for i in 0..s.batches.len() {
+        let b = s.batches[i]
+        if b.zone != zone { continue }
+        s.zones.instances.give(b.first, b.room)
+        s.batches[i] = Batch { mesh: 0, look: 0, first: 0, room: 0, live: false }
+        s.zones.batches.give(i.to_u32(), 1)
+    }
+    let batches = s.batches.view_of()
+    s.zones.row.retain { i => batches[i.to_u64()].live }
+    for i in 0..s.meshes.len() {
+        let pack = s.meshes[i].pack
+        if pack == 0 || s.zones.packs[pack.to_u64() - 1].zone != zone { continue }
+        s.meshes[i] = MeshRange { first: 0, count: 0, base: 0, radius: 0.0, levels: 0 }
+        s.zones.meshes.give(i.to_u32(), 1)
+    }
+    for i in 0..s.zones.waits.len() { if s.zones.waits[i].zone == zone { s.zones.waits[i].words = [] } }
+    for i in 0..s.zones.packs.len() {
+        let p = s.zones.packs[i]
+        if p.zone != zone || !p.live { continue }
+        if p.buffer.id > 0 { s.zones.dead.push(p.buffer) }
+        s.zones.packs[i] = Pack {}
+    }
+    s.zones.list[zone.to_u64()] = ZoneState { live: false, turn: z.turn }
+    s.arranged = false
+    s.moved = true
+}
+
+/// All zones and packs go away. The next frame destroys the buffers.
+fn Zones.wipe(mut z: Zones) {
+    let dead = std.mem.take(mut z.dead)
+    for p in z.packs { if p.buffer.id > 0 { dead.push(p.buffer) } }
+    z = Zones { dead: move dead }
+}
+
+/// The number of the first of `count` new meshes that are neighbors.
+fn Scene.mesh_places(mut s: Scene, count: u32) -> u32 {
+    if s.zones.meshes.take(count) is .Some(first) { return first }
+    let first = s.meshes.len().to_u32()
+    for _ in 0..count { s.meshes.push(MeshRange { first: 0, count: 0, base: 0, radius: 0.0 }) }
+    first
+}
+
+/// Puts a shape in a pack of the zone, on its way to the GPU.
+fn Scene.store(mut s: Scene, shape: Shape, zone: u32) -> MeshRange {
+    let z = zone.to_u64()
+    let words = Vec.with_capacity<u32>(shape.words.len() + shape.indices.len())
+    words.append_copy(shape.words)
+    words.append_copy(shape.indices)
+    let (pack, at): (u32, u64) = (s.zones.list[z].pack, 0)
+    if pack > 0 {
+        let p = s.zones.packs[pack.to_u64() - 1]
+        // The first vertex is a whole number of vertices from the start.
+        at = (p.used + VERTEX_WORDS.to_u64() - 1) / VERTEX_WORDS.to_u64() * VERTEX_WORDS.to_u64()
+        if at + words.len() > (if p.room > 0 { p.room } else { PACK_WORDS }) { pack = 0 }
+    }
+    if pack == 0 {
+        at = 0
+        pack = s.zones.new_pack(zone)
+        s.zones.list[z].pack = pack
+    }
+    s.zones.packs[pack.to_u64() - 1].used = at + words.len()
+    let range = MeshRange {
+        first: (at + shape.words.len()).to_u32(), count: shape.indices.len().to_u32(), base: at.to_u32() / VERTEX_WORDS, radius: shape.radius(), pack
+    }
+    if words.len() > 0 {
+        s.zones.waits.push(Waiting { zone, pack, at, words: move words })
+        s.zones.list[z].waits += 1
+    }
+    range
+}
+
+/// The number + 1 of a new pack.
+priv fn Zones.new_pack(mut z: Zones, zone: u32) -> u32 {
+    for i in 0..z.packs.len() {
+        if !z.packs[i].live { z.packs[i] = Pack { zone, live: true }; return i.to_u32() + 1 }
+    }
+    z.packs.push(Pack { zone, live: true })
+    z.packs.len().to_u32()
+}
+
+/// Sends the meshes that wait: all of the scene, and of the zones what one frame can take. Call it before `arrange`.
+fn Scene.send_meshes(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.zones.fault != "" { gpu.stop(s.zones.fault) }
+    for b in s.zones.dead { gpu.destroy_buffer(b) }
+    s.zones.dead.clear()
+    if s.zones.waits.is_empty() { return }
+    let play = gpu.pace.live && s.frame > 0
+    let left: u64 = ZONE_WORDS
+    for i in 0..s.zones.waits.len() {
+        let w = std.mem.take(mut s.zones.waits[i].words)
+        if w.is_empty() { continue }
+        let (zone, pack, sent) = (s.zones.waits[i].zone, s.zones.waits[i].pack.to_u64() - 1, s.zones.waits[i].sent)
+        let limited = play && zone > 0
+        let count = if limited { std.num.min(w.len() - sent, left) } else { w.len() - sent }
+        if count > 0 {
+            if s.zones.packs[pack].buffer.id == 0 { s.zones.open_pack(mut gpu, pack, s.frame > 0) }
+            gpu.write_u32(s.zones.packs[pack].buffer, (s.zones.waits[i].at + sent).to_u32() * 4, w.view_of()[sent..sent + count])
+            if limited { left -= count }
+        }
+        if sent + count < w.len() {
+            s.zones.waits[i].sent = sent + count
+            s.zones.waits[i].words = move w
+            continue
+        }
+        s.zones.list[zone.to_u64()].waits -= 1
+        if zone > 0 && s.shows_zone(zone) {
+            s.arranged = false
+            s.moved = true
+        }
+    }
+    s.zones.waits.retain { w => !w.words.is_empty() }
+}
+
+/// Makes the buffer of a pack. `spare`: more meshes can come in later frames, so it gets room for them: as much as the zone has.
+priv fn Zones.open_pack(mut z: Zones, mut gpu: nullblood.gfx.Gpu, pack: u64, spare: bool) {
+    let p = z.packs[pack]
+    let zone = p.zone.to_u64()
+    let least = if spare { std.num.min(std.num.max(z.list[zone].words, PACK_LEAST), PACK_WORDS) } else { 0 }
+    p.room = std.num.max(p.used, least)
+    p.buffer = gpu.buffer(nullblood.gfx.BufferDesc {
+        label: "meshes", size: p.room * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST
+    })
+    z.list[zone].words += p.room
+    z.packs[pack] = p
+}
+
+/// Binds the vertices and the indices of a mesh for a draw call.
+fn Scene.bind_mesh(s: Scene, mut gpu: nullblood.gfx.Gpu, m: MeshRange) {
+    let (vertices, indices) = if m.pack == 0 { (s.buffers.vertices, s.buffers.indices) } else { let b = s.zones.packs[m.pack.to_u64() - 1].buffer; (b, b) }
+    gpu.vertex_buffer(0, vertices)
+    gpu.index_buffer(indices, true)
+}

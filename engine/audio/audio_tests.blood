@@ -605,6 +605,151 @@ test "a room that changes many times on an edge has no click and comes back" {
     assert peak > 0.001
 }
 
+/// A loud tone of `seconds` as a file.
+priv fn give_tone(mut s: Synth, name: str, seconds: u64) {
+    let samples: Vec<i16> = []
+    for i in 0..seconds * 48000 { samples.push((tone(i) * 32767.0).to_i16()) }
+    let from: u64 = 0
+    while from < samples.len() {
+        let to = std.num.min(from + PART, samples.len())
+        s.give(name, 48000, 1, samples.len().to_u32(), samples.view_of()[from..to])
+        from = to
+    }
+}
+
+/// The largest step between two samples of the left channel.
+priv fn largest_step(mut s: Synth, samples: u64) -> f32 {
+    let (left, right) = (Vec.filled<f32>(samples, 0.0), Vec.filled<f32>(samples, 0.0))
+    s.render(mut left, mut right)
+    let most: f32 = 0.0
+    for i in 1..samples { most = std.num.max(most, (left[i] - left[i - 1]).abs()) }
+    most
+}
+
+test "a file that the game frees ends with no click, and its memory goes" {
+    let a = Audio.new()
+    let f = a.file("hall.wav")
+    let s = Synth.new(1)
+    let _ = a.start(f.sound())
+    a.play(f.part(0.5, 1.5))
+    let _ = hear(mut s, a, 480)
+    give_tone(mut s, "hall.wav", 3)
+    assert s.arrived() == f.id && s.arrived() == 0
+    let usual = largest_step(mut s, 24000)
+    assert usual > 0.001 && s.busy == 2
+    let b = Audio.new()
+    b.files.push(f.id)
+    b.arrived(f.id)
+    assert b.ready(f)
+    b.free(f)
+    assert !b.ready(f)
+    s.feed(b.state)
+    // No step is larger than those of the sound itself, and after 0.1 s nothing plays.
+    assert largest_step(mut s, 4800) < usual * 1.05
+    let _ = hear(mut s, Audio.new(), 256)
+    assert s.tapes.is_empty() && s.busy == 0
+    // It can come again.
+    let same = b.file("hall.wav")
+    b.play(same.sound())
+    let _ = hear(mut s, b, 256)
+    assert same == f && s.wanted() == "hall.wav"
+}
+
+test "a file that the game frees during its load stays until its last part, and a new call keeps it" {
+    let a = Audio.new()
+    let f = a.file("hall.wav")
+    let s = Synth.new(1)
+    s.feed(a.state)
+    assert s.wanted() == "hall.wav"
+    let half = Vec.filled<i16>(PART, 9000)
+    s.give("hall.wav", 48000, 1, PART.to_u32() * 2, half)
+    let b = Audio.new()
+    b.files.push(f.id)
+    b.free(f)
+    let _ = hear(mut s, b, 256)
+    assert s.tapes.len() == 1
+    let c = Audio.new()
+    let _ = c.file("hall.wav")
+    s.feed(c.state)
+    s.give("hall.wav", 48000, 1, PART.to_u32() * 2, half)
+    assert s.arrived() == f.id && s.wanted() == "" && s.has_tape(f.id)
+    // Freed again: now all of it is here, so it goes at once.
+    s.feed(b.state)
+    let _ = hear(mut s, Audio.new(), 256)
+    assert s.tapes.is_empty()
+}
+
+test "a new run hears that a file is here already" {
+    let a = Audio.new()
+    let f = a.file("hall.wav")
+    let s = Synth.new(1)
+    s.feed(a.state)
+    give_tone(mut s, "hall.wav", 1)
+    assert s.arrived() == f.id
+    s.reset()
+    let b = Audio.new()
+    let _ = b.file("hall.wav")
+    s.feed(b.state)
+    b.arrived(s.arrived())
+    assert b.ready(f)
+}
+
+test "the song of a freed file stops" {
+    let a = Audio.new()
+    let f = a.file("hall.wav")
+    let s = Synth.new(1)
+    a.music(Song.of(f))
+    let _ = hear(mut s, a, 480)
+    give_tone(mut s, "hall.wav", 2)
+    assert hear(mut s, Audio.new(), 9600).peak > 0.1
+    let b = Audio.new()
+    b.files.push(f.id)
+    b.free(f)
+    let _ = hear(mut s, b, 9600)
+    assert hear(mut s, Audio.new(), 4800).peak < 0.0001 && s.tapes.is_empty()
+}
+
+test "after the song of a freed file the next song starts at once" {
+    let a = Audio.new()
+    let (first, second) = (a.file("one.wav"), a.file("two.wav"))
+    let s = Synth.new(1)
+    a.music(Song.of(first, 60.0))
+    let _ = hear(mut s, a, 480)
+    give_tone(mut s, "one.wav", 2)
+    give_tone(mut s, "two.wav", 2)
+    let _ = hear(mut s, Audio.new(), 4800)
+    // The second song waits for the bar of the first one, and then the first one goes.
+    let b = Audio.new()
+    b.files.push(first.id)
+    b.music(Song.of(second, 60.0))
+    b.free(first)
+    let _ = hear(mut s, b, 9600)
+    assert s.score.tape == second.id && s.tapes.len() == 1 && hear(mut s, Audio.new(), 4800).peak > 0.1
+}
+
+test "a file that the host cannot get gives its place back, and the game can ask again with another loop" {
+    let a = Audio.new()
+    let f = a.file("hall.wav", 0.0, 1.0)
+    let s = Synth.new(1)
+    s.feed(a.state)
+    assert s.wanted() == "hall.wav"
+    let none: Vec<i16> = [0]
+    s.give("hall.wav", 0, 0, 0, none)
+    assert s.arrived() == 0 && s.wanted() == ""
+    let b = Audio.new()
+    b.files.push(f.id)
+    b.free(f)
+    let _ = b.file("hall.wav", 0.5, 1.5)
+    s.feed(b.state)
+    assert s.wanted() == "hall.wav" && s.tapes[0].loop_from == 0.5 && s.tapes[0].loop_to == 1.5
+    s.give("hall.wav", 0, 0, 0, none)
+    let c = Audio.new()
+    c.files.push(f.id)
+    c.free(f)
+    let _ = hear(mut s, c, 256)
+    assert s.tapes.is_empty()
+}
+
 /// The highest level between samples, with 16 places for each sample and 32 samples around it.
 priv fn true_peak(x: [f32]) -> f32 {
     let most: f32 = 0.0

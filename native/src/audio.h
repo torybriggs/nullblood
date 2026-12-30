@@ -12,5 +12,7 @@ void audio_send(const uint8_t *state, size_t state_size, const uint8_t *cues, si
 /// Stops all sound, for a new run or another game. `assets` is the folder of the new game, or NULL for the same one.
 void audio_reset(const char *assets);
 void audio_pause(bool pause);
+/// The number of a sound file that is here in full since the last call, or 0.
+uint32_t audio_arrived(void);
 /// The highest sample since the last call. A test sees with it that there is sound.
 float audio_peak(void);

@@ -63,6 +63,8 @@ Add the same movement one or two octaves higher: a `.Triangle` layer from 400 to
 
 - Ask for the files in the order of need: steps and strikes, then the wind, then the players of the music. `bank` in `cuts.txt` makes more than one file of takes: "A recording and the synth in one sound" in `docs/audio/README.md`.
 - `tools/listen --net 1.5` gives the sound of that start. The time of each file: `docs/audio/README.md`, `slow.mjs`.
+- A single sound waits 0.5 s for its file and is then lost. `audio.ready(file)` tells you before you play it. `audio.free(file)` gives the memory
+  back when a place with its own sound is behind the player.
 - Let the wind play alone first. Then the players are here for the first note.
 
 ## What only a person can say

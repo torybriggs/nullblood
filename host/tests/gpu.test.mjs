@@ -411,7 +411,8 @@ test('no pipeline of the rest starts during play, but a full finish compiles the
 test('a frame that loads a picture waits for it, at the size of its texture', async () => {
   const log = [], file = Promise.withResolvers()
   globalThis.fetch = () => file.promise
-  globalThis.createImageBitmap = async (_, how) => ({ width: how.resizeWidth ?? 4, height: how.resizeHeight ?? 4 })
+  let open = 0
+  globalThis.createImageBitmap = async (_, how) => { open++; return { width: how.resizeWidth ?? 4, height: how.resizeHeight ?? 4, close: () => open-- } }
   const device = {
     pushErrorScope() {}, popErrorScope: async () => null,
     createTexture: ({ size }) => ({ width: size.width, height: size.height }),
@@ -431,6 +432,64 @@ test('a frame that loads a picture waits for it, at the size of its texture', as
   assert.equal(host.waits(), false)
   assert.deepEqual(errors, [])
   assert.deepEqual(log, [[4, 1, 4, 4], [8, 0, 8, 8]])
+  assert.equal(open, 0, 'no decoded picture stays in the page')
+})
+
+test('a late picture does not stop the game, takes a part of each frame, and leaves no copy', async () => {
+  const log = [], answers = [], errors = [], frames = []
+  let open = 0, asked = 0
+  globalThis.requestAnimationFrame = (f) => frames.push(f)
+  globalThis.fetch = async (path) => { asked++; return path === 'assets/no.png' ? { ok: false, status: 404 } : { ok: true, blob: async () => ({}) } }
+  globalThis.createImageBitmap = async (_, how) => { open++; return { width: how.resizeWidth ?? 4, height: how.resizeHeight ?? 4, close: () => open-- } }
+  const device = {
+    pushErrorScope() {}, popErrorScope: async () => null,
+    createTexture: ({ size }) => ({ width: size.width, height: size.height, destroy() {} }),
+    createCommandEncoder: () => ({ finish() {}, copyTextureToTexture: (_, { origin }, size) => log.push(['all', origin[2], ...size]) }),
+    queue: { submit() {}, copyExternalImageToTexture: ({ origin: from }, { origin }, size) => log.push([from[1], ...origin.slice(1), ...size]) },
+  }
+  const host = createDecoder(device, null, (e) => errors.push(e), (id, b) => answers.push([id, new Uint32Array(b)[0]]), { timing: false })
+  const name = (word) => { const b = new TextEncoder().encode(word.padEnd(8, ' ').trim()); const w = new Uint32Array(2); new Uint8Array(w.buffer).set(b); return [b.length, ...w] }
+  const late = (id, texture, layer, word) => [(9 << 8) | 26, id, texture, layer, 0, 0, ...name(word)]
+  const run = (...c) => { const u = new Uint32Array(c.flat()); host.run(u.buffer, 0, u.length, 0, 0) }
+  const next = async () => { for (const f of frames.splice(0)) f(); await settle(); await settle() }
+  host.limit()
+  run(create(2, 1, { label: 'large', size: { width: 2048, height: 1024 } }), late(10, 2, 3, 'wall.png'), late(11, 2, 4, 'wall.png'))
+  assert.equal(host.waits(), false)
+  assert.equal(host.loads(), true)
+  await settle(); await settle()
+  assert.deepEqual(log, [[0, 0, 2048, 512]]) // Not in the texture of the game yet: it would show a half picture.
+  assert.equal(open, 1)
+  await next()
+  assert.deepEqual(log.slice(1), [[512, 512, 2048, 512], ['all', 3, 2048, 1024]])
+  assert.deepEqual(answers, [[10, 1]])
+  await next(); await next()
+  assert.equal(log.length, 6)
+  assert.deepEqual(answers, [[10, 1], [11, 1]])
+  assert.equal(asked, 2, 'the page keeps no file')
+  run(late(12, 2, 0, 'no.png'))
+  await settle(); await settle()
+  assert.deepEqual(answers[2], [12, 0])
+  assert.match(errors.join(), /no.png: status 404/)
+  // The game frees the texture before the picture is there.
+  await next()
+  run(late(13, 2, 0, 'wall.png'), [(2 << 8) | 2, 2])
+  await settle(); await settle()
+  assert.equal(log.length, 6)
+  assert.deepEqual(answers[3], [13, 0])
+  assert.equal(open, 0)
+  assert.equal(host.loads(), false)
+  // A download of the old run that never ends does not hold the pictures of the new run back.
+  const { fetch } = globalThis
+  globalThis.fetch = () => new Promise(() => {})
+  run(create(3, 1, { label: 'old', size: { width: 1024, height: 1024 } }), late(14, 3, 0, 'wall.png'))
+  await settle()
+  globalThis.fetch = fetch
+  host.reset()
+  await next()
+  run(create(2, 1, { label: 'new', size: { width: 1024, height: 1024 } }), late(15, 2, 1, 'wall.png'))
+  await settle(); await settle()
+  assert.deepEqual(answers.slice(4), [[15, 1]])
+  assert.deepEqual(log.slice(6), [[0, 0, 1, 1024, 1024]])
 })
 
 test('with helpers the page compiles a pipeline after its worker, and `finish` ends the helpers', async () => {

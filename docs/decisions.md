@@ -32,7 +32,7 @@ The base decisions and their reasons. To change one, bring a reason that is stro
 - **The examples in the documents are tests.** `tools/harness/docs.mjs` compiles each Blood block and plays both starters.
 - **A tool returns the picture, the state and the times in one command.** An agent cannot see a game in another way.
 - **A capture proves a picture, and a measurement alone on the GPU proves a time.** A test cannot see a dark or ugly picture, and a time from a shared GPU is not valid.
-- **`tools/lib/os.sh` and `tools/lib/os.mjs` have what a Mac and Linux do in different ways.** A new tool asks them, so it works on the two from the start. A tool that needs a Mac says so in one line (`mac_only`, `needMac`).
+- **`tools/lib/os.sh` and `tools/lib/os.mjs` have what a Mac and Linux do in different ways.** A new tool asks them, so it works on the two from the start. A tool that needs a Mac says so in one line (`mac_only`, `needMac`), and so does a tool that needs a program that `tools/setup` does not install (`need`).
 - **The same source gives the same `.wasm` only with the same LLVM.** Blood loads the newest LLVM library of the computer, also when another clang links the file, and LLVM 18, 19 and 23 give different code. The runs and their states were equal in each build that we compared.
 - **`main` changes only after a full proof** (`tools/prove`), when agents work at the same time (`tools/merge`).
 

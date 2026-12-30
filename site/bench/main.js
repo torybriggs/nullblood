@@ -13,6 +13,7 @@ import { live, PICTURE_STEPS, pictures } from './versus.js'
 import { where } from './where.js'
 import { GAMES as SAMPLED, samples } from './samples.js'
 import { STEPS as SLUMBERFELL, slumberfell } from './slumberfell.js'
+import { world, WORLDS } from './worlds.js'
 
 const main = document.querySelector('main')
 const progress = document.querySelector('#progress')
@@ -24,6 +25,8 @@ const query = new URLSearchParams(location.search)
 const TIME = Number(query.get('time') ?? 1) // `?time=0.1` makes the long steps shorter, to test the page.
 const STEPS = query.get('steps')?.split(',').filter(Boolean) // `?steps=play,hash` runs only these steps. A variant or a quality is a name too.
 const SLICE_MS = Number(query.get('slice') ?? Infinity) * 1000 // `?slice=12` stops after 12 s, and a reload continues.
+const sliceFrom = Number(sessionStorage.getItem('slice') ?? Date.now()) // A step can open a new page in the same slice.
+sessionStorage.setItem('slice', sliceFrom)
 const MOST_OLD = 8
 const FRESH_MS = 10 * 60_000 // After this time, a run that stopped does not continue.
 
@@ -109,6 +112,15 @@ const PLANS = {
     items: () => [
       { step: 'device', text: 'The phone', run: device },
       ...['medium', 'high'].map((quality) => ({ step: 'costs', target: 'labcost', quality, text: `The parts, ${quality} quality`, limit: 120, run: () => costs(quality) })),
+    ],
+  },
+  worlds: {
+    button: 'How large can a world be? About 5 minutes', note: 'Opens a 2D cave and a 3D land in larger and larger sizes, with all of it in memory. Then it walks through 30 places that load on the way. The browser may give up and reload the page. That is a result too, and the test goes on by itself. Put the phone down first.',
+    items: () => [
+      { step: 'device', text: 'The phone', run: device },
+      ...Object.entries(WORLDS).flatMap(([kind, { name, unit, sizes, shown = (n) => n, limit = 90 }]) => sizes.map((size) => ({
+        step: kind, target: WORLDS[kind].game, variant: `${size}`, text: `${name}: ${shown(size).toLocaleString('en')} ${unit}`, limit, leave: true, grows: true, run: (ctx) => world(kind, size, ctx.part, 6 * TIME),
+      }))),
     ],
   },
   main: {
@@ -248,7 +260,7 @@ async function execute(run) {
   if (from.stoppedByBrowser) run.stops = (run.stops ?? 0) + 1
   await send(run, { schema: 1, run: run.id, agent: navigator.userAgent, plan: run.plan, seq: run.next, of: plan.length, step: 'page', status: 'part', errors: [], data: { start: run.starts, standalone: matchMedia('(display-mode: standalone)').matches, ...from } })
   while (run.next < plan.length) {
-    if (performance.now() > SLICE_MS) { progress.textContent = 'Pause'; return }
+    if (Date.now() - sliceFrom > SLICE_MS) { sessionStorage.removeItem('slice'); progress.textContent = 'Pause'; return }
     const item = plan[run.next]
     const hands = item.hands ?? PLANS[run.plan].hands
     progress.classList.toggle('top', !!hands)
@@ -266,7 +278,9 @@ async function execute(run) {
       quality: item.quality, variant: item.variant, viewport: [innerWidth, innerHeight], sinceStartMs: Date.now() - run.start, ...result,
     })
     const ctx = { hands, ask, say, part: (data) => send(run, record({ status: 'part', errors: [], data })) }
-    let result = stopped ? { status: 'fail', errors: ['the page stopped in this step'], data: { last: from.last, stoppedByBrowser: from.stoppedByBrowser } } : await attempt(item, ctx)
+    // The next size is larger still. A page that stops too often gets an error page from the browser, and the run ends there.
+    const useless = item.grows && run.rows.some((r) => r.step === item.step && r.status !== 'ok')
+    let result = useless ? { status: 'ok', errors: [], data: { skipped: true } } : stopped ? { status: 'fail', errors: ['the page stopped in this step'], data: { last: from.last, stoppedByBrowser: from.stoppedByBrowser } } : await attempt(item, ctx)
     if (result.hidden && !hands) { await visible(); result = await attempt(item, ctx) }
     const { image, hidden, ...rest } = result
     rest.data ??= {}
@@ -310,6 +324,7 @@ function brief({ step, target, quality, variant, status, errors, data }, answer)
   return {
     versus: data.places && versusRows(data),
     costs: data.costs && { plain: data.plainMs.p50, ...Object.fromEntries(Object.entries(data.costs).map(([name, { ms }]) => [name, ms])) },
+    world: data.world && { start: data.readyMs, memory: data.wasmMb + data.gpuMb + data.canvasMb, slow: data.crossing.frameMs.p99, work: data.crossing.cpuMs.max },
     step, target, quality, variant, moment: data.moment, status, error: errors[0]?.slice(0, 160), same: answer.same,
     frame: data.frameMs?.p50, slow: data.frameMs?.p99, dropped: data.droppedFrames, size: data.renderScale, gpu: data.gpuPassMs?.total?.p50, limit: data.limit,
   }
@@ -345,6 +360,15 @@ function showCosts(rows) {
   main.append(table)
 }
 
+/** One row for each world. */
+function showWorlds(rows) {
+  const table = document.createElement('table')
+  const line = (...all) => { const row = table.insertRow(); for (const text of all) cell(row, text) }
+  line('World', 'Start, ms', 'Game memory, MB', 'Slow frame, ms', 'Longest work, ms')
+  for (const { step, variant, world: w } of rows) line(`${WORLDS[step].name}: ${(WORLDS[step].shown ?? Number)(Number(variant)).toLocaleString('en')} ${WORLDS[step].unit}`, w.start.toFixed(0), w.memory.toFixed(0), w.slow.toFixed(1), w.work.toFixed(0))
+  main.append(table)
+}
+
 const cell = (row, text, bad) => { const td = row.insertCell(); td.textContent = text ?? '–'; if (bad) td.className = 'bad' }
 
 function finish(run) {
@@ -372,6 +396,8 @@ function finish(run) {
   if (versus.length) showVersus(versus)
   const priced = run.rows.filter((r) => r.costs)
   if (priced.length) showCosts(priced)
+  const worlds = run.rows.filter((r) => r.world)
+  if (worlds.length) showWorlds(worlds)
   for (const r of failed) {
     const p = document.createElement('p')
     p.className = 'bad'

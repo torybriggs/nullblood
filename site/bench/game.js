@@ -200,7 +200,9 @@ export async function measure({ win, nullblood, device }, seconds, withGpu = tru
   win.requestAnimationFrame = (callback) => real.call(win, (now) => {
     const start = win.performance.now()
     callback(now)
-    frames.push([now, start - now, win.performance.now() - start])
+    const work = win.performance.now() - start, last = frames.at(-1)
+    if (last?.[0] === now) return void (last[2] += work) // The host waits for a frame too when it loads a picture.
+    frames.push([now, start - now, work])
     scales.push(round(nullblood.pace?.() ?? 1))
     if (!withGpu || frames.length % 3) return
     const { gpuMs } = nullblood.perf()

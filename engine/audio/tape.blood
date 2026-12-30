@@ -30,6 +30,22 @@ pub fn Audio.file(mut a: Audio, name: str, loop_from: f32 = 0.0, loop_to: f32 = 
     File { id }
 }
 
+/// Gives the memory of a file back: one minute of mono is 5.5 MB. A sound that plays it fades out in some hundredths of a second, so there is no click.
+/// Call `file` again when the game needs it again.
+pub fn Audio.free(mut a: Audio, f: File) {
+    if !a.files.contains(f.id) { return }
+    a.files.retain { id => id != f.id }
+    a.here.retain { id => id != f.id }
+    Command.Free { id: f.id }.pack(mut a.state.items)
+}
+
+/// True if all of the file is here, so a sound of it starts at once. It is false while the sound is off, for example before the first touch of the
+/// player. So use it to select a sound, and never let the game wait for it.
+pub fn Audio.ready(a: Audio, f: File) -> bool { a.here.contains(f.id) }
+
+/// The host says that the synth has a file.
+pub fn Audio.arrived(mut a: Audio, id: u32) { if a.files.contains(id) && !a.here.contains(id) { a.here.push(id) } }
+
 /// The file as a sound. Both channels go to one point, so it can have a place in the world.
 /// All fields of the layer work: filter, drive, attack, and `decay` after `hold`.
 pub fn File.sound(f: File) -> Sound {
@@ -100,6 +116,10 @@ struct Tape {
     parts: Vec<Vec<i16>> = []
     /// A phrase started after the full file was here.
     open: bool = false
+    /// The host could not get it. After `free` the game can ask again.
+    lost: bool = false
+    /// The game freed it. It goes when all of it came and no sound plays it.
+    leaves: bool = false
 }
 
 /// A sound that starts at second `from` needs a lead of 2 seconds, or the full file.
@@ -165,12 +185,43 @@ fn Tape.whole(t: Tape) -> bool { t.frames > 0 && t.have >= t.frames }
 
 /// True when the recording takes the place of its stand-in.
 fn Synth.plays_tape(s: Synth, id: u32) -> bool {
-    match tape_of(s.tapes, id) { .Some(i) => s.tapes[i].whole() && (s.tapes[i].open || !s.phrased), .None => false }
+    match tape_of(s.tapes, id) { .Some(i) => s.tapes[i].whole() && !s.tapes[i].leaves && (s.tapes[i].open || !s.phrased), .None => false }
 }
 
 fn Synth.has_tape(s: Synth, id: u32, from: f32 = 0.0) -> bool {
-    match tape_of(s.tapes, id) { .Some(i) => s.tapes[i].ready(from), .None => false }
+    match tape_of(s.tapes, id) { .Some(i) => s.tapes[i].ready(from) && !s.tapes[i].leaves, .None => false }
 }
+
+/// True if a playing layer of a file can go on. A file that the game freed starts no layer, but one that plays needs its samples for the fade.
+fn Synth.can_play(s: Synth, x: Strand) -> bool {
+    match tape_of(s.tapes, x.layer.file) { .Some(i) => s.tapes[i].ready(x.layer.from) && (!s.tapes[i].leaves || x.age > 0.0), .None => false }
+}
+
+/// Ends the sounds of a file, and marks it.
+fn Synth.free_tape(mut s: Synth, id: u32) {
+    let .Some(i) = tape_of(s.tapes, id) else { return }
+    s.tapes[i].leaves = true
+    s.leaving = true
+    for x in mut s.strands { if x.live && x.layer.source == .File && x.layer.file == id { x.release(0.03) } }
+    s.score.forget(id)
+}
+
+/// Removes the files that the game freed. A file that still comes stays until its last part, or its parts could mix with those of a second load.
+fn Synth.drop_tapes(mut s: Synth) {
+    s.leaving = false
+    let i: u64 = 0
+    while i < s.tapes.len() {
+        let (id, asked) = (s.tapes[i].id, s.tapes[i].asked)
+        if !s.tapes[i].leaves { i += 1; continue }
+        let plays = false
+        for x in s.strands { if x.live && x.age > 0.0 && x.layer.source == .File && x.layer.file == id { plays = true } }
+        if plays || asked && !s.tapes[i].whole() && !s.tapes[i].lost { s.leaving = true; i += 1; continue }
+        let _ = s.tapes.swap_remove(i) catch { NotFound { .. } => return }
+    }
+}
+
+/// A file that is here since the last call, or 0. The host asks after each `feed` and `give`, until it is 0, and tells the game: `Audio.arrived`.
+pub fn Synth.arrived(mut s: Synth) -> u32 { s.news.pop() ?? 0 }
 
 /// The name of a file that the game needs and that the host has not heard of yet. The host asks after each `feed`, until it is empty.
 pub fn Synth.wanted(mut s: Synth) -> str {
@@ -183,14 +234,17 @@ pub fn Synth.wanted(mut s: Synth) -> str {
 }
 
 /// The next part of a file from the host: `samples` has the channels in turns, and `frames` is the length of the full file.
+/// With 0 channels the host could not get the file.
 pub fn Synth.give(mut s: Synth, name: str, rate: u32, channels: u32, frames: u32, samples: [i16]) {
     for t in mut s.tapes {
-        if t.name != name || channels == 0 { continue }
+        if t.name != name { continue }
+        if channels == 0 { t.lost = true; continue }
         t.rate = rate.to_f32()
         t.channels = channels.to_u64()
         t.frames = frames.to_u64()
         t.have += samples.len() / t.channels
         t.parts.push(samples.to_vec())
+        if t.whole() && !t.leaves { s.news.push(t.id) }
     }
 }
 

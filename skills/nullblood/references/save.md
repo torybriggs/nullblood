@@ -55,6 +55,8 @@ A game whose own rules show or change the settings keeps a copy in `World` and n
 - **A fault in your code.** If the start of a game fails with its save, the page tries one start without it. If that works, the save moves to
   `nullblood/<game>.refused` and the player starts new. Only a trap of the game counts: a lost GPU or a file that did not come never costs the save.
   Give `lo` and `hi` to each value that is an index: a level, a color, a slot.
+- **A device with no more room.** The page tells the player one time that new progress can be lost, and the game goes on. It tries again every
+  5 s, and when the player leaves. How large a save can be: `large-worlds.md`.
 
 ## Test it
 

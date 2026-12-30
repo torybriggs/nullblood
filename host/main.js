@@ -50,7 +50,8 @@ async function start() {
     ? (await here(import('./live.js'))).createLive(location.pathname.split('/').at(-2), () => running?.()) : undefined
   // A script, a recording, the time machine, a match, the editor, a live page and a start with a seed have an empty save, so a run depends only on its inputs.
   let save = ['paused', 'record', 'rewind', 'duel', 'edit', 'live', 'seed'].some((k) => query.has(k)) ? undefined
-    : createSave(location.pathname.split('/').at(-2), { calm: matchMedia('(prefers-reduced-motion: reduce)').matches, language: navigator.language })
+    : createSave(location.pathname.split('/').at(-2), { calm: matchMedia('(prefers-reduced-motion: reduce)').matches, language: navigator.language,
+      onFull: (letters) => fail(`This browser has no more room for your progress (${letters.toLocaleString('en')} letters). What you do from now on may be gone at your next visit.`) })
   // The player can select a quality in a game: 1 is low. It counts at the start only, so a new one loads the page again.
   // With no wish: medium on a phone or a tablet, high on a computer.
   const wish = save?.quality() ?? 0
@@ -121,7 +122,7 @@ async function start() {
   const poster = document.querySelector('#still img')
   const seen = (poster ? poster.decode().then(() => { load.still = performance.now() }).catch(() => {}) : Promise.resolve()).then(frame).then(frame)
   const shown = Promise.race([seen, new Promise((done) => setTimeout(done, 250))])
-  const audio = createAudio(fail)
+  const audio = createAudio(fail, (id) => game.result(0, new Uint32Array([id]).buffer))
   onLeave(audio.close)
   bindMute(audio.mute)
   const file = fetch('game.wasm').then((r) => r.arrayBuffer())
@@ -284,6 +285,7 @@ async function start() {
     requestAnimationFrame(live)
     requestAnimationFrame(() => here(device.queue.onSubmittedWorkDone()).then(() => {
       ready()
+      decoder.limit()
       load.frame = performance.now()
       load.hidden = hidden()
       settle(measure().then(() => rest(true)))

@@ -13,8 +13,11 @@ export function samples(sides, at) {
   return out
 }
 
-/** `send(state, cues)` is the `sound` callback of `loadGame`. Audio starts at the first touch, click or key. */
-export function createAudio(fail) {
+/**
+ * `send(state, cues)` is the `sound` callback of `loadGame`. Audio starts at the first touch, click or key.
+ * `came(id)` gets the number of each sound file that is here in full.
+ */
+export function createAudio(fail, came = () => {}) {
   let wasm // The promise of the synth module.
   // A failed load is not kept, so the next touch tries again.
   const load = () => (wasm ??= fetch(new URL('synth.wasm', import.meta.url)).then((r) => { if (!r.ok) throw Error(`synth.wasm: status ${r.status}`); return r.arrayBuffer() }).catch((e) => { wasm = undefined; throw e }))
@@ -78,7 +81,8 @@ export function createAudio(fail) {
     node.onprocessorerror = () => fail('The audio thread stopped')
     node.port.onmessage = ({ data }) => {
       if (data.error) fail(data.error)
-      else if (data.want) queue = queue.then(() => give(data.want)).catch((e) => fail(`assets/${data.want}: ${e.message}`))
+      else if (data.came) came(data.came)
+      else if (data.want) queue = queue.then(() => give(data.want)).catch((e) => { fail(`assets/${data.want}: ${e.message}`); lose(data.want) })
       else { stats = data; waiting?.(data) }
     }
     volume = new GainNode(context, { gain: muted ? 0 : 1 })
@@ -107,6 +111,9 @@ export function createAudio(fail) {
     }
   }
 
+  /** Tells the synth that a file does not come, so the game can ask again. */
+  const lose = (name) => node.port.postMessage({ file: name, rate: 0, channels: 0, frames: 0, samples: new Int16Array(1) })
+
   const wake = () => { start().catch((e) => fail(`Audio: ${e.message}`)) }
   for (const type of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) addEventListener(type, wake, { capture: true, passive: true })
   document.addEventListener('visibilitychange', () => {
@@ -118,7 +125,7 @@ export function createAudio(fail) {
   /**
    * Numbers of the audio thread since the last call: `gaps` are blocks that it did not make in time,
    * `jumps` are steps in the signal, `busy` is the most layers, `postMs` is the longest way of a sound command,
-   * `load` is the part of the time of the audio thread that the synth uses, in percent.
+   * `load` is the part of the time of the audio thread that the synth uses, in percent. `bytes` is the memory of the synth with its files.
    */
   async function measure() {
     if (!node || !touched) return { state: 'off' }
@@ -161,7 +168,7 @@ if (globalThis.AudioWorkletProcessor) {
       this.right = this.left + QUANTUM * 4
       this.clear()
       this.port.onmessage = ({ data }) => this.guard(() => {
-        if (data.measure) { this.port.postMessage(this.stats); this.clear(); return }
+        if (data.measure) { this.port.postMessage({ ...this.stats, bytes: this.e.memory.buffer.byteLength }); this.clear(); return }
         if (data.file) { this.give(data); return }
         if (data.reset) { this.e.nullblood_audio_reset(this.synth); return }
         this.feed(data.state)
@@ -186,7 +193,11 @@ if (globalThis.AudioWorkletProcessor) {
       this.e.nullblood_audio_feed(this.synth, at, bytes.length)
       this.e.blood_free(at, bytes.length)
       for (let size; (size = this.e.nullblood_audio_wanted(this.synth, this.left, QUANTUM * 8));) this.port.postMessage({ want: this.text(size) })
+      this.tell()
     }
+
+    /** The files that are here now. */
+    tell() { for (let id; (id = this.e.nullblood_audio_arrived(this.synth) >>> 0);) this.port.postMessage({ came: id }) }
 
     // An audio thread has no TextDecoder, so the name of a file has plain letters only.
     text(size) { return String.fromCharCode(...new Uint8Array(this.e.memory.buffer, this.left, size)) }
@@ -199,6 +210,7 @@ if (globalThis.AudioWorkletProcessor) {
       this.e.nullblood_audio_give(this.synth, name, file.length, rate, channels, frames, at, samples.length)
       this.e.blood_free(name, file.length)
       this.e.blood_free(at, samples.byteLength)
+      this.tell()
     }
 
     process(_, [[left, right]]) {
