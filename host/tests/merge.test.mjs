@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { until } from './lib/wait.mjs'
 
 const tools = fileURLToPath(new URL('../../tools/', import.meta.url))
 
@@ -113,13 +114,14 @@ suite('tools/merge', { concurrency: 4 }, () => {
   })
 
   test('a proof with no end stops at the limit, and a dead holder does not keep the lock', async (t) => {
-    const { dir, branch, merge, tidy } = repository(t, 3)
+    const { dir, env, branch, merge, tidy } = repository(t, 3)
     branch('hang', { slow: '60' }); branch('good', { a: '' })
     mkdirSync(join(dir, '.git/ichor-merge.lock'))
     writeFileSync(join(dir, '.git/ichor-merge.lock/pid'), '999999')
     const hang = await merge('hang').done
     assert.equal(hang.code, 1)
     assert.match(hang.text, /FAIL no end in 3 s/)
+    env.MERGE_LIMIT = '60' // The next proofs must not meet the limit on a slow computer.
     const stopped = merge('hang')
     await stopped.says('proof of')
     stopped.child.kill('SIGTERM')
@@ -134,9 +136,10 @@ suite('tools/merge', { concurrency: 4 }, () => {
     const killed = merge('long')
     await killed.says('proof of')
     // The number of the proof comes after the text: a moment, and longer on a full Mac.
-    let group = ''
-    for (const file = join(dir, '.git/ichor-merge.lock/proof'), end = Date.now() + 10_000; !group && Date.now() < end; await new Promise((go) => setTimeout(go, 20))) if (existsSync(file)) group = readFileSync(file, 'utf8')
-    assert.match(group, /^\d+$/, 'the proof did not start in 10 s')
+    const proof = join(dir, '.git/ichor-merge.lock/proof')
+    await until(() => existsSync(proof) && readFileSync(proof, 'utf8'))
+    const group = readFileSync(proof, 'utf8')
+    assert.match(group, /^\d+$/)
     killed.child.kill('SIGKILL')
     assert.equal((await merge('good').done).code, 0)
     assert.throws(() => process.kill(-group, 0), { code: 'ESRCH' })

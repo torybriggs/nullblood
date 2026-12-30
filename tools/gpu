@@ -45,27 +45,8 @@ arrival=$(now_ms)
 asked=$((arrival / 1000))
 [ -z "${GPU_FIRST:-}" ] || arrival=0000000000
 ticket="$queue/$arrival-$(printf '%010d' $$)-$$"
-if [ -n "$still" ]; then
-  until answer 2 cool; do sleep 1; done # Before the window, because heat can take all its time.
-  ask_quiet; ticket="$queue/0000000000-quiet-$arrival-$$"
-fi
-kind=measure
-[ -z "$share" ] || kind=share
-stand() { printf '%s\n%s\n' $kind "$tree" > "$ticket"; }
-stand
-alive() { kill -0 "$1" 2>/dev/null; }
-# The ticket is there before the question. So of two that ask at the same time, the later one ends.
-if [ $kind = measure ] && [ -z "${GPU_FIRST:-}" ]; then
-  for t in $(cd "$queue" && grep -lxF -- "$tree" * 2>/dev/null | sort); do
-    [ "$queue/$t" != "$ticket" ] || break
-    if grep -qx measure "$queue/$t" 2>/dev/null && alive "${t##*-}"; then
-      rm -f "$ticket"
-      echo "tools/gpu: refused. A measurement of $tree waits already (process ${t##*-}). Each worktree has one place in the line." >&2
-      exit 75
-    fi
-  done
-fi
 
+alive() { kill -0 "$1" 2>/dev/null; }
 # A short lock for changes to the group of captures.
 # A killed job can leave it, and no job needs it for more than a moment.
 group() { n=0; until mkdir "$lock.group" 2>/dev/null; do sleep 0.05; n=$((n + 1)); [ $n -lt 200 ] || { ungroup; n=0; }; done; }
@@ -129,9 +110,40 @@ place() {
   for m in "$lock/share"/*; do alive "${m##*/}" || rm -f "$m"; done
   [ "$(ls "$lock/share" | wc -l)" -lt "$together" ]
 }
+# Before the ticket, so that no signal leaves one behind.
 trap leave EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# A job that never had the GPU says so: a silent end looks like a fault of the job.
+joined=
+unstarted() { [ -n "$joined" ] || echo "tools/gpu: stopped after $(($(date +%s) - asked)) s, before this job had the GPU. It did not run. \`tools/gpu --list\` shows the others." >&2; }
+trap 'unstarted; exit 130' INT
+trap 'unstarted; exit 143' TERM
+
+if [ -n "$still" ]; then
+  until answer 2 cool; do sleep 1; done # Before the window, because heat can take all its time.
+  ask_quiet; ticket="$queue/0000000000-quiet-$arrival-$$"
+fi
+kind=measure
+[ -z "$share" ] || kind=share
+stand() { printf '%s\n%s\n' $kind "$tree" > "$ticket"; }
+stand
+# The ticket is there before the question. So of two that ask at the same time, the later one ends.
+if [ $kind = measure ] && [ -z "${GPU_FIRST:-}" ]; then
+  for t in $(cd "$queue" && grep -lxF -- "$tree" * 2>/dev/null | sort); do
+    [ "$queue/$t" != "$ticket" ] || break
+    if grep -qx measure "$queue/$t" 2>/dev/null && alive "${t##*-}"; then
+      rm -f "$ticket"
+      echo "tools/gpu: refused. A measurement of $tree waits already (process ${t##*-}). Each worktree has one place in the line." >&2
+      exit 75
+    fi
+  done
+fi
+# Is this job the next one?
+front() {
+  first=$(ls "$queue" | grep '^0000000000' | sort | head -n 1)
+  [ -n "$first" ] || first=$(cd "$queue" && grep -lx share -- * 2>/dev/null | sort | head -n 1)
+  [ -n "$first" ] || first=$(ls "$queue" | sort | head -n 1)
+  [ "$queue/$first" = "$ticket" ]
+}
 
 turns=0
 while :; do
@@ -152,13 +164,9 @@ while :; do
   # The others took the time of this window: this one waits for the next window.
   if [ -n "$still" ] && ! room; then rm -f "$ticket"; ask_quiet; stand; fi
   case "$share$ticket" in "$queue"/0000000000*) ;; "$queue"/*) hurry ;; esac
-  first=$(ls "$queue" | grep '^0000000000' | sort | head -n 1)
-  [ -n "$first" ] || first=$(cd "$queue" && grep -lx share -- * 2>/dev/null | sort | head -n 1)
-  [ -n "$first" ] || first=$(ls "$queue" | sort | head -n 1)
-  if [ "$queue/$first" = "$ticket" ]; then
-    was=$looked
+  if front; then
     answer 2 cool || continue
-    [ "$looked" = "$was" ] || continue # The look took time, and another ticket can be first now.
+    front || continue # The look can take time, and another ticket can be first now. A limit for that time stops all jobs of a slow computer.
     joined=
     if [ -z "$share" ]; then ! take || joined=1; else
       group

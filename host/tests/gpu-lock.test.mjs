@@ -6,6 +6,7 @@ import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { pause, slow, until } from './lib/wait.mjs'
 
 for (const name of ['ICHOR_HEAT', 'MAC_HEAT']) process.env[name] = '/dev/null' // These tests also run on a hot computer.
 const gpu = fileURLToPath(new URL('../../tools/gpu', import.meta.url))
@@ -18,25 +19,44 @@ function machine(t, more = {}) {
   const env = { ...process.env, GPU_LOCK: lock, TOOL_SELF: '1', GPU_SHARE: '6', ICHOR_QUIET: join(dir, 'quiet'), ICHOR_PROOF: join(dir, 'proof'), ICHOR_HEAT: join(dir, 'hot'), QUIET_WAIT: '0', ...more }
   for (const name of ['ICHOR_GPU_PID', 'GPU_QUEUE', 'GPU_FIRST', 'GPU_LIMIT', ...'GPU_PATIENCE' in more ? [] : ['GPU_PATIENCE']]) delete env[name]
   const gate = (name) => join(dir, 'end-' + name)
-  // A job ends at once, or it is HELD until the test calls `end(name)`. A time in seconds goes wrong on a busy Mac. A lost job ends after 40 s or more.
+  // A job ends at once, or it is HELD until the test calls `end(name)`. A time in seconds goes wrong on a busy Mac. A lost job ends after 2 minutes or more.
   const start = (name, how, share, first, tree = name, still = false) => {
-    const wait = how === HELD ? `i=0; while [ ! -e ${gate(name)} ] && [ $i -lt 800 ]; do sleep 0.05; i=$((i+1)); done; ` : ''
+    const wait = how === HELD ? `i=0; while [ ! -e ${gate(name)} ] && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; ` : ''
     const child = spawn(gpu, [...share ? ['--share'] : [], ...still ? ['--quiet'] : [], 'sh', '-c', `echo "+${name}" >> ${log}; ${wait}echo "-${name}" >> ${log}`], { env: { ...env, GPU_TREE: tree, ...first && { GPU_FIRST: '1' } }, stdio: 'ignore', detached: true })
     jobs.push(child)
     return { child, done: new Promise((done) => child.on('exit', done)) }
   }
   const lines = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []
-  const until = async (ok) => { for (let i = 0; !ok(); i++) { assert.ok(i < 1500, 'nothing came in 30 s'); await new Promise((go) => setTimeout(go, 20)) } }
-  return { dir, lock, lines, until, quiet: (name) => start(name, undefined, false, false, name, true), end: (...names) => { for (const name of names) writeFileSync(gate(name), '') }, begun: (name) => until(() => lines().includes('+' + name)), waits: (n) => until(() => readdirSync(lock + '.queue').length === n),
+  /** A measurement waited so long that it goes before the captures. */
+  const hurries = () => until(() => readdirSync(lock + '.queue').some((f) => f.startsWith('0000000000-old')))
+  return { dir, lock, lines, hurries, quiet: (name) => start(name, undefined, false, false, name, true), end: (...names) => { for (const name of names) writeFileSync(gate(name), '') }, begun: (name) => until(() => lines().includes('+' + name)), waits: (n) => until(() => readdirSync(lock + '.queue').length === n),
     alone: (name, how, tree) => start(name, how, false, false, tree), first: (name, how) => start(name, how, false, true), capture: (name, how) => start(name, how, true) }
 }
 
 const HELD = 'held'
 const all = async (jobs) => { for (const { done } of jobs) assert.equal(await done, 0) }
-const pause = (ms) => new Promise((go) => setTimeout(go, ms))
 
 // Each test has a lock of its own, so they run side by side. Each proof of a merge waits for them.
 describe('tools/gpu', { concurrency: true }, () => {
+test('a computer so slow that one look at the queue takes 2 s starts a job too', async (t) => {
+  const { lines, alone } = machine(t, { PATH: slow(t) })
+  await all([alone('A')])
+  assert.deepEqual(lines(), ['+A', '-A'])
+})
+test('a job that a signal stops before it has the GPU says so', async (t) => {
+  const { dir, lock, begun, waits, alone, end } = machine(t), first = alone('A', HELD)
+  await begun('A')
+  const { ICHOR_GPU_PID, ...env } = process.env
+  const child = spawn(gpu, ['echo', 'ran'], { env: { ...env, GPU_LOCK: lock, GPU_TREE: dir, TOOL_SELF: '1', ICHOR_QUIET: join(dir, 'quiet'), ICHOR_PROOF: join(dir, 'proof') }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let text = ''
+  for (const pipe of [child.stdout, child.stderr]) pipe.on('data', (d) => { text += d })
+  const over = new Promise((done) => child.on('close', done))
+  await waits(1)
+  child.kill('SIGTERM')
+  assert.equal(await over, 143)
+  assert.match(text, /tools\/gpu: stopped after \d+ s, before this job had the GPU\. It did not run\./)
+  end('A'); await all([first])
+})
 test('a capture waits only for the measurement that runs, and no job runs together with a measurement', async (t) => {
   const { lock, lines, begun, waits, alone, capture, end } = machine(t)
   const jobs = [alone('A', HELD)]
@@ -62,7 +82,7 @@ test('a capture waits only for the measurement that runs, and no job runs togeth
 })
 
 test('measurements that ask for quiet share one window, go before the others, and wait for the end of a proof', async (t) => {
-  const { dir, lines, begun, waits, until, alone, quiet, end } = machine(t)
+  const { dir, lines, begun, waits, alone, quiet, end } = machine(t)
   const window = () => readFileSync(join(dir, 'quiet'), 'utf8').trim().split(' ').map(Number), now = Date.now() / 1000
   writeFileSync(join(dir, 'proof'), `${Math.round(now) + 60} ${process.pid}\n`)
   const jobs = [alone('A', HELD)]
@@ -89,7 +109,7 @@ test('measurements that ask for quiet share one window, go before the others, an
 test('a window with too little time left gives no measurement: it waits for the next one', async (t) => {
   const { dir, lines, begun, waits, alone, quiet, end } = machine(t)
   const window = (left) => writeFileSync(join(dir, 'quiet'), `${Math.round(Date.now() / 1000) + left} ${process.pid}\n`)
-  window(100)
+  window(600)
   const first = alone('A', HELD); await begun('A')
   const last = quiet('q'); await waits(1)
   window(30) // The others took the time.
@@ -111,7 +131,7 @@ test('no job starts on a hot computer, and a measurement on a warm one says that
   const heat = join(mkdtempSync(join(tmpdir(), 'nullblood-heat-')), 'level')
   t.after(() => rmSync(join(heat, '..'), { recursive: true, force: true }))
   writeFileSync(heat, '2\n')
-  const { dir, lock, lines, capture, until } = machine(t, { MAC_HEAT: heat, HEAT_WAIT: '1' })
+  const { dir, lock, lines, capture } = machine(t, { MAC_HEAT: heat, HEAT_WAIT: '1' })
   const jobs = [capture('x')]
   await until(() => existsSync(lock + '.queue') && readdirSync(lock + '.queue').length === 1)
   await pause(2500)
@@ -184,17 +204,17 @@ test('GPU_FIRST puts a measurement before the captures that wait', async (t) => 
 })
 
 test('a measurement that waited too long goes next, and then the captures that waited have their turn', async (t) => {
-  const { lines, begun, waits, alone, capture, end } = machine(t, { GPU_SHARE: '1', GPU_PATIENCE: '0' })
+  const { lines, begun, waits, hurries, alone, capture, end } = machine(t, { GPU_SHARE: '1', GPU_PATIENCE: '0' })
   const jobs = [capture('x', HELD)]
   await begun('x')
   jobs.push(alone('A', HELD)); await waits(1)
   jobs.push(capture('y', HELD)); await waits(2); await pause(5)
   jobs.push(capture('w', HELD)); await waits(3)
-  jobs.push(alone('B')); await waits(4); await pause(500)
+  jobs.push(alone('B')); await waits(4); await hurries()
   end('x'); await begun('A'); await pause(1500)
   end('A'); await begun('y')
   jobs.push(capture('z')); await waits(3); await pause(1000)
-  end('y'); await begun('w'); await pause(1500)
+  end('y'); await begun('w'); await hurries()
   end('w')
   await all(jobs)
   assert.deepEqual(lines(), ['x', 'A', 'y', 'w', 'B', 'z'].flatMap((n) => ['+' + n, '-' + n]))

@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url'
 
 const tools = fileURLToPath(new URL('../../tools/', import.meta.url))
 
+// The answers of a computer with nothing to do, so that the state of this one does not stop a job.
+const CALM = { MAC_HEAT: '/dev/null', ICHOR_HEAT: '/dev/null', ICHOR_QUIET: '/dev/null', ICHOR_PROOF: '/dev/null', MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9', DISK_FREE: '1000' }
+
 test('only a changed package runs, also one that needs it, and a package without a test never goes to Blood', (t) => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'nullblood-native-'))), dir = join(home, 'repo')
   t.after(() => rmSync(home, { recursive: true, force: true }))
@@ -26,14 +29,14 @@ test('only a changed package runs, also one that needs it, and a package without
   put(join(home, '.blood/bin/blood'), `#!/bin/sh
 shift 3
 echo "$@" >> "$HOME/calls"
-case "$*" in *engine*) [ ! -e "$HOME/slow" ] || sleep 15 ;; esac
+case "$*" in *engine*) while [ -e "$HOME/slow" ]; do sleep 0.1; done ;; esac
 grep -qs '^test' $(for p in "$@"; do echo $p/*.blood; done) || { echo 'refused : no matching tests'; exit 1; }
 ! grep -qs 'assert false' $(for p in "$@"; do echo $p/*.blood; done) || { echo 'x.a value is true (depth 0)'; echo '  fail cases=1: assert failed'; seq 60; echo 'listed=0 failed=1'; exit 1; }
 echo 'ok listed=0 failed=0'
 `, 0o755)
   const run = (...args) => {
     rmSync(join(home, 'calls'), { force: true })
-    const r = spawnSync(join(dir, 'tools/native-tests'), args, { env: { ...process.env, MAC_HEAT: '/dev/null', ICHOR_HEAT: '/dev/null', HOME: home, TOOL_SELF: '1', CPU_SLOTS: join(home, 'slots'), ICHOR_CPU: '', CPU_COUNT: '3' }, encoding: 'utf8' })
+    const r = spawnSync(join(dir, 'tools/native-tests'), args, { env: { ...process.env, ...CALM, HOME: home, TOOL_SELF: '1', CPU_SLOTS: join(home, 'slots'), ICHOR_CPU: '', CPU_COUNT: '3' }, encoding: 'utf8', timeout: 60_000 })
     const calls = existsSync(join(home, 'calls')) ? readFileSync(join(home, 'calls'), 'utf8').trim().split(/\s+/).sort() : []
     return { code: r.status, text: r.stdout + r.stderr, calls }
   }
@@ -54,11 +57,12 @@ echo 'ok listed=0 failed=0'
   assert.match(failed.text, /x\.a value is true.*\n  fail cases=1: assert failed/) // Also when many tests pass after it.
   assert.deepEqual([run().code, run().calls], [1, ['games/other']]) // A fault is never known.
   put(join(home, 'slow'), ''); put(join(dir, 'engine/a.blood'), ok + '// new\n')
-  const start = Date.now(), stopped = run('--stop') // In a proof the fault does not wait for the slow engine.
-  assert.deepEqual([stopped.code, Date.now() - start < 12_000], [3, true])
+  const stopped = run('--stop') // In a proof the fault does not wait for the slow engine, which goes on until its file is gone.
+  assert.equal(stopped.code, 3, stopped.text)
   assert.match(stopped.text, /fail cases=1: assert failed/)
+  rmSync(join(home, 'slow'))
   // A job that waits for a slot ends too. Without its folder it would look for a slot for ever.
   const left = () => spawnSync('sh', ['-c', `lsof -a -c bash -c sh -d cwd -Fn | grep -c '^n${dir}$'`], { encoding: 'utf8' }).stdout.trim()
-  for (const end = Date.now() + 25_000; left() !== '0' && Date.now() < end;) spawnSync('sleep', ['0.5'])
+  for (const end = Date.now() + 60_000; left() !== '0' && Date.now() < end;) spawnSync('sleep', ['0.5'])
   assert.equal(left(), '0')
 })

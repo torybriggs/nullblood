@@ -10,7 +10,7 @@ import { withSafari } from '../../tools/lib/safari.mjs'
 const skip = !mac && 'WebKit runs only on a Mac'
 
 const lives = (pid) => spawnSync('ps', ['-o', 'pid=', '-p', `${pid}`], { encoding: 'utf8' }).stdout.trim() !== ''
-const gone = async (pid) => { for (let i = 0; i < 100 && lives(pid); i++) await sleep(50); return !lives(pid) }
+const gone = async (pid) => { for (let i = 0; i < 1200 && lives(pid); i++) await sleep(50); return !lives(pid) }
 
 test('a page runs a script, names its error, and has live frames', { skip }, async () => {
   const pid = await withSafari(async ({ open, run, size, pid }) => {

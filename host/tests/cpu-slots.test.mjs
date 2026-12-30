@@ -7,9 +7,10 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { pause, slow, until } from './lib/wait.mjs'
 
 for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF', 'ICHOR_HEAT', 'MAC_HEAT']) process.env[name] = '/dev/null' // These tests run in a proof, beside a quiet window, and on a warm computer.
-process.env.DISK_FREE = '1000'
+Object.assign(process.env, { DISK_FREE: '1000', MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9' }) // Also on a full computer.
 const cpu = fileURLToPath(new URL('../../tools/cpu', import.meta.url))
 
 function machine(t, more = { CPU_COUNT: '1' }) {
@@ -18,21 +19,21 @@ function machine(t, more = { CPU_COUNT: '1' }) {
   const { ICHOR_CPU, CPU_COUNT, ...clean } = process.env // A proof sets both.
   const env = { ...clean, CPU_SLOTS: join(dir, 'slots'), TOOL_SELF: '1', ...more }
   for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF']) if (name in more) env[name] = join(dir, more[name].toLowerCase())
-  const until = async (ok) => { for (let i = 0; !ok(); i++) { assert.ok(i < 1000, 'nothing came in 20 s'); await new Promise((go) => setTimeout(go, 20)) } }
   const lines = () => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []
   // A job with the name `new-…` has no place yet: on a full Mac that takes seconds, and the jobs behind it could start before it.
-  const waits = (pid) => existsSync(join(dir, 'slots.queue')) && readdirSync(join(dir, 'slots.queue')).some((f) => /^\d/.test(f) && f.endsWith(`-${pid}`))
+  const queue = () => existsSync(join(dir, 'slots.queue')) ? readdirSync(join(dir, 'slots.queue')).filter((f) => /^\d/.test(f)).sort() : []
+  /** How many jobs of its checkout are before a job that waits, or undefined. */
+  const place = (pid) => queue().filter((f) => f.endsWith(`-${pid}`)).map((f) => Number(f.split('-')[0]))[0]
   const go = join(dir, 'go')
-  /** Starts a job of a checkout, and waits until it is in the queue or runs. Without a time it runs until `free()`, so a slow Mac does not change the order. */
-  const job = async (from, name, seconds) => {
-    const work = seconds === undefined ? `until [ -e ${go} ]; do sleep 0.05; done` : `sleep ${seconds}`
+  /** Starts a job of a checkout, and waits until it is in the queue or runs. It runs until `free()` or `free(name)`, so a slow computer does not change the order. */
+  const job = async (from, name) => {
     mkdirSync(join(dir, from), { recursive: true })
-    const child = spawn(cpu, ['sh', '-c', `echo +${name} >> ${log}; ${work}; echo -${name} >> ${log}`], { cwd: join(dir, from), env, stdio: 'ignore', detached: true })
+    const child = spawn(cpu, ['sh', '-c', `echo +${name} >> ${log}; until [ -e ${go} ] || [ -e ${go}-${name} ]; do sleep 0.05; done; echo -${name} >> ${log}`], { cwd: join(dir, from), env, stdio: 'ignore', detached: true })
     jobs.push({ child, done: new Promise((done) => child.on('exit', done)) })
-    await until(() => lines().includes('+' + name) || (jobs.length > 1 && waits(child.pid))) // The first job runs before the second one asks.
+    await until(() => lines().includes('+' + name) || (jobs.length > 1 && place(child.pid) !== undefined)) // The first job runs before the second one asks.
     return child
   }
-  return { dir, job, lines, until, free: () => writeFileSync(go, ''), end: () => Promise.all(jobs.map((j) => j.done)) }
+  return { dir, job, lines, queue, place, free: (...names) => { for (const file of names.length ? names.map((n) => `${go}-${n}`) : [go]) writeFileSync(file, '') }, end: () => Promise.all(jobs.map((j) => j.done)) }
 }
 /** The names in the order of their start. No job started before the end of the one before it. */
 function order(lines) {
@@ -41,13 +42,34 @@ function order(lines) {
 }
 
 describe('tools/cpu', { concurrency: 7 }, () => {
+test('a computer so slow that one look at the queue takes 2 s starts a job too', async (t) => {
+  const { dir, job, lines, free, end } = machine(t, { CPU_COUNT: '1', PATH: slow(t) })
+  free()
+  await job('one', 'a')
+  await end()
+  assert.deepEqual(lines(), ['+a', '-a'])
+  assert.deepEqual(readdirSync(join(dir, 'slots.queue')), [])
+})
+test('a job that a signal stops before it has a slot says so', async (t) => {
+  const { dir, job, queue, free, end } = machine(t)
+  await job('one', 'a')
+  const child = spawn(cpu, ['echo', 'ran'], { cwd: dir, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '1', TOOL_SELF: '1', ICHOR_CPU: '' }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let text = ''
+  for (const pipe of [child.stdout, child.stderr]) pipe.on('data', (d) => { text += d })
+  const over = new Promise((done) => child.on('close', done))
+  await until(() => queue().length === 1)
+  child.kill('SIGTERM')
+  assert.equal(await over, 143)
+  assert.match(text, /^tools\/cpu: stopped after \d+ s, before this job had a processor slot\. It did not run\./)
+  free(); await end()
+})
 test('on Linux a swap in compressed memory is no sign of little memory, and a swap on the disk is', (t) => {
   const { dir } = machine(t), lib = join(cpu, '../lib'), swaps = join(dir, 'swaps')
   mkdirSync(join(dir, 'bin')); writeFileSync(join(dir, 'bin/uname'), '#!/bin/sh\necho Linux\n', { mode: 0o755 })
   const tight = (free, ...lines) => {
     writeFileSync(swaps, ['Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority', ...lines].join('\n') + '\n')
     const { status, stdout, stderr } = spawnSync('sh', ['-c', `. "${lib}/os.sh"; . "${lib}/memory.sh"; if tight; then echo yes; else echo no; fi`],
-      { encoding: 'utf8', env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, SWAPS: swaps, MAC_FREE: free } })
+      { encoding: 'utf8', env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}`, SWAPS: swaps, MAC_FREE: free, MAC_SWAP: '' } })
     assert.equal(status, 0, stderr)
     return stdout.trim()
   }
@@ -58,37 +80,38 @@ test('on Linux a swap in compressed memory is no sign of little memory, and a sw
   assert.equal(tight('30', zram), 'yes')
 })
 test('two jobs while a proof runs, and none starts in a quiet window that has no proof', async (t) => {
-  const { dir, job, lines, until, free, end } = machine(t, { MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9', ICHOR_QUIET: 'QUIET', ICHOR_PROOF: 'PROOF' })
-  const soon = Math.round(Date.now() / 1000) + 60, mark = (name, text) => writeFileSync(join(dir, name), text + '\n')
+  const { dir, job, lines, free, end } = machine(t, { MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9', ICHOR_QUIET: 'QUIET', ICHOR_PROOF: 'PROOF' })
+  const soon = Math.round(Date.now() / 1000) + 600, mark = (name, text) => writeFileSync(join(dir, name), text + '\n')
   mark('proof', `${soon} ${process.pid}`); mark('quiet', `${soon} ${process.pid}`) // The window waits for the end of the proof.
   await job('one', 'a'); await job('one', 'b'); await job('one', 'c')
-  await new Promise((go) => setTimeout(go, 1500))
+  await until(() => lines().length === 2)
+  await pause(1500)
   assert.deepEqual(lines().sort(), ['+a', '+b'])
   mark('proof', `${soon} 999999`) // The proof is gone, so the third place is free, but the window holds it.
-  await new Promise((go) => setTimeout(go, 3000))
+  await pause(3000)
   assert.equal(lines().length, 2)
   mark('quiet', `${soon} 999999`) // A dead owner holds no window.
   await until(() => lines().includes('+c'))
   free(); await end()
 })
 test('no job starts on a hot computer. It says so at once, it starts a while after the heat, and the job that runs goes on', async (t) => {
-  const { dir, job, lines, until, free, end } = machine(t, { CPU_COUNT: '2' })
+  const { dir, job, lines, free, end } = machine(t, { CPU_COUNT: '2' })
   const heat = join(dir, 'heat'), says = (level) => writeFileSync(heat, `${level}\n`)
   await job('one', 'a')
   says(2)
   let text = ''
-  const child = spawn(cpu, ['sh', '-c', `echo +b >> ${join(dir, 'log')}`], { cwd: dir, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '2', TOOL_SELF: '1', MAC_HEAT: heat, ICHOR_HEAT: join(dir, 'hot'), HEAT_WAIT: '4', ICHOR_CPU: '' }, stdio: ['ignore', 'ignore', 'pipe'] })
+  const child = spawn(cpu, ['sh', '-c', `date +%s > ${join(dir, 'began')}; echo +b >> ${join(dir, 'log')}`], { cwd: dir, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '2', TOOL_SELF: '1', MAC_HEAT: heat, ICHOR_HEAT: join(dir, 'hot'), HEAT_WAIT: '4', ICHOR_CPU: '' }, stdio: ['ignore', 'ignore', 'pipe'] })
   t.after(() => child.kill('SIGKILL'))
   child.stderr.on('data', (d) => { text += d })
   const over = new Promise((done) => child.on('exit', done))
   await until(() => text.includes('is hot'))
-  await new Promise((go) => setTimeout(go, 3000))
+  await pause(3000)
   assert.deepEqual(lines(), ['+a'])
   assert.equal(text.match(/is hot/g).length, 1)
-  const from = Date.now()
   says(1)
   await until(() => lines().includes('+b'))
-  assert.ok(Date.now() - from > 1000, 'the first cool moment is not the end')
+  const time = (name) => Number(readFileSync(join(dir, name), 'utf8'))
+  assert.ok(time('began') - time('hot') >= 4, 'the first cool moment is not the end')
   assert.equal(await over, 0)
   free(); await end()
   assert.deepEqual(lines(), ['+a', '+b', '-a'])
@@ -97,7 +120,8 @@ test('a computer with no answer about its heat is not hot', (t) => {
   const { dir } = machine(t)
   for (const answer of ['', 'com.apple.system.thermalpressurelevel', '1']) {
     writeFileSync(join(dir, 'heat'), answer)
-    assert.equal(spawnSync(cpu, ['echo', 'ran'], { cwd: dir, encoding: 'utf8', timeout: 8000, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '1', TOOL_SELF: '1', ICHOR_CPU: '', MAC_HEAT: join(dir, 'heat') } }).stdout, 'ran\n')
+    const { stdout, stderr } = spawnSync(cpu, ['echo', 'ran'], { cwd: dir, encoding: 'utf8', timeout: 60_000, env: { ...process.env, CPU_SLOTS: join(dir, 'slots'), CPU_COUNT: '1', TOOL_SELF: '1', ICHOR_CPU: '', MAC_HEAT: join(dir, 'heat') } })
+    assert.equal(stdout, 'ran\n', stderr)
   }
 })
 test('a failed question about the heat gives no level', (t) => {
@@ -123,7 +147,7 @@ test('a full disk stops a new job with the reason, and the limit is a value of g
   assert.equal(run('5', 'much').stdout, 'ran\n')
 })
 test('a job that the disk stops waits behind no other job, and it holds no other job', async (t) => {
-  const { dir, job, lines, until, free, end } = machine(t)
+  const { dir, job, lines, free, end } = machine(t)
   await job('one', 'a')
   const heat = join(dir, 'heat')
   writeFileSync(heat, '3\n')
@@ -131,7 +155,7 @@ test('a job that the disk stops waits behind no other job, and it holds no other
   // Also on a hot computer, and behind a job that runs.
   const stopped = spawnSync(cpu, ['echo', 'ran'], { cwd: dir, encoding: 'utf8', env: { ...env, DISK_FREE: '4', DISK_WAIT: '1', MAC_HEAT: heat } })
   assert.deepEqual([stopped.status, stopped.stdout], [1, ''])
-  const child = spawn(cpu, ['true'], { cwd: dir, env: { ...env, DISK_FREE: '4', DISK_WAIT: '60' }, stdio: ['ignore', 'ignore', 'pipe'] })
+  const child = spawn(cpu, ['true'], { cwd: dir, env: { ...env, DISK_FREE: '4', DISK_WAIT: '600' }, stdio: ['ignore', 'ignore', 'pipe'] })
   t.after(() => child.kill('SIGKILL'))
   await new Promise((go) => child.stderr.once('data', go))
   await job('two', 'b')
@@ -152,29 +176,31 @@ test('--list shows who runs and who waits, with the folder and the command', asy
   assert.deepEqual(list(), ['No job runs or waits.'])
 })
 test('one job at a time, and a checkout with many jobs does not stop another one', async (t) => {
-  const { dir, job, lines, free, end } = machine(t)
+  const { dir, job, lines, queue, free, end } = machine(t)
   await job('many', 'a')
-  await job('many', 'b', 0.1); await job('many', 'c', 0.1)
-  const dead = await job('many', 'dead', 0.1)
+  const b = await job('many', 'b'), c = await job('many', 'c'), dead = await job('many', 'dead')
   process.kill(dead.pid, 'SIGKILL')
-  await job('one', 'x', 0.1)
+  const x = await job('one', 'x')
+  assert.deepEqual(queue().map((f) => Number(f.split('-').at(-1))), [x, b, c, dead].map((p) => p.pid)) // The last one is first.
   free()
   await end()
-  const all = order(lines())
-  assert.deepEqual(all.toSorted(), ['a', 'b', 'c', 'x'])
-  assert.notEqual(all.at(-1), 'x', all.join(' ')) // `b` and `c` can ask in the same second, so one of them can be first.
+  assert.deepEqual(order(lines()).toSorted(), ['a', 'b', 'c', 'x'])
   assert.deepEqual(readdirSync(join(dir, 'slots')), [])
 })
 
 test('the second job of a checkout moves up when the first one ends, also when others come', async (t) => {
-  const { job, lines, free, end } = machine(t)
+  const { job, lines, place, free, end } = machine(t)
   await job('two', 'a')
-  await job('two', 'b', 0)
-  for (let i = 1; i <= 6; i++) await job('other' + i, 'x' + i, 0.8)
+  const b = await job('two', 'b')
+  for (const name of ['x1', 'x2', 'x3']) await job('other' + name, name)
+  assert.equal(place(b.pid), 1)
+  free('a')
+  await until(() => lines().length === 3) // `b` or `x1` runs now.
+  await until(() => !place(b.pid))
   free()
   await end()
   const all = order(lines())
-  assert.ok(all.indexOf('b') < all.indexOf('x5'), all.join(' '))
+  assert.ok(all.indexOf('b') <= 2, all.join(' '))
 })
 
 test('a checkout in the file `last` goes behind all others', async (t) => {
@@ -182,8 +208,8 @@ test('a checkout in the file `last` goes behind all others', async (t) => {
   mkdirSync(join(dir, 'trial'))
   writeFileSync(join(dir, 'slots.last'), realpathSync(join(dir, 'trial')) + '\n')
   await job('one', 'a')
-  await job('trial', 'late', 0)
-  await job('two', 'b', 0); await job('two', 'c', 0)
+  await job('trial', 'late')
+  await job('two', 'b'); await job('two', 'c')
   free()
   await end()
   assert.equal(order(lines()).at(-1), 'late', lines().join(' '))
@@ -196,10 +222,10 @@ for (const [name, more, most] of [
   ['two jobs while the swap is large', { MAC_SWAP: '4.1' }, 2],
 ]) test(name, async (t) => {
   const calm = { MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9' }
-  const { job, lines, until, free, end } = machine(t, { ...calm, ...more })
+  const { job, lines, free, end } = machine(t, { ...calm, ...more })
   for (const name of 'abcde') await job(name, name)
   await until(() => lines().length >= most)
-  await new Promise((go) => setTimeout(go, 1500)) // One more job would start in this time.
+  await pause(1500) // One more job would start in this time.
   free()
   await end()
   let now = 0, seen = 0
@@ -255,13 +281,12 @@ test('a build with a store that is not empty is fast: three at the same time, an
   t.after(() => { for (const p of started) try { process.kill(-p.pid, 'SIGKILL') } catch {} })
   const run = (more, ...args) => { const p = spawn(cpu, args, { cwd: repo, env: { ...env, ...more }, stdio: 'ignore', detached: true }); started.push(p); return new Promise((done) => p.on('exit', done)) }
   const held = (dir) => existsSync(join(home, dir)) ? readdirSync(join(home, dir)).filter((n) => existsSync(join(home, dir, n, 'pid'))).length : 0
-  const until = async (ok) => { for (let i = 0; !ok(); i++) { assert.ok(i < 1000, 'nothing came in 20 s'); await new Promise((go) => setTimeout(go, 20)) } }
   const all = [run({}, 'tools/build', 'old', 'a'), run({}, join(repo, 'tools/build'), 'old', 'b'), run({ BLOOD_DB: db }, 'blood', 'build', 'c')]
   await until(() => held('fast') === 3)
   all.push(run({}, 'tools/build', 'old', 'd'))
   all.push(run({}, 'tools/build', 'new', 'e'), run({}, 'tools/build', 'empty', 'f'), run({}, 'blood', 'build', 'g'))
   await until(() => held('slots') === 3 && existsSync(log) && readFileSync(log, 'utf8').trim().split('\n').length === 6)
-  await new Promise((go) => setTimeout(go, 1200)) // The fourth fast build would start in this time.
+  await pause(1200) // The fourth fast build would start in this time.
   assert.equal(readFileSync(log, 'utf8').includes('+d'), false)
   assert.equal(held('fast'), 3)
   writeFileSync(join(home, 'free'), '')

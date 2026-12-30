@@ -48,7 +48,6 @@ asked=$(now_ms)
 # The name of a ticket: how many jobs of this checkout run or wait before it, the time, the process. A job counts again while it waits.
 unplaced="$slots.queue/new-$asked-$$"
 ticket=$unplaced
-echo "$PWD" > "$ticket"
 place() {
   before=$({ grep -lxF "$PWD" "$slots"/*/home; grep -lxF "$PWD" "$slots.queue"/* | sed 's|.*/[a-z0-9]*-\([0-9]*-[0-9]*\)$|\1|' | awk -v me="$asked-$$" '$0 < me'; } 2>/dev/null | wc -l)
   ! grep -qxF "$PWD" "$slots.last" 2>/dev/null || before=$((before + 5000))
@@ -57,8 +56,12 @@ place() {
 }
 busy() { for owner in $(cat "$slots"/[1-9]/pid "$main"/[1-9]/pid "$main-fast"/[1-9]/pid "$main-merge"/[1-9]/pid 2>/dev/null); do ! kill -0 "$owner" 2>/dev/null || return 0; done; return 1; }
 trap 'rm -rf "$ticket" "$slots.queue/.$$" ${mine:+"$mine"}' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+# A job that never had a place says so: a silent end looks like a fault of the job.
+unstarted() { [ -n "$mine" ] || echo "tools/cpu: stopped after $(($(date +%s) - asked / 1000)) s, before this job had a processor slot. It did not run. \`tools/cpu --list\` shows the others." >&2; }
+trap 'unstarted; exit 130' INT
+trap 'unstarted; exit 143' TERM
+echo "$PWD" > "$ticket" # After the traps, so that no signal leaves it behind.
+front() { first=$(ls "$slots.queue" | head -n 1); [ "$slots.queue/$first" = "$ticket" ]; }
 turn=0
 while [ -z "$mine" ]; do
   # Before all other waits, so that the reason comes at once. Without a place the job stops no other one: a checkout can have a lower limit for the disk.
@@ -69,13 +72,10 @@ while [ -z "$mine" ]; do
   if [ "$slots" != "$main-merge" ] && ! proof && quiet; then sleep 1; continue; fi
   [ $((turn % 4)) -ne 0 ] || { place; count=${CPU_COUNT:-$(jobs_now "$slots.busy")}; count=${count:-1}; }
   turn=$((turn + 1))
-  first=$(ls "$slots.queue" | head -n 1)
-  [ -z "$first" ] || kill -0 "${first##*-}" 2>/dev/null || { rm -f "$slots.queue/$first"; continue; }
-  [ "$slots.queue/$first" = "$ticket" ] || { sleep 0.5; continue; }
+  front || { [ -z "$first" ] || kill -0 "${first##*-}" 2>/dev/null || { rm -f "$slots.queue/$first"; continue; }; sleep 0.5; continue; }
   if [ "$(free_memory)" -lt 25 ] && busy; then sleep 1; continue; fi
-  was=$looked
   answer 2 may_start || continue
-  [ "$looked" = "$was" ] || continue # The look took time, and another ticket can be first now.
+  front || continue # The look can take time, and another ticket can be first now. A limit for that time stops all jobs of a slow computer.
   running=0
   for s in "$slots"/[1-9]; do
     owner=$(cat "$s/pid" 2>/dev/null || true)

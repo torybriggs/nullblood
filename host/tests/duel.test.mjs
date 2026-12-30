@@ -24,7 +24,7 @@ async function serve(t) {
   return { port, join }
 }
 
-test('two devices of a room get two seats and one seed, and hear each other', { timeout: 5000 }, async (t) => {
+test('two devices of a room get two seats and one seed, and hear each other', async (t) => {
   const { join } = await serve(t)
   const a = await join('x'), stranger = await join('y'), b = await join('x')
   const [one, two] = [JSON.parse(await a.next()), JSON.parse(await b.next())]
@@ -46,7 +46,7 @@ test('two devices of a room get two seats and one seed, and hear each other', { 
   assert.equal(JSON.parse(await d.next()).seat, 1)
 })
 
-test('a page of another site cannot use the relay', { timeout: 5000 }, async (t) => {
+test('a page of another site cannot use the relay', async (t) => {
   const { port } = await serve(t)
   for (const [path, origin] of [['/duel', 'https://example.com'], ['/duel', 'null'], ['//', undefined]]) {
     const headers = { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': 'eA==', ...(origin && { origin }) }

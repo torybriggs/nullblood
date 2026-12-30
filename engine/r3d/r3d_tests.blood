@@ -28,6 +28,56 @@ test "sun keeps casters before its near side" {
     assert !v.sees(500.0, 0.0, -5.0, 1.0)
 }
 
+/// Where a point of the world is in its texel, 0 to 1 to the right and up.
+priv fn in_texel(m: math.Mat4, p: math.Vec3, pixels: f32) -> math.Vec2 {
+    let at = m.mul_vec4(math.Vec4.new(p.x, p.y, p.z, 1.0))
+    let (x, y) = (at.x * pixels * 0.5, at.y * pixels * 0.5)
+    math.Vec2.new(x - x.floor(), y - y.floor())
+}
+
+test "a slow zoom moves the edges of the sun shadow only at a step" {
+    let (eye, ahead, to) = (math.Vec3.new(300.0, 6.0, -170.0), math.Vec3.new(0.6, -0.3, -0.74).normalize_or_zero(), math.Vec3.new(-0.4, 0.7, -0.5).normalize_or_zero())
+    let point = eye.add(ahead.scale(4.0))
+    for maps in 1..4 {
+        let count = maps.to_u32()
+        // The angle of the view gets smaller, or the shadows end nearer.
+        for angle in [true, false] {
+            let last: [(f32, math.Vec2); 3] = [(0.0, math.Vec2.ZERO), (0.0, math.Vec2.ZERO), (0.0, math.Vec2.ZERO)]
+            let steps: [u32; 3] = [0, 0, 0]
+            for i in 0..=100 {
+                let part = i.to_f32() / 100.0
+                let tan = if angle { std.f32.lerp(0.48, 0.23, part) } else { 0.48 }
+                let splits = cascade_splits(0.1, if angle { 80.0 } else { std.f32.lerp(80.0, 40.0, part) }, count)
+                for k in 0..maps {
+                    let (m, texel) = cascade(eye, ahead, tan * 1.78, tan, if k == 0 { 0.1 } else { splits[k - 1] * 0.85 }, splits[k], to, 2048)
+                    let at = in_texel(m, point, 2048.0)
+                    if texel != last[k].0 { steps[k] += 1 }
+                    else {
+                        let off = at.sub(last[k].1)
+                        // A point at the border of two texels can be on the other side.
+                        assert (off.x - off.x.round()).abs() < 0.05 && (off.y - off.y.round()).abs() < 0.05
+                    }
+                    last[k] = (texel, at)
+                }
+            }
+            for k in 0..maps { assert steps[k] >= 1 && steps[k] <= 10 }
+        }
+    }
+}
+
+test "a map of the sun holds its part of the view, and is at most one step too large" {
+    for i in 0..60 {
+        let far = 5.0 + i.to_f32() * 3.7
+        let (m, texel) = cascade(math.Vec3.ZERO, math.Vec3.NEG_Z, 0.8, 0.45, 0.1, far, math.Vec3.Y, 1000)
+        let corner = m.mul_vec4(math.Vec4.new(far * 0.8, far * 0.45, 0.0 - far, 1.0))
+        assert corner.x.abs() < 1.0 && corner.y.abs() < 1.0
+        let spread: f32 = 0.8 * 0.8 + 0.45 * 0.45
+        let middle = std.f32.min((0.1 + far) * 0.5 * (1.0 + spread), far)
+        let least = ((far - middle) * (far - middle) + far * far * spread).sqrt() * 1.02
+        assert texel * 500.0 >= least * 0.9999 && texel * 500.0 <= least * SUN_STEP * 1.0001
+    }
+}
+
 /// Each triangle must turn to the outside. It finds wrong winding, which culling hides.
 priv fn turns_out(s: Shape) -> bool {
     let bad: u32 = 0

@@ -1,6 +1,6 @@
 # Sound: the way of work
 
-Contents: the first steps, one sound that is alive, the level of each sound, a small speaker, a full run, the files on a slow network, what only a person can say.
+Contents: the first steps, one sound that is alive, the level of each sound, the warning that nothing hides, a small speaker, a full run, the files on a slow network, what only a person can say.
 
 The calls, the ready sounds (`jump`, `impact`, `pickup` and more: `tools/api audio Sound`), the files and the players of the music are in `docs/audio/README.md`. The best example is `games/slumberfell/sound_strike.blood`.
 
@@ -45,6 +45,27 @@ tools/listen --game slumberfell --play '4300 idle' --saved settings.music=0 --ea
 3. Put them in an order that you can defend, and change the volumes until the table has it. For a game with fights: a strike that hits, a hit on the hero, a warning, a landing, a step, the music on the way, the wind.
    A step of 3 dB is clear. A strike is 10 dB or more above a step.
 4. Take the test place out. Keep the table in the docs of the game.
+
+## The warning that nothing hides
+
+A sound for a danger that the player must hear, such as a fuse that burns down or an enemy behind them, gets `hush`. The other effects go down in 8 ms, also those that start while it plays, and they come back smoothly after it. The warning stays at its level. Two warnings do not lower each other.
+
+```blood hear
+let alarm = nullblood.audio.Sound {
+    layers: nullblood.audio.Layers.of([
+        nullblood.audio.Layer { source: .Sine, freq: 1250.0, hold: 0.08, decay: 0.1, gain: 0.7 }
+        nullblood.audio.Layer { source: .Sine, freq: 1250.0, hold: 0.08, decay: 0.1, gain: 0.7, delay: 0.16 }
+    ])
+    hush: 0.4 // 4 dB
+    duck: 0.3 // the music and the loops: 3 dB
+}
+audio.play(alarm)
+```
+
+- Use it for two or three sounds of a game, and for no hit, step or shot. If each second has one, the mix goes up and down all the time, and the player hears that and not the danger.
+- Start with 0.3 to 0.5. A larger number is a hole in the world, not a clearer warning.
+- First give the warning a place of its own: 1 to 3 kHz, where the ear and a phone are good and where your hits have little. `hush` helps a clear sound. It does not repair a dull one.
+- It works with `play` and its volume. A loop and a note with `hush` lower nothing: play a short warning again and again.
 
 ## A small speaker
 
