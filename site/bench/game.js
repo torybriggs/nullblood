@@ -68,6 +68,22 @@ function timeObjects(win, marks, slow) {
   }
 }
 
+let tellLost = () => {}
+/** Fails when the running game loses its GPU device, so its step ends at once and the record says why. A game that ends loses nothing. */
+export const lostDevice = () => new Promise((_, reject) => { tellLost = reject })
+
+/** Counts the pictures that go to the GPU. `after` counts those after the last time that the page waited for all of them. */
+function countPictures(win) {
+  const count = { sent: 0, after: 0 }, { prototype } = win.GPUQueue, { submit, onSubmittedWorkDone } = prototype
+  prototype.submit = function (list) { count.sent++; count.after++; return submit.call(this, list) }
+  prototype.onSubmittedWorkDone = function () {
+    const { sent } = count, answer = onSubmittedWorkDone.call(this)
+    answer.then(() => { count.after = count.sent - sent }, () => {})
+    return answer
+  }
+  return count
+}
+
 /**
  * Opens a game. `prepare(win)` runs before the code of the game.
  * It has one more try, because a new build can replace the files during a load.
@@ -94,13 +110,14 @@ async function openOnce(name, query, prepare) {
   const marks = {} // ms since the start of the game page.
   const objects = []
   const sounds = []
-  let memory
+  let memory, closing = false
   /**
    * The game leaves first. It would draw one more frame with things that are gone, and its last record would call that a fault of the game.
    * Then all that it made goes away. The browser would free some of it only when it collects the old page.
    */
   const close = async () => {
     note(`${name}?${query}: close`)
+    closing = true
     const win = frame.contentWindow
     if (win?.nullblood) remember(win.nullblood)
     // A frame that is only removed can keep the document alive.
@@ -139,11 +156,18 @@ async function openOnce(name, query, prepare) {
     if (win.GPUAdapter) {
       memory = trackMemory(win)
       timeObjects(win, marks, objects)
+      const pictures = countPictures(win)
       const request = win.GPUAdapter.prototype.requestDevice
       win.GPUAdapter.prototype.requestDevice = async function (...all) {
         marks.adapterMs = round(win.performance.now())
         const device = await request.apply(this, all)
         devices.push(device)
+        device.addEventListener('uncapturederror', ({ error }) => { if (messages.length < 60) messages.push(`uncaptured ${error.constructor.name}: ${error.message}`.slice(0, 600)) })
+        device.lost.then(({ reason, message }) => {
+          if (closing) return
+          const lost = { reason, message, atMs: round(win.performance.now()), ticks: win.nullblood?.perf().ticks, pictures: pictures.sent, notWaitedFor: pictures.after }
+          tellLost(Object.assign(Error(`the GPU device is lost: ${JSON.stringify(lost)}`), { lost, messages: messages.slice() }))
+        })
         marks.deviceMs = round(win.performance.now())
         return device
       }

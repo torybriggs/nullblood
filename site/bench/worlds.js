@@ -1,7 +1,8 @@
 // How large one world can be with all of it in memory. `labwide` is a 2D cave of screens and `labvast` a 3D land of lots, and the seed of
 // a page is the size. Each step has one size on a new page: a phone that stops the page names the size that was too much.
-import { intervals, measure, openGame, percentiles, round } from './game.js'
+import { intervals, lostDevice, measure, openGame, percentiles, round } from './game.js'
 import { time } from './still.js'
+import { watchWork } from './watch.js'
 
 const M = 1000000
 /** `sizes`: what a phone tries, small to large. `seed`: the size as the lab takes it. `most`: up to here, all of the world also goes in one picture. */
@@ -111,12 +112,15 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
  * The player walks through `count` places of `labplaces`, `seconds` for each. A place comes before the player is there and goes after that.
  * `rounds`: the memory each time that all kinds of places came and went one time more. `joins`: from the first work on a place until the
  * last place is gone, the longest time between two frames, the longest work of one frame, the longest time in `fetch` in one frame, the most
- * downloads that started in one frame, when the place was complete, and when its sound was here. `sound` is the state of
+ * downloads that started in one frame, when the place was complete, and when its sound was here. `slow`: each time of 25 ms or more between
+ * two frames, with the steps of the places and the work of the page in that time (`watch.js`). `sound` is the state of
  * the sound: a browser that waits for a touch has no sound here. `use(round)` can look at the process.
  */
 export async function places(count, seconds, use) {
+  let work
   const lines = [], frames = [], rounds = [], long = []
   const session = await openGame('labplaces', query('stats=0'), (win) => {
+    work = watchWork(win)
     const log = win.console.log.bind(win.console)
     win.console.log = (text) => { const [, what, n] = /^place (\w+) (\d+)$/.exec(text) ?? []; if (what) lines.push({ what, n: Number(n), at: win.performance.now() }); else log(text) }
   })
@@ -168,11 +172,16 @@ export async function places(count, seconds, use) {
       l.places = lines.filter((e) => near(e.at)).map((e) => `${e.what} ${e.n}`)
       l.files = files.filter((f) => near(f.at)).map((f) => f.name)
     }
+    // The frames that a person can see. A frame starts with `at`, and its own work is in the time after that.
+    const slow = frames.slice(1).flatMap((f, i) => {
+      const { at: from, work: ms } = frames[i]
+      return f.at - from < 25 ? [] : [{ ms: round(f.at - from), work: round(ms), places: lines.filter((l) => l.at >= from && l.at < f.at).map((l) => `${l.what} ${l.n}`), sinceBegin: round(from - (lines.findLast((l) => l.what === 'begins' && l.at <= f.at)?.at ?? from)), did: work.during(from, f.at) }]
+    })
     const m = session.memory(), { frameMs, dropped } = intervals(frames.map((f) => f.at))
     return {
       data: {
         world: { kind: 'places', size: count }, seconds, readyMs: session.load.readyMs, wasmMb: mb(m.wasm), gpuMb: mb(m.gpu), gpuPeakMb: mb(m.peak), canvasMb: mb(m.canvas), top: m.top,
-        sound: audio.state(), rounds, joins, long, crossing: { frameMs, cpuMs: percentiles(frames.map((f) => f.work)), droppedFrames: dropped.length, dropped: dropped.slice(0, 20) },
+        sound: audio.state(), rounds, joins, long, slow, crossing: { frameMs, cpuMs: percentiles(frames.map((f) => f.work)), droppedFrames: dropped.length, dropped: dropped.slice(0, 20) },
       },
       errors: [...nullblood.errors, ...joins.some((j) => !j.readyMs) ? [`${joins.filter((j) => !j.readyMs).length} places were never complete`] : []],
     }
@@ -196,8 +205,17 @@ export async function squares({ block = 1, mix = 1, loose = 0, speed = 5.6, seco
       try { return await f() } finally { win.requestAnimationFrame = real; for (const callback of held) real.call(win, callback) }
     }
     const picture = () => alone(() => time({ redraw: () => nullblood.draw(), wait: () => nullblood.idle() }))
-    /** ms of our own code for one picture, with no wait for the card. */
-    const code = () => alone(async () => { const ms = each(() => nullblood.draw()); await nullblood.idle(); return ms })
+    /** ms of our own code for one picture. The page waits for the card after a few of them: a phone lost its device after a loop with no wait. */
+    const code = () => alone(async () => {
+      const list = []
+      for (let i = 0; i < 15; i++) {
+        const from = performance.now()
+        for (let n = 0; n < 16; n++) nullblood.draw()
+        list.push((performance.now() - from) / 16)
+        await nullblood.idle()
+      }
+      return percentiles(list).p50
+    })
     tune({ speed: 0, block, mix, loose, hold: 1 })
     await sleep(2500) // One square for each frame, and about 70 to 100 squares.
     const hiddenMs = await code(), hiddenGpuMs = await picture()
@@ -235,6 +253,28 @@ export async function squares({ block = 1, mix = 1, loose = 0, speed = 5.6, seco
       },
       errors: [...nullblood.errors],
     }
+  } finally { await session.close() }
+}
+
+/**
+ * Sends pictures in one turn of the page and does not wait for the card, as a wrong test did. It shows what a phone does then. No game does
+ * this: the browser gives the next frame when the card has room. `lost` is the answer of the browser, if it took the device away.
+ */
+export async function flood(most) {
+  const session = await openGame('labsquares', query('stats=0')), lost = lostDevice().catch((e) => e.lost)
+  try {
+    const { nullblood, win } = session
+    for (const [name, value] of Object.entries({ speed: 0, hold: 1 })) nullblood.tune(name, value)
+    await sleep(2500)
+    win.requestAnimationFrame = () => 0
+    await sleep(50)
+    await nullblood.idle()
+    const from = performance.now()
+    let pictures = 0, stopped
+    try { for (; pictures < most; pictures++) nullblood.draw() } catch (e) { stopped = e.message }
+    const cpuMs = round(performance.now() - from)
+    const answer = await Promise.race([lost, nullblood.idle().then(() => undefined, () => lost), sleep(15000).then(() => 'no answer in 15 s')])
+    return { data: { most, pictures, stopped, cpuMs, allMs: round(performance.now() - from), lost: answer, messages: session.messages().slice(-5) } }
   } finally { await session.close() }
 }
 

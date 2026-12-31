@@ -38,6 +38,11 @@ const OP_COMPILE_REST: u32 = 28
 const OP_NEED: u32 = 29
 const OP_LETTERS: u32 = 30
 const OP_STOP: u32 = 31
+const OP_OPEN_PICTURE: u32 = 32
+const OP_PICTURE_ROWS: u32 = 33
+const OP_CLOSE_PICTURE: u32 = 34
+const OP_BLOCKS: u32 = 35
+const OP_COMPILED: u32 = 36
 
 // What `OP_CREATE` makes. The order is the `CREATE` list in `host/gpu.js`.
 const NEW_BUFFER: u32 = 0
@@ -106,6 +111,8 @@ pub struct Caps {
     pub direct_draws: bool = false
     /// A phone or a tablet. Its browser stops a page that takes too much memory.
     pub handheld: bool = false
+    /// Textures can have the BC formats. All computers have them, and some phones.
+    pub bc: bool = false
     /// Invocations in one compute workgroup, and the bytes that they share.
     pub workgroup_invocations: u32 = 256
     pub workgroup_bytes: u32 = 16384
@@ -124,7 +131,7 @@ pub fn Caps.from_words(w: [u32]) -> Caps {
     Caps {
         indirect_first_instance: w[0] & 1 != 0, float32_filterable: w[0] & 2 != 0, rg11b10_target: w[0] & 4 != 0
         shader_f16: w[0] & 8 != 0, subgroups: w[0] & 16 != 0, sample_shading: w[0] & 32 != 0, software: w[0] & 64 != 0, direct_draws: w[0] & 128 != 0
-        handheld: w[0] & 256 != 0
+        handheld: w[0] & 256 != 0, bc: w[0] & 512 != 0
         workgroup_invocations: w[1], workgroup_bytes: w[2], storage_buffers_per_stage: w[3]
         storage_binding_bytes: w[4], texture_size: w[5], color_bytes_per_sample: w[6], textures_per_stage: w[7]
     }
@@ -204,6 +211,14 @@ pub fn Gpu.need(mut g: Gpu, pipeline: RenderPipeline) { g.emit(OP_NEED, [pipelin
 
 /// `false`: no pipeline that no frame waits for compiles now. A compile can hold up the frames in Safari, so play turns it off.
 pub fn Gpu.compile_rest(mut g: Gpu, on: bool) { g.emit(OP_COMPILE_REST, [if on { 1 } else { 0 }]) }
+
+/// Compiles a pipeline, and no frame waits for it. `result` gives one word when it is there. Until then, do not draw with it, or the frame waits.
+fn Gpu.compiled(mut g: Gpu, pipeline: u32) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit(OP_COMPILED, [id, pipeline])
+    Readback { id }
+}
 
 /// A render pass is an object too: `begin` then costs one word and no garbage in JavaScript.
 /// Its label names it in the GPU times of `nullblood.perf()`.
@@ -317,6 +332,31 @@ pub fn Gpu.load_part(mut g: Gpu, texture: Texture, layer: u32, file: str, offset
     g.next_id += 1
     g.emit_text(OP_LOAD_PART, [id, texture.id, layer, offset, bytes], file)
     Readback { id }
+}
+
+/// Opens a late picture of `width` x `height` in the host, and puts its first `rows` rows in level 0 of `strip`. `result` gives one word when they
+/// are there: 1, or 0 for a bad picture. The id of the answer is the name of the open picture. The host decodes one late picture at a time.
+fn Gpu.open_picture(mut g: Gpu, file: str, width: u32, height: u32, strip: Texture, rows: u32) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit_text(OP_OPEN_PICTURE, [id, width, height, strip.id, rows], file)
+    Readback { id }
+}
+
+/// Puts the next rows of an open picture in its strip.
+fn Gpu.picture_rows(mut g: Gpu, picture: u32) -> Readback {
+    let id = g.next_id
+    g.next_id += 1
+    g.emit(OP_PICTURE_ROWS, [id, picture])
+    Readback { id }
+}
+
+/// Frees an open picture. An answer that is still on its way does not come. After its last rows a picture is closed already.
+fn Gpu.close_picture(mut g: Gpu, picture: u32) { g.emit(OP_CLOSE_PICTURE, [picture]) }
+
+/// Copies the blocks of one level from a buffer to a packed texture. `width` and `height` are full blocks, in texels.
+fn Gpu.copy_to_texture(mut g: Gpu, from: Buffer, offset: u32, bytes_per_row: u32, to: Texture, level: u32, width: u32, height: u32) {
+    g.emit(OP_BLOCKS, [from.id, offset, bytes_per_row, to.id, level, width, height])
 }
 
 /// Asks the host to draw a letter or a word with `size` texels for each em, and the distance to its edge for `margin` texels

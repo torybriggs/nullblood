@@ -262,6 +262,7 @@ typedef struct Answer {
     uint32_t layer, offset, bytes;
     bool gone;         // The game destroyed `texture` before the picture came.
     float advance;     // Or letters with no ink, and their width.
+    uint32_t picture, good; // Or rows of an open picture with this name, and 1 if they are there.
 } Answer;
 static Answer *answers, **answers_end = &answers;
 static char assets[2048];
@@ -295,6 +296,48 @@ void gpu_put(WGPUTexture texture, uint32_t layer, const Picture *p) {
     WGPUTexelCopyBufferLayout layout = {.bytesPerRow = p->width * 4, .rowsPerImage = p->height};
     WGPUExtent3D size = {p->width, p->height, 1};
     wgpuQueueWriteTexture(queue, &to, p->rgba, (size_t)p->width * p->height * 4, &layout, &size);
+}
+
+/// The large pictures whose rows the game asks for (`Gpu.open_picture`). The name is the id of the first answer.
+typedef struct Opened { struct Opened *next; uint32_t name, strip, rows, y; Picture p; } Opened;
+static Opened *opened;
+
+static void close_picture(uint32_t name) {
+    for (Opened **at = &opened; *at; at = &(*at)->next) {
+        Opened *it = *at;
+        if (it->name != name) continue;
+        *at = it->next;
+        free(it->p.rgba);
+        free(it);
+        return;
+    }
+}
+
+/// Puts the next rows of an open picture in its strip. The answer comes with the next picture of the game.
+static void put_rows(uint32_t id, uint32_t name, WGPUTexture strip) {
+    Opened *it = opened;
+    while (it && it->name != name) it = it->next;
+    Answer *a = later(id);
+    a->picture = name;
+    if (!it || !strip) return;
+    uint32_t high = SDL_min(it->rows, it->p.height - it->y);
+    Picture part = {.width = it->p.width, .height = high, .rgba = it->p.rgba + (size_t)it->y * it->p.width * 4};
+    gpu_put(strip, 0, &part);
+    a->good = 1;
+    if ((it->y += high) >= it->p.height) close_picture(name);
+}
+
+static void open_picture(uint32_t id, uint32_t width, uint32_t height, uint32_t strip, uint32_t rows, const char *file) {
+    size_t size;
+    uint8_t *bytes = load(file, &size);
+    if (!bytes) return;
+    Picture p;
+    if (picture_decode(bytes, size, width, height, &p)) {
+        Opened *it = malloc(sizeof *it);
+        *it = (Opened){.next = opened, .name = id, .strip = strip, .rows = rows, .p = p};
+        opened = it;
+    } else host_fail("assets/%s is not a picture", file);
+    SDL_free(bytes);
 }
 
 static void put_file(WGPUTexture texture, uint32_t layer, const char *file) {
@@ -347,7 +390,8 @@ void gpu_deliver(bool wait) {
         if (a->buffer && !a->mapped) { at = &a->next; continue; }
         *at = a->next;
         if (!*at) answers_end = at;
-        if (a->file) answer_file(a);
+        if (a->picture) game_result(a->id, &a->good, 1);
+        else if (a->file) answer_file(a);
         else if (a->advance) {
             uint32_t words[4] = {0};
             memcpy(words + 1, &a->advance, 4);
@@ -456,7 +500,7 @@ static WGPURenderPassEncoder begin_render(uint32_t id) {
 }
 
 /// The number of operands that a command needs at least. A text has its length as its last operand.
-static const uint8_t OPERANDS[32] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1};
+static const uint8_t OPERANDS[37] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1, 6, 2, 1, 7, 2};
 
 static bool left_out(uint32_t id) { return id < link_count && links[id].shared && links[id].shared->left_out; }
 
@@ -597,6 +641,39 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
                 part->file = text_copy(u + i + 6);
                 break;
             }
+            case 36: { Answer *there = later(a); there->picture = there->good = 1; break; } // No pipeline is late here. No picture has the name 1.
+            case 32: { // Also in a pass: nothing reads the new strip yet.
+                char *file = text_copy(u + i + 6);
+                open_picture(a, b, c, d, u[i + 5], file);
+                put_rows(a, a, get(d, TEXTURE));
+                free(file);
+                break;
+            }
+            case 33: {
+                UPLOAD()
+                Opened *it = opened;
+                while (it && it->name != b) it = it->next;
+                put_rows(a, b, it ? get(it->strip, TEXTURE) : NULL);
+                break;
+            }
+            case 34:
+                close_picture(a);
+                for (Answer **at = &answers; *at;) {
+                    Answer *old = *at;
+                    if (old->picture != a) { at = &old->next; continue; }
+                    *at = old->next;
+                    if (!*at) answers_end = at;
+                    forget(old);
+                }
+                break;
+            case 35: {
+                WGPUTexture texture = get(d, TEXTURE);
+                if (!(buffer = get(a, BUFFER)) || !texture) break;
+                WGPUTexelCopyBufferInfo from = {.layout = {.offset = b, .bytesPerRow = c, .rowsPerImage = WGPU_COPY_STRIDE_UNDEFINED}, .buffer = buffer};
+                WGPUTexelCopyTextureInfo to = {.texture = texture, .mipLevel = u[i + 5], .aspect = WGPUTextureAspect_All};
+                wgpuCommandEncoderCopyBufferToTexture(open_encoder(), &from, &to, &(WGPUExtent3D){u[i + 6], u[i + 7], 1});
+                break;
+            }
             case 31: text = text_at(u + i + 1, &size); host_stop("%.*s", (int)size, text); gpu_cut(); break;
             case 28: case 29: break; // No pipeline is late here.
             // Letters that the font of the engine does not have. This host has no fonts, so it answers "no ink" and half of the size as the width.
@@ -632,6 +709,7 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
 void gpu_reset(void) {
     if (!device) return;
     wgpuDevicePoll(device, true, NULL); // Each callback has its answer until then.
+    while (opened) close_picture(opened->name);
     while (answers) { Answer *a = answers; answers = a->next; forget(a); }
     answers_end = &answers;
     for (uint32_t id = 0; id < link_count; id++) {
@@ -705,6 +783,8 @@ bool gpu_open(void *window, bool can_read, bool timed) {
         features[count++] = optional[i];
         caps[0] |= 1u << i;
     }
+    // The bits 5 to 8 are facts with no feature name.
+    if (wgpuAdapterHasFeature(adapter, WGPUFeatureName_TextureCompressionBC)) { features[count++] = WGPUFeatureName_TextureCompressionBC; caps[0] |= 1u << 9; }
     bool asked = SDL_getenv("NULLBLOOD_GPU_TIME") != NULL;
     timed = timed || asked;
     if (timed && !wgpuAdapterHasFeature(adapter, WGPUFeatureName_TimestampQuery)) { if (asked) host_fail("this GPU gives no times"); timed = false; }

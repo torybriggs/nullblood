@@ -1,0 +1,112 @@
+/// A relief of real blocks wears one large painting: each block shows the part that is at its place in the world, and the light and the shadows
+/// of the scene fall on it. A second painting with soft edges stands in front, on glass. With `World.again` the wall gets a new painting in the same look.
+namespace labpaint
+
+/// The painting covers this part of the world, in meters. `PAINTED` has the same numbers.
+const WIDE: f32 = 16.0
+const HIGH: f32 = 9.0
+
+/// The painting is clear until it comes, so its alpha tells when it is there. Until then the blocks are gray.
+const PAINTED: str = r"
+@group(2) @binding(0) var painting: texture_2d<f32>;
+@group(2) @binding(1) var smooth_clamp: sampler;
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let size = vec2f(16, -9); // Down in the painting is down in the world.
+    let c = textureSampleGrad(painting, smooth_clamp, in.world.xy / size + vec2f(0.5, 1), in.world_dx.xy / size, in.world_dy.xy / size);
+    (*s).color = mix(vec3f(0.2), c.rgb, c.a);
+}
+"
+const GLASS: str = r"
+@group(2) @binding(0) var painting: texture_2d<f32>;
+@group(2) @binding(1) var smooth_clamp: sampler;
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let c = textureSampleGrad(painting, smooth_clamp, in.uv, in.uv_dx, in.uv_dy);
+    (*s).color = c.rgb;
+    (*s).alpha = c.a;
+}
+"
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    paintings: nullblood.gfx.Paintings
+    wall: nullblood.gfx.Painting
+    creature: nullblood.gfx.Painting
+    painted: nullblood.r3d.Look
+    layout: nullblood.gfx.BindLayout
+    clamp: nullblood.gfx.Sampler
+    /// It does nothing. `load` and `free` work also in a pass, in both hosts.
+    pass: nullblood.gfx.ComputePass
+    /// The next painting of the wall. The old one stays on it until this one is there.
+    next: Option<nullblood.gfx.Painting> = .None
+    turn: u64 = 0
+    told: bool = false
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        s.sun = nullblood.r3d.Sun { to: v(-0.5, 0.6, 0.6), color: v(1.0, 0.95, 0.88), power: 4.0, reach: 30.0 }
+        let paintings = nullblood.gfx.Paintings.open(mut g, if w.plain { .Plain } else { .Best })
+        let wall = paintings.load(mut g, "wall.webp", 2048, 1152)
+        let creature = paintings.load(mut g, "creature.webp", 512, 464)
+        let white = s.material(nullblood.r3d.Material { color: math.Vec3.ONE, rough: 0.9 })
+        let clamp = g.sampler(nullblood.gfx.SamplerDesc { label: "painting", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge", max_anisotropy: 4 })
+        let layout = painting_layout(mut g, "wall")
+        let group = bound(mut g, layout, clamp, wall)
+        let painted = s.look(mut g, PAINTED, false, .Some(layout), .Some(group))
+        let block = s.mesh(nullblood.r3d.box(1.0, 1.0, 1.0, 0.04))
+        let blocks: Vec<nullblood.r3d.Instance> = []
+        for y in 0..HIGH.to_u32() { for x in 0..WIDE.to_u32() {
+            let deep = ((x * 7 + y * 5) % 4).to_f32() * 0.15
+            blocks.push(nullblood.r3d.Instance { at: v(x.to_f32() + 0.5 - WIDE * 0.5, y.to_f32() + 0.5, deep), material: white })
+        } }
+        let _ = s.group(block, blocks, painted)
+        let clear = painting_layout(mut g, "glass")
+        let figure = bound(mut g, clear, clamp, creature)
+        let glass = s.look(mut g, GLASS, true, .Some(clear), .Some(figure))
+        let up = math.Quat.from_axis_angle(math.Vec3.X, std.f32.PI * 0.5)
+        let _ = s.place(s.mesh(nullblood.r3d.plane(3.3, 3.0)), nullblood.r3d.Instance { at: v(0.0, 3.0, 2.0), turn: up, material: white }, glass, false)
+        Picture { s: move s, paintings: move paintings, wall, creature, painted, layout, clamp, pass: g.compute_pass("ask") }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.s.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, _alpha: f32) {
+        p.paintings.update(mut g)
+        if !p.told && p.paintings.ready(p.wall) && p.paintings.ready(p.creature) {
+            p.told = true
+            g.log("both paintings are there, packed ${p.paintings.packed()}")
+        }
+        if w.again > 0 && w.tick / w.again.to_u64() != p.turn {
+            p.turn = w.tick / w.again.to_u64()
+            g.begin_compute(p.pass)
+            if p.next is .Some(late) { p.paintings.free(mut g, late) } // It is still on its way.
+            g.log("a new painting is on its way")
+            p.next = .Some(if w.large > 0.5 { p.paintings.load(mut g, "wall.webp", 4620, 2600) } else if p.turn % 2 == 0 { p.paintings.load(mut g, "wall.webp", 2048, 1152) } else { p.paintings.load(mut g, "creature.webp", 512, 464) })
+            g.end()
+        }
+        if p.next is .Some(new) && p.paintings.ready(new) {
+            p.s.regroup(p.painted, bound(mut g, p.layout, p.clamp, new))
+            p.paintings.free(mut g, p.wall)
+            p.wall = new
+            p.next = .None
+            g.log("the wall has a new painting")
+        }
+        p.s.camera = nullblood.r3d.Camera { eye: v(0.0, 4.5, w.far), target: v(0.0, 4.5, 0.0), fov: 0.9 }
+        p.s.time = w.tick.to_f32() * nullblood.DT
+        p.s.draw(mut g)
+    }
+}
+
+/// The resources of a look with a painting. Each look needs a layout of its own, because looks with one layout share one group.
+priv fn painting_layout(mut g: nullblood.gfx.Gpu, name: str) -> nullblood.gfx.BindLayout {
+    g.bind_layout("painting $name", [
+        nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float"), nullblood.gfx.Slot.sampler(1, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+    ])
+}
+
+priv fn bound(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, clamp: nullblood.gfx.Sampler, it: nullblood.gfx.Painting) -> nullblood.gfx.BindGroup {
+    g.bind_group("painting", layout, [nullblood.gfx.Bind.view(0, it.view), nullblood.gfx.Bind.sampler(1, clamp)])
+}

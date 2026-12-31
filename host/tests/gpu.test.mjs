@@ -123,10 +123,10 @@ function maker(options) {
   for (const m of ['createTexture', 'createBindGroupLayout', 'createPipelineLayout', 'createBindGroup', 'createRenderPipeline']) device[m] = object(m)
   const waiting = []
   device.createRenderPipelineAsync = (desc) => new Promise((done) => waiting.push(() => done(object('async')(desc))))
-  const errors = []
-  const host = createDecoder(device, null, (e) => errors.push(e), () => {}, { timing: false, ...options })
+  const errors = [], delivered = []
+  const host = createDecoder(device, null, (e) => errors.push(e), (id) => delivered.push(id), { timing: false, ...options })
   const run = (...commands) => { const u = new Uint32Array(commands.flat()); host.run(u.buffer, 0, u.length, 0, 0) }
-  return { device, host, run, made, waiting, errors }
+  return { device, host, run, made, waiting, errors, delivered }
 }
 const ref = (id) => ({ $: id })
 const destroy = (id) => [(2 << 8) | 2, id]
@@ -384,6 +384,33 @@ test('a frame waits for a pipeline that it only names', async () => {
   assert.deepEqual(f.errors, [])
 })
 
+test('the game can wait for a pipeline while its frames go on', async () => {
+  const f = drawer()
+  const compiled = (id, of) => [(3 << 8) | 36, id, of]
+  await f.host.load(() => f.run(f.pass, f.pipeline(2, 'later'), f.pipeline(3, 'other')))
+  f.run([(2 << 8) | 28, 0], compiled(10, 2), compiled(11, 2))
+  assert.equal(f.host.waits(), false)
+  assert.equal(f.waiting.length, 1, 'it compiles now, one time, also during play')
+  await settle()
+  assert.deepEqual([f.delivered.length, f.host.loads()], [0, true], 'no answer yet, and a capture waits')
+  f.waiting[0]()
+  await settle(); await settle()
+  assert.deepEqual(f.delivered, [10, 11])
+  f.run(f.use(2))
+  assert.deepEqual([f.used, f.host.waits(), f.host.loads()], [['later'], false, false])
+  f.run(compiled(12, 2))
+  assert.equal(f.delivered.length, 2, 'never in the call from the game')
+  await settle()
+  assert.deepEqual(f.delivered, [10, 11, 12])
+  // A new game gets no answer of the old one.
+  f.run(compiled(13, 3))
+  f.host.reset()
+  f.waiting[1]()
+  await settle(); await settle()
+  assert.equal(f.delivered.length, 3)
+  assert.deepEqual(f.errors, [])
+})
+
 test('no pipeline of the rest starts during play, but a full finish compiles them all', async () => {
   const f = drawer()
   await f.host.load(() => f.run(f.pass, f.pipeline(4, 'a'), f.pipeline(5, 'b'), f.pipeline(6, 'c')))
@@ -493,6 +520,75 @@ test('a late picture does not stop the game, takes a part of each frame, and lea
   await next()
   assert.deepEqual(answers.slice(4), [[15, 1]])
   assert.deepEqual(log.slice(6), [[0, 0, 1, 1024, 1024]])
+})
+
+test('a large picture gives its rows when the game asks, and a closed or bad one leaves nothing', async () => {
+  const log = [], answers = [], errors = [], frames = []
+  let open = 0, asked = 0
+  globalThis.requestAnimationFrame = (f) => frames.push(f)
+  globalThis.fetch = async (path) => {
+    asked++
+    if (path === 'assets/late.png') return new Promise(() => {})
+    return path === 'assets/no.png' ? { ok: false, status: 404 } : { ok: true, blob: async () => ({ bad: path === 'assets/bad.png' }) }
+  }
+  globalThis.createImageBitmap = async (file, how) => {
+    if (file.bad) throw Error('no picture')
+    open++
+    return { width: how.resizeWidth ?? 4, height: how.resizeHeight ?? 4, close: () => open-- }
+  }
+  const device = {
+    pushErrorScope() {}, popErrorScope: async () => null,
+    createTexture: ({ size }) => ({ width: size.width, height: size.height, destroy() {} }),
+    createCommandEncoder: () => ({ finish() {}, copyBufferToTexture: (from, to, size) => log.push(['blocks', from.offset, from.bytesPerRow, to.mipLevel, ...size]) }),
+    createBuffer: () => ({ destroy() {} }),
+    queue: { submit() {}, copyExternalImageToTexture: ({ origin: from }, { origin }, size) => log.push([from[1], origin?.[1] ?? 0, ...size]) },
+  }
+  const host = createDecoder(device, null, (e) => errors.push(e), (id, b) => answers.push([id, new Uint32Array(b)[0]]), { timing: false })
+  const name = (word) => { const w = new Uint32Array(2); new Uint8Array(w.buffer).set(new TextEncoder().encode(word)); return [word.length, ...w] }
+  const picture = (id, word) => [(9 << 8) | 32, id, 1024, 640, 2, 256, ...name(word)]
+  const more = (id, of) => [(3 << 8) | 33, id, of], close = (of) => [(2 << 8) | 34, of]
+  const run = (...c) => { const u = new Uint32Array(c.flat()); host.run(u.buffer, 0, u.length, 0, 0) }
+  const next = async () => { await settle(); for (const f of frames.splice(0)) f(); await settle(); await settle() }
+  host.limit()
+
+  run(create(2, 1, { label: 'strip', size: { width: 1024, height: 256 } }), picture(10, 'wall.png'), picture(20, 'wall.png'))
+  await next()
+  assert.deepEqual([log, answers, open], [[[0, 0, 1024, 256]], [[10, 1]], 1])
+  await next()
+  assert.equal(log.length, 1, 'the next rows wait for the game')
+  assert.equal(open, 1, 'the second picture waits for the end of the first')
+  run(more(11, 10)); await next()
+  run(more(12, 10)); await next()
+  assert.deepEqual(log.slice(1, 3), [[256, 0, 1024, 256], [512, 0, 1024, 128]])
+  assert.deepEqual(answers.slice(1, 3), [[11, 1], [12, 1]])
+  // It closed itself, so the second one is there now. The game closes that one in the middle.
+  await next()
+  assert.deepEqual(answers[3], [20, 1])
+  run(more(21, 20), close(20)); await next(); await next()
+  assert.deepEqual([answers.length, open, host.loads()], [4, 0, false], 'no answer after the close, and no picture')
+  run(more(22, 20), close(20)); await next()
+  assert.equal(answers.length, 4)
+
+  // A bad file, and one that is not there: both answer 0, and the line goes on.
+  run(picture(30, 'bad.png'), picture(40, 'no.png'), picture(50, 'wall.png'))
+  for (let i = 0; i < 5; i++) await next()
+  assert.deepEqual(answers.slice(4), [[30, 0], [40, 0], [50, 1]])
+  assert.match(errors.join(), /bad.png: no picture.*no.png: status 404/)
+  // A download that never ends holds the next picture back only until the game closes it.
+  run(close(50), picture(60, 'late.png'), picture(70, 'wall.png'))
+  for (let i = 0; i < 3; i++) await next()
+  assert.equal(answers.length, 7)
+  run(close(60)); await next()
+  assert.deepEqual(answers.slice(7), [[70, 1]])
+  // A new run frees what was open. A picture that is closed before its turn is no download.
+  const before = asked
+  run(picture(80, 'wall.png'), close(80)); await next(); await next()
+  assert.equal(asked, before)
+  host.reset(); await next()
+  assert.equal(open, 0)
+
+  run(create(2, 1, { label: 'large', size: { width: 1024, height: 640 } }), create(3, 0, { label: 'blocks', size: 4, usage: 4 }), [(8 << 8) | 35, 3, 512, 4096, 2, 1, 512, 320])
+  assert.deepEqual(log.at(-1), ['blocks', 512, 4096, 1, 512, 320])
 })
 
 test('with helpers the page compiles a pipeline after its worker, and `finish` ends the helpers', async () => {

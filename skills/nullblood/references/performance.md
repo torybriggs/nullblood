@@ -102,6 +102,9 @@ To compare two versions:
 
 Change one thing, measure, keep it or take it back. To find the expensive part, take parts away one at a time.
 
+- **Your own loop of pictures must wait for the GPU.** The host draws one picture in each frame of the browser, so a normal game does not need this. A page or a script
+  that calls `nullblood.draw()` in a loop does: use `await nullblood.idle()` after each 16 pictures. A loop with no wait sent 3,751 pictures, and a modern
+  iPhone took the graphics device away.
 - **The Mac does not predict the phone.** Safari on the Mac is nearer to it than Chrome. Only a phone gives phone numbers: `/bench/` on the address of `tools/serve`, and
   `tools/phone` prints its results. Ask the person with the phone to run it, and say what to press.
 - **A slow place in a visit on the phone:** `tools/phone --replay` plays the newest visit again on the Mac, tick by tick, and gives the time of each pass and the place each 10 s.

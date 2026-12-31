@@ -1,0 +1,138 @@
+namespace nullblood.gfx
+
+/// The pipelines are compiled here.
+priv fn studio(bc: bool) -> (Gpu, Paintings) {
+    let (gpu, paintings) = cold(bc)
+    paintings.next(mut gpu)
+    compile(mut paintings, mut gpu)
+    gpu.clear()
+    (move gpu, move paintings)
+}
+
+priv fn cold(bc: bool) -> (Gpu, Paintings) {
+    let gpu = Gpu.new(100, 100, 1)
+    gpu.caps.bc = bc
+    let paintings = Paintings.open(mut gpu)
+    gpu.clear()
+    (move gpu, move paintings)
+}
+
+fn compile(mut p: Paintings, mut gpu: Gpu) {
+    for it in p.compiles { gpu.deliver(it.id, [1]) }
+    p.update(mut gpu)
+}
+
+/// Answers the load that runs, and gives the picture one frame.
+fn answer(mut p: Paintings, mut gpu: Gpu, word: u32) {
+    let .Some(job) = p.job else { assert false; return }
+    gpu.deliver(job.answer.id, [word])
+    p.update(mut gpu)
+}
+
+/// How many commands of this kind the game gave since the last `clear`.
+fn given(gpu: Gpu, op: u32) -> u32 {
+    let (at, found): (u64, u32) = (0, 0)
+    while at < gpu.words.len() {
+        if gpu.words[at] & 255 == op { found += 1 }
+        at += (gpu.words[at] >> 8).to_u64()
+    }
+    found
+}
+
+test "a painting is ready after its last rows, and all of its blocks go to the texture in that frame" {
+    for bc in [true, false] {
+        let (gpu, p) = studio(bc)
+        assert p.packed() == bc
+        let it = p.load(mut gpu, "cliff.webp", 1024, 640)
+        for _ in 0..2 {
+            answer(mut p, mut gpu, 1)
+            assert !p.ready(it) && given(gpu, OP_BLOCKS) == 0 && given(gpu, OP_DESTROY) == 0
+        }
+        assert given(gpu, OP_PICTURE_ROWS) == 2
+        answer(mut p, mut gpu, 1)
+        // The strip, the blocks and the sizes go away in the same frame.
+        assert p.ready(it) && !p.bad(it) && given(gpu, OP_BLOCKS) == 7 && given(gpu, OP_DESTROY) == 3 && given(gpu, OP_CLOSE_PICTURE) == 1
+        assert p.job is .None
+    }
+}
+
+test "a load waits until both pipelines are compiled, so no frame waits for them" {
+    let (gpu, p) = cold(true)
+    let it = p.load(mut gpu, "cliff.webp", 64, 64)
+    assert given(gpu, OP_COMPILED) == 2 && p.compiles.len() == 2
+    let first = p.compiles[0].id
+    gpu.deliver(first, [1])
+    p.update(mut gpu)
+    p.update(mut gpu)
+    // A second load asks for no compile, and it does not start.
+    let other = p.load(mut gpu, "cave.webp", 64, 64)
+    assert given(gpu, OP_COMPILED) == 2 && given(gpu, OP_OPEN_PICTURE) == 0 && given(gpu, OP_PIPELINE) == 0
+    compile(mut p, mut gpu)
+    assert given(gpu, OP_OPEN_PICTURE) == 1 && given(gpu, OP_PIPELINE) == 0
+    answer(mut p, mut gpu, 1)
+    answer(mut p, mut gpu, 1)
+    assert p.ready(it) && p.ready(other)
+}
+
+test "a painting that this device cannot have is bad, and the next one loads" {
+    for bc in [true, false] {
+        let (gpu, p) = studio(bc)
+        // Too long for a texture. As rgba8, the second one is also too large for a storage buffer.
+        let (long, large) = (p.load(mut gpu, "long.webp", 8256, 64), p.load(mut gpu, "large.webp", 8192, 4096))
+        assert p.bad(long) && !p.ready(long) && p.bad(large) == !bc
+        assert given(gpu, OP_LOG) == (if bc { 1 } else { 2 }) && given(gpu, OP_OPEN_PICTURE) == (if bc { 1 } else { 0 })
+        p.free(mut gpu, large)
+        p.free(mut gpu, long)
+        let small = p.load(mut gpu, "small.webp", 64, 64)
+        answer(mut p, mut gpu, 1)
+        assert p.ready(small)
+    }
+}
+
+test "`close` frees all paintings and ends the load that runs" {
+    let (gpu, p) = studio(true)
+    let _ = p.load(mut gpu, "a.webp", 1024, 640)
+    let _ = p.load(mut gpu, "b.webp", 64, 64)
+    p.close(mut gpu)
+    assert given(gpu, OP_DESTROY) == 5 && given(gpu, OP_CLOSE_PICTURE) == 1 && p.list.is_empty() && p.job is .None
+    let again = p.load(mut gpu, "a.webp", 64, 64)
+    answer(mut p, mut gpu, 1)
+    assert p.ready(again)
+}
+
+test "one painting loads at a time, and a bad file does not stop the others" {
+    let (gpu, p) = studio(true)
+    let (a, b, c) = (p.load(mut gpu, "a.webp", 64, 64), p.load(mut gpu, "b.webp", 64, 64), p.load(mut gpu, "c.webp", 64, 64))
+    assert given(gpu, OP_OPEN_PICTURE) == 1
+    answer(mut p, mut gpu, 1)
+    assert p.ready(a) && !p.ready(b) && given(gpu, OP_OPEN_PICTURE) == 2
+    let blocks = given(gpu, OP_BLOCKS)
+    answer(mut p, mut gpu, 0)
+    assert p.bad(b) && !p.ready(b) && given(gpu, OP_BLOCKS) == blocks && given(gpu, OP_DESTROY) == 6
+    answer(mut p, mut gpu, 1)
+    assert p.ready(c) && !p.bad(c)
+}
+
+test "the game can free a painting while it waits, in the middle of its load, and after it" {
+    let (gpu, p) = studio(true)
+    let (a, b, c) = (p.load(mut gpu, "a.webp", 1024, 640), p.load(mut gpu, "b.webp", 64, 64), p.load(mut gpu, "c.webp", 64, 64))
+    p.free(mut gpu, b)
+    assert given(gpu, OP_DESTROY) == 1
+    answer(mut p, mut gpu, 1)
+    // The answer for the next rows is there already. It must not count for the next painting.
+    let .Some(job) = p.job else { assert false; return }
+    gpu.deliver(job.answer.id, [1])
+    p.free(mut gpu, a)
+    assert given(gpu, OP_DESTROY) == 5 && given(gpu, OP_CLOSE_PICTURE) == 1 && given(gpu, OP_BLOCKS) == 0 && gpu.results.is_empty()
+    p.update(mut gpu)
+    assert !p.ready(a) && !p.ready(b) && !p.ready(c)
+    answer(mut p, mut gpu, 1)
+    assert p.ready(c)
+    p.free(mut gpu, c)
+    assert !p.ready(c) && p.list.is_empty() && p.job is .None && given(gpu, OP_DESTROY) == 9
+}
+
+test "the levels end at 1/64 of the size, or at 4 texels" {
+    assert painting_levels(4620, 2600) == 7 && painting_levels(256, 256) == 7
+    assert painting_levels(128, 128) == 6 && painting_levels(4096, 64) == 5 && painting_levels(4, 4) == 1
+}

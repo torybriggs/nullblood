@@ -263,6 +263,12 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
   const late = createLate()
   let line = Promise.resolve() // One late picture after the other, so only one is in memory as texels.
 
+  /** The bytes of a picture file, when its turn comes. Nothing if nobody needs it then. */
+  const downloaded = (name, live) => download().then(() => live() && fetch(`assets/${name}`)).then((answer) => {
+    if (answer && !answer.ok) throw Error(`status ${answer.status}`)
+    return answer && answer.blob()
+  })
+
   /** Copies a decoded picture, a part in each frame of play. The answer is true if all of it is there. */
   async function putRows(image, texture, layer, live) {
     const rows = Math.max(1, Math.floor(TEXELS / texture.width)), size = [texture.width, texture.height]
@@ -295,10 +301,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     const live = () => started === epoch && objects[to] === texture // The game can destroy it during the wait.
     const wrong = (e) => { if (started === epoch) fail(`assets/${name}: ${e.message}`) }
     const bytes = size ? file(name).done.then(() => files.get(name).content && new Blob([new Uint8Array(files.get(name).content, offset, size)])).catch(wrong)
-      : download().then(() => live() && fetch(`assets/${name}`)).then((answer) => {
-        if (answer && !answer.ok) throw Error(`status ${answer.status}`)
-        return answer && answer.blob()
-      }).catch(wrong)
+      : downloaded(name, live).catch(wrong)
     const work = line.then(async () => {
       const source = await bytes
       const image = source && live() ? await late.open(source, texture).catch((e) => { if (!size) wrong(e) }) : undefined
@@ -308,6 +311,63 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     })
     line = work.catch(() => {})
     return work
+  }
+
+  const opened = new Map() // The late pictures whose rows the game asks for, by their name: the id of the first answer.
+
+  /** Opens a late picture. It keeps its place in the line until `close`, because only one is in memory as texels. */
+  function openPicture(id, width, height, strip, rows, name) {
+    const ended = Promise.withResolvers(), closed = Promise.withResolvers()
+    const live = () => opened.get(id) === it
+    const bytes = downloaded(name, live)
+    bytes.catch(() => {}) // `putNextRows` tells it.
+    const image = line.then(async () => { // A picture that the game closed holds nobody back with its download.
+      const source = await Promise.race([bytes, closed.promise])
+      return source && live() ? late.open(source, { width, height }) : undefined
+    })
+    const it = {
+      name, width, height, strip, rows, image, live, y: 0, work: undefined,
+      close() {
+        if (live()) opened.delete(id)
+        closed.resolve()
+        Promise.allSettled([image, it.work]).then(([{ value }]) => { value?.close(); ended.resolve() })
+      },
+    }
+    opened.set(id, it)
+    line = ended.promise
+  }
+
+  /** Puts the next rows of an open picture in its strip. The answer `id` is 1, or 0 for a bad picture. After the last rows the picture closes itself. */
+  async function putNextRows(id, picture) {
+    const it = opened.get(picture)
+    if (!it) return
+    const { y } = it, high = Math.min(it.rows, it.height - y)
+    it.y += high
+    let good = false
+    it.work = (async () => {
+      const image = await it.image
+      const part = image && it.live() && await image.rows(y, high)
+      if (!part) return
+      await room(it.width * high)
+      const texture = objects[it.strip]
+      if (it.live() && texture) {
+        device.queue.copyExternalImageToTexture({ source: part.source, origin: [0, part.y] }, { texture }, [it.width, high])
+        good = true
+      }
+      part.close()
+    })().catch((e) => { if (it.live()) fail(`assets/${it.name}: ${e.message}`) })
+    await it.work
+    if (!it.live()) return // The game closed it.
+    if (!good || it.y >= it.height) it.close()
+    deliver(id, new Uint32Array([good ? 1 : 0]).buffer)
+  }
+
+  /** Compiles a pipeline while the game goes on, and tells it when that is done. An error goes to `fail`, as for each other pipeline. */
+  async function tellCompiled(id, pipeline) {
+    const started = epoch
+    await pending.get(links.get(pipeline)?.first)?.compile()
+    await null // Never in a call from the game.
+    if (started === epoch) deliver(id, new Uint32Array([1]).buffer)
   }
 
   let encoder = null
@@ -497,6 +557,11 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
           case 24: sendFile(a, readText(memory, at, u, i + 2)); break
           case 25: upload(); putImage(a, b, readText(memory, at, u, i + 3)); break
           case 26: track(putPart(a, b, c, d, u[i + 5], readText(memory, at, u, i + 6)).catch((e) => fail(`assets: ${e.message}`))); break
+          case 32: openPicture(a, b, c, d, u[i + 5], readText(memory, at, u, i + 6)); track(putNextRows(a, a)); break
+          case 33: track(putNextRows(a, b)); break
+          case 34: opened.get(a)?.close(); break
+          case 35: open().copyBufferToTexture({ buffer: get(a), offset: b, bytesPerRow: c }, { texture: get(d), mipLevel: u[i + 5] }, [u[i + 6], u[i + 7]]); break
+          case 36: track(tellCompiled(a, b)); break
           case 27: pass.setPipeline(objects[a] ?? get(b)); break
           case 28: setQuiet(a === 0); break
           case 30: sendLetters(a, new Float32Array(u.buffer, u.byteOffset + (i + 2) * 4, 1)[0], c, readText(memory, at, u, i + 4)); break
@@ -531,6 +596,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     coming.clear()
     downloads = Promise.resolve()
     late.end()
+    for (const it of opened.values()) it.close()
     line = Promise.resolve() // A download of the old run can take long.
     setQuiet(false)
     if (!loading?.opening) loading = null // `load` resets first and then fills the new list.

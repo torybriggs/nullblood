@@ -295,6 +295,8 @@ a menu. Examples: `games/labford` (map and split screen) and
   `shafts` are all off before the first `draw`, there is no prepass and the frame costs less. Water and effects set `soft`.
 - Groups that follow each other and use the same mesh, shader and shadow flag become one draw call. The CPU culls a small block and
   the GPU culls a block with more than 4096 objects. Both use the same rules.
+- `s.regroup(look, group)` gives a look other resources during play and compiles nothing. After it, the game can free the old ones, also in the same frame.
+  All looks with the same `layout` get the group.
 - All looks go into one shader, because Safari needs about 0.3 s for each different one. Keep looks small.
   Looks from `leaf_look` have their own shaders, one for each set of these functions.
 - Clouds, flames and sparks need no material: write `fn glow(in: SurfaceIn) -> vec4f` in place of `surface`. It gives light and
@@ -320,7 +322,7 @@ A zone is a part of the scene that comes and goes during play. The other meshes 
 - During play a frame sends 1 MB of the meshes of zones. In a capture and before the first frame, all of it goes at once.
 - The scene keeps no copy of the points of a mesh after the upload. Skins and dense meshes cannot be in a zone: they share buffers that only get longer.
   A skin has 92 bytes for each point on the GPU, and 108 with `lined()`. A new one during play sends 36 or 44 of them, and nothing of the others.
-- Materials and looks stay with the scene. Pictures: `nullblood.gfx.Shelf`. How to use all of it for one place: `skills/nullblood/references/large-worlds.md`.
+- Materials and looks stay with the scene. Pictures: `nullblood.gfx.Shelf`, and `nullblood.gfx.Paintings` for a large one. How to use all of it for one place: `skills/nullblood/references/large-worlds.md`.
 - Example: `games/labplaces`. `bench/worlds/run.mjs places` measures it.
 
 ## Dense meshes

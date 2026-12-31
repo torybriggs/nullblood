@@ -1,0 +1,437 @@
+/// Large pictures that come during play, each in a texture of its own with its smaller levels. A device that can do it keeps them packed (BC7):
+/// 1 byte for each texel, not 4. The shader that reads the picture does not change.
+///
+///     let paintings = nullblood.gfx.Paintings.open(mut gpu)                 // In `View.open`: it makes the pipelines.
+///     let cliff = paintings.load(mut gpu, "cliff.webp", 4096, 2304)         // At any time. Bind `cliff.view` at once, as a "float" texture.
+///     paintings.update(mut gpu)                                             // First in each `draw`, also under a menu.
+///     if paintings.ready(cliff) { ... }                                     // Until then it is clear: all four numbers are 0.
+///     paintings.free(mut gpu, cliff)                                        // Nothing draws it now. `close` frees all of them.
+///
+/// The encoder is our own work, from the public description of the BC7 format (Khronos Data Format Specification 1.3, chapter 20). It uses
+/// mode 6 for most blocks, and mode 5 where the alpha does not follow the color.
+namespace nullblood.gfx
+
+/// The rows that come in one frame. 7 levels of them end at full blocks.
+const STRIP: u32 = 256
+const LEVELS: u32 = 7
+/// The distance between the numbers of two levels in `Strips.sizes`.
+const SLOT: u32 = 256
+
+pub struct Paintings {
+    half: Mips
+    fit: Fit
+    /// The answers of the host for the two pipelines. The first load asks for them, and no load starts before they are compiled: a frame would wait.
+    compiles: Vec<Readback> = []
+    asked: bool = false
+    list: Vec<Entry> = []
+    /// One picture after the other, so only one is in memory as texels.
+    job: Option<Job> = .None
+}
+
+/// A small handle. Keep it in the picture.
+@derive(Copy)
+pub struct Painting {
+    pub texture: Texture
+    /// All levels. It stays the same when the picture comes.
+    pub view: TextureView
+}
+
+/// The shader that turns texels into the bytes of the texture.
+struct Fit {
+    layout: BindLayout
+    pipeline: ComputePipeline
+    pass: ComputePass
+    /// A block has `side` x `side` texels and `bytes` bytes. rgba8 has blocks of one texel.
+    side: u32
+    bytes: u32
+}
+
+struct Entry { texture: Texture, file: str, width: u32, height: u32, state: EntryState = .Waits }
+
+@derive(Copy, Eq)
+enum EntryState { Waits, Loads, Ready, Bad }
+
+struct Job {
+    texture: Texture
+    width: u32
+    height: u32
+    answer: Readback
+    /// The first row of the strip.
+    y: u32 = 0
+    strips: Strips
+}
+
+/// What a picture needs beside its texture, until all of its blocks are there.
+struct Strips {
+    /// The name of the open picture in the host.
+    picture: u32
+    strip: Texture
+    halves: MipSteps
+    /// The blocks of all levels. They go to the texture in one frame, so nobody sees a half picture.
+    blocks: Buffer
+    /// The first byte of each level in `blocks`.
+    from: Vec<u64>
+    sizes: Buffer
+    fits: Vec<BindGroup>
+}
+
+/// How `Paintings` keeps a picture. `Best` is packed if the device can do it. `Plain` is rgba8 on each device, for a test that compares the two.
+pub enum Packing { Best, Plain }
+
+/// Makes the pipelines, so call it in `View.open`. A game leaves `packing` out.
+pub fn Paintings.open(mut gpu: Gpu, packing: Packing = .Best) -> Paintings {
+    Paintings { half: Mips.open(mut gpu, "rgba8unorm-srgb", true), fit: Fit.open(mut gpu, gpu.caps.bc && packing is .Best) }
+}
+
+/// True if the pictures are packed on this device.
+pub fn Paintings.packed(p: Paintings) -> bool { p.fit.side == 4 }
+
+/// Asks for `games/<name>/assets/<file>`. The file gets the size `width` x `height`, and a block has 4 x 4 texels, so both are multiples of 4.
+/// The levels end at 1/64 of the size, or at 4 texels. A size that this device cannot have gives a small clear painting that is `bad`, and the log says why.
+pub fn Paintings.load(mut p: Paintings, mut gpu: Gpu, file: str, width: u32, height: u32) -> Painting
+    requires width >= 4 && height >= 4 && width % 4 == 0 && height % 4 == 0
+{
+    let bytes = p.fit.starts(width, height)[painting_levels(width, height).to_u64()]
+    let fits = std.num.max(width, height) <= gpu.caps.texture_size && bytes <= gpu.caps.storage_binding_bytes.to_u64()
+    if !fits {
+        gpu.log("$file: this device cannot have a painting of $width x $height. A side can have ${gpu.caps.texture_size} texels, and the painting takes $bytes of ${gpu.caps.storage_binding_bytes} bytes. Use a smaller file, or two paintings.")
+    }
+    let texture = gpu.texture(TextureDesc {
+        label: "painting $file", size: if fits { Extent { width, height } } else { Extent { width: 4, height: 4 } }
+        mip_level_count: if fits { painting_levels(width, height) } else { 1 }
+        format: if p.packed() { "bc7-rgba-unorm-srgb" } else { "rgba8unorm-srgb" }
+        usage: TEXTURE_BINDING | TEXTURE_COPY_DST
+    })
+    p.list.push(Entry { texture, file: file.clone(), width, height, state: if fits { .Waits } else { .Bad } })
+    if p.job is .None { p.next(mut gpu) }
+    Painting { texture, view: gpu.view(ViewDesc { texture }) }
+}
+
+/// Takes what came. Call it in each `draw`, outside a pass.
+pub fn Paintings.update(mut p: Paintings, mut gpu: Gpu) {
+    if !p.compiles.is_empty() {
+        p.compiles.retain { it => gpu.result(it) is .None }
+        if p.compiles.is_empty() { p.next(mut gpu) }
+        return
+    }
+    let .Some(job) = std.mem.replace(mut p.job, .None) else { return }
+    let .Some(words) = gpu.result(job.answer) else { p.job = .Some(move job); return }
+    let good = words[0] == 1
+    if good && p.pack(mut gpu, mut job) { p.job = .Some(move job); return }
+    job.end(mut gpu)
+    p.tell(job.texture, if good { .Ready } else { .Bad })
+    p.next(mut gpu)
+}
+
+/// True if the picture and its levels are there.
+pub fn Paintings.ready(p: Paintings, it: Painting) -> bool { p.state(it.texture) == .Ready }
+
+/// True if the browser cannot read the file, or if the device cannot have this size.
+pub fn Paintings.bad(p: Paintings, it: Painting) -> bool { p.state(it.texture) == .Bad }
+
+/// Gives the memory back, also in the middle of the load. A group with its view is then of no use.
+pub fn Paintings.free(mut p: Paintings, mut gpu: Gpu, it: Painting) {
+    p.list.retain { e => e.texture != it.texture }
+    gpu.destroy_texture(it.texture)
+    let .Some(job) = std.mem.replace(mut p.job, .None) else { return }
+    if job.texture != it.texture { p.job = .Some(move job); return }
+    let _ = gpu.result(job.answer)
+    job.end(mut gpu)
+    p.next(mut gpu)
+}
+
+/// Frees all paintings, for a view that goes away before the game ends. A load that nobody ends holds back the late pictures of the full game.
+pub fn Paintings.close(mut p: Paintings, mut gpu: Gpu) {
+    for e in p.list { gpu.destroy_texture(e.texture) }
+    p.list.clear()
+    let .Some(job) = std.mem.replace(mut p.job, .None) else { return }
+    let _ = gpu.result(job.answer)
+    job.end(mut gpu)
+}
+
+fn Paintings.state(p: Paintings, texture: Texture) -> EntryState {
+    for e in p.list { if e.texture == texture { return e.state } }
+    .Waits
+}
+
+fn Paintings.tell(mut p: Paintings, texture: Texture, state: EntryState) {
+    for e in mut p.list { if e.texture == texture { e.state = state } }
+}
+
+/// Starts the load of the first picture that waits, if the pipelines are there.
+fn Paintings.next(mut p: Paintings, mut gpu: Gpu) {
+    if !p.compiles.is_empty() { return }
+    if !p.asked {
+        p.asked = true
+        p.compiles = [gpu.compiled(p.half.pipeline.id), gpu.compiled(p.fit.pipeline.id)]
+        return
+    }
+    for i in 0..p.list.len() {
+        if p.list[i].state != .Waits { continue }
+        p.list[i].state = .Loads
+        let (texture, width, height) = (p.list[i].texture, p.list[i].width, p.list[i].height)
+        let strips = Strips.open(mut gpu, p.half, p.fit, width, height)
+        let answer = gpu.open_picture(p.list[i].file, width, height, strips.strip, STRIP)
+        strips.picture = answer.id
+        p.job = .Some(Job { texture, width, height, answer, strips: move strips })
+        return
+    }
+}
+
+/// Works on the rows that came. The answer is true if more must come.
+fn Paintings.pack(p: Paintings, mut gpu: Gpu, mut job: Job) -> bool {
+    let (width, height, levels) = (job.width, job.height, painting_levels(job.width, job.height))
+    // The level, and its texels in this strip.
+    let parts: Vec<(u32, u32, u32)> = []
+    for level in 0..levels {
+        let (first, all, wide) = (job.y >> level, height >> level, width >> level)
+        if first >= all { continue }
+        let high = std.num.min(STRIP >> level, all - first)
+        gpu.write_u32(job.strips.sizes, level * SLOT, [first / p.fit.side, p.fit.row(wide) / p.fit.bytes, wide, high])
+        parts.push((level, wide, high))
+    }
+    p.half.run(mut gpu, job.strips.halves)
+    gpu.begin_compute(p.fit.pass)
+    gpu.use_compute(p.fit.pipeline)
+    for (level, wide, high) in parts {
+        gpu.bind(0, job.strips.fits[level.to_u64()])
+        gpu.dispatch((p.fit.blocks(wide) + 7) / 8, (p.fit.blocks(high) + 7) / 8)
+    }
+    gpu.end()
+    if job.y + STRIP < height {
+        job.y += STRIP
+        job.answer = gpu.picture_rows(job.strips.picture)
+        return true
+    }
+    for level in 0..levels {
+        let (wide, high) = (p.fit.blocks(width >> level) * p.fit.side, p.fit.blocks(height >> level) * p.fit.side)
+        gpu.copy_to_texture(job.strips.blocks, job.strips.from[level.to_u64()].to_u32(), p.fit.row(wide), job.texture, level, wide, high)
+    }
+    false
+}
+
+/// Frees all but the texture.
+fn Job.end(job: Job, mut gpu: Gpu) {
+    gpu.close_picture(job.strips.picture)
+    gpu.destroy_texture(job.strips.strip)
+    gpu.destroy_buffer(job.strips.blocks)
+    gpu.destroy_buffer(job.strips.sizes)
+}
+
+fn painting_levels(width: u32, height: u32) -> u32 {
+    let (side, levels): (u32, u32) = (std.num.min(width, height), 1)
+    while levels < LEVELS && side >> levels >= 4 { levels += 1 }
+    levels
+}
+
+/// The first byte of each level in `Strips.blocks`, and then the bytes of all levels.
+fn Fit.starts(f: Fit, width: u32, height: u32) -> Vec<u64> {
+    let from: Vec<u64> = [0]
+    for level in 0..painting_levels(width, height) {
+        from.push(from[level.to_u64()] + f.row(width >> level).to_u64() * f.blocks(height >> level).to_u64())
+    }
+    from
+}
+
+fn Fit.blocks(f: Fit, texels: u32) -> u32 { (texels + f.side - 1) / f.side }
+
+/// The bytes of one row of blocks. A copy to a texture needs a multiple of 256.
+fn Fit.row(f: Fit, width: u32) -> u32 { (f.blocks(width) * f.bytes + 255) / 256 * 256 }
+
+fn Strips.open(mut gpu: Gpu, half: Mips, fit: Fit, width: u32, height: u32) -> Strips {
+    let levels = painting_levels(width, height)
+    let strip = gpu.texture(TextureDesc {
+        label: "painting strip", size: Extent { width, height: STRIP }, format: "rgba8unorm-srgb", mip_level_count: levels
+        usage: TEXTURE_BINDING | TEXTURE_COPY_DST | TEXTURE_TARGET
+    })
+    let from = fit.starts(width, height)
+    let blocks = gpu.buffer(BufferDesc { label: "painting blocks", size: from[levels.to_u64()], usage: BUFFER_STORAGE | BUFFER_COPY_SRC })
+    let sizes = gpu.buffer(BufferDesc { label: "painting sizes", size: (levels * SLOT).to_u64(), usage: BUFFER_UNIFORM | BUFFER_COPY_DST })
+    let fits: Vec<BindGroup> = []
+    for level in 0..levels {
+        let view = gpu.view(ViewDesc { texture: strip, base_mip_level: level, mip_level_count: .Some(1) })
+        fits.push(gpu.bind_group("painting", fit.layout, [
+            Bind.view(0, view), Bind.buffer(1, blocks, from[level.to_u64()], from[level.to_u64() + 1] - from[level.to_u64()]), Bind.buffer(2, sizes, (level * SLOT).to_u64(), 16)
+        ]))
+    }
+    Strips { picture: 0, strip, halves: half.steps(mut gpu, strip, levels), blocks, from: move from, sizes, fits: move fits }
+}
+
+fn Fit.open(mut gpu: Gpu, packed: bool) -> Fit {
+    let layout = gpu.bind_layout("painting", [
+        Slot.texture(0, STAGE_COMPUTE, "float"), Slot.buffer(1, STAGE_COMPUTE, "storage"), Slot.buffer(2, STAGE_COMPUTE, "uniform")
+    ])
+    let module = gpu.shader("painting", if packed { "$FIT_WGSL$BC7_WGSL" } else { "$FIT_WGSL$RGBA8_WGSL" })
+    Fit {
+        layout, pipeline: gpu.compute_pipeline("painting", gpu.pipeline_layout([layout]), module, "main"), pass: gpu.compute_pass("painting")
+        side: if packed { 4 } else { 1 }, bytes: if packed { 16 } else { 4 }
+    }
+}
+
+/// Both shaders read one level of the strip and write its blocks.
+const FIT_WGSL: str = r"
+@group(0) @binding(0) var source: texture_2d<f32>;
+struct Sizes { first: u32, row: u32, size: vec2u } // The first row of blocks, the blocks in a row of the buffer, and the texels of this level.
+@group(0) @binding(2) var<uniform> sizes: Sizes;
+fn coded(c: vec3f) -> vec3f { return select(1.055 * pow(c, vec3f(1 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)); }
+"
+
+const RGBA8_WGSL: str = r"
+@group(0) @binding(1) var<storage, read_write> texels: array<u32>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3u) {
+    if (any(at.xy >= sizes.size)) { return; }
+    let c = textureLoad(source, at.xy, 0);
+    texels[(sizes.first + at.y) * sizes.row + at.x] = pack4x8unorm(vec4f(coded(c.rgb), c.a));
+}
+"
+
+/// Packs the texels of one level. A block has two ends of a line through the colors of its texels, and each texel has a step on that line.
+const BC7_WGSL: str = r"
+@group(0) @binding(1) var<storage, read_write> blocks: array<vec4u>;
+
+struct Ends { a: vec4u, b: vec4u } // The numbers in the block.
+struct Real { a: vec4f, b: vec4f } // What the hardware makes of them, from 0 to 255.
+struct Line { ends: Ends, steps: array<u32, 16>, wrong: f32 }
+const TURNS = 3u;
+const SOLID = 0u; // Mode 6, and alpha stays 255.
+const SOFT = 1u;  // Mode 6.
+const SPLIT = 2u; // Mode 5: alpha has a line of its own.
+var<private> px: array<vec4f, 16>;
+var<private> need: array<f32, 16>; // How much the color of a texel counts: a clear one shows nothing.
+var<private> steps: array<u32, 16>;
+
+/** Gives each texel its nearest step, and adds up the errors. */
+fn near(r: Real, mask: vec4f, last: f32) -> f32 {
+    let d = (r.b - r.a) * mask;
+    let k = last / max(dot(d, d), 1e-6);
+    var wrong = 0.0;
+    for (var i = 0u; i < 16; i++) {
+        let s = clamp(round(dot(px[i] - r.a, d) * k), 0, last);
+        steps[i] = u32(s);
+        let e = (px[i] - (r.a + d * (s / last))) * mask;
+        wrong += dot(e.rgb, e.rgb) * need[i] + e.a * e.a * 2;
+    }
+    return wrong;
+}
+/** The best ends for the steps that the texels have now: least squares. */
+fn solve(last: f32) -> Real {
+    var aa = 0.0; var ab = 0.0; var bb = 0.0; var p = vec4f(); var q = vec4f();
+    for (var i = 0u; i < 16; i++) {
+        let t = f32(steps[i]) / last;
+        let u = 1 - t;
+        aa += u * u; ab += u * t; bb += t * t; p += px[i] * u; q += px[i] * t;
+    }
+    let det = aa * bb - ab * ab;
+    if (abs(det) < 1e-3) { let m = (p + q) / 16; return Real(m, m); }
+    return Real(clamp((p * bb - q * ab) / det, vec4f(0), vec4f(255)), clamp((q * aa - p * ab) / det, vec4f(0), vec4f(255)));
+}
+/** The best line through the texels in the channels of the mask. It starts on the axis where they differ most. */
+fn fit(mask: vec4f, last: f32, way: u32) -> Line {
+    var mean = vec4f();
+    for (var i = 0u; i < 16; i++) { mean += px[i] / 16; }
+    var m = mat4x4f();
+    for (var i = 0u; i < 16; i++) { let d = (px[i] - mean) * mask; m += mat4x4f(d * d.x, d * d.y, d * d.z, d * d.w); }
+    var axis = m[0];
+    var top = m[0][0];
+    for (var k = 1u; k < 4; k++) { if (m[k][k] > top) { axis = m[k]; top = m[k][k]; } }
+    for (var k = 0u; k < 6; k++) { axis = m * axis; axis /= max(max(abs(axis.x), abs(axis.y)), max(max(abs(axis.z), abs(axis.w)), 1e-6)); }
+    axis /= max(length(axis), 1e-6);
+    var low = 1e9; var high = -1e9;
+    for (var i = 0u; i < 16; i++) { let t = dot(px[i] - mean, axis); low = min(low, t); high = max(high, t); }
+    var real = Real(clamp(mean + axis * low, vec4f(0), vec4f(255)), clamp(mean + axis * high, vec4f(0), vec4f(255)));
+    var best: Line;
+    best.wrong = 1e30;
+    for (var turn = 0u; turn < TURNS; turn++) {
+        let ends = store(real, way);
+        let wrong = near(load(ends, way), mask, last);
+        if (wrong < best.wrong) { best = Line(ends, steps, wrong); }
+        real = solve(last);
+    }
+    return best;
+}
+
+/** Mode 6 has 7 bits for each number, and one last bit that all four numbers of an end share. */
+fn shared_bit(v: vec4f, solid: bool) -> vec4u {
+    let even = clamp(round(v / 2), vec4f(0), vec4f(127));
+    let odd = clamp(round((v - 1) / 2), vec4f(0), vec4f(127));
+    let e = even * 2 - v;
+    let o = odd * 2 + 1 - v;
+    if (solid || dot(o, o) <= dot(e, e)) { return vec4u(odd) * 2 + 1; }
+    return vec4u(even) * 2;
+}
+fn store(r: Real, way: u32) -> Ends {
+    if (way == SPLIT) { let k = vec4f(127, 127, 127, 255) / 255; return Ends(vec4u(round(r.a * k)), vec4u(round(r.b * k))); }
+    return Ends(shared_bit(r.a, way == SOLID), shared_bit(r.b, way == SOLID));
+}
+fn wide(v: vec4u) -> vec4f { return vec4f(vec4u((v.rgb << vec3u(1)) | (v.rgb >> vec3u(6)), v.a)); }
+fn load(e: Ends, way: u32) -> Real {
+    if (way == SPLIT) { return Real(wide(e.a), wide(e.b)); }
+    return Real(vec4f(e.a), vec4f(e.b));
+}
+
+var<private> out: vec4u;
+var<private> bit: u32;
+fn put(v: u32, n: u32) {
+    let w = bit >> 5;
+    let s = bit & 31;
+    out[w] |= v << s;
+    if (s + n > 32) { out[w + 1] |= v >> (32 - s); }
+    bit += n;
+}
+/** The first step has one bit less, because its highest bit must be 0. If it is not, the line goes the other way. */
+fn turned(l: Line, last: u32) -> Line {
+    if (l.steps[0] <= last / 2) { return l; }
+    var r = l;
+    r.ends = Ends(l.ends.b, l.ends.a);
+    for (var i = 0u; i < 16; i++) { r.steps[i] = last - l.steps[i]; }
+    return r;
+}
+fn mode6(l: Line) -> vec4u {
+    let x = turned(l, 15);
+    put(64, 7);
+    for (var k = 0u; k < 4; k++) { put(x.ends.a[k] >> 1, 7); put(x.ends.b[k] >> 1, 7); }
+    put(x.ends.a.x & 1, 1); put(x.ends.b.x & 1, 1);
+    put(x.steps[0], 3);
+    for (var i = 1u; i < 16; i++) { put(x.steps[i], 4); }
+    return out;
+}
+fn mode5(color: Line, alpha: Line) -> vec4u {
+    let x = turned(color, 3);
+    let y = turned(alpha, 3);
+    put(32, 8);
+    for (var k = 0u; k < 3; k++) { put(x.ends.a[k], 7); put(x.ends.b[k], 7); }
+    put(y.ends.a.a, 8); put(y.ends.b.a, 8);
+    put(x.steps[0], 1);
+    for (var i = 1u; i < 16; i++) { put(x.steps[i], 2); }
+    put(y.steps[0], 1);
+    for (var i = 1u; i < 16; i++) { put(y.steps[i], 2); }
+    return out;
+}
+
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) at: vec3u) {
+    if (any(at.xy >= (sizes.size + 3) / 4)) { return; }
+    var tint = vec4f(); var clear = 255.0; var most = 0.0;
+    for (var i = 0u; i < 16; i++) {
+        let c = textureLoad(source, min(at.xy * 4 + vec2u(i & 3, i >> 2), sizes.size - 1), 0);
+        px[i] = vec4f(coded(c.rgb), c.a) * 255;
+        tint += vec4f(px[i].rgb * c.a, c.a);
+        clear = min(clear, px[i].a);
+        most = max(most, px[i].a);
+    }
+    // A clear texel has no color of its own. It gets that of its neighbours, so a filter finds no dark edge.
+    let around = tint.rgb / max(tint.a, 1e-3);
+    for (var i = 0u; i < 16; i++) {
+        let a = px[i].a / 255;
+        need[i] = a * a;
+        px[i] = vec4f(mix(around, px[i].rgb, min(a * 8, 1)), px[i].a);
+    }
+    let to = (sizes.first + at.y) * sizes.row + at.x;
+    let one = fit(vec4f(1), 15, select(SOFT, SOLID, clear > 254.5));
+    if (most > clear) {
+        let color = fit(vec4f(1, 1, 1, 0), 3, SPLIT);
+        let alpha = fit(vec4f(0, 0, 0, 1), 3, SPLIT);
+        if (color.wrong + alpha.wrong < one.wrong) { blocks[to] = mode5(color, alpha); return; }
+    }
+    blocks[to] = mode6(one);
+}
+"

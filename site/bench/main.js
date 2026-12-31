@@ -1,10 +1,11 @@
 // The page: buttons, progress, and a runner that sends each result at once and continues after a reload.
 import { audio } from './audio.js'
-import { idle } from './game.js'
+import { idle, lostDevice } from './game.js'
 import { compiler, kernels, particles } from './ladder.js'
 import { costs } from './costs.js'
 import { CASES, late } from './late.js'
 import { alive, forget, note, pageStart } from './memory.js'
+import { PAINTINGS, paint } from './paint.js'
 import { PARTS, parts } from './parts.js'
 import { momentOf } from './replay.js'
 import { drop, goesOn, save, take, unfinished } from './run.js'
@@ -14,7 +15,7 @@ import { live, PICTURE_STEPS, pictures } from './versus.js'
 import { where } from './where.js'
 import { GAMES as SAMPLED, samples } from './samples.js'
 import { STEPS as SLUMBERFELL, slumberfell } from './slumberfell.js'
-import { SQUARES, squares, world, WORLDS } from './worlds.js'
+import { flood, SQUARES, squares, world, WORLDS } from './worlds.js'
 
 const main = document.querySelector('main')
 const progress = document.querySelector('#progress')
@@ -53,6 +54,14 @@ const worldName = (kind, size) => WORLDS[kind] ? `${WORLDS[kind].name}: ${(WORLD
 const worldStep = (kind, size, limit = 90) => ({
   step: kind, target: WORLDS[kind].game, variant: `${size}`, text: worldName(kind, size), limit, leave: true, grows: true, run: (ctx) => world(kind, size, ctx.part, 6 * TIME),
 })
+
+const squareSteps = (seconds) => Object.keys(SQUARES).map((variant, i, all) => ({
+  step: 'squares', target: 'labsquares', quality: 'medium', variant, text: `Ground that loads: ${i + 1} of ${all.length}`, limit: 60, leave: true,
+  run: () => squares({ ...SQUARES[variant], seconds: seconds * TIME, count: false }),
+}))
+const paintSteps = () => Object.entries(PAINTINGS).map(([variant, { text }]) => ({
+  step: 'paint', target: 'labpaint', quality: 'medium', variant, text: `A painting that loads: ${text}`, limit: 60, leave: true, run: () => paint(variant, 8 * TIME),
+}))
 
 const PLANS = {
   final: {
@@ -132,11 +141,29 @@ const PLANS = {
       { step: 'device', text: 'The phone', run: device },
       // First, on the page of the tap: a new page has no sound.
       worldStep('places', 30, 150),
-      ...Object.keys(SQUARES).map((variant) => ({
-        step: 'squares', target: 'labsquares', quality: 'medium', variant, text: `Ground that loads: ${Object.keys(SQUARES).indexOf(variant) + 1} of ${Object.keys(SQUARES).length}`, limit: 60, leave: true,
-        run: () => squares({ ...SQUARES[variant], seconds: 10 * TIME, count: false }),
-      })),
+      ...squareSteps(10),
       worldStep('vast', 16), worldStep('vast', 32),
+    ],
+  },
+  loads: {
+    button: 'Things that load while you play, about 3 minutes',
+    note: 'Put the phone down, tap once to start, and don\'t touch it until the page says Done. It walks through places, over ground and past large paintings that all load on the way. The page reloads by itself between the steps, and the last step can stop with an error on purpose. There is nothing to watch or judge.',
+    items: () => [
+      { step: 'device', text: 'The phone', run: device },
+      worldStep('places', 15, 150),
+      ...paintSteps(),
+      ...squareSteps(5),
+      worldStep('vast', 32),
+      // The last one, because the browser can take the device away here.
+      { step: 'flood', target: 'labsquares', quality: 'medium', text: 'Many pictures at the same time', limit: 60, leave: true, mayLose: true, run: () => flood(4096) },
+    ],
+  },
+  paint: {
+    button: 'Large paintings that load, under a minute',
+    note: 'Put the phone down, tap once to start, and don\'t touch it until the page says Done. A wall of blocks gets a new painting again and again. There is nothing to watch or judge.',
+    items: () => [
+      { step: 'device', text: 'The phone', run: device },
+      ...paintSteps(),
     ],
   },
   main: {
@@ -227,7 +254,7 @@ async function attempt(item, ctx) {
   const late = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`no result in ${limit} s`)), limit * 1000) })
   let result
   try {
-    const { data, errors = [], image } = await Promise.race([item.run(ctx), late])
+    const { data, errors = [], image } = await Promise.race([item.run(ctx), late, ...item.mayLose ? [] : [lostDevice()]])
     result = { status: errors.length ? 'fail' : 'ok', errors, data, image }
   } catch (e) {
     result = { status: 'fail', errors: [`${e.name}: ${e.message}`, ...e.messages ?? []], data: {} }

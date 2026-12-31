@@ -1,6 +1,6 @@
 # One large world
 
-Contents: how far memory goes, work only near the player, keep only the changes, pictures and land, places that come and go, ground made while you walk, test it.
+Contents: how far memory goes, work only near the player, keep only the changes, pictures and land, places that come and go, one large painting, ground made while you walk, test it.
 
 You can walk from one end of a world to the other with no loading screen, and most games need no special system for it. Keep the whole world in
 memory, and do the work of a tick and of a picture only near the player.
@@ -13,14 +13,14 @@ memory, and do the work of a tick and of a picture only near the player.
 | 2D, 16,000 screens | 0.2 s | 34 MB | 28 MB | writing the save takes 9 ms of a frame |
 | 2D, 64 pictures of 1024 x 1024 | 0.2 s | 9 MB | 284 MB | nothing on a laptop, but the page keeps as much again |
 | 3D, 1 km wide, a mesh for each piece of land | 0.1 s | 50 MB | 68 MB | nothing |
-| 3D, 4 km wide, the same | 0.9 s | 611 MB | 267 MB | nothing on a laptop, but don't expect a phone to open it |
+| 3D, 4 km wide, the same | 0.9 s | 611 MB | 267 MB | nothing on a laptop, but a phone needs 11.5 s to open it |
 | 3D, 2 km wide, with `nullblood.land` | 0.3 s | 84 MB | 143 MB | nothing |
 
 So a 2D world of 1,000 screens needs nothing special, and neither does a 3D land of 1 km, or 2 km with `nullblood.land`.
 
-We measured this on a fast laptop (Apple M3 Max, Safari's engine), not on a phone. A phone has a slower processor, and its browser closes a page
-that uses too much memory. So open your largest world on a real phone early. `/bench/` on the address of `tools/serve` has a button for it: "How
-large can a world be?".
+We measured this on a fast laptop (Apple M3 Max, Safari's engine). A modern iPhone opened the 4 km world too, and a walk through it missed 2 frames of
+361. But it took 11.5 seconds to open, and an older phone may close a page that uses this much memory. So open your largest world on a real phone
+early. `/bench/` on the address of `tools/serve` has a button for it: "How large can a world be?".
 
 ## Work only near the player
 
@@ -84,8 +84,8 @@ The seed or your level text makes the world again at each start. The save needs 
 
 - One picture of 1024 x 1024 takes 4 MB on the graphics card, and the page keeps a second copy of about the same size. A few small pictures that
   repeat cost the same in a world of any size. A large picture of its own for each place is what fills a phone, long before the tiles do.
-- Load the pictures that you always need in `View.open`. For pictures that come and go in play, use `nullblood.gfx.Shelf`, as in the next part. Don't
-  call `g.load_image` during play: the game stands still until that file is there.
+- Load the pictures that you always need in `View.open`. For pictures that come and go in play, use `nullblood.gfx.Shelf`, as in the next part, or
+  `nullblood.gfx.Paintings` for a large one. Don't call `g.load_image` during play: the game stands still until that file is there.
 - In 3D, a mesh for each piece of land is the simple way, and it's fine up to about 1 km. For more, use `nullblood.land`: it keeps one number for each
   square meter, and a land 2 km wide starts in a quarter of a second.
 - A `Forest` draws every tree up to the horizon unless you set `forest.reach` in meters. Set it where the haze hides the trees. In a land 8 km wide,
@@ -161,8 +161,90 @@ Safari used to stop at the doors to decode the pictures. The engine now does tha
 One door took 0.27 seconds, once in ten runs, and we never found out why, so walk through your own doors in Safari.
 
 On a modern iPhone the same walk also had each place complete after 0.7 seconds, and the memory stayed the same: 221 MB on the GPU and 64 MB for the
-game. But one frame at most doors took about 45 ms. We think that's the 13 downloads that started in it, so the engine now starts one per frame. We
-haven't measured that on a phone yet.
+game. At first, one frame at most doors took about 45 ms. The engine now starts one download per frame and decodes the pictures in the background, and
+at 13 of 14 doors no frame took longer than 19 ms. That's one walk for each version. In one of the three walks, five places needed 0.9 to 1.1
+seconds. So don't open a door after a fixed time: open it when the place is ready.
+
+## One large painting
+
+A painted wall or a whole painted scene can be one picture of 4,620 x 2,600, on real 3D forms that take the light and shadows of the scene. As plain
+colors it takes 64 MB on the graphics card. `nullblood.gfx.Paintings` packs it to 16 MB while it loads, and your shader reads it like any other texture.
+
+```blood items
+/// The painting covers 16 x 9 meters of the world, with its lower edge at y = 0. Each point of a block shows the part that is at its place.
+const PAINTED: str = r"
+@group(2) @binding(0) var painting: texture_2d<f32>;
+@group(2) @binding(1) var smooth_clamp: sampler;
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let size = vec2f(16, -9);
+    let c = textureSampleGrad(painting, smooth_clamp, in.world.xy / size + vec2f(0.5, 1), in.world_dx.xy / size, in.world_dy.xy / size);
+    (*s).color = mix(vec3f(0.2), c.rgb, c.a); // Gray until the painting is there.
+}
+"
+
+struct Wall {
+    paintings: nullblood.gfx.Paintings, cliff: nullblood.gfx.Painting, next: Option<nullblood.gfx.Painting> = .None
+    look: nullblood.r3d.Look, layout: nullblood.gfx.BindLayout, clamp: nullblood.gfx.Sampler
+}
+
+/// What the shader reads: a painting and how to filter it.
+fn bound(mut g: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, clamp: nullblood.gfx.Sampler, it: nullblood.gfx.Painting) -> nullblood.gfx.BindGroup {
+    g.bind_group("painting", layout, [nullblood.gfx.Bind.view(0, it.view), nullblood.gfx.Bind.sampler(1, clamp)])
+}
+
+/// In `open`. The game doesn't wait for the picture.
+fn paint(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu) -> Wall {
+    let paintings = nullblood.gfx.Paintings.open(mut g)
+    let cliff = paintings.load(mut g, "cliff.webp", 4620, 2600)
+    let layout = g.bind_layout("painting", [
+        nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float"), nullblood.gfx.Slot.sampler(1, nullblood.gfx.STAGE_FRAGMENT, "filtering")
+    ])
+    let clamp = g.sampler(nullblood.gfx.SamplerDesc { label: "painting", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge", max_anisotropy: 4 })
+    let group = bound(mut g, layout, clamp, cliff)
+    Wall { paintings: move paintings, cliff, look: s.look(mut g, PAINTED, false, .Some(layout), .Some(group)), layout, clamp }
+}
+
+/// The player comes near the next place. The old painting stays on the wall for now.
+fn ask(mut w: Wall, mut g: nullblood.gfx.Gpu) { if w.next is .None { w.next = .Some(w.paintings.load(mut g, "cave.webp", 4620, 2600)) } }
+
+/// First in each `draw`. When the next painting is there, it goes into the same look, and the old one goes away.
+fn paintings(mut w: Wall, mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu) {
+    w.paintings.update(mut g)
+    if w.next is .Some(new) && w.paintings.ready(new) {
+        s.regroup(w.look, bound(mut g, w.layout, w.clamp, new))
+        w.paintings.free(mut g, w.cliff)
+        w.cliff = new
+        w.next = .None
+    }
+}
+```
+
+- `cliff.view` works from the first frame. It's clear (all four numbers are 0) until the whole picture is there, and then it changes in one frame. You never see
+  half a picture, and you don't make the bind group again.
+- Soft edges work too. Give `s.look` a `true` for glass, and set `(*s).alpha = c.a` in the shader. Clear parts don't darken the edges of the smaller levels.
+- **Call `update` in each `draw`, also under a menu.** One painting that loads holds back all other late pictures of the game, also those of a `Shelf`,
+  until `update` has taken its last rows.
+- The width and height must be multiples of 4, and multiples of 64 are best. Give the size of the file. Each smaller level has half the texels, rounded
+  down, so another size stretches the smallest levels by about half a texel. 4620 x 2600 has this small error, and it works.
+- A device has a largest texture and a largest buffer. A painting above them is `paintings.bad(cliff)` from the start, stays clear, and the log says
+  the limits. The most common limits are 8,192 texels on a side and 128 MB with all levels, and as plain colors a texel takes 4 bytes.
+- The first load waits until the shader that packs is compiled. The game goes on during that time.
+- `paintings.free(mut g, cliff)` gives the memory back, also in the middle of a load. Nothing may draw it after that. A view that goes away while the
+  game goes on calls `paintings.close(mut g)`: it frees them all and lets the other pictures load.
+- **To show another painting in the same look, call `s.regroup(look, group)` first and then free the old one.** Both can be in the same frame. If you
+  free first and draw before you call `regroup`, the game stops with an error. `regroup` compiles nothing, while a new look makes the shader compile again.
+- Looks that share a `layout` share the group too. So for four places that can be near at the same time, make four layouts and four looks in `open`, and
+  use them again and again.
+- Paintings load one after the other. The large one above takes 0.4 seconds. In Safari's engine on a fast laptop no frame was late, while `g.load_image`
+  stopped the game for 0.2 seconds. On a modern iPhone the large one takes 0.6 seconds, and one frame of 480 was late while six of them loaded.
+- **On some phones a painting isn't smaller.** The packing needs a format called BC7. Computers have it, and so do iPhones with the A17 Pro chip or newer. Older
+  iPhones don't, and other phones may leave it out. There the picture looks the same, but it takes the full 64 MB, and as much again for a moment while it
+  loads. So plan the memory of your game for that. `paintings.packed()` tells you which one you have.
+- The smaller levels stop at 1/64 of the size, because the picture is packed in strips and the last level of a strip is one block high. You'd notice only if the
+  whole painting is narrower than 1/64 of its width on the screen, 72 pixels for the one above: then it starts to shimmer.
+- Packing changes the colors a little. Flat, painted areas look the same. Look closely at thin bright lines on dark ground, where it shows first.
+
+`games/labpaint` does all of this. Open it with `?seed=2` to see it without packing.
 
 ## Ground made while the player walks
 

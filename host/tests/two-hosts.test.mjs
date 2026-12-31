@@ -17,6 +17,14 @@ test('each command for the GPU is in both hosts', () => {
   assert.equal(operands.length, Math.max(...known) + 1, 'OPERANDS in native/src/gpu.c has one number for each command')
 })
 
+test('the desktop host takes the commands of `Paintings.load` and `free` also in a pass, as the browser does', () => {
+  const native = read('native/src/gpu.c')
+  for (const op of [2, 32, 34, 36]) {
+    const body = native.split(new RegExp(`\\bcase ${op}:\\s`))[1].split(/\bcase \d+:/)[0]
+    assert.doesNotMatch(body, /UPLOAD\(\)|!render && !compute/, `command ${op}`)
+  }
+})
+
 test('each call between the host and a game is in both hosts', () => {
   const calls = all(read('host/wasm.js'), /\be\.nullblood_(\w+)/g).filter((name) => !name.startsWith('link_') && !['skins', 'debug'].includes(name)) // Only in the browser: a match of two devices, the number of figures in the record of a visit, and for now the debug menu.
   assert.ok(calls.length > 15)

@@ -4,7 +4,7 @@
 const NOTE = 'nullblood-bench-note'
 /** Bytes for each texel. Other formats of the engine use 4. */
 const BYTES = {
-  r8unorm: 1, r8uint: 1, r16float: 2, rg8unorm: 2, r16uint: 2, depth16unorm: 2, 'depth32float-stencil8': 8,
+  'bc7-rgba-unorm-srgb': 1, r8unorm: 1, r8uint: 1, r16float: 2, rg8unorm: 2, r16uint: 2, depth16unorm: 2, 'depth32float-stencil8': 8,
   rg32float: 8, rgba16float: 8, rg32uint: 8, rgba16uint: 8, rgba16sint: 8, rgba32float: 16, rgba32uint: 16,
 }
 

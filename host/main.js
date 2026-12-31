@@ -23,13 +23,14 @@ const telemetry = document.querySelector('meta[name=telemetry]')?.content
 
 /** Optional features, in the order of the bits of `Caps.from_words` in `engine/gfx/gpu.blood`. */
 const FEATURES = ['indirect-first-instance', 'float32-filterable', 'rg11b10ufloat-renderable', 'shader-f16', 'subgroups']
+const BC = 'texture-compression-bc'
 /**
  * Facts about the browser with no feature name, as the bits after `FEATURES`.
  * WebKit runs a pixel shader for each sample: one triangle on the full screen took 1.55 ms with 1 sample and 5.85 ms with 4
  * (Safari 26.6), for each format and with or without depth and resolve. Chrome runs it one time for a pixel inside a triangle.
- * The third bit is `direct_draws`. Only the desktop host sets it (`native/src/gpu.c`).
+ * The third bit is `direct_draws`. Only the desktop host sets it (`native/src/gpu.c`). The last one is a feature: it came after the others.
  */
-const FACTS = [() => navigator.vendor.startsWith('Apple'), (adapter) => adapter.info.isFallbackAdapter, () => false, isHandheld]
+const FACTS = [() => navigator.vendor.startsWith('Apple'), (adapter) => adapter.info.isFallbackAdapter, () => false, isHandheld, (adapter) => adapter.features.has(BC)]
 /** A phone or a tablet: the finger is the first pointer. */
 function isHandheld() { return matchMedia('(pointer: coarse)').matches }
 /** The limits that Blood gets, in the order of `Caps.from_words`. */
@@ -62,7 +63,7 @@ async function start() {
   const adapter = await ask() ?? await ask() // Chrome on Linux gives nothing directly after its start.
   if (!adapter) { noWebGPU(); return }
   // A device gives only what the page asks for. A renderer must also work without these.
-  const requiredFeatures = ['timestamp-query', ...FEATURES].filter((f) => adapter.features.has(f))
+  const requiredFeatures = ['timestamp-query', BC, ...FEATURES].filter((f) => adapter.features.has(f))
   const requiredLimits = Object.fromEntries(LIMITS.filter((l) => adapter.limits[l]).map((l) => [l, adapter.limits[l]]))
   const compiled = createMark(location.pathname.split('/').at(-2), [document.querySelector('meta[name=build]')?.content, quality, plain(debugStart.text), navigator.userAgent].join(' '))
   const known = compiled.known()
@@ -332,11 +333,13 @@ async function start() {
 
   /** Draws a full picture: it waits for the pipelines and the files. Read the canvas at once, before another task takes the picture away. */
   async function still() {
-    for (let i = 0; i < 9; i++) { // A game that makes a pipeline in each frame is never done.
+    // A game that makes a pipeline in each frame is never done. A large picture comes in parts, and each part needs a frame.
+    for (let i = 0, parts = 0; i < 9 && parts < 300;) {
       await decoder.finish()
       if (fit()) controls.resize(screen())
       game.draw(0)
       if (!decoder.waits() && !decoder.loads()) return
+      if (decoder.loads()) parts++; else i++
       await decoder.arrive() // The next picture shows the files. A file can ask for the pictures in it.
     }
   }

@@ -352,6 +352,31 @@ M3 Max, Chrome, one run each, 2026-12-30. No phone measured it. Before, the memo
   Always double gives 2.1 and 3.0. The last row is a size where doubling had luck.
 - All new skins of one frame are one growth. The GPU copies the old points, so old skins keep their pose, and TAA sees no jump.
 
+### A place that arrives, on a phone
+
+`games/labplaces` on a modern iPhone in Safari, 951 x 537 at scale 2, quality medium, 2026-12-31. One walk for each row, through 30 places, and through 15 in
+the last row. The first place is there at the start, so it is no arrival.
+Each place has 13 pictures. "Longest frame" is the longest time between two frames of one arrival. "Script" is the time of the game and the host in it.
+
+| Downloads | Longest frame, median | Longest frame, worst | Script, median | Arrivals above 33.5 ms |
+| --- | --- | --- | --- | --- |
+| all 13 start in one frame | 45.1 ms | 46.4 ms | 43.6 ms | 26 of 29 |
+| one starts in each frame (`3ce30221`) | 30.3 ms | 36.4 ms | 9.5 ms | 5 of 29 |
+| the same, and a worker decodes the pictures (`7bd80962`) | 18.0 ms | 29.5 ms | 10.5 ms | 0 of 14 |
+
+- The first build is `c3d91087`. The builds have other changes also. We think that the downloads made the script shorter, and that the worker removed most frames of 25 to 36 ms:
+  25 of 29 arrivals had one before, and 1 of 14 after.
+- All walks had 221 MB on the GPU and 64 to 65 MB for the game, the same after each round. A place was complete after 0.7 s in the median. In the
+  first and the last walk the slowest took 0.68 s. In the second one, five took 0.9 to 1.1 s, and the cause is not known.
+- The last walk has 2 frames above 25 ms of 2,123, 29.5 and 25.3 ms. The only large work with a name in them is the test page that sends its own report.
+- `games/labvast` 32 (4 km, 611 MB of game memory, 267 MB on the GPU) opened in 11.5 s on the same phone. In 6 s of walk 2 of 361 frames were late, 33.7 and 32.6 ms.
+
+### Many pictures in one turn of the page
+
+A test page sent 3,751 pictures in one turn with no wait, and Safari on a modern iPhone took the device away: reason `destroyed`, no text, "Unable to make
+command encoder". It happened in five of five steps, and in none of four after the loop waited for the GPU after each 16 pictures. The limit is not known. A game cannot do this: the host draws
+one picture in each frame of the browser. A tool or a test that draws in a loop must wait, with `await nullblood.idle()`.
+
 ## Write it like this
 
 1. For transforms and culling, keep four objects together. See [batches.blood](../../bench/kernels/batches.blood).
@@ -393,3 +418,37 @@ on by default. Clang 23.1.8 uses `-O3 -msimd128 -mbulk-memory -ffp-contract=off`
 Blood was 64,116 bytes for 38 forms and its runtime. C was 4,893 bytes for five.
 The harness checks every output word against C, all pairs for grid and a separate
 unsigned sort. Times exclude setup, conversion and upload. No phone test.
+
+## Large paintings, packed while they load
+
+`nullblood.gfx.Paintings`, 2026-12-31, Apple M3 Max, the GPU alone, one run for each row. A copy of `games/labpaint` loaded a picture of 4620 x 2600 five times in 8 s, while it drew
+its scene at 951 x 537. "Beside" is the memory on the GPU that goes away after the load. The decoded picture (48 MB) is not in it: it is in a worker, except in the last row.
+
+| Way | Longest frame, WebKit | Frames above 20 ms | Ready after | Texture | Beside |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Paintings`, BC7 | 19 ms, the same as with no load | 0 of 492 | 0.37 s | 16 MB | 22 MB |
+| `Paintings`, rgba8 | 26 ms | 1 of 492 | 0.38 s | 64 MB | 70 MB |
+| `load_part`, then `Mips.fill` | 26 ms | 2 of 492 | 0.39 s | 64 MB | 48 MB |
+| `load_image`, then `Mips.fill` | 196 ms | 6 of 446 | in that frame | 64 MB | none |
+
+- Chrome had no frame above 17 ms in all four. We did not measure how long its game stands still with `load_image`.
+- The encoder takes WebKit 0.37 s to compile, one time, and not on the thread of the page. A device without BC does not compile it.
+- The game goes on during that compile. With a painting asked for in `open` and a shader that WebKit did not know, the longest time without a tick was 36 to 43 ms in three cold starts
+  (the compile took 0.45 to 0.50 s). When the first rows did not wait for the compile, it was 473 to 489 ms. With no load it is about 35 ms, which is one tick that the page saw late.
+- Colors against the file, as PSNR on black: 43.5 dB for a sheet of 16 captures (`wall.webp`) and 45.6 dB for a figure with soft edges. The packer is the same, but paintings with finer grain
+  had 39 to 40 dB. Smaller levels have more colors in each block: 41, 39 and 36 dB for the next three of the sheet. The mean of a channel moves by less than 0.6 of 255. rgba8 is at most 2 of
+  255 from the file on each level. The times above and below are from pictures of the same sizes that are not in this repository.
+- BC on phones: [the WebGPU standard](https://www.w3.org/TR/webgpu/#adapter-capability-guarantees) asks for BC, or for ETC2 and ASTC together. [Apple](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf)
+  gives BC to all its chips from the family Apple9 (A17 Pro, M3), and to some of Apple7 and Apple8 in iPadOS. Safari on a modern iPhone names `texture-compression-bc` in the record of our test page.
+- Swaps: after 12 new paintings in the browser and 30 in the desktop host, the number of objects is that of the start, with all views, groups and passes. A swap uses 50 new numbers
+  for objects, and the tables of the hosts keep the empty places: calculated 0.4 KB for each swap in the browser and 3 to 7 KB in the desktop host, until the game starts again.
+- On a modern iPhone in Safari, 951 x 537 at scale 2, `7bd80962`, one run for each row, six loads one after the other in 8 s. "Most" is all memory of the game on the GPU:
+
+  | Painting | Longest frame | Frames above 25 ms | Ready, median | Most |
+  | --- | ---: | ---: | ---: | ---: |
+  | 2048 x 1152, BC7 | 23.0 ms | 0 of 480 | 0.33 s | 66 MB |
+  | 4620 x 2600, BC7 | 27.4 ms | 1 of 480 | 0.60 s | 106 MB |
+  | 4620 x 2600, rgba8 | 20.4 ms | 0 of 481 | 0.58 s | 246 MB |
+
+  In these three starts, with a shader that Safari did not know, the compile took 0.22 to 0.39 s, no time between two frames was above 17 ms, and the first painting was there after 1.2 to 2.6 s.
+- Not measured: how many Android phones have BC.
