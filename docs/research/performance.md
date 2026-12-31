@@ -23,6 +23,19 @@ C uses the same four-item batches for matrix and cull and columns for the other 
 Metal made slow code from a `switch` that selects a material for each pixel. Scene pass at quality 1 with an equal picture: Spire 0.83 to 0.40 ms, Gilt 1.25 to 0.28 ms.
 No change in the 2D shape shader and in `grade.blood` (Knell 0.85 and 0.85 ms). So measure each case: `tools/harness/budget.mjs --patches`.
 
+## WGSL: a painted look needs no light in its vertices
+
+A `matte` look that sets `color` to zero and gives only `glow` still pays for the sun, the lamps and the sky at each vertex. The same look as `glow`, with
+`sun_shadow` in the pixel, does not. One painted garden, 1.04 million triangles in the scene pass, M3 Max, 1902x1074, medium, 14 pairs in turn in a quiet window:
+
+| Browser | `matte` | `glow` | Middle of the pairs | Each draw four times | Two equal builds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| WebKit | 2.45 ms | 2.32 ms | **-4.9 %** | -12.1 % | 0.0 % |
+| Chrome | 2.46 ms | 2.28 ms | **-7.1 %** | -13.3 % | 0.0 % |
+
+A phone is not measured. The picture is not equal in each bit. In WebKit 0.04 % of the pixels change by more than 1 of 255, at the borders of triangles: Metal
+gives other values for `fwidth` and `dpdx` there when other code is in the shader. With fixed derivatives the difference is 0, and depth and place are equal.
+
 ## WGSL: a pixel pays for the longest look in its shader
 
 In Safari on the Mac a simple card in one shader with a long look (a sky, a road) costs almost as much as the long look,
@@ -36,7 +49,7 @@ Afterglow at Medium, 1600x1200, mean of four chapters and two places of the fini
 | Each look alone | **2.11** |
 
 The price is load time, so the default is no split. Measure the first picture before you use it.
-In WebKit, one joint shader for each type of look (air, matte, lit) draws first with a split. It has only the looks of the first
+In WebKit, one joint shader for each type of look (clouds and sparks, painted with a shadow, matte, lit) with the same form and layout draws first with a split. It has only the looks of the first
 level. The shader of each look replaces it when it is compiled.
 
 Afterglow, `tools/load`, GPU alone, this Mac, 2026-12-28. The first visit has no shader cache:

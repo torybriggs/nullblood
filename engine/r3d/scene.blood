@@ -631,7 +631,8 @@ priv fn Scene.bound(mut s: Scene, mesh: Mesh, radius: f32) {
 /// can call `sky_mirror`, `sky_diffuse`, `fbm` and `value_noise`, and read `frame`. It can bind its own
 /// resources in group 2. Set `alpha` below 1 in a `glass` look: it draws after the opaque groups.
 /// Clouds, flames and sparks have no material: write `fn glow(in: SurfaceIn) -> vec4f` in place of `surface`, and
-/// give the light and the alpha. It costs much less. For grass and leaves write `fn matte` with the parameters of `surface`:
+/// give the light and the alpha. It costs much less. It is also for a painted look with its own light: without `glass` it is solid, and it
+/// can call `sun_shadow` and `lamp_shadow`. For grass and leaves write `fn matte` with the parameters of `surface`:
 /// their light comes from the vertices and they have no gloss.
 /// All looks go into one shader at the next `draw`, or each into its own (`Scene.split`). Thus two looks can have a helper with the same name
 /// only if its code is the same. Looks with one `layout` use the last `group`.
@@ -646,11 +647,12 @@ pub fn Scene.leaf_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, reac
 }
 
 priv fn Scene.add_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, form: Form, reach: f32, glass: bool, layout: Option<nullblood.gfx.BindLayout>, group: Option<nullblood.gfx.BindGroup>) -> Look {
-    let (air, matte) = (code.contains(GLOW), code.contains(MATTE))
+    let lit = Lit.of(code)
     if glass && form.cut { gpu.stop("r3d: a glass look cannot have `fn cut` or `fn open`. Make its holes in `fn surface`: set `(*s).alpha` to 0 there.") }
     let kind: u64 = if s.split { s.kinds.len() } else { 0 }
-    while kind < s.kinds.len() && !s.kinds[kind].takes(layout, air, matte, form) { kind += 1 }
-    if kind == s.kinds.len() { s.kinds.push(Kind { air, matte, form }) }
+    while kind < s.kinds.len() && !s.kinds[kind].takes(layout, lit, form) { kind += 1 }
+    if kind == s.kinds.len() { s.kinds.push(Kind { lit, form }) }
+    if code.contains(LINE_LIGHT) { s.kinds[kind].lines = true }
     if layout is .Some(own) {
         s.kinds[kind].layout = .Some(own)
         if group is .Some(g) { s.kinds[kind].group = .Some(g) }
@@ -661,13 +663,13 @@ priv fn Scene.add_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, form
     Look { index: s.looks.len().to_u32() - 1 }
 }
 
-priv fn Kind.takes(k: Kind, layout: Option<nullblood.gfx.BindLayout>, air: bool, matte: bool, form: Form) -> bool {
-    if k.air != air || k.matte != matte || k.form != form { return false }
+priv fn Kind.takes(k: Kind, layout: Option<nullblood.gfx.BindLayout>, lit: Lit, form: Form) -> bool {
+    if k.lit != lit || k.form != form { return false }
     if k.layout is .Some(own) && layout is .Some(new) { own.id == new.id } else { true }
 }
 
 /// Two kinds share a joint shader only with equal resources: a pipeline with group 2 does not draw without it.
-priv fn Kind.joins(j: Kind, k: Kind) -> bool { j.takes(k.layout, k.air, k.matte, k.form) && (j.layout is .None) == (k.layout is .None) }
+priv fn Kind.joins(j: Kind, k: Kind) -> bool { j.takes(k.layout, k.lit, k.form) && (j.layout is .None) == (k.layout is .None) }
 
 /// 2 finds the width of each shadow of the sun and of a lamp.
 fn Scene.softness(s: Scene) -> u32 { if s.sun.width > 0.0 { s.quality.softness } else { std.num.min(s.quality.softness, 1) } }
@@ -714,7 +716,7 @@ priv fn Scene.join(mut s: Scene, mut gpu: nullblood.gfx.Gpu, format: SceneFormat
         let j: u64 = 0
         while j < s.joints.len() && !s.joints[j].joins(kind) { j += 1 }
         if j == s.joints.len() {
-            s.joints.push(Kind { air: kind.air, matte: kind.matte, form: kind.form })
+            s.joints.push(Kind { lit: kind.lit, form: kind.form })
             members.push([])
         }
         if kind.layout is .Some(own) { s.joints[j].layout = .Some(own) }

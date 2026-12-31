@@ -16,18 +16,33 @@ const GLOW: str = "fn glow("
 /// and sky, no gloss. For grass, leaves and other small dull things: a pixel runs its shader one time for each triangle.
 const MATTE: str = "fn matte("
 
+/// A `glow` look with one of these words reads the shadow of the sun or of a lamp. Clouds and sparks do not, and they do not pay for it.
+const SHADE_WORDS: [str; 3] = ["sun_shadow", "lamp_shadow", "sun_map"]
+
+/// Where a look gets its light. Looks with different ways do not share a shader.
+@derive(Copy, Eq)
+enum Lit { Full, Matte, Glow, Shade }
+
+fn Lit.of(text: str) -> Lit {
+    let code = no_comments(text)
+    if !code.contains(GLOW) { return if code.contains(MATTE) { .Matte } else { .Full } }
+    for word in SHADE_WORDS { if code.contains(word) { return .Shade } }
+    .Glow
+}
+/// Its looks have `glow`, not `surface`.
+fn Lit.own(l: Lit) -> bool { l == .Glow || l == .Shade }
+
 /// Looks that share a shader and bind group 2. A game with one layout or none has one kind, if it does not `split`.
 @derive(Copy)
 struct Kind {
     layout: Option<nullblood.gfx.BindLayout> = .None
     group: Option<nullblood.gfx.BindGroup> = .None
-    /// Its looks have `glow`, not `surface`.
-    air: bool = false
+    lit: Lit = .Full
     /// The joint shader that draws until this one is compiled.
     joint: Option<u64> = .None
-    /// Its looks have `matte`.
-    matte: bool = false
     form: Form = Form {}
+    /// One of its looks has `line_light`.
+    lines: bool = false
     /// Only for a `form` that needs them. Id 0: the pipelines of the solid meshes.
     shadow: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
     depth: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
@@ -74,7 +89,7 @@ fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks
         if !used { continue }
         let layouts: Vec<nullblood.gfx.BindLayout> = [base[0], base[1]]
         if kind.layout is .Some(own) { layouts.push(own) }
-        let vertex = if (format.plain || kind.matte) && !kind.air { "vs_plain" } else { "vs" }
+        let vertex = if (format.plain || kind.lit == .Matte) && !kind.lit.own() { "vs_plain" } else { "vs" }
         if kind.form.cut && !glass && !format.equal_depth { kind.holes = look_pipeline(mut gpu, format, layouts.clone(), module, false, vertex, kind.form, true) }
         let made = look_pipeline(mut gpu, format, move layouts, module, glass, vertex, kind.form)
         if glass { kind.glass = made } else { kind.solid = made }
@@ -84,7 +99,7 @@ fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks
 
 /// The shader of the looks `members`. `more` has other entry points. `around` has the WGSL function `light_around`: the light from the probes or the sky.
 fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, kind: Kind, dense: str, lamps: LampText, more: str = "") -> nullblood.gfx.Shader {
-    let (air, form) = (kind.air, kind.form)
+    let (air, form) = (kind.lit.own(), kind.form)
     let declared: Vec<Part> = []
     let cases: str = ""
     for i in members {
@@ -94,21 +109,22 @@ fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, loo
         // A chain of `if`: Metal made much slower code from a `switch` here (measured).
         cases.push("if (look == ${i}u) { ${call} } else ")
     }
-    let plain = format.plain || kind.matte
+    let plain = format.plain || kind.lit == .Matte
     let input = if plain && !air { "PlainVarying" } else { "Varying" }
     let shape = "${shape_code(looks, members, form, format, input)}${more}"
     let noise = if format.plain { FLAT_NOISE } else { SOFT_NOISE }
     if air {
         return gpu.shader("scene air", shader_text([
-            "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
+            "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise, shade_code(kind.lit, format.plain, lamps)
             WGSL_SURFACE, all_code(declared)
-            "fn glow_of(look: u32, in: SurfaceIn) -> vec4f { var out = vec4f(0);\n${cases}{}\nreturn out; }", shaped(VERTEX_SHADER, form), AIR_SHADER, shape
+            "fn glow_of(look: u32, in: SurfaceIn) -> vec4f { var out = vec4f(0);\n${cases}{}\nreturn out; }", shaped(VERTEX_SHADER, form), AIR_SHADER, shape, dense.clone()
         ]))
     }
     if plain {
         return gpu.shader("scene plain", shader_text([
             "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
-            if format.plain { "fn sun_here(world: vec3f, n: vec3f) -> f32 { return 1; }" } else { "$WGSL_SUN$SUN_HARD$SUN_HERE" }
+            if format.plain { "" } else { hard_sun() }
+            if format.plain { "fn sun_here(world: vec3f, n: vec3f) -> f32 { return 1; }" } else { SUN_HERE }
             if format.plain { "" } else { lamps.hard.clone() }
             WGSL_SURFACE, all_code(declared)
             "fn surface_of(look: u32, in: SurfaceIn, s: ptr<function, Surface>) {\n${cases}{} }", shaped(VERTEX_SHADER, form), PATTERN, shaped(PLAIN_SHADER.replace(VERTEX_LAMP, if format.plain { "" } else { lamps.at_vertex }), form), shape
@@ -428,10 +444,24 @@ fn surface_in(v: Varying, i: Instance) -> SurfaceIn {
     in.data = i.data;
     in.pixel = v.clip.xy;
     in.material = i.material;
+    in.color = materials[i.material].color * unpack4x8unorm(i.tint).rgb;
     return in;
 }
 struct ShadedOut { @location(0) light: vec4f, @location(1) mirror: vec4f }
 "
+
+const NO_LAMP_SHADE: str = "fn lamp_shadow(k: u32, world: vec3f, normal: vec3f, pixel: vec2f) -> f32 { return 1; }\n"
+const NO_SUN_SHADE: str = "fn sun_shadow(world: vec3f, normal: vec3f, distance: f32, pixel: vec2f) -> f32 { return 1; }\n"
+
+/// What a `glow` look can call for a shadow. The filter is hard, as in `matte`: a look that wants a soft edge makes its own.
+fn shade_code(lit: Lit, plain: bool, lamps: LampText) -> str {
+    if lit != .Shade { return "" }
+    let out = if plain { NO_SUN_SHADE.clone() } else { hard_sun() }
+    out.push(if plain || lamps.hard.is_empty() { NO_LAMP_SHADE } else { lamps.hard })
+    out
+}
+/// Two constants in one text would be one more copy of both in the download.
+priv fn hard_sun() -> str { let out = WGSL_SUN.clone(); out.push(SUN_HARD); out }
 
 /// The looks with `glow`.
 const AIR_SHADER: str = r"
@@ -689,6 +719,7 @@ struct SurfaceIn {
     data: vec4f,                // `Instance.data`.
     pixel: vec2f,
     material: u32,              // For `materials[in.material]`.
+    color: vec3f,               // The color of the material and the instance. `Surface.color` starts with its pattern.
 }
 struct Surface {
     color: vec3f, metal: f32,

@@ -10,7 +10,7 @@ A look is WGSL for the surfaces of one `Scene`. The engine adds light, shadow, f
 | --- | --- | --- |
 | `fn surface(in: SurfaceIn, s: ptr<function, Surface>)` | A material with your pattern, color or picture. It has the full light | Most |
 | `fn matte(in: SurfaceIn, s: ptr<function, Surface>)` | Grass, leaves, far hills. Light from the vertices, no gloss | Less |
-| `fn glow(in: SurfaceIn) -> vec4f` | Clouds, flames, dust, beams, signs. It gives light and alpha, and takes no light | Least |
+| `fn glow(in: SurfaceIn) -> vec4f` | Clouds, flames, dust, beams, signs, and painted looks that make all their light themselves. It gives light and alpha, and takes no light | Least |
 
 ```blood items
 const WATER: str = r"
@@ -56,8 +56,30 @@ fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
 "
 ```
 
-The engine reads the shadow again for its own light, so this costs one more read. `glow` looks do not have `sun_shadow`, and the shader does not compile. The same is
-true for `Scene.open_plain` with `plain` (only diffuse light).
+The engine reads the shadow again for its own light, so this costs one more read. With `Scene.open_plain` and `plain` (only diffuse light),
+`surface` and `matte` have no `sun_shadow`, and the shader does not compile.
+
+A painted look that uses none of the engine's light is better as `glow`: the vertices then compute no light that nobody sees. Without `true` for glass
+it is solid like any other look: it writes depth, throws a shadow, and can have bones, `bend`, and a line or holes (`cut`). `in.color` is the color of the material times
+the tint of the instance.
+
+```blood items
+const PAINTED: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let depth = dot(in.world - frame.eye.xyz, frame.ahead.xyz);
+    let sun = sun_shadow(in.world, in.normal, depth, in.pixel) * step(0.1, dot(in.normal, frame.sun.xyz));
+    return vec4f(in.color * mix(vec3f(0.25, 0.3, 0.45), vec3f(1.1, 1.0, 0.9), sun), 1.0);
+}
+"
+```
+
+- Take `matte` when you want the light of the sun, the lamps and the sky on your color. Take `glow` when you would set `color` to zero and give only `glow`.
+- `sun_shadow` and `lamp_shadow(k, world, normal, pixel)` have a hard edge here, as in `matte`. For a soft one, read more places around the point.
+  With `plain` they always give 1. Their names belong to the engine: do not write a function with one of them, or with `sun_lookup`, `sun_span`, `sun_point` or `sun_filter`.
+- A `glow` look with `sun_shadow`, `lamp_shadow` or `sun_map` in its code gets a larger shader than clouds and sparks (a `//` comment does not count). So do not put a
+  common block of light code into a look that does not use it.
+- Measured with one painted garden of 1.04 million triangles (M3 Max, 1902x1074, medium): the frame took 4.9 % less time in WebKit and 7.1 % less in Chrome with
+  `glow` than with `matte`. The gain grows with the number of points. It is not measured on a phone.
 
 ## Leaves, flags and holes
 
