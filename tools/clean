@@ -3,6 +3,8 @@
 # Below 40 GB of free disk the limit is 1 hour. KEEP_MINUTES is another limit.
 # There are three kinds in ~/.cache/ichor, and a build or a test makes each one again (a cold build takes about one minute):
 # - build/<checkout>/<game> of `tools/build`, and publish-<number>/<game> of an old `tools/publish`: the folders `k2-cache` and `k2-objects` and nothing else.
+#   A package with an `ffi:` field also gets `ffi-symbols`: `native/build`, `tools/motion` and `bench/kernels` have such packages. `bench/kernels/build` checks its package too.
+#   A build that stops in its first second leaves only `k2-cache`.
 # - tests/<checkout>/<number> of `tools/native-tests`: only the folders and files that Blood makes in a test.
 # It removes a folder only when it has exactly this form. --list only shows size, age and checkout.
 # It also ends our test workers and headless browsers that lost their parent: nobody waits for them, and each keeps its memory.
@@ -16,8 +18,8 @@ self=$(cd "$(dirname "$0")" && pwd)/clean
 cd "${STORES:-$HOME/.cache/ichor}"
 minutes=${KEEP_MINUTES:-$(free_disk | awk '{ print ($1 < 40 ? 60 : 180) }')}
 
-# A build writes in its store or in its lock.
-used() { [ -n "$(find "$1" "$1.lock" -mmin "-$minutes" -print -quit 2>/dev/null)" ]; }
+# A build writes in its store or in its lock. An empty lock is from `try_lock`, for a store of a builder with no lock: it is no sign of use.
+used() { full=$1.lock; [ -s "$full" ] || full=; [ -n "$(find "$1" ${full:+"$full"} -mmin "-$minutes" -print -quit 2>/dev/null)" ]; }
 gone() { home=$(cat "$1.lock" 2>/dev/null || true); [ -n "$home" ] && [ ! -d "$home" ]; }
 # Also a tool without a lock can use a store.
 opened() { lsof -n -c blood -Fn 2>/dev/null | grep -qF "$PWD/$1/"; }
@@ -26,11 +28,13 @@ opened() { lsof -n -c blood -Fn 2>/dev/null | grep -qF "$PWD/$1/"; }
 ours() {
   [ ! -L "${1%/*}" ] && [ ! -L "$1" ] && [ -d "$1" ] || return 1
   case $1 in
-  build/????????????/* | publish-[0-9]*/*) [ "$(ls -A "$1" | tr '\n' ' ')" = 'k2-cache k2-objects ' ] && folders "$1" ;;
+  build/????????????/kernels) made "$1" ;;
+  build/????????????/* | publish-[0-9]*/*) built "$1" ;;
   tests/????????????/[0-9]) made "$1" || { [ "$(ls -A "$1" | tr '\n' ' ')" = 'check test ' ] && folders "$1" && made "$1/check" && made "$1/test"; } ;;
   *) return 1 ;;
   esac
 }
+built() { case "$(ls -A "$1" | tr '\n' ' ')" in 'k2-cache ' | 'k2-cache k2-objects ' | 'ffi-symbols k2-cache k2-objects ') folders "$1" ;; *) return 1 ;; esac; }
 folders() { for f in "$1"/*; do [ -d "$f" ] && [ ! -L "$f" ] || return 1; done; }
 made() { [ -d "$1/k2-cache" ] && ! ls -A "$1" | grep -qvxE 'k2|k2-(cache|objects|reach|tests|staged-checkout|staged-checkout\.lock|test\.lock)|k2\.init\.lock|ffi-symbols|test-runs' && [ -z "$(find "$1" -maxdepth 1 -type l)" ]; }
 

@@ -7,14 +7,14 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { pause, slow, until } from './lib/wait.mjs'
+import { halfway, pause, slow, until } from './lib/wait.mjs'
 
 for (const name of ['ICHOR_QUIET', 'ICHOR_PROOF', 'ICHOR_HEAT', 'MAC_HEAT']) process.env[name] = '/dev/null' // These tests run in a proof, beside a quiet window, and on a warm computer.
 Object.assign(process.env, { DISK_FREE: '1000', MAC_FREE: '80', MAC_SWAP: '0', MAC_BUSY: '9' }) // Also on a full computer.
 const cpu = fileURLToPath(new URL('../../tools/cpu', import.meta.url))
 
-function machine(t, more = { CPU_COUNT: '1' }) {
-  const dir = mkdtempSync(join(tmpdir(), 'nullblood-cpu-')), log = join(dir, 'log'), jobs = []
+function machine(t, more = { CPU_COUNT: '1' }, dir = mkdtempSync(join(tmpdir(), 'nullblood-cpu-'))) {
+  const log = join(dir, 'log'), jobs = []
   t.after(() => { for (const { child } of jobs) try { process.kill(-child.pid, 'SIGKILL') } catch {} rmSync(dir, { recursive: true, force: true }) })
   const { ICHOR_CPU, CPU_COUNT, ...clean } = process.env // A proof sets both.
   const env = { ...clean, CPU_SLOTS: join(dir, 'slots'), TOOL_SELF: '1', ...more }
@@ -49,6 +49,16 @@ test('a computer so slow that one look at the queue takes 2 s starts a job too',
   await end()
   assert.deepEqual(lines(), ['+a', '-a'])
   assert.deepEqual(readdirSync(join(dir, 'slots.queue')), [])
+})
+test('a job that takes a slot while the last one still frees it causes no error', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-cpu-')), { path, used } = halfway(t, join(dir, 'slots/1'))
+  const { job, lines, free, end } = machine(t, { CPU_COUNT: '1', PATH: path }, dir)
+  await job('one', 'a'); await job('two', 'b')
+  free()
+  assert.deepEqual(await end(), [0, 0])
+  assert.ok(used())
+  assert.deepEqual(order(lines()), ['a', 'b'])
+  assert.deepEqual([...readdirSync(join(dir, 'slots')), ...readdirSync(join(dir, 'slots.queue'))], [])
 })
 test('a job that a signal stops before it has a slot says so', async (t) => {
   const { dir, job, queue, free, end } = machine(t)

@@ -5,6 +5,13 @@ import { root } from './files.mjs'
 
 const lives = pid => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
 
+/** One rename frees the lock. `rmSync` of the lock itself removes `pid` first: another run then takes the empty folder, and this one ends with an error. */
+function free(lock) {
+  const old = `${lock}.old-${process.pid}`
+  try { renameSync(lock, old) } catch (e) { if (e.code === 'ENOENT') return; throw e }
+  rmSync(old, { recursive: true, force: true })
+}
+
 /** It gives a function that ends the hold early. */
 export function hold(name) {
   const lock = join(root, '.build/locks', name), own = `${lock}.${process.pid}`
@@ -15,17 +22,13 @@ export function hold(name) {
     try { renameSync(own, lock); break } catch (e) { if (!['ENOTEMPTY', 'EEXIST'].includes(e.code)) throw e }
     let pid
     try { pid = Number(readFileSync(join(lock, 'pid'))) } catch { continue } // It ended now.
-    if (!lives(pid)) {
-      const old = `${lock}.old-${process.pid}`
-      try { renameSync(lock, old); rmSync(old, { recursive: true, force: true }) } catch {}
-      continue
-    }
+    if (!lives(pid)) { free(lock); continue }
     if (!told) console.error(`waiting for the run ${pid} in this checkout`)
     told = true
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200)
   }
   let holds = true
-  const end = () => { if (holds) { holds = false; rmSync(lock, { recursive: true, force: true }) } }
+  const end = () => { if (holds) { holds = false; free(lock) } }
   process.on('exit', end)
   return end
 }

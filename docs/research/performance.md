@@ -261,6 +261,25 @@ The strength of the edge filter comes from a test with a copy of `tools/clear`, 
 picture had 4 times the pixels and 4 samples. The tool itself uses 1 sample and no filter for its true picture, and gives a little more shimmer and error. The filter takes away 10% of the shimmer and 14% of the error. A weight of 0.5 for single dots has the same shimmer and
 error as 0.75, and 9% more fine detail. A longer search or a lower limit changes nothing.
 
+**Thin lines, 2026-12-30.** The filter took away most of a line of one pixel, because such a line has two edges and no side. Before a wall with a light of 4,
+a dark post of one pixel kept 11 % of its strength. Now it keeps 95 % or more, and a light post is no longer too thick. All 32 cases of `tools/harness/edges-test.mjs`
+at the full size are nearer to a picture with 9 samples. If the 3D picture is smaller than the canvas, the filter now runs before the enlargement, and the edges
+of an enlarged picture are smoother. What it does not do:
+
+- A scene with much fine detail is not calmer. In one walk the shimmer was equal, within 1 %.
+- Enlarged, an edge with little contrast is softer than before. A line of one pixel still has gaps there: no sample hit it.
+- `Scene.show` with a picture smaller than the canvas is a little softer than before.
+
+GPU ms for one frame at 1902x1074, Chrome with one sample, M3 Max, medium quality, the median of 120 frames, two runs:
+
+| | All passes of `post`, before | after | Frame, before | after |
+| --- | --- | --- | --- | --- |
+| Full size | 0.16 | 0.25 | 2.31 | 2.41 |
+| Enlarged from 1427x806 | 0.19 | 0.24 | 1.85 | 1.90 |
+
+No phone was measured. The enlarged picture needs one more image: 16 MB at 1902x1074. The scene makes it when it first draws a smaller picture, and keeps it until
+the next change of size.
+
 ### A page with `?paused` is not in play
 
 The scene makes the light of the sky in one of two ways. In play it makes one of 4 parts in each second frame. In a capture it makes all of it

@@ -42,11 +42,11 @@ struct Controls {
 
 // The picture can fill only a part of the scene image. The steps of the bloom read full images.
 fn picture(uv: vec2f) -> vec2f {
-    if (mode != 0u && mode != 3u) { return uv; }
+    if (mode == 1u || mode == 2u || mode == 4u) { return uv; }
     return min(uv*c.part.xy,c.part.xy-0.5/vec2f(textureDimensions(src,0)));
 }
 fn whole(uv: vec2f) -> vec4f { return textureSampleLevel(src,lin,picture(uv),0); }
-fn read(uv: vec2f) -> vec3f { return whole(uv).rgb; }
+fn read(uv: vec2f) -> vec3f { let x = whole(uv).rgb; return select(x,unweigh(x),c.part.w > 0); }
 
 fn box(uv: vec2f, radius: f32) -> vec4f {
     let h = radius / vec2f(textureDimensions(src,0));
@@ -103,9 +103,15 @@ fn soft(color: vec3f) -> vec3f {
 }
 // Only for a picture that `gpu.pace` made smaller. More than 0.3 gives more flicker than the full size has.
 const SHARPEN = 0.3;
+// The edge filter has made this picture softer before the enlargement.
+const SHARPEN_SMOOTH = 0.15;
+fn weigh(x: vec3f) -> vec3f { return x/(1+max(x.r,max(x.g,x.b))); }
+fn unweigh(x: vec3f) -> vec3f { return x/max(1-max(x.r,max(x.g,x.b)),1e-4); }
+// After the filter the picture has these values already. So a read between two pixels does not mix the light itself:
+// a white wall of 5 beside a dark post would make it white too.
 fn weighed(at: vec2f) -> vec3f {
     let x = textureSampleLevel(src,lin,at,0).rgb;
-    return x/(1+max(x.r,max(x.g,x.b)));
+    return select(weigh(x),x,c.part.w > 0);
 }
 // A smaller image on a larger canvas: Catmull-Rom with 5 reads, with no light or dark lines at the edges. Then the
 // difference to the four pixels around makes the detail stronger, inside the same limits. It needs no more reads.
@@ -132,8 +138,9 @@ fn sharp(uv: vec2f) -> vec3f {
     let low = min(a,min(min(b,d),min(e,g)));
     let high = max(a,max(max(b,d),max(e,g)));
     let mean = sum/(w.x*w.y+w.x*(w0.y+w3.y)+w.y*(w0.x+w3.x));
-    let x = clamp(mean+select(0.0,SHARPEN,c.part.x < 0.999)*(mean-0.25*(b+d+e+g)),low,high);
-    return x/max(1-max(x.r,max(x.g,x.b)),1e-4);
+    let more = select(select(0.0,SHARPEN,c.part.x < 0.999),SHARPEN_SMOOTH,c.part.w > 0);
+    let x = clamp(mean+more*(mean-0.25*(b+d+e+g)),low,high);
+    return unweigh(x);
 }
 fn bright(at: vec2f) -> f32 {
     // Outside the drawn part of the target there are old pixels.
@@ -142,25 +149,32 @@ fn bright(at: vec2f) -> f32 {
     return sqrt(y/(1+y));
 }
 // The edges of a picture with one sample (T. Lottes, FXAA). It finds the line of an edge and its two ends. The answer is
-// the place to read: a part of a pixel to the side of the edge, so that one filtered read mixes both sides.
-fn smooth_at(at: vec2f) -> vec2f {
+// the way to the other side of the edge, in pixels: how much of the color there this pixel gets.
+fn smooth_way(at: vec2f) -> vec2f {
     let px = 1/vec2f(textureDimensions(src,0));
     let m = bright(at);
     let n = bright(at-vec2f(0,px.y)); let s = bright(at+vec2f(0,px.y));
     let w = bright(at-vec2f(px.x,0)); let e = bright(at+vec2f(px.x,0));
     let top = max(m,max(max(n,s),max(w,e)));
     let range = top-min(m,min(min(n,s),min(w,e)));
-    if (range < max(0.03,top*0.1)) { return at; }
+    if (range < max(0.03,top*0.1)) { return vec2f(0); }
     let nw = bright(at-px); let se = bright(at+px);
     let ne = bright(at+vec2f(px.x,-px.y)); let sw = bright(at+vec2f(-px.x,px.y));
     let flat_edge = abs(nw+sw-2*w)+2*abs(n+s-2*m)+abs(ne+se-2*e) >= abs(nw+ne-2*n)+2*abs(w+e-2*m)+abs(sw+se-2*s);
     let a = select(w,n,flat_edge); let b = select(e,s,flat_edge);
     let first = abs(a-m) >= abs(b-m);
-    let side = select(vec2f(px.x,0),vec2f(0,px.y),flat_edge)*select(1.0,-1.0,first);
+    let way = select(vec2f(1,0),vec2f(0,1),flat_edge)*select(1.0,-1.0,first);
     let along = select(vec2f(0,px.y),vec2f(px.x,0),flat_edge);
-    let mean = 0.5*(m+select(b,a,first));
+    let other = select(b,a,first);
+    // This pixel is a line of one pixel, or it is beside one: then the color of this pixel starts again behind the line.
+    let own = (a-m)*(b-m) > 0 && min(abs(a-m),abs(b-m)) > 0.5*range;
+    if (own || (bright(at+2*way*px)-other)*(m-other) > 0.5*(m-other)*(m-other)) {
+        let line = thin_way(at+select(way*px,vec2f(0),own),way,along,select(other,m,own),0.5*select(abs(m-other),min(abs(a-m),abs(b-m)),own),own);
+        if (line.z > 0) { return line.xy; }
+    }
+    let mean = 0.5*(m+other);
     let limit = 0.25*max(abs(a-m),abs(b-m));
-    let start = at+side*0.5;
+    let start = at+way*px*0.5;
     var back = 0.0; var ahead = 0.0;
     var low = 0.0; var high = 0.0;
     var stride = 1.0;
@@ -175,14 +189,63 @@ fn smooth_at(at: vec2f) -> vec2f {
     let line = select(0.0,0.5-near/(back+ahead),(change < 0) != (m < mean));
     let around = (2*(n+s+w+e)+nw+ne+sw+se)/12;
     let k = smoothstep(0.0,1.0,saturate(abs(around-m)/range));
-    return at+side*max(line,k*k*0.5);
+    return way*max(line,k*k*0.5);
+}
+// A line of one pixel has two edges and no side. To mix it with one side makes it pale near each of its steps: it breaks into
+// dots that move with the camera. So near a step the line gives a part to the pixel at the side where it goes on, and that pixel takes
+// the same part. `core` is the color of the line at `at`, and a change of `limit` ends it. `own`: this pixel is the line itself.
+// The answer has Z = 0 where the usual edge is nearer to the truth: a dot, a gap (the line is thinner than a pixel), steps of one
+// pixel (near 45 degrees), and where the line has two pixels.
+fn thin_way(at: vec2f, way: vec2f, along: vec2f, core: f32, limit: f32, own: bool) -> vec3f {
+    var back = 8.0; var ahead = 8.0;
+    for (var i=1.0; i<8; i+=1) {
+        if (back == 8 && abs(bright(at-along*i)-core) > limit) { back = i; }
+        if (ahead == 8 && abs(bright(at+along*i)-core) > limit) { ahead = i; }
+        if (back < 8 && ahead < 8) { break; }
+    }
+    if (back+ahead < 3) { return vec3f(0); }
+    let near = min(back,ahead);
+    let go = along*select(1.0,-1.0,back < ahead);
+    let side = way/vec2f(textureDimensions(src,0));
+    let last = at+go*(near-1);
+    if (min(abs(bright(last+side)-core),abs(bright(last-side)-core)) < limit) { return vec3f(0); }
+    if (near == 8) { return vec3f(0,0,1); }
+    let this_way = abs(bright(last+go+side)-core) < limit;
+    let that_way = abs(bright(last+go-side)-core) < limit;
+    if (!this_way && !that_way) { return vec3f(0); }
+    let part = 0.5-(near-0.5)/(back+ahead-1);
+    if (own) { return vec3f(way*select(select(-part,part,this_way),0.0,this_way && that_way),1); }
+    return vec3f(way*select(0.0,part,that_way && !this_way),1);
+}
+// It mixes two pixels as the screen shows them. Below its white the values are almost straight, and above it they are flat: half of a white
+// lamp of 5 and half of a dark post is half as bright as white, and not white.
+fn smooth_color(at: vec2f) -> vec3f {
+    let own = textureSampleLevel(src,lin,at,0).rgb;
+    let way = smooth_way(at);
+    let part = abs(way.x)+abs(way.y);
+    if (part == 0) { return own; }
+    let other = max(textureSampleLevel(src,lin,at+way/part/vec2f(textureDimensions(src,0)),0).rgb,vec3f(0));
+    let a = max(own,vec3f(0))*c.light.x; let b = other*c.light.x;
+    let x = mix(a*bent(a,1),b*bent(b,1),part);
+    return x*bent(x,-1)/c.light.x;
+}
+fn bent(x: vec3f, way: f32) -> f32 {
+    let p = max(x.r,max(x.g,x.b));
+    let q = p*p;
+    return 1/sqrt(sqrt(max(1+way*q*q,1e-7)));
+}
+// The picture before its enlargement.
+fn edges(v: Pixel) -> vec4f {
+    let at = v.pos.xy/vec2f(textureDimensions(src,0));
+    return vec4f(weigh(smooth_color(at)),textureSampleLevel(src,lin,at,0).a);
 }
 fn present(v: Pixel) -> vec4f {
     let q = v.uv*2-1;
-    var at = v.uv;
-    if (c.part.z > 0) { at = smooth_at(picture(at))/c.part.xy; }
+    let at = v.uv;
     var rgb: vec3f;
-    if (f32(textureDimensions(src,0).x)*c.part.x*c.frame.z < 0.99) { rgb = sharp(at); } else { rgb = read(at); }
+    let small = f32(textureDimensions(src,0).x)*c.part.x*c.frame.z < 0.99;
+    // With `part.w` the edges are smooth already. `tools/clear` changes the next text.
+    if (c.part.w > 0) { rgb = sharp(at); } else if (c.part.z > 0) { rgb = smooth_color(picture(at)); } else if (small) { rgb = sharp(at); } else { rgb = read(at); }
     if (c.lens.w != 0) {
         let delta = q*dot(q,q)*c.lens.w*c.frame.zw;
         rgb.r = read(at+delta).r;
@@ -214,6 +277,7 @@ fn present(v: Pixel) -> vec4f {
         case 1u: { return down(v); }
         case 2u: { return up(v); }
         case 4u: { return vec4f(up(v).rgb,beams(v)); }
+        case 5u: { return edges(v); }
         default: { return present(v); }
     }
 }

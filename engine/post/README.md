@@ -12,6 +12,12 @@ Call resize only on a size or source change. The caller owns the input. The outp
 
 Build with `tools/build labpost`. Use seed 4 for the lake. N switches grain on. At tick 50, compare the soft shoulder (B, G and T), the grade (B) and the default bloom. Use `tools/gpu node games/labpost/measure.mjs 2` for 1440p or `tools/gpu node games/labpost/measure.mjs 1 KeyQ` for the quarter-size variant on Chrome. GPU intervals can overlap. Do not add raw pass durations.
 
+## The edge filter
+
+`Settings.smooth` softens the edges of a picture with one sample. A line of one pixel has two edges and no side, so it has a rule of its own: near each of its steps it gives a part of its color to the next pixel, and that pixel takes the same part. The line keeps its strength. The filter mixes two pixels in the values of the screen. In the values of the light, half of a bright wall is still white, and a dark line before it disappears.
+
+If the source is smaller than the canvas, call `post.smooth_first(mut gpu, hdr, width, height, settings)` before each `prepare`. The filter then runs in the small picture, before the enlargement. `Scene` and `Eye` do this. It keeps one more HDR image of that size. `node tools/harness/edges-test.mjs --look` compares lines of 1, 2 and 3 pixels with a picture of 9 samples.
+
 ## GTAO
 
 Create `nullblood.post.Ao.create(mut gpu, depth, normal, width, height)`. Call `ao.resize` with the same inputs on a size change. Use depth32float with infinite reversed Z and signed octahedral view normals in rg16float. Dimensions are the scene dimensions. Set `ao.radius` in meters. After the prepass, call `ao.run(mut gpu, camera)`. Use `nullblood.post.Camera { near, tan_half_y, jitter_x, jitter_y, cut }` with the current projection offset in UV. Multiply indirect diffuse by the red channel of `ao.view` with a linear clamp sampler. The filter runs at half size. Setting `ao.enabled = false` clears the output to white. Skip the object entirely without a prepass.

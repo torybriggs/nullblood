@@ -33,7 +33,7 @@ fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) {
 
 A `Sound` is a list of 32 `Layer` values at most. It uses no heap memory, so a game can make one in each frame. All fields have defaults (`engine/audio/sound.blood`). Ready sounds in `nullblood.audio`: `jump()`, `land(speed)`, `step(ground)`, `impact(material, size)`, `pickup(chain)`, `whoosh(speed)`, `explosion(size)`, `laser()`, `zap()`, `tick()`, `confirm()`, `lose()`, `wind()`, `room_tone()`. Their code is in `engine/audio/library.blood`: start from it. Use four or more layers: a low body, a resonant middle (`.Modal`), a short noise contact, and a tail (`.Grains` or filtered noise). A single oscillator sounds thin.
 
-Two fields of a `Sound` lower other things while it plays, and both come back in about 0.3 s. `duck` lowers the music and the loops, for a hit that must feel large. `hush` lowers the other effects, for a danger that the player must hear: [The warning that nothing hides](../../skills/nullblood/references/sound.md#the-warning-that-nothing-hides).
+Two fields of a `Sound` lower other things. `duck` lowers the music and the loops for a hit that must feel large, and they come back softly in about a second. `hush` lowers the other effects for a danger that the player must hear: for 0.25 s from its start, and they come back in about 0.3 s more: [The warning that nothing hides](../../skills/nullblood/references/sound.md#the-warning-that-nothing-hides).
 
 ## Sound files
 

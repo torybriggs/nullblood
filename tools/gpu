@@ -52,13 +52,15 @@ alive() { kill -0 "$1" 2>/dev/null; }
 group() { n=0; until mkdir "$lock.group" 2>/dev/null; do sleep 0.05; n=$((n + 1)); [ $n -lt 200 ] || { ungroup; n=0; }; done; }
 ungroup() { rmdir "$lock.group" 2>/dev/null || true; }
 
+# Free the GPU in one rename. `rm` of the lock itself takes `pid` away first: another job then takes the empty folder, and `rm` ends with an error.
+free() { mv "$lock" "$lock.$$" 2>/dev/null || return 0; rm -rf "$lock.$$"; }
 # The last capture of a group frees the GPU. `pid` always names a live capture, because other tools read it.
 regroup() {
   next=
   for m in "$lock/share"/*; do
     if [ -e "$m" ]; then if alive "${m##*/}"; then next=${m##*/}; else rm -f "$m"; fi; fi
   done
-  if [ -n "$next" ]; then echo "$next" > "$lock/pid"; else rm -rf "$lock"; fi
+  if [ -n "$next" ]; then echo "$next" > "$lock/pid"; else free; fi
 }
 leave() {
   rm -rf "$ticket" "$lock.$$"
@@ -74,7 +76,7 @@ leave() {
     rm -f "$lock/share/$$"
     regroup
     ungroup
-  elif [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ]; then now_ms > "$lock.turn"; rm -rf "$lock"; fi
+  elif [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ]; then now_ms > "$lock.turn"; free; fi
 }
 # A measurement that waited too long gets a ticket before all others, but after those of GPU_FIRST. Each copy of this script obeys that name.
 hurry() {
@@ -166,11 +168,12 @@ while :; do
   case "$share$ticket" in "$queue"/0000000000*) ;; "$queue"/*) hurry ;; esac
   if front; then
     answer 2 cool || continue
-    front || continue # The look can take time, and another ticket can be first now. A limit for that time stops all jobs of a slow computer.
     joined=
-    if [ -z "$share" ]; then ! take || joined=1; else
+    # The look can take time, and another ticket can be first now: so ask again. A limit for that time stops all jobs of a slow computer.
+    # A capture asks inside `group`, because there `hurry` puts a measurement before it.
+    if [ -z "$share" ]; then ! { front && take; } || joined=1; else
       group
-      if take || place; then joined=1; : > "$lock/share/$$"; fi
+      if front && { take || place; }; then joined=1; : > "$lock/share/$$"; fi
       ungroup
     fi
     [ -z "$joined" ] || { rm -f "$ticket"; break; }

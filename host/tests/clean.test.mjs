@@ -35,6 +35,31 @@ test('old stores go, and used ones stay', (t) => {
   assert.match(run({ DISK_FREE: '39' }), /2 stores removed/, 'below 40 GB the limit is one hour')
 })
 
+test('the store of a package with `ffi:` goes too', (t) => {
+  const { make, run, has } = place(t), at = (name) => `build/${CHECKOUT}/${name}`
+  make(at('motionkite'), ['ffi-symbols', ...BUILD], 200)
+  make(at('native-mac-kite'), ['ffi-symbols', ...BUILD], 100)
+  make(at('kernels'), ['ffi-symbols', 'k2', ...BUILD], 200) // `bench/kernels/build` also runs `blood check` in it.
+  make(at('spin'), ['ffi-symbols', 'k2-cache'], 200); make(at('shelf'), ['ffi-symbols', 'notes', ...BUILD], 200); make(at('smelt'), ['k2', ...BUILD], 200)
+  assert.match(run(), /2 stores removed/)
+  assert.deepEqual(['motionkite', 'kernels', 'native-mac-kite', 'spin', 'shelf', 'smelt'].filter((name) => has(at(name))), ['native-mac-kite', 'spin', 'shelf', 'smelt'])
+})
+
+test('the store of a build that stopped early goes when it is old', (t) => {
+  const { make, run, has } = place(t), at = (name) => `build/${CHECKOUT}/${name}`
+  make(at('kite'), ['k2-cache'], 200); make(at('spin'), ['k2-cache'], 100)
+  assert.match(run(), /1 stores removed/)
+  assert.deepEqual([has(at('kite')), has(at('spin'))], [false, true])
+})
+
+test('an old store with no lock file goes at once, also when an earlier look left an empty one', (t) => {
+  const { dir, make, run, has } = place(t), at = (name) => `build/${CHECKOUT}/${name}`
+  for (const [name, minutes] of [['kernels-fx', 200], ['kite', 200], ['spin', 100]]) { make(at(name), BUILD, minutes); rmSync(join(dir, at(name) + '.lock')) }
+  writeFileSync(join(dir, at('kite') + '.lock'), '')
+  assert.match(run(), /2 stores removed/)
+  assert.deepEqual(['kernels-fx', 'kite', 'spin'].filter((name) => has(at(name))), ['spin'])
+})
+
 test('a folder with anything else in it stays', (t) => {
   const { dir, make, run, has } = place(t)
   const kept = [`build/${CHECKOUT}/kite`, `tests/${CHECKOUT}/1`, `tests/${CHECKOUT}/5`, 'publish-123/spin', 'publish/spin', `tests/${CHECKOUT}/cliff`, 'tests/surface', 'budget/949d9707']

@@ -6,13 +6,13 @@ import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { pause, slow, until } from './lib/wait.mjs'
+import { before, halfway, pause, slow, until } from './lib/wait.mjs'
 
 for (const name of ['ICHOR_HEAT', 'MAC_HEAT']) process.env[name] = '/dev/null' // These tests also run on a hot computer.
 const gpu = fileURLToPath(new URL('../../tools/gpu', import.meta.url))
 
-function machine(t, more = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'nullblood-gpu-')), lock = join(dir, 'lock'), log = join(dir, 'log')
+function machine(t, more = {}, dir = mkdtempSync(join(tmpdir(), 'nullblood-gpu-'))) {
+  const lock = join(dir, 'lock'), log = join(dir, 'log')
   const jobs = []
   // A failed test must not leave a job that waits for a lock that is gone.
   t.after(() => { for (const job of jobs) try { process.kill(-job.pid, 'SIGKILL') } catch {} rmSync(dir, { recursive: true, force: true }) })
@@ -203,6 +203,19 @@ test('GPU_FIRST puts a measurement before the captures that wait', async (t) => 
   assert.deepEqual(lines(), ['+a', '-a', '+A', '-A', '+x', '-x'])
 })
 
+for (const kind of ['capture', 'alone']) test(`a job that takes the GPU while the last one (${kind}) still frees it causes no error`, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-gpu-')), { path, used } = halfway(t, join(dir, 'lock'))
+  const { lines, begun, waits, first, end, ...more } = machine(t, { PATH: path }, dir)
+  const jobs = [more[kind]('a', HELD)]
+  await begun('a')
+  jobs.push(first('A')); await waits(1)
+  end('a')
+  await all(jobs)
+  assert.ok(used())
+  assert.deepEqual(lines(), ['+a', '-a', '+A', '-A'])
+  assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith('lock.') && /\d$/.test(f) || f === 'lock'), [])
+})
+
 test('a measurement that waited too long goes next, and then the captures that waited have their turn', async (t) => {
   const { lines, begun, waits, hurries, alone, capture, end } = machine(t, { GPU_SHARE: '1', GPU_PATIENCE: '0' })
   const jobs = [capture('x', HELD)]
@@ -218,6 +231,19 @@ test('a measurement that waited too long goes next, and then the captures that w
   end('w')
   await all(jobs)
   assert.deepEqual(lines(), ['x', 'A', 'y', 'w', 'B', 'z'].flatMap((n) => ['+' + n, '-' + n]))
+})
+
+test('a capture that was the next one lets a measurement go first that waited too long in the same moment', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-gpu-')), { path, there, go } = before(t, join(dir, 'lock.group'))
+  const { lines, begun, hurries, alone, capture, end } = machine(t, { GPU_SHARE: '2', GPU_PATIENCE: '0' }, dir)
+  const jobs = [capture('w', HELD)]
+  await begun('w')
+  jobs.push(machine(t, { GPU_SHARE: '2', PATH: path }, dir).capture('z')); await there()
+  jobs.push(alone('B')); await hurries()
+  go(); await pause(1000)
+  end('w')
+  await all(jobs)
+  assert.deepEqual(lines(), ['w', 'B', 'z'].flatMap((n) => ['+' + n, '-' + n]))
 })
 
 test('a second measurement of a worktree does not wait', async (t) => {

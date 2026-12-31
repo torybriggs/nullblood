@@ -826,14 +826,15 @@ priv fn apart(x: Vec<f32>, a: Vec<f32>, b: Vec<f32>) -> f32 {
     most
 }
 
-test "a warning lowers the effects while it plays, with no click, and they come back" {
+test "a warning lowers the effects for its first 0.25 s, with no click, and they come back below a longer one" {
     let plain = alarm(0.12, 0.0, 0.0, 0.0)
     // Without the warning itself: what stays is the effect.
     let (both, alone) = (alarm(0.12, 0.12, 0.0, 0.5), alarm(0.0, 0.12, 0.0, 0.5))
     let rest: Vec<f32> = []
     for i in 0..both.len() { rest.push(both[i] - alone[i]) }
     let full = level(rest, 0.5, 1.0)
-    assert level(rest, 1.1, 1.6) < 0.51 * full && level(rest, 1.1, 1.6) > 0.49 * full
+    assert level(rest, 1.05, 1.24) < 0.51 * full && level(rest, 1.05, 1.24) > 0.49 * full
+    assert level(rest, 1.55, 1.6) > 0.94 * full // The warning still plays.
     assert level(rest, 3.5, 4.0) > 0.99 * full && level(rest, 3.5, 4.0) < 1.01 * full
     assert steepest(rest) < 1.01 * steepest(plain)
 }
@@ -844,7 +845,7 @@ test "the warning keeps its level, and an effect that starts later is low too" {
     let (both, late) = (alarm(0.0, 0.12, 0.12, 0.5), alarm(0.0, 0.0, 0.12, 0.0))
     let rest: Vec<f32> = []
     for i in 0..both.len() { rest.push(both[i] - alone[i]) }
-    assert level(rest, 1.3, 1.6) < 0.51 * level(late, 1.3, 1.6)
+    assert level(rest, 1.21, 1.24) < 0.51 * level(late, 1.21, 1.24)
     assert level(rest, 3.5, 4.0) > 0.99 * level(late, 3.5, 4.0)
 }
 
@@ -892,6 +893,95 @@ test "a warning keeps its voice when all voices are busy" {
         b.play(steady_tone(300.0, 9.0, 0.01, 0.0))
         let _ = hear(mut s, b, 64)
     }
-    let _ = hear(mut s, Audio.new(), 12000) // Longer than the effects stay low after a warning.
-    assert s.stolen > 30 && s.master.hush.goal == 0.5
+    assert s.stolen > 30 && s.warnings() == 1
+}
+
+/// The layers of warnings that play now.
+priv fn Synth.warnings(s: Synth) -> u32 {
+    let n: u32 = 0
+    for x in s.strands { if x.live && x.hush > 0.0 { n += 1 } }
+    n
+}
+
+test "a warning that loses its voice in its tail still lowers the effects for its full 0.25 s" {
+    let s = Synth.new(1)
+    let a = Audio.new()
+    a.play(Sound { layers: Layers.of([Layer { freq: 1900.0, hold: 0.01, decay: 0.3, gain: 0.12 }]), hush: 0.5 })
+    let _ = hear(mut s, a, 7200) // 0.15 s
+    assert s.warnings() == 1
+    let b = Audio.new()
+    for _ in 0..200 { b.play(steady_tone(300.0, 9.0, 0.01, 0.0)) }
+    let _ = hear(mut s, b, 3400) // 0.22 s
+    assert s.stolen > 0 && s.warnings() == 0
+    assert s.master.hush.gain < 0.51
+    let _ = hear(mut s, Audio.new(), 19200) // 0.62 s
+    assert s.master.hush.gain > 0.94
+}
+
+/// The gain of the effects after each block of `seconds`, while these warnings start: second, `hush`, volume. Each is 0.6 s long.
+priv fn hushed(warnings: [(f32, f32, f32)], seconds: f32) -> Vec<f32> {
+    let s = Synth.new(1)
+    let gains: Vec<f32> = []
+    for block in 0..(seconds * RATE).to_u64() / BLOCK {
+        let a = Audio.new()
+        for (at, hush, volume) in warnings { if (at * RATE).to_u64() / BLOCK == block { a.play(steady_tone(1900.0, 0.6, 0.12, hush), volume) } }
+        let _ = hear(mut s, a, BLOCK)
+        gains.push(s.master.hush.gain)
+    }
+    gains
+}
+priv fn gain_at(gains: Vec<f32>, second: f32) -> f32 { gains[(second * RATE).to_u64() / BLOCK] }
+priv fn lowest(gains: Vec<f32>) -> f32 {
+    let least: f32 = 1.0
+    for g in gains { least = std.num.min(least, g) }
+    least
+}
+
+test "between many warnings the effects come back" {
+    let many: Vec<(f32, f32, f32)> = []
+    for i in 0..10 { many.push((i.to_f32() * 0.8, 0.6, 1.0)) }
+    let gains = hushed(many, 8.0)
+    let low: f32 = 0.0
+    for g in gains { if g < 0.891 { low += 1.0 } }
+    let part = dbg(low / gains.len().to_f32())
+    assert part > 0.4 && part < 0.6
+}
+
+test "two warnings close together: the deeper one counts, and the second one has its own 0.25 s" {
+    let gains = hushed([(0.0, 0.5, 1.0), (0.1, 0.3, 1.0)], 1.0)
+    assert lowest(gains) > 0.499
+    assert gain_at(gains, 0.33) < 0.51 && gain_at(gains, 0.7) > 0.95
+}
+
+test "a warning at a middle volume lowers the effects in full, and a far one fades out" {
+    assert (lowest(hushed([(0.0, 0.4, 1.0)], 0.3)) - 0.6).abs() < 0.001
+    assert (lowest(hushed([(0.0, 0.4, 0.3)], 0.3)) - 0.6).abs() < 0.001
+    assert (lowest(hushed([(0.0, 0.4, 0.125)], 0.3)) - 0.8).abs() < 0.001
+    assert lowest(hushed([(0.0, 0.4, 0.001)], 0.3)) > 0.998
+}
+
+test "a warning that starts later lowers nothing before, and then for as long as each other one" {
+    let s = Synth.new(1)
+    let a = Audio.new()
+    let beep = Layer { freq: 1900.0, hold: 0.05, decay: 0.05, gain: 0.12 }
+    a.play(Sound { layers: Layers.of([Layer { delay: 0.16, ..beep }, beep]), hush: 0.5 }.later(0.5))
+    let _ = hear(mut s, a, 23900)
+    assert s.master.hush.gain == 1.0
+    let _ = hear(mut s, Audio.new(), 11000) // 0.73 s
+    assert s.master.hush.gain < 0.51
+    let _ = hear(mut s, Audio.new(), 15000) // 1.04 s
+    assert s.master.hush.gain > 0.94
+}
+
+test "a very small hush protects a sound from a warning, and lowers the others by nothing that a person hears" {
+    let both = Audio.new()
+    both.play(steady_tone(900.0, 0.8, 0.12, 0.01))
+    both.play(steady_tone(1900.0, 0.8, 0.12, 0.7))
+    let s = Synth.new(1)
+    s.feed(both.cues)
+    let l = Vec.filled<f32>(48000, 0.0)
+    let r = Vec.filled<f32>(48000, 0.0)
+    s.render(mut l, mut r)
+    assert apart(l, pair(0.12, 0.0, 0.0), pair(0.0, 0.12, 0.0)) < 0.00001
+    assert lowest(hushed([(0.0, 0.01, 1.0)], 0.3)) > 0.989
 }
