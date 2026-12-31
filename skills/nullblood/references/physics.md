@@ -67,6 +67,8 @@ More moves, each off until you ask for it:
   Where the height jumps by more than a step, the land is a wall, and the hero slides along it as along a wall of bodies. The function runs 4 times in a tick in the
   open, about 50 times while such a wall stops the hero, and about 150 times in a corner. Two walls that touch only at a corner are shut. A passage of 0.2 m between
   two walls is open on foot, and a dash of 20 m/s needs 0.6 m. For the land the hero has no other width, so make a passage wide enough for the picture.
+  For the land the hero is a point, and it stops about 2 mm from a cliff. So your game keeps the room for the picture itself, for example with a land function that starts
+  the cliff 0.25 m earlier. Then never place the hero nearer than that, also not with a start, a door or a lift: the high land is already there, and it lifts the hero onto the cliff.
 - **A climb.** `climb: 1.6` in the config is the highest edge, above the feet. A jump into a wall catches its edge. On the ground the hero climbs when the player holds the
   way into it for `climb_wait` ticks. `step.caught` starts it, and `hero.climbed` goes from 0 to 1. It also works on a lift, but not on a loose thing.
   The top can slope down behind its edge, as on a fallen trunk: the hero goes over the edge and comes down. The place 0.6 m ahead can be up to 0.36 m lower

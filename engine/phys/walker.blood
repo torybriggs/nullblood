@@ -346,12 +346,20 @@ priv fn Walker.leave_floor(mut a: Walker) {
 priv fn Walker.walk(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
     let start = a.at
     let speed = math.Vec3.new(a.velocity.x, 0.0, a.velocity.z)
+    let side: Option<(math.Vec3, f32)> = .None
     for k in 0..2 {
         // The speed is along the floor, so a hill makes it slower on the map.
         let climb = if a.normal.y > 0.1 { -(a.normal.x * speed.x + a.normal.z * speed.z) / a.normal.y } else { 0.0 }
         let size = speed.length()
         let slope = if size > 0.001 { climb / size } else { 0.0 }
         let way = speed.scale(nullblood.DT / (1.0 + slope * slope).sqrt())
+        if side is .Some((n, more)) {
+            let .Some(beside) = c.way_beside(start, way, n, more, land) else {
+                a.stay(w, c, start, land, mut out)
+                return
+            }
+            way = beside
+        }
         let _ = a.sweep(mut w, c, way, true, mut out)
         if c.crack(start, a.at, land) {
             if out.walled == 0.0 { out.walled = speed.length() }
@@ -370,7 +378,8 @@ priv fn Walker.walk(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f3
                 return
             }
             // A cliff is a wall too: try again along it.
-            if cliff && k == 0 && c.cliff_side(start, a.at, land) is .Some(n) {
+            if cliff && k == 0 { side = c.cliff_side(start, a.at, land) }
+            if cliff && k == 0 && side is .Some((n, _)) {
                 a.along(n, mut speed, start, mut out)
                 continue
             }
@@ -435,19 +444,22 @@ priv fn Walker.fly(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f32
     for k in 0..2 {
         let cliff = c.cliff(start, a.at, land(a.at.x, a.at.z))
         if !cliff && !c.crack(start, a.at, land) { break }
-        let side: Option<math.Vec3> = if cliff && k == 0 { c.cliff_side(start, a.at, land) } else { .None }
+        // Along it. The height of this tick is there already.
+        let beside: Option<math.Vec3> = .None
+        if cliff && k == 0 && c.cliff_side(start, a.at, land) is .Some((n, more)) {
+            let before = a.velocity
+            a.halt(n)
+            out.walled = std.f32.max(out.walled, a.velocity.sub(before).dot(n))
+            let way = a.velocity.add(drift)
+            beside = c.way_beside(start, math.Vec3.new(way.x, 0.0, way.z).scale(nullblood.DT), n, more, land)
+        }
         a.at = math.Vec3.new(start.x, a.at.y, start.z)
-        let .Some(n) = side else {
+        let .Some(way) = beside else {
             if out.walled == 0.0 { out.walled = std.f32.hypot(a.velocity.x, a.velocity.z) }
             a.velocity = math.Vec3.new(-a.carry.x, a.velocity.y, -a.carry.z)
             break
         }
-        // Along it. The height of this tick is there already.
-        let before = a.velocity
-        a.halt(n)
-        out.walled = std.f32.max(out.walled, a.velocity.sub(before).dot(n))
-        let way = a.velocity.add(drift)
-        let _ = a.sweep(mut w, c, math.Vec3.new(way.x, 0.0, way.z).scale(nullblood.DT), false, mut out)
+        let _ = a.sweep(mut w, c, way, false, mut out)
     }
     if fall < 0.0 && a.at.y - start.y > fall * nullblood.DT * 0.25 {
         a.velocity.y = std.f32.max(a.velocity.y, std.f32.min(a.at.y - start.y, 0.0) / nullblood.DT)
@@ -673,30 +685,46 @@ priv fn shut(from: math.Vec3, way: math.Vec3, starts: bool, high: f32, land: (f3
     land(from.x + x, from.z + z).y > high && land(to.x - x, to.z - z).y > high || land(from.x - x, from.z - z).y > high && land(to.x + x, to.z + z).y > high
 }
 
-/// The direction out of the cliff that bars the way from `from` to `to`, or none in a corner. A cliff is only a jump of the height, with no slope that
-/// tells its side. So this looks for the foot of the cliff on that way, and from there for the smallest turn that is free: that is the way along it.
-/// It asks for the land up to 23 times, and only when a cliff is there.
-priv fn WalkerConfig.cliff_side(c: WalkerConfig, from: math.Vec3, to: math.Vec3, land: (f32, f32) -> nullblood.land.Spot) -> Option<math.Vec3> {
+/// A walker that slides along a cliff of the land stays this far from it. So the small errors of `cliff_side` do not add up.
+const CLIFF_GAP: f32 = 0.002
+
+/// The direction out of the cliff that bars the way from `from` to `to`, and how far to go that way for `CLIFF_GAP`, or none in a corner. A cliff is only a jump of
+/// the height, with no slope that tells its side. So this looks for the foot of the cliff on that way, and from there for the smallest turn that is
+/// free: that is the way along it. It asks for the land up to 35 times, and only when a cliff is there.
+priv fn WalkerConfig.cliff_side(c: WalkerConfig, from: math.Vec3, to: math.Vec3, land: (f32, f32) -> nullblood.land.Spot) -> Option<(math.Vec3, f32)> {
     let way = math.Vec3.new(to.x - from.x, 0.0, to.z - from.z)
     let (free, shut) = (0.0f32, 1.0f32)
-    for _ in 0..7 {
+    for _ in 0..9 {
         let part = (free + shut) * 0.5
         if c.barred(from, from.add(way.scale(part)), land) { shut = part } else { free = part }
     }
     let foot = from.add(way.scale(free))
     let (left, right) = (true, true)
     let (low, high) = (0.0f32, std.f32.PI * 0.5)
-    for k in 0..8 {
+    for k in 0..13 {
         let turn = if k == 0 { high } else { (low + high) * 0.5 }
         let l = left && !c.barred(from, foot.add(math.Quat.from_rotation_y(turn).mul_vec3(way)), land)
         let r = right && !c.barred(from, foot.add(math.Quat.from_rotation_y(-turn).mul_vec3(way)), land)
         if l || r { left = l; right = r; high = turn } else if k == 0 { return .None } else { low = turn }
+        // The same turn to the two sides: it goes straight into the wall. A finer look would find a side, and a glide would drift.
+        if k == 7 && left && right { break }
     }
-    // The same turn to the two sides: it goes straight into the wall.
     let ahead = way.normalize_or_zero()
-    if left && right { return .Some(ahead.neg()) }
     let out = high + std.f32.PI * 0.5
-    .Some(math.Quat.from_rotation_y(if left { out } else { -out }).mul_vec3(ahead))
+    let n = if left && right { ahead.neg() } else { math.Quat.from_rotation_y(if left { out } else { -out }).mul_vec3(ahead) }
+    // A slow way keeps less than it goes into the cliff in one tick: then the cliff bars the next tick too. Toward the cliff it goes only a little.
+    let into = -way.dot(n)
+    .Some((n, std.f32.max(std.f32.min(CLIFF_GAP, into * 0.5) - into * free, -0.001)))
+}
+
+/// The way along a cliff, with the direction and the distance from `cliff_side`, or none if the cliff bars it. At a round cliff that way can end in the cliff,
+/// or go through it: then without the correction, or farther out. It asks for the land 2 times, and 8 times at most.
+priv fn WalkerConfig.way_beside(c: WalkerConfig, from: math.Vec3, way: math.Vec3, n: math.Vec3, more: f32, land: (f32, f32) -> nullblood.land.Spot) -> Option<math.Vec3> {
+    for off in [more, 0.0, way.length() * 0.1, way.length() * 0.3] {
+        let way = way.add(n.scale(off))
+        if !c.barred(from, from.add(way), land) && !c.barred(from, from.add(way.scale(0.5)), land) { return .Some(way) }
+    }
+    .None
 }
 
 /// Can the capsule go up by `rise`?

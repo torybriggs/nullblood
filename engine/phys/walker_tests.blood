@@ -964,6 +964,74 @@ priv fn along(start: math.Vec3, air: bool, ticks: u32, way: (math.Vec3) -> math.
     places
 }
 
+test "along a cliff of the land it does not shake: it stays as far from it, and as fast" {
+    let k = std.f32.PI / 180.0
+    for air in [false, true] {
+        for wall in [0.0f32, 30.0, 45.0, 77.0, 200.0] {
+            for lean in [5.0f32, 20.0, 45.0, 70.0, 85.0] {
+                let (side, way) = (way_of((wall + 90.0) * k), way_of(wall * k))
+                let places = along(side.scale(-0.3), air, 180, { _ => way_of((wall + lean) * k) }) { x, z => -x * side.x - z * side.z }
+                let (near, far) = (1.0f32, 0.0f32)
+                for t in 90..180 {
+                    let gap = -places[t].dot(side)
+                    near = std.f32.min(near, gap)
+                    far = std.f32.max(far, gap)
+                }
+                assert near > 0.001 && far < 0.003 && far - near < 0.0002
+                // A glide comes to its full speed slowly.
+                let (speed, full) = (places[179].sub(places[119]).dot(way), std.f32.cos(lean * k) * if air { WalkerConfig {}.glide_speed } else { WalkerConfig {}.run_speed })
+                assert (speed - full).abs() < (if air { 0.04 } else { 0.002 }) * full
+            }
+        }
+    }
+}
+
+/// Its places in these ticks with the same speed in each one, on a land with cliffs that rises by `hill` along z.
+priv fn driven(start: math.Vec3, speed: math.Vec3, ticks: u32, hill: f32, out: (f32, f32) -> f32) -> Vec<math.Vec3> {
+    let r = Room.open(false)
+    r.a.place(mut r.w, r.c, start.add(v(0.0, hill * start.z, 0.0)), 0.0)
+    r.a.grounded = true
+    let places: Vec<math.Vec3> = []
+    for _ in 0..ticks {
+        r.a.velocity = speed
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { thrown: true }) { x, z => nullblood.land.Spot { y: high(out(x, z)).y + hill * z, gx: 0.0, gz: hill } }
+        assert r.a.at.y < 1.4 + hill * r.a.at.z && out(r.a.at.x, r.a.at.z) >= 0.0
+        places.push(r.a.at)
+    }
+    places
+}
+
+test "a slow way into a cliff of the land does not shake it" {
+    for speed in [v(0.03, 0.0, 0.0), v(0.05, 0.0, 2.0), v(0.09, 0.0, 5.0)] {
+        let places = driven(v(-0.0001, 0.0, 0.0), speed, 200, 0.0) { x, _ => -x }
+        assert (places[199].z - speed.z * 200.0 * nullblood.DT).abs() < 0.001
+        for t in 60..200 { assert (places[t].x - places[t - 1].x).abs() < 0.0001 }
+    }
+}
+
+test "it goes past a thin round cliff, and along a cliff 70 km from the origin" {
+    for start in [v(-0.23, 0.0, -0.025), v(-0.21, 0.0, 0.0), v(-0.15, 0.0, -0.15)] {
+        assert driven(start, v(3.6, 0.0, 3.0), 60, 0.0) { x, z => std.f32.hypot(x, z) - 0.2 }[59].length() > 2.0
+    }
+    // On a slope the way along the cliff is shorter than on the flat.
+    assert driven(v(-0.0044, 0.0, -0.0044), v(3.6742, 0.0, 3.6742), 60, 1.0) { x, z => std.f32.hypot(x - 0.2, z) - 0.2 }[59].length() > 2.0
+    assert driven(v(70000.0, 0.0, 70000.0), v(0.9375, 0.0, 3.9375), 60, 0.0) { x, _ => 70000.0 - x }[59].z > 70003.5
+    assert driven(v(70000.0, 0.0, 0.0), v(1.875, 0.0, 3.75), 60, 0.0) { x, _ => 70000.0 - x }[59].z > 3.5
+}
+
+test "along a cliff with a thin end it does not cut through it, and a way that it does not take pushes nothing" {
+    for tip in [0.023f32, 0.045] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, math.Vec3.ZERO, 0.0)
+        r.a.grounded = true
+        r.a.velocity = v(3.0, 0.0, 3.0)
+        let ball = r.w.add(sphere(0.1), v(0.021, 0.94, 0.4493), 30.0)
+        let step = r.a.tick_on(mut r.w, r.c, WalkerInput { thrown: true }) { x, z => high(if x > 0.005 || tip < z && z < 0.065 && x > -0.003 { -1.0 } else { 1.0 }) }
+        assert r.a.at.z < tip || r.a.at.x < -0.003
+        assert step.pushed is .None && r.w.bodies[ball].velocity.length() < 0.3
+    }
+}
+
 test "straight into a cliff of the land it stops, also from a gap, and does not drift" {
     for air in [false, true] {
         for gap in [0.0f32, 0.01, 0.043, 0.5] {
