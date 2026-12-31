@@ -12,8 +12,9 @@ export const stores = (kind = 'build') =>
   join(homedir(), '.cache/ichor', kind, createHash('sha1').update(`${root.replace(/\/$/, '')}\n${version}\n`).digest('hex').slice(0, 12))
 /** The text of `workspace.blood` for a copy of some packages. */
 export const workspace = (...members) => `Workspace { members: ${JSON.stringify(members)}, toolchain: "${version}" }\n`
-/** For each test, in ms. The usual limit of Blood is 30 s. That is too short on a full or hot Mac: there the longest tests need 45 s (2026-12-30). */
-export const TEST_LIMIT = '120000'
+/** The limit for each test, in ms, if the caller did not set one. Our slowest tests need 5 s in release mode, and 45 s in debug mode on a full or hot Mac (2026-12-31).
+ * The 30 s of Blood are too short for that and for a slow computer. */
+export const limitTests = (debug) => { process.env.BLOOD_TEST_TIMEOUT_MS ??= debug ? '120000' : '60000' }
 /** The tests run in release mode, as a player gets the game: the same faults and numbers, and the long tests end many times sooner. A tool gives the debug mode with `--debug`. */
 export const testMode = (debug) => debug ? [] : ['--release']
 /** For a failed test in release mode. */
