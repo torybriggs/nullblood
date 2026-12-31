@@ -64,12 +64,14 @@ try {
     Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => pads })
     controls.poll()
     controls.poll()
+    pads = [{ buttons: Object.assign(Array(16).fill({ pressed: false }), { 14: { pressed: true } }), axes: [0, 0] }]
+    controls.poll()
     pads = []
     controls.poll()
     delete navigator.getGamepads
     return events
   })
-  assert.deepEqual(pad, [[':padX=-0.81', true], ['PadA', true], ['PadLeft', true], [':padX=0', true], ['PadA', false], ['PadLeft', false]])
+  assert.deepEqual(pad, [[':padX=-0.81', true], ['PadA', true], ['PadLeft', true], [':padX=0', true], ['PadA', false], ['PadCrossLeft', true], ['PadLeft', false], ['PadCrossLeft', false]])
   assert.deepEqual(errors, [])
   console.log(`Spin input, tick 1, idle ${empty.hash}, both arrows ${both.hash}, Ctrl, blur, two contacts, the mouse, replay and gamepad mock passed`)
 } finally { await browser.close() }

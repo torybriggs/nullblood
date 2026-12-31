@@ -69,6 +69,8 @@ More moves, each off until you ask for it:
   two walls is open on foot, and a dash of 20 m/s needs 0.6 m. For the land the hero has no other width, so make a passage wide enough for the picture.
 - **A climb.** `climb: 1.6` in the config is the highest edge, above the feet. A jump into a wall catches its edge. On the ground the hero climbs when the player holds the
   way into it for `climb_wait` ticks. `step.caught` starts it, and `hero.climbed` goes from 0 to 1. It also works on a lift, but not on a loose thing.
+  The top can slope down behind its edge, as on a fallen trunk: the hero goes over the edge and comes down. The place 0.6 m ahead can be up to 0.36 m lower
+  than the edge. So nobody climbs over a thin wall with the ground behind it.
 - **A glide.** `WalkerInput { glide: true }` in the air: `glide_fall`, `glide_speed`, `glide_ticks`, and `hero.gliding` for the picture.
   `lift` in the same input is the speed of the air up, in m/s: with `lift: 8.0` and a `glide_fall` of 2, an open glide rises at 6 m/s. Give 0 outside of the wind.
 - **A dash or a hit.** Set `hero.velocity` and give `WalkerInput { thrown: true }` in each tick of it. Then the player has no control and the speed stays. Walls and floors work as before.

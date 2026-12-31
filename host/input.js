@@ -243,7 +243,9 @@ export function bindInput(canvas, game, { record = new URLSearchParams(location.
         const axis = j < 12 ? 0 : (p?.axes[j < 14 ? 1 : 0] || 0) * (j % 2 ? 1 : -1)
         const down = !!p?.buttons[j]?.pressed || axis > 0.4
         if (down) device = 'pad'
-        change(pad, (n ? 'Pad2' : 'Pad') + BUTTONS[j], down)
+        const prefix = n ? 'Pad2' : 'Pad'
+        change(pad, prefix + BUTTONS[j], down)
+        if (j >= 12) change(pad, `${prefix}Cross${BUTTONS[j]}`, !!p?.buttons[j]?.pressed) // The cross with no stick.
       }
     }
   }

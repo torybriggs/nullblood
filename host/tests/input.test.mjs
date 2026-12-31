@@ -182,6 +182,36 @@ test('two gamepads keep their places, and a rumble goes to the first one', () =>
   assert.deepEqual(take(), [['PadA', false]])
 })
 
+test('the cross has its own names, and the left stick never presses them', () => {
+  const { input, take } = mousePage()
+  const pad = () => ({ axes: [0, 0, 0, 0], buttons: Array.from({ length: 16 }, () => ({ pressed: false })) })
+  const [one, two] = [pad(), pad()]
+  let pads = [one, two]
+  Object.defineProperty(navigator, 'getGamepads', { configurable: true, value: () => pads })
+  const keys = () => { input.poll(); return take().filter(([code]) => !/^:pad/.test(code)) }
+  const cross = (p, button, pressed) => { p.buttons[button].pressed = pressed }
+
+  one.axes[1] = -1
+  assert.deepEqual(keys(), [['PadUp', true]], 'the stick alone')
+  cross(one, 12, true)
+  assert.deepEqual(keys(), [['PadCrossUp', true]], 'the cross while the stick holds the same side')
+  one.axes[1] = 0
+  assert.deepEqual(keys(), [], 'the cross still holds the side')
+  cross(one, 12, false)
+  assert.deepEqual(keys(), [['PadUp', false], ['PadCrossUp', false]], 'both go up')
+  for (const [button, side] of [[12, 'Up'], [13, 'Down'], [14, 'Left'], [15, 'Right']]) for (const [p, name] of [[one, 'Pad'], [two, 'Pad2']]) for (const down of [true, false]) {
+    cross(p, button, down)
+    assert.deepEqual(keys(), [[name + side, down], [`${name}Cross${side}`, down]], 'the cross alone')
+  }
+  cross(one, 15, true)
+  cross(two, 14, true)
+  keys()
+  pads = [one]
+  assert.deepEqual(keys(), [['Pad2Left', false], ['Pad2CrossLeft', false]], 'the second gamepad goes away')
+  input.releaseAll()
+  assert.deepEqual(take(), [[':lost', true], [':lost', false], ['PadRight', false], ['PadCrossRight', false]], 'the page loses the focus')
+})
+
 test('a press from before the game is a short tap or a short key', () => {
   const { input, take } = mousePage()
   input.press({ x: 0.2, y: 0.8 })

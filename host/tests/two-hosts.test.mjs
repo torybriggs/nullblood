@@ -39,8 +39,9 @@ test('each signal of the player and each optional part of the GPU has the same n
   const signals = all(web, /(?:pulse|motion)\(['"]:?(\w+)/g).filter((name) => name !== 'Escape') // The browser takes Escape for its full screen and gives it back.
   assert.ok(signals.length > 1)
   assert.deepEqual(signals.filter((name) => !desktop.includes(`":${name}"`) && !desktop.includes(`motion("${name}"`)), [])
-  const buttons = web.match(/const BUTTONS = \[([^\]]+)\]/)[1].match(/\w+/g).map((name) => `"Pad${name}"`)
-  assert.ok(desktop.includes(`{${buttons.join(', ')}}`), 'PAD_KEYS in native/src/input.c has the order of BUTTONS')
+  const buttons = web.match(/const BUTTONS = \[([^\]]+)\]/)[1].match(/\w+/g)
+  const names = [...buttons, ...buttons.slice(12).map((name) => `Cross${name}`)] // The cross comes again at the end, with no stick.
+  for (const pad of ['Pad', 'Pad2']) assert.ok(desktop.includes(`{${names.map((name) => `"${pad}${name}"`).join(', ')}}`), 'PAD_KEYS in native/src/input.c has the order of BUTTONS')
   const plain = (name) => name.replace(/\W/g, '').toLowerCase()
   const features = read('host/main.js').match(/const FEATURES = \[([^\]]+)\]/)[1].split(',').map(plain)
   assert.deepEqual(all(desktop.match(/optional\[\] = \{([^}]+)\}/)[1], /WGPUFeatureName_(\w+)/g).map(plain).sort(), features.toSorted())

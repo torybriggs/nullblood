@@ -100,7 +100,7 @@ void input_hold_mouse(SDL_Window *window, bool hold) {
 
 // ---- Gamepads: the first one that comes is pad 1 and keeps its place ----
 
-enum { PADS = 2, BUTTONS = 16, RANGES = 6 };
+enum { PADS = 2, BUTTONS = 20, RANGES = 6 };
 static struct {
     SDL_Gamepad *device;
     bool down[BUTTONS];
@@ -108,16 +108,18 @@ static struct {
 } pads[PADS];
 
 static const char *const PAD_KEYS[PADS][BUTTONS] = {
-    {"PadA", "PadB", "PadX", "PadY", "PadL", "PadR", "PadLT", "PadRT", "PadBack", "PadStart", "PadLS", "PadRS", "PadUp", "PadDown", "PadLeft", "PadRight"},
-    {"Pad2A", "Pad2B", "Pad2X", "Pad2Y", "Pad2L", "Pad2R", "Pad2LT", "Pad2RT", "Pad2Back", "Pad2Start", "Pad2LS", "Pad2RS", "Pad2Up", "Pad2Down", "Pad2Left", "Pad2Right"},
+    {"PadA", "PadB", "PadX", "PadY", "PadL", "PadR", "PadLT", "PadRT", "PadBack", "PadStart", "PadLS", "PadRS", "PadUp", "PadDown", "PadLeft", "PadRight", "PadCrossUp", "PadCrossDown", "PadCrossLeft", "PadCrossRight"},
+    {"Pad2A", "Pad2B", "Pad2X", "Pad2Y", "Pad2L", "Pad2R", "Pad2LT", "Pad2RT", "Pad2Back", "Pad2Start", "Pad2LS", "Pad2RS", "Pad2Up", "Pad2Down", "Pad2Left", "Pad2Right", "Pad2CrossUp", "Pad2CrossDown", "Pad2CrossLeft", "Pad2CrossRight"},
 };
 static const char *const PAD_RANGES[PADS][RANGES] = {
     {"padX", "padY", "padRX", "padRY", "padLT", "padRT"}, {"pad2X", "pad2Y", "pad2RX", "pad2RY", "pad2LT", "pad2RT"},
 };
+// The cross comes two times: mixed with the left stick, and alone.
 static const SDL_GamepadButton BUTTON_OF[BUTTONS] = {
     SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH,
     SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SDL_GAMEPAD_BUTTON_INVALID, SDL_GAMEPAD_BUTTON_INVALID,
     SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_START, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK,
+    SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
     SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
 };
 

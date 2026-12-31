@@ -56,6 +56,8 @@ fn asks(w: World) -> nullblood.Asks { nullblood.Asks { mouse: !w.paused } } // a
 - **An iPhone has no such mouse and no wheel.** Keep a drag for the turn and a button on the glass for each act of the wheel.
 - The dead zone of a stick is round. A stick that is far up, down, left or right is also `.PadUp`, `.PadDown`, `.PadLeft`, `.PadRight`, as the cross is.
   Use these four for menus. If a game adds the stick and the cross, it must take only one of them.
+- The cross alone is `.PadCrossUp`, `.PadCrossDown`, `.PadCrossLeft`, `.PadCrossRight` (second gamepad: `.Pad2CrossUp` and so on). The stick never presses them.
+  Use these four when the stick walks and the cross does something else, such as an item for each side. A press of the cross also presses `.PadUp` and the others, so read one of the two sets for each act.
 
 - To show a button of the device that the player used last: `guide-the-player.md`, "Pictures of buttons".
 

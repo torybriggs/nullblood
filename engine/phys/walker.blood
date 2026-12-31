@@ -201,7 +201,7 @@ pub fn Walker.tick_on(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInp
         // A steep land beside the floor holds it back.
         let spot = land(a.at.x, a.at.z)
         let steep = spot.y > a.at.y && std.f32.hypot(spot.gx, spot.gz) > std.f32.tan(c.steepest)
-        if steep || c.cliff(start, a.at, spot) || c.crack(start, a.at, land) { a.at = math.Vec3.new(start.x, a.at.y, start.z) }
+        if steep || c.closed(start, a.at, land) { a.at = math.Vec3.new(start.x, a.at.y, start.z) }
         // The floor is not a wall for its own passenger.
         out.walled = 0.0
         out.bumped = false
@@ -209,7 +209,7 @@ pub fn Walker.tick_on(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInp
     if a.grounded || a.climbed > 0.0 { a.carry = ride.scale(1.0 / nullblood.DT) }
     let rode = a.at
     a.push_out(w, c, mut out)
-    if a.at != rode && (c.cliff(rode, a.at, land(a.at.x, a.at.z)) || c.crack(rode, a.at, land)) { a.at = rode; out.squeezed = true }
+    if a.at != rode && c.closed(rode, a.at, land) { a.at = rode; out.squeezed = true }
     rode = a.at
 
     if a.climbed > 0.0 {
@@ -497,7 +497,7 @@ priv fn Walker.leave_bank(mut a: Walker, mut w: World, c: WalkerConfig, spot: nu
     let side = flat(math.Vec3.new(-spot.gx, 0.0, -spot.gz))
     let start = a.at
     let _ = a.sweep(mut w, c, side.scale((spot.y - a.at.y) / std.f32.hypot(spot.gx, spot.gz)), false, mut out)
-    if c.cliff(start, a.at, land(a.at.x, a.at.z)) || c.crack(start, a.at, land) { a.at = start }
+    if c.closed(start, a.at, land) { a.at = start }
     a.halt(side)
     a.at.y = std.f32.max(a.at.y, land(a.at.x, a.at.z).y)
 }
@@ -622,6 +622,12 @@ priv fn WalkerConfig.cliff(c: WalkerConfig, from: math.Vec3, to: math.Vec3, spot
     spot.y - from.y > std.f32.max(c.step_up, std.f32.hypot(to.x - from.x, to.z - from.z) * std.f32.tan(c.steepest)) + 0.01
 }
 
+/// Does the land close this step: with a cliff at its end, or with a crack between two cliffs? Each way that moves the walker over the land asks this.
+/// `walk` and `fly` ask for the two parts, because the walker slides along a cliff and stops at a crack.
+priv fn WalkerConfig.closed(c: WalkerConfig, from: math.Vec3, to: math.Vec3, land: (f32, f32) -> nullblood.land.Spot) -> bool {
+    c.cliff(from, to, land(to.x, to.z)) || c.crack(from, to, land)
+}
+
 /// Is the land at `to` in the way: a cliff, or a bank above the feet that is too steep?
 priv fn WalkerConfig.barred(c: WalkerConfig, from: math.Vec3, to: math.Vec3, land: (f32, f32) -> nullblood.land.Spot) -> bool {
     let spot = land(to.x, to.z)
@@ -730,20 +736,25 @@ priv fn Walker.reach(mut a: Walker, w: World, c: WalkerConfig, i: WalkerInput, w
     let way = flat(i.way)
     a.pushing = if walled && way != math.Vec3.ZERO { a.pushing + 1 } else { 0 }
     if a.pushing == 0 || a.velocity.y > 2.0 || (a.grounded && a.pushing < c.climb_wait) { return }
-    // A ball comes down on the far side of the wall.
+    // A ball comes down on the far side of the wall: there it stands at the end.
     let r = c.radius * FOOT
     let over = way.scale(c.radius * 2.0)
-    let from = a.at.add(over).add(xy(0.0, c.climb + r + 0.02))
-    let .Some(hit) = block_near(w, sphere(r), math.Quat.IDENTITY, from, xy(0.0, c.step_up - c.climb), a.body) else { return }
+    let from = a.at.add(xy(0.0, c.climb + r + 0.02))
+    let down = xy(0.0, c.step_up - c.climb)
+    let .Some(hit) = block_near(w, sphere(r), math.Quat.IDENTITY, from.add(over), down, a.body) else { return }
     if hit.normal.y < std.f32.cos(c.steepest) || hit.fraction <= 0.0 || w.bodies[hit.id].inv_mass > 0.0 { return }
-    let rise = hit.point.y - r - a.at.y + 0.01
+    // The same ball along the whole way finds the crest. The place behind it is lower by a small step at most, so this is no jump over a thin wall.
+    let line = capsule3(math.Vec3.ZERO, over, r)
+    let .Some(crest) = block_near(w, line, line.rotation, from, down, a.body) else { return }
+    if crest.fraction <= 0.0 || w.bodies[crest.id].inv_mass > 0.0 { return }
+    let drop = (crest.fraction - hit.fraction) * down.y
+    if drop > c.snap_down - 0.02 { return }
+    let rise = hit.point.y - r - a.at.y + 0.01 + std.f32.max(drop, 0.0)
     if !a.head_room(w, c, rise) { return }
-    // Also the wall in front of that place is not too high.
-    if block_near(w, sphere(r), math.Quat.IDENTITY, a.at.add(xy(0.0, rise + r)), over, a.body) is .Some(_) { return }
     let above = a.at.add(c.middle()).add(xy(0.0, rise))
     if block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, above, over, a.body) is .Some(_) { return }
     let top = a.at.add(xy(0.0, rise))
-    if c.crack(top, top.add(over), land) { return }
+    if c.closed(top, top.add(over), land) { return }
     a.leave_floor()
     a.over = over.add(xy(0.0, rise))
     a.edge = a.at.add(way.scale(c.radius + 0.08)).add(xy(0.0, rise))
@@ -768,7 +779,7 @@ priv fn Walker.climb(mut a: Walker, w: World, c: WalkerConfig, land: (f32, f32) 
     // A thing came into its way, also one that is lower than the capsule: it lets go.
     let r = c.radius * FOOT
     let feet = a.at.add(xy(0.0, a.over.y * (1.0 - was.y) + r))
-    let blocked = block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, a.at.add(c.middle()), go, a.body) is .Some(_) || c.crack(a.at, a.at.add(go), land)
+    let blocked = block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, a.at.add(c.middle()), go, a.body) is .Some(_) || c.closed(a.at, a.at.add(go), land)
     if blocked || block_near(w, sphere(r), math.Quat.IDENTITY, feet, math.Vec3.new(go.x, 0.0, go.z), a.body) is .Some(_) {
         a.climbed = 0.0
         a.leave_floor()

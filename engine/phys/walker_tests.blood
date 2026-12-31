@@ -589,15 +589,15 @@ test "a climb stops at a door that closes, and does not go over a thin wall that
         if r.a.climbed > 0.5 { r.w.bodies[door].position.y = 2.7 }
         assert r.a.at.z < 2.26
     }
-    // A thin and low bar that comes up in the climb.
+    // A thin and low bar that comes up in the climb. It is more than a small step above the place behind it, so there is no second climb over it.
     let r = Room.open()
     r.c.climb = 1.5
     r.c.climb_ticks = 4
     let _ = r.wall(v(0.0, 0.7, 3.0), v(4.0, 1.4, 2.0))
-    let bar = r.wall(v(0.0, -9.0, 2.02), v(4.0, 1.65, 0.04))
+    let bar = r.wall(v(0.0, -9.0, 2.02), v(4.0, 1.85, 0.04))
     for _ in 0..90 {
         let _ = r.go(math.Vec3.Z, 1)
-        if r.a.climbed >= 0.5 { r.w.bodies[bar].position.y = 0.825 }
+        if r.a.climbed >= 0.5 { r.w.bodies[bar].position.y = 0.925 }
         assert r.w.bodies[bar].position.y < 0.0 || r.a.at.z < 2.1
     }
     assert r.w.bodies[bar].position.y > 0.0
@@ -607,6 +607,25 @@ test "a climb stops at a door that closes, and does not go over a thin wall that
     let _ = r.wall(v(0.0, 0.7, 3.04), v(4.0, 1.4, 2.0))
     let _ = r.go(math.Vec3.Z, 90)
     assert r.a.at.z < 2.0 && r.a.at.y < 0.01
+}
+
+test "a low bar comes up in a climb: it lets go, and then it climbs over the bar and not through it" {
+    let r = Room.open()
+    r.c.climb = 1.5
+    r.c.climb_ticks = 4
+    let _ = r.wall(v(0.0, 0.7, 3.0), v(4.0, 1.4, 2.0))
+    let bar = r.wall(v(0.0, -9.0, 2.02), v(4.0, 1.65, 0.04))
+    let (up, let_go, over) = (false, false, false)
+    for _ in 0..90 {
+        let before = r.a.climbed
+        let _ = r.go(if over { math.Vec3.ZERO } else { math.Vec3.Z }, 1)
+        if up && !let_go { let_go = true; assert before > 0.0 && r.a.climbed == 0.0 && !r.a.grounded && r.a.at.z < 1.71 }
+        if !up && r.a.climbed >= 0.5 { up = true; r.w.bodies[bar].position.y = 0.825 }
+        // The feet are over the bar.
+        if up && (r.a.at.z - 2.02).abs() < 0.02 + r.c.radius * FOOT { assert r.a.at.y > 1.649 }
+        if r.a.at.z > 2.25 { over = true }
+    }
+    assert let_go && over && r.a.grounded && (r.a.at.y - 1.4).abs() < 0.001
 }
 
 test "it climbs an edge from the ground and from a jump, also on a lift, and not one that is too high" {
@@ -639,6 +658,90 @@ test "it climbs an edge from the ground and from a jump, also on a lift, and not
     let _ = r.wall(v(0.0, 2.6, 3.0), v(4.0, 0.4, 2.0))
     let _ = r.go(math.Vec3.Z, 120)
     assert r.a.at.y < 0.001 && r.a.at.z < 2.0
+}
+
+priv const DEGREE: f32 = std.f32.PI / 180.0
+
+/// Runs at what is ahead, from the ground or with a jump at tick `jump` (0 is none). It gives the number of climbs, and `ended` is true if each one ended on its feet.
+priv fn Room.climbs(mut r: Room, jump: u32, ticks: u32 = 110) -> (u32, bool) {
+    let caught: u32 = 0
+    let ended = true
+    for t in 0..ticks {
+        let before = r.a.climbed > 0.0
+        // It stops on top, so the test sees where the climb put it.
+        let way = if caught > 0 && !before { math.Vec3.ZERO } else { math.Vec3.Z }
+        let step = r.a.tick(mut r.w, r.c, WalkerInput { way, jump_pressed: jump > 0 && t == jump, jump_held: jump > 0 && t >= jump })
+        if step.caught { caught += 1; assert r.a.edge.y - r.a.at.y < r.c.climb + 0.03 }
+        if before && r.a.climbed == 0.0 && !r.a.grounded { ended = false }
+    }
+    (caught, ended)
+}
+
+test "it climbs a top that slopes down behind its edge, from the ground and from a jump" {
+    for degrees in [0.0f32, 10.0, 20.0] {
+        for part in [(1.1f32, 0u32), (2.2, 24)] {
+            let r = Room.open()
+            r.c.climb = 1.5
+            let turn = math.Quat.from_rotation_x(degrees * DEGREE)
+            // The front edge of the top is at this height, 2.4 m ahead.
+            let middle = v(0.0, part.0, 2.4).sub(turn.mul_vec3(v(0.0, 2.0, -1.5)))
+            let _ = r.wall(middle, v(4.0, 4.0, 3.0), turn)
+            let (caught, ended) = r.climbs(part.1)
+            assert caught == 1 && ended && r.a.grounded && r.a.floor is .Some(_)
+            assert r.a.at.z > 2.2 && r.a.at.y > part.0 - 0.38 && r.a.at.y < part.0 + 0.01
+        }
+    }
+}
+
+test "it climbs a round trunk that lies, from its side and from its end" {
+    // The radius, the turn around y, how far its far end hangs down, how far beside the middle it runs, and the jump.
+    for part in [(0.45f32, 90.0f32, 0.0f32, 0.0f32, false), (0.6, 90.0, 0.0, 0.0, false), (0.5, 0.0, 0.0, 0.0, false), (0.5, 0.0, 10.0, 0.0, false), (0.5, 0.0, 20.0, 0.0, false), (0.5, 0.0, 15.0, 0.2, false), (0.5, 0.0, 15.0, 0.0, true)] {
+        let r = Room.open()
+        r.c.climb = 1.5
+        let turn = math.Quat.from_rotation_x(part.2 * DEGREE).mul(math.Quat.from_rotation_y(part.1 * DEGREE))
+        let ahead = if part.1 > 0.0 { v(0.0, 0.0, 0.0) } else { turn.mul_vec3(v(0.0, 0.0, 2.0)) }
+        let up = if part.4 { 1.7f32 } else { std.f32.max(part.0, 0.7) }
+        // Six boxes around one axis are a trunk with twelve sides and flat ends.
+        for k in 0..6 {
+            let round = turn.mul(math.Quat.from_rotation_z(k.to_f32() * 30.0 * DEGREE))
+            let _ = r.w.add(box3(v(part.0 * 0.9659, part.0 * 0.2588, 2.0), round), v(part.3, up, 2.4).add(ahead), 0.0)
+        }
+        let (caught, ended) = r.climbs(if part.4 { 24 } else { 0 })
+        assert caught == 1 && ended && r.a.grounded && r.a.at.y > 0.5
+    }
+}
+
+test "a climb over a crest needs a place behind it, room for the head and a crest that is low enough" {
+    // The height and the depth of a wall, the height of the place behind it, a roof, and the result.
+    for part in [
+        (1.0f32, 0.04f32, 0.0f32, 9.0f32, false), (0.5, 0.04, 0.0, 9.0, false),
+        (1.2, 0.04, 0.7, 9.0, false), (1.2, 0.04, 1.0, 9.0, true), (1.6, 0.04, 1.4, 9.0, false),
+        // The head has room above the place, but not above the crest.
+        (1.2, 0.04, 1.0, 2.6, false), (1.2, 0.04, 1.0, 2.8, true),
+    ] {
+        for jump in [0u32, 24] {
+            // With a jump the same edge is 1.1 m higher.
+            let lift: f32 = if jump > 0 { 1.1 } else { 0.0 }
+            if jump > 0 && (part.0 < 1.0 || part.0 > 1.5) { continue }
+            let r = Room.open()
+            r.c.climb = 1.5
+            let high = part.0 + lift
+            let place = if part.2 > 0.0 { part.2 + lift } else { 0.0 }
+            let _ = r.wall(v(0.0, high * 0.5, 2.4 + part.1 * 0.5), v(6.0, high, part.1))
+            if place > 0.0 { let _ = r.wall(v(0.0, place * 0.5, 3.9 + part.1), v(6.0, place, 3.0)) }
+            if part.3 < 9.0 { let _ = r.wall(v(0.0, part.3 + lift + 0.1, 3.4), v(6.0, 0.2, 6.0)) }
+            let (caught, ended) = r.climbs(jump)
+            assert (caught == 1) == part.4 && ended
+            if part.4 { assert r.a.grounded && (r.a.at.y - place).abs() < 0.01 && r.a.at.z > 2.4 } else { assert r.a.at.z < 2.4 }
+        }
+    }
+    // A loose thing on the edge is no crest.
+    let r = Room.open()
+    r.c.climb = 1.5
+    let _ = r.wall(v(0.0, 0.5, 3.5), v(6.0, 1.0, 3.0))
+    let _ = r.wall(v(0.0, 1.1, 2.1), v(6.0, 0.2, 0.1), math.Quat.IDENTITY, 5.0)
+    let (caught, _) = r.climbs(0)
+    assert caught == 0
 }
 
 test "a glide is slow down and far, and it ends on the ground" {
