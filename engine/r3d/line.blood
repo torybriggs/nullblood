@@ -1,0 +1,439 @@
+/// The line around a thing, and the line of a figure that something hides. The mesh of a shape with `lined` draws again as a shell: a little
+/// wider and inside out, so only its edge shows.
+///
+///     let roof = s.mesh(shape.lined())          // Also in `mesh_levels`, `skin` and `skin_with`.
+///     let g = s.group(roof, list)
+///     s.set_line(g, nullblood.r3d.Line { width: 1.5, color: dark, reach: 60.0 })
+///     s.set_hidden_line(hero, nullblood.r3d.Line { width: 2.0, color: gold })
+///
+/// The shell has the points and the triangles of the mesh, with one normal for each place: a corner of a box has no gap. The engine keeps only
+/// these normals, 8 bytes for each point, behind the data of the mesh.
+///
+/// The hidden lines come last in the picture. First all figures of a rank put the far distance in the depth, also the parts that show. Then their
+/// shells draw where they are farther than the depth. So an arm before the chest makes no line, and two figures have one line around both. The next
+/// rank does the same, and finds nothing where a figure of a higher rank or its line is. The usual lines of these figures draw again, where the
+/// depth is still their own: the line of a figure behind is not on them.
+namespace nullblood.r3d
+
+/// A line around a thing.
+@derive(Copy, Eq)
+pub struct Line {
+    /// Points of the page. Less than one pixel of the 3D picture counts as one pixel, because a thinner line breaks into dots. 0 takes the line away.
+    pub width: f32 = 1.5
+    /// Light, as `glow` of a material.
+    pub color: math.Vec3 = math.Vec3.ZERO
+    /// The line ends at this many meters. It gets thinner from 60 % of them, at last also thinner than one pixel. 0: a line at each distance.
+    pub reach: f32 = 0.0
+    /// Only for hidden lines. Figures of one rank have one line around all of them, each part in its own color. A figure with a higher rank keeps
+    /// its whole line, also over the others.
+    pub rank: i32 = 0
+}
+
+const NO_LINE: Line = Line { width: 0.0 }
+/// A hidden line starts when this many meters are between the figure and what hides it. Without it the floor hides the feet.
+const HIDDEN_GAP: str = "0.4"
+const LINE_STRIDE: u32 = 256
+/// A look with this function gives the light of its line. Without it a line has its color and the fog.
+const LINE_LIGHT: str = "fn line_light(in: SurfaceIn, color: vec3f)"
+/// The pipelines of the looks that move no vertex and have no `line_light`.
+const ANY_KIND: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+enum LineStep { Depth, Visible, Cover, Mask, Hidden, Again, Guard }
+
+const NO_PIPE: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+
+/// The pipelines of a kind of looks. A hidden figure has three: the mask, the line and the guard.
+@derive(Copy)
+struct LinePipes { kind: u32, step: LineStep, group: Option<nullblood.gfx.BindGroup>, first: nullblood.gfx.RenderPipeline, second: nullblood.gfx.RenderPipeline = NO_PIPE, guard: nullblood.gfx.RenderPipeline = NO_PIPE }
+
+/// The depth that the hidden lines change. The passes after them need the depth of the scene.
+@derive(Copy)
+struct HiddenPass { of: nullblood.gfx.TextureView, texture: nullblood.gfx.Texture, pass: nullblood.gfx.Pass }
+
+struct Lines {
+    /// The different lines of the blocks. `Block.line` and `Block.hidden` are the number + 1 of one of them.
+    list: Vec<Line> = []
+    /// The ranks of the hidden lines, the highest first.
+    ranks: Vec<i32> = []
+    /// Some block has a line of this type.
+    visible: bool = false
+    hidden: bool = false
+    /// Some group had a line at some time.
+    used: bool = false
+    /// The pipelines of all lines are there.
+    ready: bool = true
+    pipes: Vec<LinePipes> = []
+    layout: Option<nullblood.gfx.BindLayout> = .None
+    buffer: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    group: nullblood.gfx.BindGroup = nullblood.gfx.BindGroup { id: 0 }
+    room: u64 = 0
+    /// Only at quality 2 and 3.
+    pass: Option<HiddenPass> = .None
+}
+
+/// The line around each thing of a group. It can change in each frame, and it moves with the group. The shape of the mesh needs `lined`. A look
+/// with holes (`fn cut`) and glass have no such line.
+pub fn Scene.set_line(mut s: Scene, g: Group, line: Line) {
+    let line = line.or_none()
+    if s.takes_line(g, line, "set_line") {
+        if s.looks[s.batches[g.index.to_u64()].look.to_u64()].glass && line.width > 0.0 { s.zones.blame("r3d: `set_line` got a group with a glass look. The line would show through the glass."); return }
+        s.batches[g.index.to_u64()].line = line
+    }
+}
+
+/// The line around the parts of a group that something hides. Give it to each group of a figure: they have one line together. It is over
+/// glass, water and particles too, and it has no fog. The shape of the mesh needs `lined`.
+pub fn Scene.set_hidden_line(mut s: Scene, g: Group, line: Line) {
+    let line = line.or_none()
+    if s.takes_line(g, line, "set_hidden_line") { s.batches[g.index.to_u64()].hidden = line }
+}
+
+/// For the hidden lines, a group with holes is solid: leaves, a net, a fence. Without this call a figure behind leaves has its hidden line only on
+/// the leaves, in small pieces that change with the wind. The picture of the group does not change.
+pub fn Scene.set_cover(mut s: Scene, g: Group, on: bool = true) {
+    let b = s.batches[g.index.to_u64()]
+    if !b.live { s.zones.blame("r3d: `set_cover` got a group of a zone that `free_zone` gave back."); return }
+    if b.cover == on { return }
+    s.batches[g.index.to_u64()].cover = on
+    s.arranged = false
+    s.lines.ready = false
+}
+
+/// All lines with no width are one, so a color or a rank of theirs changes nothing.
+priv fn Line.or_none(line: Line) -> Line { if line.width > 0.0 { line } else { NO_LINE } }
+
+/// True if the group can have the line. The next frame arranges the groups again.
+priv fn Scene.takes_line(mut s: Scene, g: Group, line: Line, call: str) -> bool {
+    let b = s.batches[g.index.to_u64()]
+    if !b.live { s.zones.blame("r3d: `$call` got a group of a zone that `free_zone` gave back."); return false }
+    if (if call == "set_line" { b.line } else { b.hidden }) == line { return false }
+    if line.width > 0.0 {
+        let (first, bare) = (b.mesh.to_u64(), false)
+        if s.meshes[first].dense > 0 { s.zones.blame("r3d: `$call` got a group with a mesh of `Scene.dense`. A dense mesh has no line."); return false }
+        for i in first..first + s.meshes[first].levels.to_u64() { bare = bare || (s.meshes[i].shell == 0 && s.meshes[i].count > 0) }
+        if bare { s.zones.blame("r3d: `$call` got a group whose mesh has no line. Make the mesh with `s.mesh(shape.lined())`, and `lined()` for each level of `mesh_levels`."); return false }
+        if s.kinds[s.looks[b.look.to_u64()].kind.to_u64()].form.cut { s.zones.blame("r3d: `$call` got a group whose look has `fn cut` or `fn open`. A look with holes has no line."); return false }
+    }
+    s.arranged = false
+    s.lines.used = true
+    s.lines.ready = false
+    true
+}
+
+/// The number + 1 of a line for a block, or 0.
+fn Lines.number(mut l: Lines, line: Line, hidden: bool) -> u32 {
+    if line.width <= 0.0 { return 0 }
+    if hidden {
+        l.hidden = true
+        if !l.ranks.contains(line.rank) { l.ranks.push(line.rank); l.ranks.sort_by { a, b => b.cmp(a) } }
+    } else { l.visible = true }
+    for i in 0..l.list.len() { if l.list[i] == line { return i.to_u32() + 1 } }
+    l.list.push(line)
+    l.list.len().to_u32()
+}
+
+/// How the points of a shell move out, two words for each: a direction, and half of its length. Each face counts by its angle, so a large face does
+/// not pull a corner to its side. A sharp corner goes farther out, so the line of a box is as wide as that of a ball.
+fn Shape.shell(s: Shape) -> Vec<u32> {
+    let owner = s.places()
+    let count = s.count().to_u64()
+    let sums: Vec<math.Vec3> = Vec.filled<math.Vec3>(count, math.Vec3.ZERO)
+    s.each_corner { v, face, angle => let o = owner[v.to_u64()].to_u64(); sums[o] = sums[o].add(face.normalize_or_zero().scale(angle)) }
+    // The two sides of a flat card add to nothing.
+    for i in 0..count { sums[i] = if sums[i].length() > 0.001 { sums[i].normalize_or_zero() } else { s.normal(i.to_u32()) } }
+    let least: Vec<f32> = Vec.filled<f32>(count, 1.0)
+    s.each_corner { v, face, _angle => let o = owner[v.to_u64()].to_u64(); if face.length_sq() > 0.0 { least[o] = std.f32.min(least[o], sums[o].dot(face.normalize_or_zero())) } }
+    let out = Vec.with_capacity<u32>(count * 2)
+    for o in owner {
+        let n = sums[o.to_u64()]
+        out.push(snorm16(n.x) | (snorm16(n.y) << 16))
+        out.push(snorm16(n.z) | (snorm16(0.5 / std.f32.max(least[o.to_u64()], 0.5)) << 16))
+    }
+    out
+}
+
+/// Makes the pipelines that the lines of the groups need. Call it after `compile`.
+fn Scene.open_lines(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    s.lines.ready = true
+    if !s.lines.used { return }
+    let hides = s.batches.any({ b => b.hidden.width > 0.0 })
+    for i in 0..s.batches.len() {
+        let b = s.batches[i]
+        let (line, hidden, kind) = (b.line.width > 0.0, b.hidden.width > 0.0, s.looks[b.look.to_u64()].kind)
+        if line { s.open_pipes(mut gpu, kind, .Visible); if s.format().equal_depth { s.open_pipes(mut gpu, kind, .Depth) } }
+        if hidden { s.open_pipes(mut gpu, kind, .Hidden) }
+        if line && hidden { s.open_pipes(mut gpu, kind, .Again) }
+        if hides && b.cover { s.open_pipes(mut gpu, kind, .Cover) }
+    }
+}
+
+/// The kind that `LinePipes` has for a kind of looks. The prepass takes the images of a look only if the look moves its vertices: one of them can
+/// be the normal image, and the prepass writes that.
+priv fn Scene.line_kind(s: Scene, kind: u32, step: LineStep) -> u32 {
+    let form = s.kinds[kind.to_u64()].form
+    if form.bend || ((step == .Hidden || step == .Cover) && form.two_sided) { return kind }
+    if step == .Visible || step == .Again { for l in s.looks { if l.kind == kind && l.code.contains(LINE_LIGHT) { return kind } } }
+    ANY_KIND
+}
+
+/// `step`: all but `Mask` and `Guard`, which `Hidden` has.
+fn Lines.find(l: Lines, kind: u32, step: LineStep) -> Option<LinePipes> {
+    for p in l.pipes { if p.kind == kind && p.step == step { return .Some(p) } }
+    .None
+}
+
+priv fn Scene.open_pipes(mut s: Scene, mut gpu: nullblood.gfx.Gpu, of: u32, step: LineStep) {
+    let hidden = step == .Hidden || step == .Cover
+    let kind = s.line_kind(of, step)
+    if s.lines.find(kind, step) is .Some(_) { return }
+    let layout = s.lines.layout ?? gpu.bind_layout("line", [nullblood.gfx.Slot.buffer(0, nullblood.gfx.STAGE_VERTEX | nullblood.gfx.STAGE_FRAGMENT, "uniform", true)])
+    s.lines.layout = .Some(layout)
+    let format = s.format()
+    // The hidden line needs no light, so its values are in group 1. So the depth image of the pass is in no group.
+    let layouts: Vec<nullblood.gfx.BindLayout> = [s.world_layout, if hidden { layout } else { s.light_layout }]
+    let own = kind != ANY_KIND && s.kinds[kind.to_u64()].layout is .Some(_)
+    let group: Option<nullblood.gfx.BindGroup> = if own { s.kinds[kind.to_u64()].group } else { .None }
+    if own && s.kinds[kind.to_u64()].layout is .Some(more) { layouts.push(more) }
+    if !hidden { layouts.push(layout) }
+    let cases: str = ""
+    if kind != ANY_KIND && (step == .Visible || step == .Again) {
+        for i in 0..s.looks.len() { if s.looks[i].kind == kind && s.looks[i].code.contains(LINE_LIGHT) { cases.push("if (look == ${i}u) { return line_light_${i}(surface_in(v, i), line.color); }\n") } }
+    }
+    let form = if kind == ANY_KIND { Form {} } else { s.kinds[kind.to_u64()].form }
+    let shader = LINE_VERTEX.replace("LINE_GROUP", if hidden { "1" } else { "${layouts.len() - 1}" })
+    shader.push(if hidden { HIDDEN_SHADER.replace("HIDDEN_GAP", HIDDEN_GAP) } else { LINE_SHADER.replace("// The light of a look.\n", cases) })
+    let known = format.equal_depth
+    if known && (step == .Depth || step == .Hidden) {
+        shader.push(shaped(LINE_MOTION, form))
+        shader.push(if hidden { HIDDEN_MOTION } else { LINE_DEPTH })
+        if form.bend { shader = shader.replace(OLD_PLACE, "bent(b, old, normal, uv, object, frame.texel.w)") }
+    }
+    let module = if kind == ANY_KIND {
+        gpu.shader("line", shader_text([WGSL_FRAME, WGSL_WORLD, if hidden { "" } else { sky_light(format.fog_sky) }, WGSL_SURFACE, VERTEX_SHADER, shader]))
+    } else {
+        let members: Vec<u64> = []
+        for i in 0..s.looks.len() { if s.looks[i].kind == kind { members.push(i) } }
+        let around = if s.glow is .Some(p) { p.code.clone() } else { PROBES_OFF.clone() }
+        kind_module(mut gpu, format, around, s.looks, members, s.kinds[kind.to_u64()], "", s.lamps.text, shader)
+    }
+    let place = gpu.pipeline_layout(move layouts)
+    let p = LinePipes { kind, step, group, first: NO_PIPE }
+    // The pass of the hidden lines at quality 2 and 3 has the motion too.
+    let nothing = [nullblood.gfx.Target { format: HDR_FORMAT, write_mask: 0 }].to_vec()
+    let color = [nullblood.gfx.Target { format: HDR_FORMAT, write_mask: 7 }].to_vec()
+    if known {
+        nothing.push(nullblood.gfx.Target { format: "rg16float", write_mask: 0 })
+        color.push(nullblood.gfx.Target { format: "rg16float", write_mask: if step == .Hidden { 3 } else { 0 } })
+    }
+    if step == .Cover {
+        p.first = line_pipeline(mut gpu, "cover", place, module, "vs_cover", "fs_mask", move nothing, "none", "greater", true, format.samples)
+    } else if hidden {
+        p.first = line_pipeline(mut gpu, "hidden mask", place, module, "vs_mask", "fs_mask", nothing.clone(), if form.two_sided { "none" } else { "back" }, "always", true, format.samples)
+        p.second = line_pipeline(mut gpu, "hidden line", place, module, if known { "vs_hidden_moves" } else { "vs_hidden" }, if known { "fs_hidden_moves" } else { "fs_hidden" }, move color, "front", "less", false, format.samples)
+        p.guard = line_pipeline(mut gpu, "hidden guard", place, module, "vs_guard", "fs_mask", move nothing, "front", "always", true, format.samples)
+    } else if step == .Again {
+        p.first = line_pipeline(mut gpu, "line again", place, module, "vs_line", "fs_line", move color, "front", "equal", false, format.samples)
+    } else if step == .Depth {
+        p.first = line_pipeline(mut gpu, "line prepass", place, module, "vs_line_depth", "fs_line_depth", [nullblood.gfx.Target { format: "rg16float" }, nullblood.gfx.Target { format: "rg16float" }].to_vec(), "front", "greater", true, 1)
+    } else {
+        p.first = line_pipeline(mut gpu, "line", place, module, "vs_line", if format.mirror { "fs_line_mirror" } else { "fs_line" }, targets_of(format, .None, true), "front", if known { "equal" } else { "greater" }, !known, format.samples)
+    }
+    s.lines.pipes.push(p)
+}
+
+priv fn line_pipeline(mut gpu: nullblood.gfx.Gpu, label: str, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, vertex: str, pixel: str, move targets: Vec<nullblood.gfx.Target>, cull: str, compare: str, writes: bool, samples: u32) -> nullblood.gfx.RenderPipeline {
+    gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: label.clone(), layout
+        vertex: nullblood.gfx.VertexState { module, entry_point: vertex.clone(), buffers: if vertex == "vs_cover" { [vertex_layout(), number_layout()].to_vec() } else { [vertex_layout(), number_layout(), shell_layout()].to_vec() } }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: pixel.clone(), targets: move targets })
+        primitive: nullblood.gfx.Primitive { cull_mode: cull.clone() }
+        depth_stencil: .Some(nullblood.gfx.DepthState { depth_compare: compare.clone(), depth_write_enabled: writes })
+        multisample: nullblood.gfx.Multisample { count: samples }
+    })
+}
+
+priv fn shell_layout() -> nullblood.gfx.VertexBuffer {
+    nullblood.gfx.VertexBuffer { array_stride: 8, attributes: [nullblood.gfx.Attribute { shader_location: 4, offset: 0, format: "snorm16x4" }] }
+}
+
+/// Sends the values of the lines. `pixels`: those of the 3D picture for one point of the page. A second camera has the same number, also
+/// when `Scene.scale` or the pace makes only the main picture smaller: its lines are then thinner than they can be, and one pixel at least.
+fn Lines.send(mut l: Lines, mut gpu: nullblood.gfx.Gpu, pixels: f32) {
+    if l.list.is_empty() { return }
+    let stride = (LINE_STRIDE / 4).to_u64()
+    if l.room < l.list.len() && l.layout is .Some(layout) {
+        if l.room > 0 { gpu.destroy_buffer(l.buffer) }
+        l.room = std.num.max(l.list.len() * 2, 4)
+        l.buffer = gpu.buffer(nullblood.gfx.BufferDesc { label: "lines", size: l.room * LINE_STRIDE.to_u64(), usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+        l.group = gpu.bind_group("line", layout, [nullblood.gfx.Bind.buffer(0, l.buffer, 0, 32)])
+    }
+    gpu.stage(l.buffer, 0, l.list.len() * stride) { mut out =>
+        for i in 0..l.list.len() {
+            let x = l.list[i]
+            let values = [x.color.x, x.color.y, x.color.z, x.width * pixels, x.reach]
+            for k in 0..values.len() { out[i * stride + k] = values[k] }
+        }
+    }
+}
+
+/// Draws the shells of the spans from `start` to `end`. Group 0 has the world. For the lines with light, group 1 has it. `rank`: for the hidden lines.
+fn Scene.draw_lines(mut s: Scene, mut gpu: nullblood.gfx.Gpu, step: LineStep, start: u64, end: u64, rank: i32 = 0) {
+    let hidden = step == .Cover || step == .Mask || step == .Hidden || step == .Guard
+    if !(if hidden { s.lines.hidden } else { s.lines.visible }) { return }
+    let (kind, set, line, mesh): (u32, u32, u32, u32) = (ANY_KIND, 0, 0, ANY_KIND)
+    let pipes: Option<LinePipes> = .None
+    let place: u32 = 1
+    let listed = false
+    for k in start..end {
+        let span = s.culled.spans[k]
+        let b = s.blocks[span.block.to_u64()]
+        // A cover needs no values, but its pipeline has their place.
+        let number: u32 = if step == .Cover { if b.cover { 1 } else { 0 } } else if hidden { b.hidden } else { b.line }
+        let m = s.meshes[span.mesh.to_u64()]
+        if number == 0 || m.count == 0 || (step == .Again && b.hidden == 0) { continue }
+        if b.hidden > 0 && step != .Cover && step != .Depth && step != .Visible && s.lines.list[b.hidden.to_u64() - 1].rank != rank { continue }
+        if set == 0 || kind != b.kind {
+            kind = b.kind
+            set = 1
+            let own: LineStep = if step == .Mask || step == .Guard { .Hidden } else { step }
+            pipes = s.lines.find(s.line_kind(kind, own), own)
+            line = 0
+            if pipes is .Some(p) {
+                gpu.use_render(if step == .Guard { p.guard } else if step == .Hidden { p.second } else { p.first })
+                if p.group is .Some(own) { gpu.bind(2, own) }
+                place = if hidden { 1 } else if p.kind != ANY_KIND && s.kinds[p.kind.to_u64()].layout is .Some(_) { 3 } else { 2 }
+            }
+        }
+        if pipes is .None { continue }
+        if line != number { line = number; gpu.bind_at(place, s.lines.group, (number - 1) * LINE_STRIDE) }
+        if mesh != span.mesh { mesh = span.mesh; if step == .Cover { s.bind_mesh(mut gpu, m) } else { s.bind_shell(mut gpu, m) } }
+        // For the culler of the GPU the camera is the first view.
+        s.draw_span(mut gpu, span, m, 0, mut listed)
+    }
+}
+
+/// The lines of the hidden figures, last in the scene pass, or in a pass of their own after the passes that read the picture.
+fn Scene.draw_hidden(mut s: Scene, mut gpu: nullblood.gfx.Gpu, camera: u64) {
+    if !s.lines.hidden { return }
+    let (start, end) = (s.first_span(camera), s.culled.ends[camera])
+    s.draw_lines(mut gpu, .Cover, start, end)
+    for i in 0..s.lines.ranks.len() {
+        let rank = s.lines.ranks[i]
+        s.draw_lines(mut gpu, .Mask, start, end, rank)
+        s.draw_lines(mut gpu, .Hidden, start, end, rank)
+        gpu.bind(1, s.light_group)
+        s.draw_lines(mut gpu, .Again, start, end, rank)
+        // The next rank must not draw on this line.
+        if i + 1 < s.lines.ranks.len() { s.draw_lines(mut gpu, .Guard, start, end, rank) }
+    }
+}
+
+/// Starts the pass for `draw_hidden` in a scene with a prepass, on a copy of the depth. The line also writes its motion. Without it TAA mixes the
+/// line of a fast figure with old pictures of the wall, and it gets weak.
+fn Scene.begin_hidden(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    let t = s.targets
+    if s.lines.pass is .Some(old) && old.of != t.hdr { gpu.destroy_texture(old.texture); s.lines.pass = .None }
+    let own = s.lines.pass ?? {
+        let texture = gpu.texture(nullblood.gfx.TextureDesc { label: "hidden depth", size: nullblood.gfx.Extent { width: t.width, height: t.height }, format: "depth32float", usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_COPY_DST })
+        HiddenPass { of: t.hdr, texture, pass: gpu.pass(nullblood.gfx.PassDesc {
+            label: "hidden lines", color_attachments: [nullblood.gfx.ColorAttachment { view: t.hdr, load_op: "load" }, nullblood.gfx.ColorAttachment { view: t.motion, load_op: "load" }]
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment.load(gpu.view(nullblood.gfx.ViewDesc { texture })))
+        }) }
+    }
+    s.lines.pass = .Some(own)
+    if t.depth_images is .Some((from, _)) { gpu.copy_texture(from, own.texture, nullblood.gfx.Extent { width: t.width, height: t.height }) }
+    gpu.begin(own.pass)
+}
+
+/// `line_vertex` is the vertex of the shell. `line.width` is in pixels. A line has one pixel at least, and only `reach` makes it thinner.
+const LINE_VERTEX: str = r"
+struct LineValues { color: vec3f, width: f32, reach: f32 }
+@group(LINE_GROUP) @binding(0) var<uniform> line: LineValues;
+fn line_fade(world: vec3f) -> f32 { return select(1.0, saturate(2.5 - 2.5 * distance(world, frame.eye.xyz) / line.reach), line.reach > 0); }
+fn line_push(i: Instance, world: vec3f, out: vec4f) -> vec3f {
+    let deep = max(dot(world - frame.eye.xyz, frame.ahead.xyz), frame.eye.w);
+    return turn_normal(i, out.xyz) * (4 * out.w * deep * frame.up.w * max(line.width, 1) * frame.size.w * line_fade(world));
+}
+fn line_vertex(position: vec3f, normal: vec4f, uv: vec2f, id: u32, index: u32, out: vec4f) -> Varying {
+    var v = varying_of(position, normal, uv, id, index);
+    v.world += line_push(instances[id], v.world, out);
+    v.clip = frame.clip * vec4f(v.world, 1);
+    return v;
+}
+"
+
+const LINE_SHADER: str = r"
+@vertex fn vs_line(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @location(4) out: vec4f, @builtin(vertex_index) index: u32) -> Varying {
+    return line_vertex(position, normal, uv, id, index, out);
+}
+fn line_of(v: Varying) -> vec3f {
+    let i = instances[v.id];
+    let look = look_of(i);
+// The light of a look.
+    let way = v.world - frame.eye.xyz;
+    let far = length(way);
+    return fogged(line.color, way / far, far);
+}
+@fragment fn fs_line(v: Varying) -> @location(0) vec4f { return vec4f(min(line_of(v), vec3f(frame.jitter.w)), 1); }
+@fragment fn fs_line_mirror(v: Varying) -> ShadedOut { return ShadedOut(vec4f(min(line_of(v), vec3f(frame.jitter.w)), 0), vec4f(0, 0, 0, 1)); }
+"
+
+/// The shell with its motion.
+const LINE_MOTION: str = r"
+struct LineDepth { @builtin(position) @invariant clip: vec4f, @location(0) now: vec3f, @location(1) before: vec3f }
+fn line_moves(position: vec3f, normal: vec4f, uv: vec2f, id: u32, index: u32, out: vec4f) -> LineDepth {
+    let v = line_vertex(position, normal, uv, id, index, out);
+    let b = befores[id];
+    let skin = skin_of(b);
+    var object = position;
+    var old = position;
+    if (skin > 0) { object = place_of(index - skin); old = place_of(index + skin); }
+    let world = to_world(b, old);
+    let now = frame.clean * vec4f(v.world, 1);
+    let before = frame.previous * vec4f(world + line_push(b, world, out), 1);
+    return LineDepth(v.clip, now.xyw, before.xyw);
+}
+fn motion_of(v: LineDepth) -> vec2f { return (v.now.xy / v.now.z - v.before.xy / v.before.z) * vec2f(0.5, -0.5); }
+"
+
+const LINE_DEPTH: str = r"
+@vertex fn vs_line_depth(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @location(4) out: vec4f, @builtin(vertex_index) index: u32) -> LineDepth {
+    return line_moves(position, normal, uv, id, index, out);
+}
+struct LineDepthOut { @location(0) normal: vec2f, @location(1) motion: vec2f }
+@fragment fn fs_line_depth(v: LineDepth) -> LineDepthOut { return LineDepthOut(vec2f(0), motion_of(v)); }
+"
+
+/// The mask is at the far distance. The line is a little nearer than its place, along the ray to the camera.
+const HIDDEN_SHADER: str = r"
+@vertex fn vs_cover(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return varying_of(position, normal, uv, id, index).clip;
+}
+@vertex fn vs_mask(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @location(4) out: vec4f, @builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return farthest(varying_of(position, normal, uv, id, index));
+}
+@vertex fn vs_guard(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @location(4) out: vec4f, @builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return farthest(line_vertex(position, normal, uv, id, index, out));
+}
+/// A figure behind `reach` has no mask and no line. All its vertices agree, or a part of it fills with the color of the line.
+fn gone(id: u32) -> bool { return line_fade(to_world(instances[id], vec3f(0))) <= 0; }
+/// What is nearer than the near plane stays out of the mask.
+fn farthest(v: Varying) -> vec4f { return vec4f(v.clip.xy, select(0.0, 2 * v.clip.w, v.clip.z > v.clip.w || gone(v.id)), v.clip.w); }
+@fragment fn fs_mask() -> @location(0) vec4f { return vec4f(0); }
+@vertex fn vs_hidden(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @location(4) out: vec4f, @builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    return nearer(line_vertex(position, normal, uv, id, index, out).clip, id);
+}
+fn nearer(c: vec4f, id: u32) -> vec4f { return vec4f(c.xy, select(min(c.z * c.w / max(c.w - HIDDEN_GAP, 1e-3), c.w), 2 * c.w, gone(id)), c.w); }
+@fragment fn fs_hidden() -> @location(0) vec4f { return vec4f(min(line.color, vec3f(frame.jitter.w)), 1); }
+"
+
+const HIDDEN_MOTION: str = r"
+@vertex fn vs_hidden_moves(@location(0) position: vec3f, @location(1) normal: vec4f, @location(2) uv: vec2f, @location(3) id: u32, @location(4) out: vec4f, @builtin(vertex_index) index: u32) -> LineDepth {
+    var v = line_moves(position, normal, uv, id, index, out);
+    v.clip = nearer(v.clip, id);
+    return v;
+}
+struct HiddenOut { @location(0) light: vec4f, @location(1) motion: vec2f }
+@fragment fn fs_hidden_moves(v: LineDepth) -> HiddenOut { return HiddenOut(vec4f(min(line.color, vec3f(frame.jitter.w)), 1), motion_of(v)); }
+"

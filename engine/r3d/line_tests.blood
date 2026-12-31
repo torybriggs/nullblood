@@ -1,0 +1,212 @@
+namespace nullblood.r3d
+
+priv fn stage(level: u32) -> (nullblood.gfx.Gpu, Scene) {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, level)
+    let s = Scene.open(mut gpu)
+    s.camera = Camera { eye: math.Vec3.new(0.0, 0.0, 8.0), target: math.Vec3.ZERO }
+    s.sun.shadow = false
+    (move gpu, move s)
+}
+
+/// The draw calls of one frame.
+priv fn calls(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> u64 {
+    gpu.words.clear()
+    gpu.staged = 0
+    s.draw_extra(mut gpu, skin_part)
+    s.load().0
+}
+
+test "the shell of a flat box has one way out for each corner, and it is as far on each side" {
+    let b = box(2.0, 2.0, 2.0, 0.0)
+    // Much flatter, with the same corners.
+    b.warp { p => math.Vec3.new(p.x, p.y, p.z * 0.02) }
+    let n = b.shell()
+    assert n.len() == b.count().to_u64() * 2
+    for i in 0..b.count() {
+        let k = i.to_u64() * 2
+        let out = math.Vec3.new(from_snorm16(n[k]), from_snorm16(n[k] >> 16), from_snorm16(n[k + 1]))
+        assert (out.length() - 1.0).abs() < 0.01
+        let p = b.position(i)
+        // As far out on each of the three sides: the width of the line.
+        let far = from_snorm16(n[k + 1] >> 16) * 2.0
+        for x in [out.x * p.x, out.y * p.y, out.z * p.z * 50.0] { assert (x * far - 1.0).abs() < 0.01 }
+        for j in 0..i { if b.position(j).distance(p) < 0.001 { assert n[j.to_u64() * 2] == n[k] && n[j.to_u64() * 2 + 1] == n[k + 1] } }
+    }
+}
+
+test "the two sides of a flat card keep their own normals" {
+    let card = Shape.new()
+    let (a, b, c) = (card.vertex(math.Vec3.ZERO, math.Vec3.Z), card.vertex(math.Vec3.X, math.Vec3.Z), card.vertex(math.Vec3.Y, math.Vec3.Z))
+    card.triangle(a, b, c)
+    card.triangle(a, c, b)
+    assert from_snorm16(card.shell()[1]) > 0.99
+}
+
+test "a line is one more draw, a hidden line is two more, the two together one more again, and a width of 0 takes them away" {
+    for level in [1u32, 2] {
+        let (gpu, s) = stage(level)
+        let mesh = s.mesh(sphere(0.5, 8).lined())
+        let g = s.place(mesh, Instance {})
+        let none = calls(mut s, mut gpu)
+        assert s.lines.pipes.is_empty() && s.lines.room == 0
+        // The prepass is one more pass.
+        let each = none
+        s.set_line(g, Line {})
+        assert calls(mut s, mut gpu) == none + each
+        s.set_hidden_line(g, Line { width: 2.0 })
+        assert calls(mut s, mut gpu) == none + each + 3
+        s.set_line(g, Line { width: 0.0 })
+        assert calls(mut s, mut gpu) == none + 2
+        // A new color needs no new pipeline.
+        let pipes = s.lines.pipes.len()
+        s.set_line(g, Line { color: math.Vec3.X })
+        let _ = calls(mut s, mut gpu)
+        assert s.lines.pipes.len() == pipes
+        s.set_line(g, Line { width: 0.0 })
+        s.set_hidden_line(g, Line { width: 0.0 })
+        assert calls(mut s, mut gpu) == none
+    }
+}
+
+test "neighbors share one draw only if they have the same lines" {
+    let (gpu, s) = stage(1)
+    let mesh = s.mesh(sphere(0.5, 8).lined())
+    let (a, b) = (s.place(mesh, Instance {}), s.place(mesh, Instance { at: math.Vec3.X }))
+    assert calls(mut s, mut gpu) == 1
+    s.set_line(b, Line {})
+    // Two things, and the line of one of them.
+    assert calls(mut s, mut gpu) == 3
+    s.set_line(a, Line {})
+    assert calls(mut s, mut gpu) == 2
+}
+
+test "a wrong group for a line has a reason" {
+    let (gpu, s) = stage(1)
+    let bare = s.place(s.mesh(sphere(0.5, 8)), Instance {})
+    s.set_line(bare, Line { width: 0.0 })
+    assert s.zones.fault == ""
+    s.set_line(bare, Line {})
+    assert s.zones.fault.contains("lined()")
+    s.zones.fault = ""
+    let glass = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).alpha = 0.5; }", true)
+    let pane = s.place(s.mesh(sphere(0.5, 8).lined()), Instance {}, glass)
+    s.set_hidden_line(pane, Line {})
+    assert s.zones.fault == ""
+    s.set_line(pane, Line {})
+    assert s.zones.fault.contains("glass")
+    s.zones.fault = ""
+    let dense = s.place(s.dense(sphere(0.5, 8).lined()), Instance {})
+    s.set_line(dense, Line {})
+    assert s.zones.fault.contains("dense")
+}
+
+test "a line with no width and a cover alone make no pipeline and no more draws" {
+    let (gpu, s) = stage(2)
+    let mesh = s.mesh(sphere(0.5, 8).lined())
+    let (a, _b) = (s.place(mesh, Instance {}), s.place(mesh, Instance { at: math.Vec3.X }))
+    let none = calls(mut s, mut gpu)
+    s.set_line(a, Line { width: 0.0, color: math.Vec3.X })
+    s.set_hidden_line(a, Line { width: 0.0, rank: 1 })
+    s.set_cover(s.place(s.mesh(plane(1.0, 1.0)), Instance {}))
+    assert calls(mut s, mut gpu) == none * 2 && s.lines.pipes.is_empty()
+}
+
+test "the prepass of a line takes no images of a look that moves no vertex" {
+    let (gpu, s) = stage(2)
+    let look = s.look(mut gpu, "fn line_light(in: SurfaceIn, color: vec3f) -> vec3f { return color; }\nfn surface(in: SurfaceIn, s: ptr<function, Surface>) {}")
+    s.set_line(s.place(s.mesh(sphere(0.5, 8).lined()), Instance {}, look), Line {})
+    let _ = calls(mut s, mut gpu)
+    let kind = s.looks[look.index.to_u64()].kind
+    assert s.lines.find(kind, .Visible) is .Some(_) && s.lines.find(ANY_KIND, .Depth) is .Some(_) && s.lines.find(kind, .Depth) is .None
+}
+
+test "a skin keeps the normals of its shell behind its three places, and the next skin starts at a whole vertex" {
+    let (gpu, s) = stage(1)
+    let ball = sphere(0.5, 8)
+    let count = ball.count()
+    let a = s.skin(ball.clone().lined()) { _p => hold(0) }
+    let b = s.skin(ball) { _p => hold(0) }
+    let (m, n) = (s.meshes[a.index.to_u64()], s.meshes[b.index.to_u64()])
+    assert m.shell == count * 3 * VERTEX_WORDS + count * 2 && m.shell > m.base * 2
+    assert s.skins.list[0].shell == count * 3 * VERTEX_WORDS && s.skins.list[1].shell == 0 && n.shell == 0
+    assert s.vertices.len() % VERTEX_WORDS.to_u64() == 0 && s.skins.list[1].rest * VERTEX_WORDS >= m.shell + count * 2
+    let g = s.place(a, Instance {})
+    s.set_hidden_line(g, Line {})
+    assert calls(mut s, mut gpu) == 3
+}
+
+test "a freed zone takes its lines with it" {
+    let (gpu, s) = stage(1)
+    let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {})
+    let z = s.open_zone()
+    let g = s.place(s.mesh(sphere(0.5, 8).lined(), z), Instance {})
+    s.set_line(g, Line {})
+    s.set_hidden_line(g, Line { width: 2.0, rank: 1 })
+    // The zone is not in the picture yet.
+    assert calls(mut s, mut gpu) == 1
+    s.show_zone(z)
+    // The ball, its line, the mask, the hidden line and its line again.
+    assert calls(mut s, mut gpu) == 6 && s.lines.ranks == [1]
+    s.free_zone(z)
+    assert calls(mut s, mut gpu) == 1 && s.lines.list.is_empty() && s.lines.ranks.is_empty() && !s.lines.visible && !s.lines.hidden
+    // The next group with this place has no line.
+    let next = s.place(s.mesh(sphere(0.5, 8).lined()), Instance {})
+    assert next.index == g.index && calls(mut s, mut gpu) == 2
+}
+
+test "each rank of hidden lines draws alone, the highest first, and a cover draws only for hidden lines" {
+    let (gpu, s) = stage(1)
+    let mesh = s.mesh(sphere(0.5, 8).lined())
+    let (a, b) = (s.place(mesh, Instance {}), s.place(mesh, Instance { at: math.Vec3.X }))
+    let net = s.place(s.mesh(plane(1.0, 1.0)), Instance {}, s.leaf_look(mut gpu, "fn cut(in: CutIn) -> f32 { return in.uv.x; }"))
+    s.set_cover(net)
+    // The two balls, and the net: what has holes draws its depth first.
+    assert calls(mut s, mut gpu) == 3
+    s.set_hidden_line(a, Line {})
+    s.set_hidden_line(b, Line {})
+    // One cover, one mask and one line.
+    assert calls(mut s, mut gpu) == 6 && s.lines.ranks == [0]
+    s.set_hidden_line(b, Line { rank: 1 })
+    // The balls are no more one draw: one more for the picture, a mask and a line for each, and the guard of the first.
+    assert calls(mut s, mut gpu) == 10 && s.lines.ranks == [1, 0]
+    s.set_cover(net, false)
+    assert calls(mut s, mut gpu) == 9 && s.zones.fault == ""
+}
+
+test "each level of a mesh needs `lined`" {
+    let (gpu, s) = stage(1)
+    let (near, far) = (sphere(0.5, 12), sphere(0.5, 6))
+    s.set_line(s.place(s.mesh_levels([near.clone().lined(), far.clone()]), Instance {}), Line {})
+    assert s.zones.fault.contains("each level")
+    s.zones.fault = ""
+    s.set_line(s.place(s.mesh_levels([near.lined(), far.lined()]), Instance {}), Line {})
+    assert s.zones.fault == "" && calls(mut s, mut gpu) == 3
+}
+
+/// The indirect draws with the list of the camera, and those with another list.
+priv fn lists(s: Scene, gpu: nullblood.gfx.Gpu) -> (u64, u64) {
+    let (at, camera, others): (u64, u64, u64) = (0, 0, 0)
+    while at < gpu.words.len() {
+        // 15 is an indexed indirect draw: the buffer and the offset.
+        if gpu.words[at] & 0xff == 15 { if gpu.words[at + 2] < s.cullers[0].starts.len().to_u32() * 20 { camera += 1 } else { others += 1 } }
+        at += std.num.max((gpu.words[at] >> 8).to_u64(), 1)
+    }
+    (camera, others)
+}
+
+test "the lines of a large group draw from the list of the camera" {
+    for (level, passes) in [(1u32, 1u64), (2, 2)] {
+        let (gpu, s) = stage(level)
+        let many: Vec<Instance> = []
+        for i in 0..5000 { many.push(Instance { at: math.Vec3.new((i % 70).to_f32(), 0.0, 0.0 - (i / 70).to_f32()) }) }
+        let g = s.group(s.mesh(box(0.5, 0.5, 0.5).lined()), many)
+        let _ = calls(mut s, mut gpu)
+        let (one, others) = lists(s, gpu)
+        assert one == passes && s.views.len() > 1
+        s.set_line(g, Line {})
+        s.set_hidden_line(g, Line {})
+        let _ = calls(mut s, mut gpu)
+        // The line in each pass, the mask, the hidden line and the usual line again.
+        assert lists(s, gpu) == (passes * 2 + 3, others)
+    }
+}

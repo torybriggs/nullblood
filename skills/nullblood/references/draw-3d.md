@@ -121,6 +121,57 @@ fn draw_lake(mut p: Lake, mut g: nullblood.gfx.Gpu, seconds: f32) {
 - Set `from` and `to` for a hall or a pool. If not, the water goes to the horizon.
 - Look at it at quality 1 and 2. Quality 1 does not know stones and posts in the water.
 
+## A line around things, and a figure behind a wall
+
+A dark line around a form, as in a drawing, and a bright line around the parts of a figure that something hides. Both need a mesh whose shape says `lined()`. With `mesh_levels`, each level says it.
+
+```blood open
+let shape = nullblood.r3d.capsule(0.3, 1.2)
+let hero = s.place(s.mesh(shape.lined()), nullblood.r3d.Instance { at: math.Vec3.new(0.0, 0.9, 0.0) })
+s.set_line(hero, nullblood.r3d.Line { width: 1.5, color: nullblood.r3d.rgb(0x1A1014), reach: 60.0 })
+s.set_hidden_line(hero, nullblood.r3d.Line { width: 2.0, color: nullblood.r3d.rgb(0xFFC040), rank: 1 })
+```
+
+A figure is often many groups: a body, each piece of clothing, a weapon. Give all of them the same `Line`, with the same `rank`. Then there is one line around
+the whole figure, and none between the body, the clothes and the weapon:
+
+```blood open
+let part = nullblood.r3d.Instance { at: math.Vec3.new(0.0, 0.9, 0.0) }
+let body = s.place(s.mesh(nullblood.r3d.capsule(0.3, 1.2).lined()), part)
+let coat = s.place(s.mesh(nullblood.r3d.capsule(0.34, 0.6).lined()), part)
+let sword = s.place(s.mesh(nullblood.r3d.box(0.06, 1.2, 0.02).lined()), nullblood.r3d.Instance { at: math.Vec3.new(0.4, 1.0, 0.2) })
+let gold = nullblood.r3d.Line { width: 2.0, color: nullblood.r3d.rgb(0xFFC040), rank: 1 }
+for g in [body, coat, sword] { s.set_hidden_line(g, gold) }
+```
+
+- A new weapon or a new coat needs the call too. A part without it is not in the line, and a part with another `rank` gets a line of its own.
+- A real gap in the figure, as between an arm and a blade, has its own line. In a narrow gap that is a short, thin piece.
+- `width` is in points of the page, so the line has the same width near and far. A width below one pixel of the 3D picture counts as one pixel, because a thinner
+  line breaks into dots.
+- `reach` is where the line ends. Up to 60 % of that distance it has its full width. From there it gets thinner, and in the last part it does break into dots, until it
+  is gone. So a field of stones loses its lines in a soft band and not at one hard border. The dots flicker a little while the camera moves.
+  Set `reach` for a large place: far away, small things are closer together than their lines, and they turn into one dark mass.
+- A line does not repair flicker. It adds a little of its own, because it is one more thin, dark edge that moves over the pixels. If the picture flickers, see
+  "The picture flickers while the camera moves" below.
+- You can change both lines in each frame, and `width: 0.0` takes them away. A figure keeps its line when it moves or bends.
+- Several figures of one `rank` also share one line, each part in its own color. Give the hero a higher `rank` than the enemies, and the hero keeps a whole
+  line when an enemy is before or behind them.
+- Leaves, nets and fences have holes, so a hidden line behind them breaks into small pieces that flicker. Call `s.set_cover(vines)` for such a group. The leaves
+  look the same, and the line goes on over the holes. Do it for the few groups over a path: a cover draws all its cards
+  once more in each frame, and a whole forest of them costs more than the line.
+- For a line with its own light, put `fn line_light(in: SurfaceIn, color: vec3f) -> vec3f` in the look. Such a look cannot read the motion image.
+
+What they cannot do:
+
+- A form must be closed. Give a cape or a flag some thickness: an open sheet shows a dark back.
+- An instance with a different `scale` on each axis gets a line that is thinner at its short ends. Give the size to `box` and keep the scale even.
+- A look with holes (`fn cut`) gets no line, a mesh of `Scene.dense` gets none, and glass gets no `set_line`. The game stops and says so.
+- A hidden line starts where the thing in front is about 0.4 m nearer to the camera, so the floor does not hide the feet. A leg that is deeper than that in the
+  ground has a line.
+- A hidden line is over glass, water, smoke and particles, and the fog does not cover it. Only what a game draws at the moment `Over` can cover it, at quality 2 and 3.
+  A group with both lines also shows its usual line over glass and water in front of it. The picture of a second camera has no hidden lines.
+- Each line draws the mesh of the group again, and a hidden line does it two or three times. For eight large figures that matters: give the line only to those who need it now.
+
 ## A second camera: split screen, map, mirror
 
 `Eye` draws the scene again from another place, to a part of the canvas. All parts: "A second camera" in `docs/r3d.md`. Copy from `games/labford`.
@@ -288,6 +339,28 @@ fn picture_look(mut s: nullblood.r3d.Scene, mut g: nullblood.gfx.Gpu, layers: u3
 
 Keep an `nullblood.r2d.Canvas` in the picture. After the 3D draw call `c.begin(g, nullblood.r2d.Camera {})`, `c.hud()`, the words, and
 `c.end_over(mut g)`. The 3D starter does it. A mark at a place in the world: `s.spot(way)`, see `tools/api Scene.spot`.
+
+## The picture flickers while the camera moves
+
+First find where. `tools/flicker GAME --script '240 KeyW' --shots 200-211` plays a slow walk and marks the pixels that go up and down again. Give the keys of your own
+game. A turn is mostly too fast, and then the tool stops and says so. Read the first lines of the tool. It prints one number and the worst places with their tick, so you can compare before and after. Fire, sparks and water flicker too, and that is right.
+
+Then go through this list in order. The first causes are faults, and the last ones are the price of a style.
+
+| Cause | How to see it | What to do |
+| --- | --- | --- |
+| Two surfaces at the same height | Flat patches or stripes change color, with straight borders. They stay when the shadows are off | Move one of them by 1 cm, more if it is far away. Or cut the hidden one out |
+| The sun turns | Only the edges of shadows crawl. With `s.sun.shadow = false` it stops | Do not change `s.sun.to` in each frame. Change it in steps, or at a cut. Slow changes of `s.sun.reach` and `fov` are calm, because the shadow maps change their size in steps. The far end of the shadows still moves with `reach` |
+| A line is thinner than a pixel | Ropes, posts and wires break into dots that run along them. Look at the picture, because a few thin lines hardly change the number | Make the thing thicker with distance, or let it fade out. One pixel has no gaps, and two pixels look even. Count pixels of the 3D picture, which can be smaller than the canvas |
+| Too much fine detail | Grass, leaves or a pattern glitter all over, far away more than near | Use fewer and larger things far away. A picture of your own needs its small levels: `mips.fill` |
+| One sample for each pixel | All edges crawl a little, and the parts above are right | Use TAA, or accept it |
+
+**Which scene has TAA.** TAA mixes each picture with the ones before, so fine detail stays calm. `Scene.open(mut gpu)` has it at quality 2 and 3, which is what a computer gets.
+`Scene.open(mut gpu, true)` has it at each quality, also on a phone, and costs more there. `s.smooth = false` turns it off. `Scene.open_plain` never has it: it takes 4 samples at the
+edges in Chrome, and in Safari one sample and a filter. That filter makes edges smooth and keeps a thin line whole if the line is one pixel wide or more. It does not calm fine detail.
+
+In one test, a walk through a dense garden, TAA took away about half of the flicker. In motion it also makes thin lines weak: an outline of one or two pixels and the joints of a floor
+lost about half of their dark pixels, and came back when the camera stood still. So TAA fits a realistic scene, and a drawn look with thin dark lines is better without it. Look at both in motion.
 
 ## When the picture is wrong
 

@@ -2,7 +2,8 @@
 // How large one world can be with all of it in memory, in WebKit (the engine of Safari) or in Chrome, with the GPU alone:
 // tools/gpu node bench/worlds/run.mjs <wide|paintings|vast|vale> <size> [more sizes] [--chrome] [--seconds 6] [--out FILE]
 // tools/gpu node bench/worlds/run.mjs places 30 --seconds 1.7 [--chrome] [--out FILE]   30 places come and go, and each one takes 1.7 s
-// Build labwide, labvast and labplaces first. `site/bench/worlds.js` does the work, also for the page that a phone opens.
+// tools/gpu node bench/worlds/run.mjs squares '{"block":2,"speed":50,"seconds":30}' [more] [--chrome] [--out FILE]   ground that is made while the player walks
+// Build labsquares, labwide, labvast and labplaces first. `site/bench/worlds.js` does the work, also for the page that a phone opens.
 // It adds one JSON line for each size to FILE. In WebKit the line has the memory of the page process and of the GPU process too.
 import { execFile } from 'node:child_process'
 import { appendFileSync, existsSync } from 'node:fs'
@@ -69,6 +70,16 @@ async function walk({ open, run }) {
 async function work({ open, run, size }) {
   await size(951, 537)
   if (kind === 'places') return walk({ open, run })
+  if (kind === 'squares') {
+    for (const text of sizes) {
+      await open(`${pages.base}/bench/blank.html`)
+      const { data, errors } = await run(`const { squares } = await import('/bench/worlds.js'); return await squares(${text})`)
+      const row = { kind, browser: o.chrome ? 'chrome' : 'webkit', at: new Date().toISOString(), ...data, errors }
+      if (o.out) appendFileSync(o.out, `${JSON.stringify(row)}\n`)
+      console.log(JSON.stringify(row))
+    }
+    return
+  }
   for (const n of sizes) {
     // A new page for each size: wasm memory never gets smaller, and Safari keeps the old page for a time.
     await open(`${pages.base}/bench/blank.html`)

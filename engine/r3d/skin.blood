@@ -33,9 +33,9 @@ pub fn knee(root: math.Vec3, end: math.Vec3, upper: f32, lower: f32, side: math.
 }
 
 /// One skinned mesh. `rest`: its first vertex. `holds` and `bones`: its first ones. `dirty`: how many times it must still move.
-/// `shown`: a view of the last frame drew it.
+/// `shown`: a view of the last frame drew it. `shell`: the first word of the normals of its shell, or 0: at rest, and behind them those of now.
 @derive(Copy)
-struct Skin { mesh: u32, rest: u32, count: u32, holds: u32, bones: u32, room: u32, radius: f32, dirty: u32 = 2, shown: bool = false }
+struct Skin { mesh: u32, rest: u32, count: u32, holds: u32, bones: u32, room: u32, radius: f32, dirty: u32 = 2, shown: bool = false, shell: u32 = 0 }
 
 const BONE_FLOATS: u32 = 12
 const SKIN_JOB_BYTES: u32 = 256
@@ -73,7 +73,7 @@ priv fn write_rows(x: math.Vec3, y: math.Vec3, z: math.Vec3, shift: math.Vec3, m
 
 /// Adds the bones and holds of a new skin. All bones start at rest.
 /// `holds` has one entry for each vertex.
-fn Skins.add(mut s: Skins, mesh: u32, rest: u32, shape: Shape, holds: [Hold]) {
+fn Skins.add(mut s: Skins, mesh: u32, rest: u32, shape: Shape, holds: [Hold], shell: u32) {
     assert holds.len() == shape.count().to_u64()
     let first = s.holds.len().to_u32() / 2
     let most: u32 = 0
@@ -92,7 +92,7 @@ fn Skins.add(mut s: Skins, mesh: u32, rest: u32, shape: Shape, holds: [Hold]) {
     let room = most + 1
     for _ in 0..(room * BONE_FLOATS) { s.bones.push(0.0) }
     for i in 0..room { Bone {}.write(mut s.bones, ((bones + i) * BONE_FLOATS).to_u64()) }
-    s.list.push(Skin { mesh, rest, count: shape.count(), holds: first, bones, room, radius: shape.radius() })
+    s.list.push(Skin { mesh, rest, count: shape.count(), holds: first, bones, room, radius: shape.radius(), shell })
 }
 
 /// The answer is the new radius of the mesh.
@@ -197,14 +197,14 @@ priv fn SkinPass.open(mut gpu: nullblood.gfx.Gpu, s: Skins, vertices: nullblood.
     gpu.write_u32(holds, 0, s.holds)
     for i in 0..s.list.len() {
         let k = s.list[i]
-        gpu.write_u32(jobs, i.to_u32() * SKIN_JOB_BYTES, [k.rest, k.count, k.holds, k.bones])
+        gpu.write_u32(jobs, i.to_u32() * SKIN_JOB_BYTES, [k.rest, k.count, k.holds, k.bones, k.shell])
     }
     SkinPass {
         pass: gpu.compute_pass("skin")
         pipeline: gpu.compute_pipeline("skin", gpu.pipeline_layout([layout]), module, "skin")
         group: gpu.bind_group("skin", layout, [
             nullblood.gfx.Bind.buffer(0, vertices, 0, bytes), nullblood.gfx.Bind.buffer(1, holds, 0, s.holds.len() * 4)
-            nullblood.gfx.Bind.buffer(2, bones, 0, s.bones.len() * 4), nullblood.gfx.Bind.buffer(3, jobs, 0, 16)
+            nullblood.gfx.Bind.buffer(2, bones, 0, s.bones.len() * 4), nullblood.gfx.Bind.buffer(3, jobs, 0, 32)
         ])
         holds, bones, jobs, skins: s.list.len(), vertices
     }
@@ -214,21 +214,21 @@ const SKIN_SHADER: str = r"
 @group(0) @binding(0) var<storage, read_write> vertices: array<u32>;
 @group(0) @binding(1) var<storage, read> holds: array<vec2u>;
 @group(0) @binding(2) var<storage, read> bones: array<array<vec4f, 3>>;
-/// First vertex at rest, number of vertices, first hold, first bone.
-@group(0) @binding(3) var<uniform> job: vec4u;
+struct Job { rest: u32, count: u32, hold: u32, bone: u32, shell: u32 }
+@group(0) @binding(3) var<uniform> job: Job;
 
 @compute @workgroup_size(64) fn skin(@builtin(global_invocation_id) id: vec3u) {
-    if (id.x >= job.y) { return; }
-    let rest = (job.x + id.x) * 7;
-    let now = rest + job.y * 7;
-    let before = now + job.y * 7;
+    if (id.x >= job.count) { return; }
+    let rest = (job.rest + id.x) * 7;
+    let now = rest + job.count * 7;
+    let before = now + job.count * 7;
     for (var k = 0u; k < 5; k++) { vertices[before + k] = vertices[now + k]; }
-    let who = unpack4xU8(holds[job.z + id.x].x);
-    let packed = unpack4x8unorm(holds[job.z + id.x].y);
+    let who = unpack4xU8(holds[job.hold + id.x].x);
+    let packed = unpack4x8unorm(holds[job.hold + id.x].y);
     let part = packed / dot(packed, vec4f(1));
     var rows: array<vec4f, 3>;
     for (var k = 0; k < 4; k++) {
-        let b = bones[job.w + who[k]];
+        let b = bones[job.bone + who[k]];
         for (var r = 0; r < 3; r++) { rows[r] += b[r] * part[k]; }
     }
     let p = vec4f(bitcast<vec3f>(vec3u(vertices[rest], vertices[rest + 1], vertices[rest + 2])), 1);
@@ -239,5 +239,11 @@ const SKIN_SHADER: str = r"
     vertices[now] = at.x; vertices[now + 1] = at.y; vertices[now + 2] = at.z;
     vertices[now + 3] = pack2x16snorm(m.xy);
     vertices[now + 4] = pack2x16snorm(vec2f(m.z, end.y));
+    if (job.shell == 0) { return; }
+    let at_rest = job.shell + id.x * 2;
+    let far = unpack2x16snorm(vertices[at_rest + 1]);
+    let s = vec3f(unpack2x16snorm(vertices[at_rest]), far.x);
+    let out = normalize(vec3f(dot(rows[0].xyz, s), dot(rows[1].xyz, s), dot(rows[2].xyz, s)));
+    vertices[at_rest + job.count * 2] = pack2x16snorm(out.xy); vertices[at_rest + job.count * 2 + 1] = pack2x16snorm(vec2f(out.z, far.y));
 }
 "

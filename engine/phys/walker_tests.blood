@@ -904,7 +904,7 @@ test "it goes around the corner of a cliff and along a round one" {
     }
 }
 
-test "at a cliff it asks for the land less than 30 times in a tick" {
+test "at a cliff it asks for the land less than 56 times in a tick" {
     for air in [false, true] {
         let r = Room.open(false)
         r.a.place(mut r.w, r.c, xy(0.0, if air { 1.0 } else { 0.0 }), 0.0)
@@ -916,7 +916,7 @@ test "at a cliff it asks for the land less than 30 times in a tick" {
             let _ = r.a.tick_on(mut r.w, r.c, input) { x, _ => asked += 1; high(0.002 - x) }
             most = std.num.max(most, asked)
         }
-        assert most > 10 && most < 30
+        assert most > 10 && most < 56
     }
 }
 
@@ -964,5 +964,243 @@ test "`walled` is the speed into a cliff of the land, as for a body" {
             }
         }
         assert into[0] > 0.0 && (into[0] - into[1]).abs() < 0.1
+    }
+}
+
+/// Runs into a corner where two cliffs touch, with a deep hole on the far side of it. `turn` is the turn of the squares of the land, `way` the angle of the
+/// stick in them, and `u` and `w` the place: both below 0 is the low square of the hero. True if it never comes to the hole. `asked` is the most samples in a tick.
+priv fn stays(corner: math.Vec3, turn: f32, way: f32, u: f32, w: f32, speed: f32, air: bool, jumps: bool, mut asked: u32) -> bool {
+    let r = Room.open(false)
+    let (ahead, side) = (way_of(turn), way_of(turn + std.f32.PI * 0.5))
+    let go = ahead.scale(std.f32.cos(way)).add(side.scale(std.f32.sin(way)))
+    r.a.place(mut r.w, r.c, corner.add(ahead.scale(u)).add(side.scale(w)).add(xy(0.0, if air { 1.0 } else { 0.0 })), 0.0)
+    r.a.grounded = !air
+    let thrown = speed > 0.0
+    for t in 0..50 {
+        let input = WalkerInput { way: go, jump_pressed: jumps && t % 20 == 5, jump_held: true, glide: air && !thrown, lift: if air { r.c.glide_fall } else { 0.0 }, thrown }
+        if thrown { r.a.velocity = go.scale(speed).add(xy(0.0, r.a.velocity.y)) }
+        let count: u32 = 0
+        let _ = r.a.tick_on(mut r.w, r.c, input) { x, z =>
+            count += 1
+            let p = v(x - corner.x, 0.0, z - corner.z)
+            let (far, wide) = (p.dot(ahead) >= 0.0, p.dot(side) >= 0.0)
+            nullblood.land.Spot { y: if far && wide { -50.0 } else if far || wide { 4.0 } else { 0.0 }, gx: 0.0, gz: 0.0 }
+        }
+        asked = std.num.max(asked, count)
+        let p = r.a.at.sub(corner)
+        if p.dot(ahead) >= 0.0 && p.dot(side) >= 0.0 { return false }
+    }
+    true
+}
+
+test "it does not go through the crack between two cliffs that touch at a corner" {
+    let fell: u32 = 0
+    let most: u32 = 0
+    // A speed above 0 is a throw: a dash, or a blow. In the air and with jumps too.
+    for speed in [0.0f32, 3.0, 9.0, 20.0, 40.0] {
+        for part in [(false, false), (false, true), (true, false)] {
+            for turn in [0.0f32, 30.0, 45.0] {
+                for way in [5.0f32, 45.0, 85.0] {
+                    for k in 0..20 {
+                        // Places on the way straight to the corner, and some millimeters beside it.
+                        let k = k.to_f32()
+                        let (back, off) = (0.02 + 0.037 * k, if k % 4.0 == 0.0 { 0.0 } else { (k % 7.0 - 3.0) * 0.004 })
+                        let a = way * std.f32.PI / 180.0
+                        let u = std.f32.min(-back * std.f32.cos(a) - off * std.f32.sin(a), -0.001)
+                        let w = std.f32.min(-back * std.f32.sin(a) + off * std.f32.cos(a), -0.001)
+                        for corner in [math.Vec3.ZERO, v(812.0, 0.0, -431.0)] {
+                            let asked: u32 = 0
+                            if !stays(corner, turn * std.f32.PI / 180.0, a, u, w, speed, part.0, part.1, mut asked) { fell += 1 }
+                            most = std.num.max(most, asked)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert fell == 0 && most < 160
+}
+
+test "a floor that moves does not carry it through the crack between two cliffs" {
+    let r = Room.open(false)
+    let raft = r.wall(v(-1.0, -0.1, -1.0), v(3.0, 0.2, 3.0))
+    r.a.place(mut r.w, r.c, v(-1.0, 0.0, -1.0), 0.0)
+    for t in 0..60 {
+        if t > 4 { r.w.bodies[raft].position = r.w.bodies[raft].position.add(v(0.05, 0.0, 0.05)) }
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput {}) { x, z => high(if (x < 0.0) == (z < 0.0) { 1.0 } else { -1.0 }) }
+        assert r.a.at.x < 0.0 && r.a.at.z < 0.0
+    }
+    assert r.a.at.x > -0.1
+}
+
+test "a passage between two cliffs is open: 0.2 m on foot, and as wide as the hero in a dash" {
+    for part in [(0.0f32, 0.2f32), (0.0, 0.6), (20.0, 0.6)] {
+        for turn in [0.0f32, 0.5, 0.785] {
+            for lean in [0.0f32, 0.35, 0.785] {
+                for off in [-0.49f32, -0.2, 0.0, 0.31, 0.49] {
+                    let r = Room.open(false)
+                    let (ahead, side) = (way_of(turn), way_of(turn + std.f32.PI * 0.5))
+                    r.a.place(mut r.w, r.c, side.scale(off * part.1), 0.0)
+                    let before: f32 = 0.0
+                    for t in 0..60 {
+                        if t == 30 { before = r.a.at.dot(ahead) }
+                        if part.0 > 0.0 { r.a.velocity = way_of(turn + lean).scale(part.0) }
+                        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: way_of(turn + lean), thrown: part.0 > 0.0 }) { x, z => high(part.1 * 0.5 - (x * side.x + z * side.z).abs()) }
+                        assert r.a.at.y < 0.1
+                    }
+                    let speed = if part.0 > 0.0 { part.0 } else { r.c.run_speed }
+                    assert r.a.at.dot(ahead) - before > 0.97 * speed * std.f32.cos(lean) * 0.5
+                }
+            }
+        }
+    }
+}
+
+/// A corner at the origin with a hole at +z: the low place is at -z, and the cliffs are at -x and at +x.
+priv fn hole(x: f32, z: f32) -> nullblood.land.Spot { nullblood.land.Spot { y: if x.abs() >= z.abs() { 4.0 } else if z > 0.0 { -50.0 } else { 0.0 }, gx: 0.0, gz: 0.0 } }
+
+test "from a corner between two cliffs it can go back, in each direction out of it" {
+    for near in [0.0005f32, 0.001, 0.004, 0.02, 0.05] {
+        for turn in [-40.0f32, -30.0, -26.6, -15.0, 0.0, 10.0, 26.6, 40.0] {
+            let r = Room.open(false)
+            if near < 0.005 { r.c.start_ticks = 1 }
+            r.a.place(mut r.w, r.c, v(0.0, 0.0, -near), 0.0)
+            // First into the corner, then out of it.
+            for t in 0..60 { let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: if t < 20 { math.Vec3.Z } else { way_of(std.f32.PI + turn * std.f32.PI / 180.0) } }) { x, z => hole(x, z) } }
+            assert r.a.at.y == 0.0 && r.a.at.z < -1.5
+        }
+    }
+}
+
+test "on one low square of a chess board it stays there, with each stick and each throw" {
+    // The high squares touch at each corner. The way changes all the time, mostly toward a corner.
+    let random = nullblood.feel.Rand.stream(11, 0)
+    for turn in [0.0f32, 0.41, 0.785, 1.2] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, math.Vec3.ZERO, 0.0)
+        let (ahead, side) = (way_of(turn), way_of(turn + std.f32.PI * 0.5))
+        let (go, speed, ticks) = (math.Vec3.X, 0.0f32, 0u32)
+        for _ in 0..5000 {
+            if ticks == 0 {
+                ticks = 1 + (random.unit() * 30.0).to_u32()
+                let corner = ahead.scale(if random.unit() < 0.5 { 0.5 } else { -0.5 }).add(side.scale(if random.unit() < 0.5 { 0.5 } else { -0.5 }))
+                go = if random.unit() < 0.7 { flat(corner.sub(r.a.at)) } else { way_of(random.range(0.0, std.f32.TAU)) }
+                speed = if random.unit() < 0.5 { 0.0 } else { random.range(1.0, 40.0) }
+            }
+            ticks -= 1
+            if speed > 0.0 { r.a.velocity = go.scale(speed).add(xy(0.0, r.a.velocity.y)) }
+            let input = WalkerInput { way: go, thrown: speed > 0.0, jump_pressed: random.unit() < 0.05, jump_held: true }
+            let _ = r.a.tick_on(mut r.w, r.c, input) { x, z => high(if ((x * ahead.x + z * ahead.z + 0.5).floor() + (x * side.x + z * side.z + 0.5).floor()) % 2.0 == 0.0 { 1.0 } else { -1.0 }) }
+            assert r.a.at.dot(ahead).abs() < 0.501 && r.a.at.dot(side).abs() < 0.501
+        }
+    }
+}
+
+test "a throw does not go through the crack between small squares" {
+    // Of 0.25 m, as on a chess board. A speed up to 40 m/s.
+    for speed in [5.0f32, 20.0, 40.0] {
+        for k in 0..20 {
+            let r = Room.open(false)
+            let at = -0.004 - 0.012 * k.to_f32()
+            r.a.place(mut r.w, r.c, v(at, 0.0, at), 0.0)
+            for _ in 0..20 {
+                r.a.velocity = v(speed * 0.7071, 0.0, speed * 0.7071)
+                let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { thrown: true }) { x, z => high(if ((x * 4.0).floor() + (z * 4.0).floor()) % 2.0 == 0.0 { 1.0 } else { -1.0 }) }
+                assert r.a.at.x < 0.0 && r.a.at.z < 0.0
+            }
+        }
+    }
+}
+
+test "a body, a climb and a steep bank do not bring it through a crack" {
+    // A wall comes from behind, also a little beside the corner: it does not lift the walker on a cliff.
+    for x in [0.0f32, 0.01, -0.03] {
+        let r = Room.open(false)
+        let back = r.wall(v(0.0, 1.0, -1.5), v(4.0, 2.0, 1.0))
+        r.a.place(mut r.w, r.c, v(x, 0.0, -0.4), 0.0)
+        let squeezed = false
+        for _ in 0..40 {
+            r.w.bodies[back].position.z += 0.03
+            let step = r.a.tick_on(mut r.w, r.c, WalkerInput {}) { x, z => hole(x, z) }
+            if step.squeezed { squeezed = true }
+            assert r.a.at.z < 0.0 && r.a.at.y == 0.0
+        }
+        assert squeezed
+    }
+    // A box behind the corner that it can climb.
+    let r = Room.open(false)
+    r.c.climb = 1.5
+    r.c.climb_wait = 1
+    let _ = r.wall(v(0.0, 0.5, 0.6), v(2.0, 1.0, 0.4))
+    r.a.place(mut r.w, r.c, v(0.0, 0.0, -0.005), 0.0)
+    for _ in 0..60 { let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.Z }) { x, z => hole(x, z) }; assert r.a.at.z < 0.0 }
+    // It climbs a box in front of the corner, and the box moves to the corner.
+    let r = Room.open(false)
+    r.c.climb = 1.5
+    r.c.climb_wait = 1
+    let ledge = r.wall(v(0.0, 0.5, -0.15), v(2.0, 1.0, 0.4))
+    r.a.place(mut r.w, r.c, v(0.0, 0.0, -0.651), 0.0)
+    let caught = false
+    for _ in 0..60 {
+        if r.a.climbed > 0.0 && r.w.bodies[ledge].position.z < -0.051 { r.w.bodies[ledge].position.z += 0.1 }
+        let step = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.Z }) { x, z => hole(x, z) }
+        if step.caught { caught = true }
+        assert r.a.at.z < 0.0
+    }
+    assert caught
+    // It falls on a bank that goes down to the corner.
+    for part in [(0.0f32, 12.0f32), (0.02, 6.0)] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, v(part.0, 0.11, -0.05), 0.0)
+        r.a.velocity.y = -part.1
+        for _ in 0..30 {
+            let _ = r.a.tick_on(mut r.w, r.c, WalkerInput {}) { x, z => let spot = hole(x, z); if spot.y == 0.0 { nullblood.land.Spot { y: -2.0 * z, gx: 0.0, gz: -2.0 } } else { spot } }
+            assert r.a.at.z < 0.0 && r.a.at.y < 0.5
+        }
+    }
+    // The edges of the cliffs are low here.
+    let r = Room.open(false)
+    r.a.place(mut r.w, r.c, v(0.0, 0.0, -0.03125), 0.0)
+    r.a.velocity.z = 3.75
+    let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { thrown: true }) { x, z => nullblood.land.Spot { y: if x.abs() > z.abs() { 4.0 } else if z > 0.0 { -50.0 } else { 0.0 }, gx: 0.0, gz: 0.0 } }
+    assert r.a.at.z < 0.0
+}
+
+test "in a dash it goes up a stair between two cliffs" {
+    let r = Room.open(false)
+    r.a.place(mut r.w, r.c, math.Vec3.ZERO, 0.0)
+    for _ in 0..3 {
+        r.a.velocity = v(0.0, 0.0, 40.0)
+        let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { thrown: true }) { x, z => nullblood.land.Spot { y: if x.abs() > 0.3 { 4.0 } else if z < 0.05 { 0.0 } else if z < 0.35 { 0.3 } else { 0.6 }, gx: 0.0, gz: 0.0 } }
+    }
+    assert r.a.at.z > 1.5 && (r.a.at.y - 0.6).abs() < 0.001
+}
+
+test "in the open it asks for the land 4 times in a tick" {
+    for air in [false, true] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, xy(0.0, if air { 1.0 } else { 0.0 }), 0.0)
+        r.a.grounded = !air
+        for _ in 0..30 {
+            let asked: u32 = 0
+            let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.X, glide: air, lift: if air { r.c.glide_fall } else { 0.0 } }) { _, _ => asked += 1; high(1.0) }
+            assert asked <= 4
+        }
+    }
+}
+
+test "in a steep ditch and over a low steep bump the land is no crack" {
+    // A ditch with sides of 60 degrees, 4 cm wide at its floor, on foot. Then bumps of 0.2 m with steep sides, in a dash.
+    for dash in [false, true] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, math.Vec3.ZERO, 0.0)
+        for _ in 0..60 {
+            if dash { r.a.velocity.z = 20.0 }
+            let _ = r.a.tick_on(mut r.w, r.c, WalkerInput { way: math.Vec3.Z, thrown: dash }) { x, z =>
+                if dash { nullblood.land.Spot { y: if z % 1.0 > 0.8 { 0.2 } else { 0.0 }, gx: 0.0, gz: 0.0 } }
+                else { let up = std.f32.max(x.abs() - 0.02, 0.0); nullblood.land.Spot { y: up * 1.732, gx: if up > 0.0 { std.f32.copysign(1.732, x) } else { 0.0 }, gz: 0.0 } }
+            }
+        }
+        assert r.a.at.z > (if dash { 19.0 } else { 4.5 })
     }
 }

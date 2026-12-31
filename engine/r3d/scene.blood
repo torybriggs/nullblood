@@ -124,8 +124,10 @@ const GRID_FAR: f32 = 300.0
 
 /// `back` is above 0 for a skin: that many vertices before a vertex is its rest place. `dense` is above 0 for a dense mesh.
 /// `pack` - 1 is the pack with its data (`zone.blood`). 0 is `Buffers`, for skins and dense meshes: a compute shader reads those.
+/// `shell`: the first word of the normals of its shell in the same buffer, or 0 (`line.blood`).
+/// `ball` is set if the points are far from the origin of the mesh: the middle and the radius of a smaller sphere that holds them.
 @derive(Copy)
-struct MeshRange { first: u32, count: u32, base: u32, radius: f32, levels: u32 = 1, back: u32 = 0, dense: u32 = 0, pack: u32 = 0 }
+struct MeshRange { first: u32, count: u32, base: u32, radius: f32, levels: u32 = 1, back: u32 = 0, dense: u32 = 0, pack: u32 = 0, shell: u32 = 0, ball: Option<math.Vec4> = .None }
 
 @derive(Copy)
 struct Batch {
@@ -143,6 +145,9 @@ struct Batch {
     known: u32 = 0
     zone: u32 = 0
     live: bool = true
+    line: Line = NO_LINE
+    hidden: Line = NO_LINE
+    cover: bool = false
 }
 
 @derive(Copy)
@@ -274,6 +279,7 @@ pub struct Scene {
     /// Culls the large blocks on the GPU. It has 0 or 1 entry.
     cullers: Vec<nullblood.post.Culler> = []
     skins: Skins = Skins {}
+    lines: Lines = Lines {}
     large: Vec<nullblood.post.Batch> = []
     views: Vec<CullView> = []
     clusters: ClusterPass
@@ -557,6 +563,7 @@ pub fn Scene.set_material(mut s: Scene, id: MaterialId, m: Material) {
 }
 
 /// Its data goes to the GPU at the next `draw`, and the scene keeps no copy. `zone`: it goes away with that zone (`zone.blood`).
+/// `shape.lined()`: its groups can have a line around them (`line.blood`).
 pub fn Scene.mesh(mut s: Scene, shape: Shape, zone: Zone = WHOLE) -> Mesh {
     let index = s.mesh_places(1)
     s.meshes[index.to_u64()] = s.store(shape, s.open_place(zone, "mesh"))
@@ -589,12 +596,20 @@ pub fn Scene.skin_with(mut s: Scene, shape: Shape, holds: [Hold]) -> Mesh {
     assert shape.count() < 1 << (32 - LOOK_BITS)
     let rest = s.vertices.len().to_u32() / VERTEX_WORDS
     for _ in 0..3 { s.vertices.append_copy(shape.words) }
+    // The normals of the shell at rest, and those of now.
+    let shell = if shape.line { s.vertices.len().to_u32() } else { 0 }
+    if shape.line {
+        let normals = shape.shell()
+        for _ in 0..2 { s.vertices.append_copy(normals) }
+        while s.vertices.len() % VERTEX_WORDS.to_u64() != 0 { s.vertices.push(0) }
+    }
     let index = s.mesh_places(1)
     s.meshes[index.to_u64()] = MeshRange {
         first: s.indices.len().to_u32(), count: shape.indices.len().to_u32(), base: rest + shape.count(), radius: shape.radius(), back: shape.count()
+        shell: if shape.line { shell + shape.count() * 2 } else { 0 }
     }
     s.indices.append_copy(shape.indices)
-    s.skins.add(index, rest, shape, holds)
+    s.skins.add(index, rest, shape, holds, shell)
     Mesh { index }
 }
 
@@ -670,6 +685,8 @@ fn Scene.format(s: Scene) -> SceneFormat {
 /// Compiles the looks after a change.
 priv fn Scene.compile(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
     s.stale = false
+    s.lines.pipes.clear()
+    s.lines.ready = false
     let format = s.format()
     extra(mut s, mut gpu, .Arrange)
     if s.background is .None && s.backdrop { s.background = .Some(sky_pipeline(mut gpu, format, [s.world_layout, s.sky_layout])) }
@@ -726,6 +743,7 @@ priv fn Scene.need_all(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
         if kind.joint is .None { gpu.need(if look.glass { kind.glass } else { kind.solid }) }
         for own in [kind.shadow, kind.depth, kind.holes] { if own.id > 0 && !look.glass { gpu.need(own) } }
     }
+    for p in s.lines.pipes { for own in [p.first, p.second, p.guard] { if own.id > 0 { gpu.need(own) } } }
 }
 
 /// True if a group has a look of this kind, also a group with no instance.
@@ -1048,6 +1066,7 @@ priv fn Scene.render(
         s.lamps.slots.clear()
     }
     if s.stale { s.compile(mut gpu, extra) }
+    if !s.lines.ready { s.open_lines(mut gpu) }
     if s.prepares { s.need_all(mut gpu) }
     let own = s.lens(mut gpu)
     s.flush(mut gpu)
@@ -1065,6 +1084,7 @@ priv fn Scene.render(
     let sky_changed = s.pack_frame(mut gpu)
     s.cull(mut gpu, extra)
     extra(mut s, mut gpu, .Upload)
+    s.lines.send(mut gpu, s.drawn_height.to_f32() * gpu.dpr / (gpu.height.to_f32() * s.part.high))
     s.drawn = Drawn {}
     let camera = s.views.len() - 1
     // In a capture and in the first frame the light is correct at once. In play it comes in some frames.
@@ -1148,6 +1168,9 @@ priv fn Scene.render(
     if s.targets.layers is .None {
         if layered { layers(mut gpu) }
         if s.over { s.draw_over(mut gpu, world, extra) }
+        // They change the depth, so nothing comes after them. What draws particles has its own group 0.
+        if s.lines.hidden { gpu.bind(0, world) }
+        s.draw_hidden(mut gpu, camera)
     }
     gpu.end()
 
@@ -1163,6 +1186,12 @@ priv fn Scene.render(
             gpu.bind(0, world)
             gpu.bind(1, s.light_group)
             layers(mut gpu)
+            gpu.end()
+        }
+        if s.lines.hidden {
+            s.begin_hidden(mut gpu)
+            gpu.bind(0, world)
+            s.draw_hidden(mut gpu, camera)
             gpu.end()
         }
         p.taa.draw(mut gpu)
@@ -1265,20 +1294,25 @@ priv fn Scene.jitter(s: Scene) -> (f32, f32) {
 enum Stage { Shadow, Depth, Solid, Holes, Leaves, Glass }
 
 priv fn Scene.draw_view(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64) {
-    s.draw_batches(mut gpu, stage, view, if view == 0 { 0 } else { s.culled.ends[view - 1] }, s.culled.ends[view])
+    s.draw_batches(mut gpu, stage, view, s.first_span(view), s.culled.ends[view])
 }
+
+fn Scene.first_span(s: Scene, view: u64) -> u64 { if view == 0 { 0 } else { s.culled.ends[view - 1] } }
 
 /// The spans from `start` to `end` are those of `view`.
 fn Scene.draw_batches(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64, start: u64, end: u64) {
     if start == end { return }
     s.draw_stage(mut gpu, stage, view, start, end)
+    if stage == .Depth && s.lines.visible {
+        gpu.bind(1, s.light_group)
+        s.draw_lines(mut gpu, .Depth, start, end)
+    }
     if stage != .Solid { return }
-    for k in s.kinds {
-        if k.holes.id == 0 { continue }
+    if s.kinds.any({ k => k.holes.id > 0 }) {
         s.draw_stage(mut gpu, .Holes, view, start, end)
         s.draw_stage(mut gpu, .Leaves, view, start, end)
-        return
     }
+    s.draw_lines(mut gpu, .Visible, start, end)
 }
 
 priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage, view: u64, start: u64, end: u64) {
@@ -1288,7 +1322,6 @@ priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage,
     // The caller has set the pipeline of the solid meshes for the depth stages.
     let usual = if stage == .Shadow { s.shadow_pass.pipeline.id } else if s.prepass is .Some(p) { p.pipeline.id } else { 0 }
     let used = usual
-    // Slot 1 has the list of the CPU.
     let listed = false
     for k in start..end {
         let span = s.culled.spans[k]
@@ -1316,18 +1349,23 @@ priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage,
             pack = m.pack
             s.bind_mesh(mut gpu, m)
         }
-        if span.large {
-            // The culler has the camera first and then the cascades.
-            s.cullers[0].draw(mut gpu, if stage == .Shadow { view.to_u32() + 1 } else { 0 }, span.first)
-            listed = false
-        } else {
-            if !listed { gpu.vertex_buffer(1, s.culled.list) }
-            listed = true
-            gpu.draw_indexed(m.count, span.count, m.first, m.base, span.first)
-        }
-        s.drawn.calls += 1
-        s.drawn.triangles += (m.count / 3).to_u64() * span.count.to_u64()
+        // The culler has the camera first and then the cascades.
+        s.draw_span(mut gpu, span, m, if stage == .Shadow { view + 1 } else { 0 }, mut listed)
     }
+}
+
+/// One draw call. `view`: the view of the culler. `listed`: slot 1 has the list of the CPU.
+fn Scene.draw_span(mut s: Scene, mut gpu: nullblood.gfx.Gpu, span: Span, m: MeshRange, view: u64, mut listed: bool) {
+    if span.large {
+        s.cullers[0].draw(mut gpu, view.to_u32(), span.first)
+        listed = false
+    } else {
+        if !listed { gpu.vertex_buffer(1, s.culled.list) }
+        listed = true
+        gpu.draw_indexed(m.count, span.count, m.first, m.base, span.first)
+    }
+    s.drawn.calls += 1
+    s.drawn.triangles += (m.count / 3).to_u64() * span.count.to_u64()
 }
 
 /// Joins groups that are neighbors in memory and have the same mesh, shader and shadow.
@@ -1335,6 +1373,10 @@ priv fn Scene.arrange(mut s: Scene) {
     s.arranged = true
     s.blocks.clear()
     s.large.clear()
+    s.lines.list.clear()
+    s.lines.ranks.clear()
+    s.lines.visible = false
+    s.lines.hidden = false
     // Holes stop the early depth test, so what has holes comes after the others.
     s.arrange_blocks(false)
     s.arrange_blocks(true)
@@ -1352,7 +1394,7 @@ priv fn Scene.arrange_blocks(mut s: Scene, holes: bool) {
         let b = s.batches[s.zones.row[at].to_u64()]
         let look = s.looks[b.look.to_u64()]
         if s.kinds[look.kind.to_u64()].form.cut != holes || b.count == 0 || !s.shows_zone(b.zone) || s.meshes[b.mesh.to_u64()].count == 0 { continue }
-        let k = Block { mesh: b.mesh, kind: look.kind, glass: look.glass, shadow: b.shadow && !look.glass, reach: look.reach, first: b.first, count: b.count, views: b.views }
+        let k = Block { mesh: b.mesh, kind: look.kind, glass: look.glass, shadow: b.shadow && !look.glass, reach: look.reach, first: b.first, count: b.count, views: b.views, line: s.lines.number(b.line, false), hidden: s.lines.number(b.hidden, true), cover: b.cover }
         let n = s.blocks.len()
         if n > 0 && s.blocks[n - 1].same(k) && s.blocks[n - 1].shadow == k.shadow && s.blocks[n - 1].first + s.blocks[n - 1].count == k.first {
             s.blocks[n - 1].count += k.count
@@ -1421,7 +1463,9 @@ fn Scene.cull_view(mut s: Scene, view: CullView, dark: bool, large: bool, focal:
                 let sizes: Option<Sizes> = if m.levels == 1 { .None } else {
                     .Some(Sizes { eye: s.camera.eye, focal, from: if level + 1 == m.levels { 0.0 } else { LEVEL_SIZES[level.to_u64()] }, to: if level == 0 { 1.0e9 } else { LEVEL_SIZES[level.to_u64() - 1] } })
                 }
-                s.culled.add(view, i.to_u32(), b.mesh + level, b.first + part * step, step, m.radius + b.reach, s.instances, join, sizes)
+                // A look that bends moves the points out of the small sphere.
+                let ball: Option<math.Vec4> = if s.kinds[b.kind.to_u64()].form.bend { .None } else { s.meshes[(b.mesh + level).to_u64()].ball }
+                s.culled.add(view, i.to_u32(), b.mesh + level, b.first + part * step, step, m.radius + b.reach, ball, s.instances, join, sizes)
             }
         }
     }

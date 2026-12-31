@@ -28,7 +28,7 @@ const PACK_LEAST: u64 = 1 << 12
 /// Words of zones that one frame of play sends: 1 MB.
 const ZONE_WORDS: u64 = 1 << 18
 
-/// One GPU buffer with the vertices and then the indices of some meshes, one mesh after the other.
+/// One GPU buffer with the vertices, the indices and the normals of the shell of some meshes, one mesh after the other.
 @derive(Copy)
 struct Pack { zone: u32 = 0, live: bool = false, buffer: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }, room: u64 = 0, used: u64 = 0 }
 
@@ -163,11 +163,13 @@ pub fn Scene.free_zone(mut s: Scene, z: Zone) {
     s.moved = true
 }
 
-/// All zones and packs go away. The next frame destroys the buffers.
+/// All zones and packs go away. The next frame destroys the buffers. The turns stay, so no new zone gets the id of an old one.
 fn Zones.wipe(mut z: Zones) {
-    let dead = std.mem.take(mut z.dead)
+    let (dead, list) = (std.mem.take(mut z.dead), std.mem.take(mut z.list))
     for p in z.packs { if p.buffer.id > 0 { dead.push(p.buffer) } }
-    z = Zones { dead: move dead }
+    for i in 1..list.len() { list[i] = ZoneState { live: false, turn: list[i].turn } }
+    list[0] = ZoneState { shown: true }
+    z = Zones { list: move list, dead: move dead }
 }
 
 /// The number of the first of `count` new meshes that are neighbors.
@@ -181,9 +183,12 @@ fn Scene.mesh_places(mut s: Scene, count: u32) -> u32 {
 /// Puts a shape in a pack of the zone, on its way to the GPU.
 fn Scene.store(mut s: Scene, shape: Shape, zone: u32) -> MeshRange {
     let z = zone.to_u64()
-    let words = Vec.with_capacity<u32>(shape.words.len() + shape.indices.len())
+    let shell: Vec<u32> = if shape.line { shape.shell() } else { [] }
+    let words = Vec.with_capacity<u32>(shape.words.len() + shape.indices.len() + shell.len())
     words.append_copy(shape.words)
     words.append_copy(shape.indices)
+    let normals = words.len()
+    words.append_copy(shell)
     let (pack, at): (u32, u64) = (s.zones.list[z].pack, 0)
     if pack > 0 {
         let p = s.zones.packs[pack.to_u64() - 1]
@@ -198,7 +203,8 @@ fn Scene.store(mut s: Scene, shape: Shape, zone: u32) -> MeshRange {
     }
     s.zones.packs[pack.to_u64() - 1].used = at + words.len()
     let range = MeshRange {
-        first: (at + shape.words.len()).to_u32(), count: shape.indices.len().to_u32(), base: at.to_u32() / VERTEX_WORDS, radius: shape.radius(), pack
+        first: (at + shape.words.len()).to_u32(), count: shape.indices.len().to_u32(), base: at.to_u32() / VERTEX_WORDS, radius: shape.radius(), ball: shape.ball(), pack
+        shell: if shell.is_empty() { 0 } else { (at + normals).to_u32() }
     }
     if words.len() > 0 {
         s.zones.waits.push(Waiting { zone, pack, at, words: move words })
@@ -264,7 +270,14 @@ priv fn Zones.open_pack(mut z: Zones, mut gpu: nullblood.gfx.Gpu, pack: u64, spa
 
 /// Binds the vertices and the indices of a mesh for a draw call.
 fn Scene.bind_mesh(s: Scene, mut gpu: nullblood.gfx.Gpu, m: MeshRange) {
-    let (vertices, indices) = if m.pack == 0 { (s.buffers.vertices, s.buffers.indices) } else { let b = s.zones.packs[m.pack.to_u64() - 1].buffer; (b, b) }
-    gpu.vertex_buffer(0, vertices)
-    gpu.index_buffer(indices, true)
+    gpu.vertex_buffer(0, s.vertices_of(m))
+    gpu.index_buffer(if m.pack == 0 { s.buffers.indices } else { s.vertices_of(m) }, true)
+}
+
+priv fn Scene.vertices_of(s: Scene, m: MeshRange) -> nullblood.gfx.Buffer { if m.pack == 0 { s.buffers.vertices } else { s.zones.packs[m.pack.to_u64() - 1].buffer } }
+
+/// The same with the normals of its shell. The draw call counts from `base` in each buffer.
+fn Scene.bind_shell(s: Scene, mut gpu: nullblood.gfx.Gpu, m: MeshRange) {
+    s.bind_mesh(mut gpu, m)
+    gpu.vertex_buffer(2, s.vertices_of(m), (m.shell - m.base * 2) * 4)
 }

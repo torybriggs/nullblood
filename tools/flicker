@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+// Find what flickers while the camera moves: thin lines that break into dots, and two surfaces at one place that take turns.
+//   tools/flicker GAME --script '240 KeyW' --shots 200-211 [--out .build/GAME/flicker.png] [--json] [each other option of tools/play]
+//   tools/flicker --recording FILE.mp4 --from 3.5 [--count 12]   (a recording of a screen, from this second. It needs ffmpeg)
+// It removes the motion of the camera, and marks each pixel that changes for one picture and then goes back. Take 8 to 20 ticks in one row, where
+// the camera moves slowly. A walk is good, for example slumberfell --script '1 Space; 240 KeyW' --shots 200-211. A turn is mostly too fast: at 16 pixels
+// in a tick the tool stops and says so. A smaller --size makes the move smaller too. With a camera that stands still it finds little.
+// It prints the part of the pixels that flicker, and the worst places with their tick. The picture has red marks, and below it each place three
+// times: the tick before, the tick itself and the next. Fire, sparks and water flicker too, and that is no fault: look at the places.
+// It cannot see a regular pattern that swaps in each picture, as stripes that take turns: that looks like a move of half a stripe.
+// The number is for a comparison: the same script before and after the repair, at the size and the quality of the player.
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { args, help } from './lib/args.mjs'
+import { root } from './lib/files.mjs'
+import { flicker, map, still } from './lib/flicker.mjs'
+import { need } from './lib/os.mjs'
+import { read, write } from './lib/png.mjs'
+
+const rest = process.argv.slice(2), stop = (text) => { console.error(`flicker: ${text}`); process.exit(2) }
+if (!rest.length || rest.includes('--help') || rest.includes('-h')) { console.log(help(import.meta.url)); process.exit(rest.length ? 0 : 2) }
+const film = rest.some((x) => x.startsWith('--recording'))
+const { json, out, pictures, ticks } = film ? filmed() : played()
+if (pictures.length < 3) stop(`it needs three different pictures or more, and found ${pictures.length}: give a smaller --from or a larger --count`)
+const w = pictures[0].w, h = pictures[0].h, unit = film ? 'picture' : 'tick'
+let found
+try { found = flicker(pictures) } catch (e) {
+  if (e.fast === undefined) throw e
+  stop(`${e.message} from ${unit} ${ticks[e.fast]} to ${ticks[e.fast + 1]} at ${w}x${h}, and that is too fast to compare. Take a slower move${film ? '' : ', for example a walk and not a turn, or a smaller --size'}`)
+}
+mkdirSync(dirname(out), { recursive: true })
+writeFileSync(out, write(map(pictures, found)))
+const places = found.places.map((p) => ({ tick: ticks[p.picture], x: +(p.x / w).toFixed(3), y: +(p.y / h).toFixed(3), pixels: p.pixels }))
+const percent = +(found.share * 100).toFixed(3), seen = Math.round(found.seen * 100)
+if (json) console.log(JSON.stringify({ percent, seen, width: w, height: h, places, map: out }))
+else {
+  console.log(`flicker ${percent} % of ${w}x${h}, ${unit}s ${ticks[0]}-${ticks.at(-1)}${seen < 90 ? `. Only ${seen} % of the picture could be compared: the rest moves too fast` : ''}`)
+  for (const p of places) console.log(`  ${unit} ${p.tick}  at ${p.x},${p.y}  ${p.pixels} pixels`)
+  console.log(out)
+}
+
+/** The name of the picture. It cannot be the recording or the script. */
+function named(out) { return out.endsWith('.png') ? out : stop('--out is the name of a .png file') }
+
+function played() {
+  const take = (name) => { const i = rest.indexOf(name); return i < 0 ? undefined : rest.splice(i, 2)[1] ?? stop(`${name} needs a value`) }
+  const own = rest.indexOf('--json'), json = own >= 0
+  if (json) rest.splice(own, 1)
+  const [game] = rest, out = named(take('--out') ?? `.build/${game}/flicker.png`)
+  if (!/^\w+$/.test(game) || !['games', 'dist'].some((d) => existsSync(join(root, d, game)))) stop(`there is no game ${game}. The game comes first`)
+  const other = rest.find((x) => /^--(at|until|against|frames|sheet|video|state|headless|native)(=|$)/.test(x))
+  if (other) stop(`${other} does not go with this tool. The ticks are --shots 90-101`)
+  const shots = /^(\d+)-(\d+)$/.exec(rest[rest.indexOf('--shots') + 1])
+  if (!rest.includes('--shots') || !shots || shots[2] - shots[1] < 2) stop('give each tick of a short time: --shots 90-101')
+  mkdirSync(join(root, '.build'), { recursive: true })
+  const folder = mkdtempSync(join(root, '.build/flicker-'))
+  try {
+    const r = spawnSync(join(root, 'tools/play'), [...rest, '--clean', '--frames', folder, '--state', join(folder, 'state.json')], { stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' })
+    if (r.status !== 0) { console.error(r.stdout.slice(0, 2000)); rmSync(folder, { recursive: true, force: true }); process.exit(1) }
+    const ticks = Array.from({ length: shots[2] - shots[1] + 1 }, (_, i) => +shots[1] + i)
+    return { json, out, ticks, pictures: ticks.map((t) => read(readFileSync(join(folder, `${t}.png`)))) }
+  } finally { rmSync(folder, { recursive: true, force: true }) }
+}
+
+function filmed() {
+  const { values: o } = args(import.meta.url, { options: { recording: { type: 'string' }, from: { type: 'string', default: '0' }, count: { type: 'string', default: '12' }, out: { type: 'string', default: '.build/flicker.png' }, json: { type: 'boolean' } } })
+  const from = Number(o.from), count = Number(o.count), out = named(o.out)
+  if (!(from >= 0 && from < Infinity)) stop('--from is a second of the recording, 0 or more')
+  if (!(Number.isInteger(count) && count >= 3)) stop('--count is a number of pictures, 3 or more')
+  if (!existsSync(o.recording)) stop(`there is no file ${o.recording}`)
+  need('ffmpeg')
+  const run = (program, list) => {
+    const r = spawnSync(program, ['-v', 'error', ...list], { maxBuffer: 2 ** 31 - 1 })
+    return r.error || r.status !== 0 ? stop(r.error?.message ?? r.stderr.toString().trim()) : r.stdout
+  }
+  const [stream] = JSON.parse(run('ffprobe', ['-select_streams', 'v:0', '-show_entries', 'stream=width,height:stream_side_data=rotation', '-of', 'json', o.recording])).streams
+  if (!stream) stop(`${o.recording} has no pictures`)
+  // A phone keeps an upright picture on its side, and ffmpeg turns it.
+  const turned = stream.side_data_list?.some((x) => x.rotation % 180), [w, h] = turned ? [stream.height, stream.width] : [stream.width, stream.height], size = w * h * 4
+  // A recording can have each picture of a slow page some times. Only the first one counts.
+  const most = Math.min(count * 4, Math.floor((2 ** 31 - 1) / size))
+  const data = run('ffmpeg', ['-ss', String(from), '-i', o.recording, '-map', '0:v:0', '-fps_mode', 'passthrough', '-frames:v', String(most), '-f', 'rawvideo', '-pix_fmt', 'rgba', '-'])
+  if (data.length % size) stop('ffmpeg gave a picture of another size')
+  const pictures = [], ticks = []
+  for (let i = 0; i * size < data.length && pictures.length < count; i++) {
+    const p = { w, h, data: data.subarray(i * size, (i + 1) * size) }
+    if (!pictures.length || !still(pictures.at(-1), p)) { pictures.push(p); ticks.push(i) }
+  }
+  return { json: o.json, out, ticks, pictures }
+}

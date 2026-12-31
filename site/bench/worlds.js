@@ -14,6 +14,11 @@ export const WORLDS = {
   places: { game: 'labplaces', name: '3D, one place after the other', unit: 'places', sizes: [30], limit: 150 },
 }
 
+/** Ground in squares of 16 m that load while the player walks. `block`: a zone has block x block squares. `mix` 0: each square has four groups. */
+export const SQUARES = {
+  'mix-1': { block: 1 }, 'mix-2': { block: 2 }, 'full-1': { block: 1, mix: 0 }, 'full-2': { block: 2, mix: 0 },
+}
+
 /** ms for one call of `f`, which stays in the processor. The middle of five. */
 function each(f) {
   let n = 1
@@ -161,6 +166,81 @@ export async function places(count, seconds, use) {
       errors: [...nullblood.errors, ...joins.some((j) => !j.readyMs) ? [`${joins.filter((j) => !j.readyMs).length} places were never complete`] : []],
     }
   } finally { await session.close() }
+}
+
+/**
+ * Ground in squares that come and go around the player (`labsquares`). `still`: the squares are there and nothing moves. `walk`: the game
+ * makes new squares, `speed` in meters for each second. `count` adds the bytes and the calls for each frame, and it needs time of its own.
+ */
+export async function squares({ block = 1, mix = 1, loose = 0, speed = 5.6, seconds = 10, count = true }) {
+  const session = await openGame('labsquares', query('stats=0'))
+  try {
+    const { nullblood, win } = session, tune = (o) => { for (const [name, value] of Object.entries(o)) nullblood.tune(name, value) }
+    /** Holds the frames of the page while `f` runs, so only `f` draws. */
+    const alone = async (f) => {
+      const real = win.requestAnimationFrame, held = []
+      win.requestAnimationFrame = (callback) => { held.push(callback); return 0 }
+      await sleep(50)
+      await nullblood.idle()
+      try { return await f() } finally { win.requestAnimationFrame = real; for (const callback of held) real.call(win, callback) }
+    }
+    const picture = () => alone(() => time({ redraw: () => nullblood.draw(), wait: () => nullblood.idle() }))
+    /** ms of our own code for one picture, with no wait for the card. */
+    const code = () => alone(async () => { const ms = each(() => nullblood.draw()); await nullblood.idle(); return ms })
+    tune({ speed: 0, block, mix, loose, hold: 1 })
+    await sleep(2500) // One square for each frame, and about 70 to 100 squares.
+    const hiddenMs = await code(), hiddenGpuMs = await picture()
+    const list = [], sums = { bytes: 0, calls: 0, binds: 0, buffers: 0 }
+    const restore = count ? counters(win, sums) : () => {}
+    const real = win.requestAnimationFrame
+    const follow = () => { win.requestAnimationFrame = (callback) => real.call(win, (now) => {
+      Object.assign(sums, { bytes: 0, calls: 0, binds: 0, buffers: 0 })
+      const from = win.performance.now()
+      callback(now)
+      list.push({ at: now, work: win.performance.now() - from, ...sums })
+    }) }
+    follow()
+    await sleep(300)
+    const shown = list.length
+    tune({ hold: 0 })
+    await sleep(500)
+    const all = list.slice(shown - 1), between = (rows) => rows.slice(1).map((f, i) => f.at - rows[i].at)
+    const show = { longestMs: round(Math.max(...between(all))), workMs: round(Math.max(...all.map((f) => f.work))), bytes: Math.max(...all.map((f) => f.bytes)), calls: all.at(-1).calls, callsHidden: list[shown - 1].calls, binds: all.at(-1).binds }
+    win.requestAnimationFrame = real
+    const stillMs = await code(), stillGpuMs = await picture(), before = session.memory()
+    follow()
+    list.length = 0
+    tune({ speed })
+    const memory = []
+    for (let i = 0; i < 5; i++) { await sleep(seconds * 200); const m = session.memory(); memory.push({ wasmMb: mb(m.wasm), gpuMb: mb(m.gpu), objects: m.objects, peakMb: mb(m.peak) }) }
+    win.requestAnimationFrame = real
+    restore()
+    const frames = list.slice(1), of = (key) => { const p = percentiles(frames.map((f) => f[key])); return { p50: p.p50, p99: p.p99, max: p.max } }
+    return {
+      data: {
+        world: { kind: 'squares', size: block }, readyMs: session.load.readyMs, wasmMb: memory.at(-1).wasmMb, gpuMb: memory.at(-1).gpuMb, canvasMb: mb(session.memory().canvas),
+        block, mix, loose, speed, seconds, count, meters: round(speed * seconds), hiddenMs, hiddenGpuMs, stillMs, stillGpuMs, show, start: { wasmMb: mb(before.wasm), gpuMb: mb(before.gpu), objects: before.objects }, memory,
+        crossing: { frameMs: percentiles(between(frames)), cpuMs: of('work'), late: between(frames).filter((ms) => ms > 20).length }, bytes: of('bytes'), calls: of('calls'), binds: of('binds'), buffers: frames.reduce((sum, f) => sum + f.buffers, 0),
+      },
+      errors: [...nullblood.errors],
+    }
+  } finally { await session.close() }
+}
+
+/** Counts what a page sends to the card. The answer puts the calls back. */
+function counters(win, sums) {
+  const undo = []
+  const count = (type, name, add) => {
+    const real = win[type].prototype[name]
+    win[type].prototype[name] = function (...a) { add(a); return real.apply(this, a) }
+    undo.push(() => { win[type].prototype[name] = real })
+  }
+  count('GPUQueue', 'writeBuffer', ([, , data, , size]) => { sums.bytes += size ?? data.byteLength })
+  count('GPURenderPassEncoder', 'drawIndexed', () => { sums.calls++ })
+  count('GPURenderPassEncoder', 'drawIndexedIndirect', () => { sums.calls++ })
+  count('GPURenderPassEncoder', 'setIndexBuffer', () => { sums.binds++ })
+  count('GPUDevice', 'createBuffer', () => { sums.buffers++ })
+  return () => { for (const f of undo) f() }
 }
 
 /** One step of the page: `part` sends what is there before the next page opens, so a stop does not lose it. */

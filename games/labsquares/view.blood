@@ -1,0 +1,144 @@
+/// The ground in pieces. Each piece is one zone of 1, 4 or 9 squares. In each picture the game makes one mesh at most.
+namespace labsquares
+
+/// The ground of a square: `parts` x `parts` quads in `strips` meshes. A painted one also has a dark line, leaves and plants.
+@derive(Copy)
+struct Kind { parts: u32, strips: u32 = 1, painted: bool = true }
+
+/// 5,000 triangles, 140 KB.
+const EVEN: Kind = Kind { parts: 50 }
+/// 20 KB.
+const GRAY: Kind = Kind { parts: 19, painted: false }
+/// 0.6 MB, and 4.4 MB in 10 steps.
+const FINE: Kind = Kind { parts: 110 }
+const HEAVY: Kind = Kind { parts: 290, strips: 10 }
+
+fn kind_of(i: i32, j: i32, mix: bool) -> Kind {
+    if !mix { return EVEN }
+    if (i * 2 + j * 4) % 9 != 0 { return GRAY }
+    if (i + j * 3) % 8 == 0 { HEAVY } else { FINE }
+}
+
+const LEAVES: u32 = 30
+
+const INK: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).color *= 0.05; (*s).rough = 1.0; }
+"
+const EARTH: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).color *= 0.7 + 0.3 * value_noise(in.world.xz * 1.7); }
+"
+const WIND: str = r"
+fn bend(in: BendIn) -> vec3f { return in.world + vec3f(sin(in.time * 2.0 + in.seed * 6.0) * 0.1, 0.0, 0.0); }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = 0.8; }
+"
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    earth: nullblood.r3d.Look
+    ink: nullblood.r3d.Look
+    wind: nullblood.r3d.Look
+    paints: Vec<nullblood.r3d.MaterialId>
+    /// All squares share them.
+    leaf: nullblood.r3d.Mesh
+    plant: nullblood.r3d.Mesh
+    pieces: Vec<Piece> = []
+    /// `block`, `mix` and `loose` of the pieces.
+    kind: (u32, bool, bool)
+}
+
+struct Piece { i: i32, j: i32, zone: nullblood.r3d.Zone, made: u32 = 0, strip: u32 = 0, shown: bool = false }
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+fn ground(x: f32, z: f32) -> f32 { (x * 0.11).sin() * 0.7 + (z * 0.17 + x * 0.05).cos() * 0.6 }
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut g)
+        s.sun = nullblood.r3d.Sun { to: v(-0.4, 0.6, -0.5), color: v(1.0, 0.9, 0.75), power: 6.0, reach: 60.0 }
+        s.fog = nullblood.r3d.Fog { density: 0.012, falloff: 0.05, base: 4.0 }
+        let (earth, ink) = (s.look(mut g, EARTH), s.look(mut g, INK))
+        let wind = s.leaf_look(mut g, WIND, 0.1)
+        let paints: Vec<nullblood.r3d.MaterialId> = []
+        for c in [v(0.5, 0.45, 0.3), v(0.4, 0.5, 0.3), v(0.55, 0.4, 0.3), v(0.3, 0.45, 0.2), v(0.6, 0.55, 0.2)] {
+            paints.push(s.material(nullblood.r3d.Material { color: c, rough: 0.9 }))
+        }
+        let (leaf, plant) = (s.mesh(nullblood.r3d.sphere(0.12, 6)), s.mesh(nullblood.r3d.cylinder(0.05, 0.8, 0.0, 0.0, 5)))
+        let p = Picture { s: move s, earth, ink, wind, paints: move paints, leaf, plant, kind: (0, true, false) }
+        p.follow(w, g.pace.live)
+        p
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.s.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, _alpha: f32) {
+        p.follow(w, g.pace.live)
+        p.s.camera = nullblood.r3d.Camera { eye: v(w.x, ground(w.x, 0.0) + 2.4, 0.0), target: v(w.x + 12.0, 1.0, 1.0), fov: 0.9 }
+        p.s.time = w.tick.to_f32() * nullblood.DT
+        p.s.draw(mut g)
+    }
+}
+
+/// Frees the pieces that are far away, opens the new ones, and makes one mesh. A capture has no next frame, so it makes all.
+fn Picture.follow(mut p: Picture, w: World, live: bool) {
+    let kind = (w.block.round().to_u32(), w.mix > 0.5, w.loose > 0.5)
+    let (block, wide) = (kind.0, kind.0.to_f32() * SIDE)
+    let k: u64 = 0
+    while k < p.pieces.len() {
+        let one = p.pieces[k]
+        if kind == p.kind && w.far(one.i, one.j, wide) < GOES { k += 1; continue }
+        p.s.free_zone(one.zone)
+        let _ = p.pieces.swap_remove(k) catch { NotFound { .. } => return }
+    }
+    p.kind = kind
+    let (here, reach) = ((w.x / wide).floor().to_i32(), (COMES / wide).ceil().to_i32() + 1)
+    for i in here - reach..=here + reach {
+        for j in -reach..=reach {
+            if w.far(i, j, wide) >= COMES || p.pieces.any({ q => q.i == i && q.j == j }) { continue }
+            p.pieces.push(Piece { i, j, zone: p.s.open_zone() })
+        }
+    }
+    let left: u32 = if live { 1 } else { 1_000_000 }
+    for k in 0..p.pieces.len() {
+        while p.pieces[k].made < block * block && left > 0 {
+            let kind = p.square(p.pieces[k], block)
+            p.pieces[k].strip += 1
+            if p.pieces[k].strip == kind.strips { p.pieces[k].strip = 0; p.pieces[k].made += 1 }
+            left -= 1
+        }
+        let shown = p.pieces[k].made == block * block && w.hold < 0.5
+        if p.pieces[k].shown != shown {
+            p.pieces[k].shown = shown
+            p.s.show_zone(p.pieces[k].zone, shown)
+        }
+    }
+}
+
+/// The next mesh of a piece. It has its own middle as the origin: the engine leaves out what is not in the view, and it
+/// measures the size of a mesh from there.
+fn Picture.square(mut p: Picture, piece: Piece, block: u32) -> Kind {
+    let n = block.to_i32()
+    let (i, j) = (piece.i * n + piece.made.to_i32() % n, piece.j * n + piece.made.to_i32() / n)
+    let (x, z) = ((i.to_f32() + 0.5) * SIDE, (j.to_f32() + 0.5) * SIDE)
+    let kind = kind_of(i, j, p.kind.1)
+    let deep = SIDE / kind.strips.to_f32()
+    let middle = z - SIDE * 0.5 + (piece.strip.to_f32() + 0.5) * deep
+    let shape = nullblood.r3d.heightfield(SIDE, deep, kind.parts, kind.parts / kind.strips) { a, b => ground(x + a, middle + b) }
+    let zone = piece.zone
+    let mesh = p.s.mesh(shape, if p.kind.2 { nullblood.r3d.WHOLE } else { zone })
+    let paint = p.paints[((i * 3 + j) & 3).to_u64()]
+    let _ = p.s.place(mesh, nullblood.r3d.Instance { at: v(x, 0.0, middle), material: paint }, p.earth, true, zone)
+    if !kind.painted { return kind }
+    let _ = p.s.place(mesh, nullblood.r3d.Instance { at: v(x, -0.03, middle), material: paint }, p.ink, false, zone)
+    if piece.strip > 0 { return kind }
+    let (leaves, plants): (Vec<nullblood.r3d.Instance>, Vec<nullblood.r3d.Instance>) = ([], [])
+    for k in 0..LEAVES {
+        let (a, b) = (((k * 7 + 3) % LEAVES).to_f32() / LEAVES.to_f32() - 0.5, ((k * 11 + 5) % LEAVES).to_f32() / LEAVES.to_f32() - 0.5)
+        let (lx, lz) = (x + a * SIDE, z + b * SIDE)
+        leaves.push(nullblood.r3d.Instance { at: v(lx, ground(lx, lz) + 0.8, lz), material: p.paints[4] })
+        plants.push(nullblood.r3d.Instance { at: v(lx, ground(lx, lz) + 0.4, lz), material: p.paints[3] })
+    }
+    let _ = p.s.group(p.leaf, leaves, p.wind, true, zone)
+    let _ = p.s.group(p.plant, plants, p.earth, true, zone)
+    kind
+}

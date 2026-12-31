@@ -1,6 +1,6 @@
 # One large world
 
-Contents: how far memory goes, work only near the player, keep only the changes, pictures and land, places that come and go, test it.
+Contents: how far memory goes, work only near the player, keep only the changes, pictures and land, places that come and go, ground made while you walk, test it.
 
 You can walk from one end of a world to the other with no loading screen, and most games need no special system for it. Keep the whole world in
 memory, and do the work of a tick and of a picture only near the player.
@@ -142,9 +142,10 @@ fn leave(r: Room, mut s: nullblood.r3d.Scene, mut shelf: nullblood.gfx.Shelf) {
   all 40 at once took 65 MB. The full walk makes its first place in `open`, so it had 64 MB at the start and still had 64 MB after 30 places. Stay
   near 1 MB of meshes per frame, which is also what the engine sends. If you need more at the start, make it in `open` and accept the size.
 - Make a zone early and show it late. A hidden zone has no draw call and no shadow. `s.show_zone(zone, false)` hides one that you want back soon.
-- **Build each mesh around its own middle, then put it in the world with `Instance.at`.** The engine skips what the camera and the shadows can't
-  see, and it measures the size of a mesh from the mesh's own origin. A piece of ground with its points at x = 300 counts as 300 m large, so it's
-  drawn in every frame, even behind the player.
+- **Build each mesh around its own middle, then put it in the world with `Instance.at`.** The engine measures how large a mesh is on the screen from
+  the mesh's own origin. A piece of ground with its points at x = 300 counts as 300 m large, so it never gets a simpler level and is never too small
+  for a shadow map. The engine still skips such a mesh when the camera can't see it, except in three cases: its look has a `bend`, it has more than
+  4,096 copies, or it's a dense mesh. Those are drawn in every frame, even behind the player.
 - Materials and looks belong to the whole scene, so make them once in `open`. A skinned figure or a dense mesh can't be in a zone. Make those in
   `open` too: they share one buffer, and a new one during play can send all of them again.
 - A sound that plays when you free its file fades out quickly, with no click.
@@ -156,9 +157,51 @@ places loaded. Chrome dropped no frame. In Safari's engine the longest frame at 
 One door took 0.27 seconds, once in ten runs, and we never found out why, so walk through your own doors in Safari.
 We haven't measured it on a phone yet.
 
+## Ground made while the player walks
+
+Your code can also make the ground piece by piece, just ahead of the player, and free it behind them. The world can then be much larger than what fits in memory. We walked 1.7 km. Four rules:
+
+1. **One zone for each piece that you make in one go.** A piece 16 m wide works well with a view of about 70 m.
+2. **Load by the near edge of a piece, not by its middle.** A piece 16 m wide with its middle 72 m away can start at 61 m. One that's 48 m wide can start
+   at 38 m, and then the player sees it appear.
+3. **Keep one mesh at 0.7 MB or less, and make one per frame.** Split a heavier piece into several meshes in the same zone. It shows when all of them are there: 4.4
+   MB in ten meshes took 10 frames.
+4. **Put shared things in no zone.** Make the mesh of a leaf or a plant once in `open`. Only the groups that place it belong to the zone of a piece.
+
+```blood items
+/// Meters from the player to the near edge of a square piece with its middle at (`x`, `z`). Inside the piece it's 0.
+priv fn to_edge(player: math.Vec3, x: f32, z: f32, side: f32) -> f32 {
+    let (dx, dz) = ((player.x - x).abs() - side / 2.0, (player.z - z).abs() - side / 2.0)
+    math.Vec2.new(std.f32.max(dx, 0.0), std.f32.max(dz, 0.0)).length()
+}
+
+test "a wide piece starts much nearer than its middle" {
+    assert to_edge(math.Vec3.ZERO, 72.0, 0.0, 16.0) == 64.0 && to_edge(math.Vec3.ZERO, 72.0, 0.0, 48.0) == 48.0
+    assert to_edge(math.Vec3.ZERO, 5.0, 5.0, 16.0) == 0.0
+}
+```
+
+Load a piece when `to_edge` is below one distance, and free it above a larger one, say 60 m and 80 m. With a single distance, a player who steps back and forth
+makes the same piece again and again.
+
+We walked over ground like this in `games/labsquares`, in Chrome on an Apple M3 Max:
+
+| A zone holds | Late frames | Work per frame, usual | Graphics memory at the end | Draw calls, usual |
+| --- | ---: | ---: | ---: | ---: |
+| 1 piece, 16 m wide | 0 | 0.21 ms | 84 MB | 103 |
+| 4 pieces | 0 | 0.20 ms | 89 MB | 103 |
+| 9 pieces | 0 | 0.18 ms | 89 MB | 96 |
+| no zones, ten times as fast | 0 | 0.26 ms | 120 MB after 560 m, and still growing | 101 |
+
+So larger zones bring almost nothing here. At ten times walking speed with one piece per zone, no frame was late in 1.7 km, and the memory stayed level.
+Without zones nothing goes away, so the memory only grows.
+
+This is one computer, with one run for each row, and no phone. If a phone has too many draw calls, measure larger zones there. In Safari's engine 8 of 4,788 frames were
+late, and we don't know why. All the numbers are in [performance.md](../../../docs/research/performance.md).
+
 ## Test it
 
 - Give the start place to `World` as a value, so that a test can begin anywhere and not only at the first door.
 - Let a test cross the world at high speed and compare the hash of two runs.
 - `games/labwide` (2D) and `games/labvast` (3D) are worlds with their size in the seed. `labwide/?seed=1024` has 1,024 screens. `labvast/?seed=8` is 8
-  pieces of 128 m wide, so about 1 km. `games/labplaces` has places that come and go. Go up in small steps there: twice the number is four times the land.
+  pieces of 128 m wide, so about 1 km. `games/labplaces` has places that come and go, and `games/labsquares` makes its ground while you walk. Go up in small steps in the first two: twice the number is four times the land.

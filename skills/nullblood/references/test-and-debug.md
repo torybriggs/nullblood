@@ -277,6 +277,8 @@ tools/session open --report ID               # continues from the report
 
 Other ways:
 
+- The person says that something flickers: `tools/flicker GAME --script ... --shots 90-101` finds the places, and `--recording FILE.mp4 --from 3.5` finds them in
+  a recording of their screen. The causes and repairs: `draw-3d.md`, "The picture flickers while the camera moves".
 - `?rewind=1` on the page of a game: drag the drop on the gold line to go back in time, and play from there.
 - `?debug` on the page of a game gives it a debug menu: F1, or "Debug" in the pause. It has sliders for the picture, the frame times, a free camera, one tick
   at a time, and the knobs of the game. Your game needs no code for it: `menu.md`, "The debug menu".

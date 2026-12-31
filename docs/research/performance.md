@@ -289,6 +289,35 @@ in each frame that changed. `gpu.pace.live` selects the way, and only `nullblood
 A trial made the light only after a change that a person can see. The first measurement had this error and gave a gain
 of 0.3 ms. In play the gain is 0.04 ms (`run`: 3.462 to 3.423 ms, WebKit, M3 Max, medium quality), so we did not keep it.
 
+## Zones: ground that a game makes while the player walks
+
+`games/labsquares`, 2026-12-30, Apple M3 Max, one build, one run for each row, the GPU alone, on a cool computer. No phone was measured. The ground has squares of 16 m.
+A zone holds 1, 4 or 9 of them. It comes when its middle is nearer than 72 m and goes at 92 m. Mixed ground: most squares have 20 KB, and some have 0.6 MB or 4.4 MB.
+Even ground: each square has 0.14 MB, with leaves and plants. The memory of the game was 22.1 MB in all rows, from the first frame to the last.
+Run it again: `tools/gpu node bench/worlds/run.mjs squares '{"block":2,"seconds":10}' --chrome`.
+
+| Browser | Ground | Squares in a zone | m/s | Late frames | Longest frame, ms | Work of a frame, ms: p50 / p99 / most | GPU memory, MB: end / most | Draw calls: p50 / most | Most sent in a frame, MB | GPU ms, standing |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Chrome | mixed | 1 | 56 | 0 of 1798 | 16.7 | 0.33 / 2.22 / 3.78 | 86 / 92 | 101 / 129 | 0.65 | 0.64 |
+| Chrome | mixed | 1 | 5.6 | 0 of 599 | 16.7 | 0.21 / 0.95 / 2.38 | 84 / 84 | 103 / 129 | 0.65 | 0.80 |
+| Chrome | mixed | 4 | 5.6 | 0 of 599 | 16.7 | 0.20 / 0.81 / 3.15 | 89 / 90 | 103 / 137 | 0.65 | 0.82 |
+| Chrome | mixed | 9 | 5.6 | 0 of 599 | 16.7 | 0.17 / 0.35 / 1.78 | 89 / 89 | 96 / 137 | 0.72 | 0.71 |
+| Chrome | even | 1 | 5.6 | 0 of 598 | 16.7 | 0.39 / 1.07 / 1.95 | 83 / 84 | 225 / 237 | 0.16 | 0.66 |
+| Chrome | even | 4 | 5.6 | 0 of 598 | 16.7 | 0.34 / 0.80 / 0.84 | 92 / 94 | 222 / 252 | 0.16 | 0.65 |
+| Chrome | even | 9 | 5.6 | 0 of 598 | 16.7 | 0.28 / 0.82 / 1.09 | 90 / 90 | 202 / 259 | 0.72 | 0.55 |
+| Chrome | mixed | no zone | 56 | 0 of 598 | 16.7 | 0.26 / 1.77 / 1.83 | 120 / 120 | 101 / 129 | 0.65 | 0.70 |
+| WebKit | mixed | 1 | 56 | 0 of 1798 | 20.0 | 0.24 / 1.48 / 1.90 | 66 / 73 | 101 / 129 | 0.65 | 0.68 |
+| WebKit | mixed | 1 | 5.6 | 0 of 598 | 19.0 | 0.20 / 0.68 / 1.96 | 64 / 64 | 103 / 129 | 0.65 | 0.65 |
+| WebKit | mixed | 4 | 5.6 | 4 of 598 | 22.0 | 0.24 / 0.38 / 1.80 | 70 / 71 | 103 / 137 | 0.65 | 0.68 |
+| WebKit | mixed | 9 | 5.6 | 0 of 598 | 20.0 | 0.18 / 0.38 / 1.56 | 70 / 70 | 96 / 137 | 0.72 | 0.62 |
+| WebKit | even | 1 | 5.6 | 1 of 598 | 30.0 | 0.38 / 1.22 / 1.86 | 64 / 65 | 225 / 237 | 0.16 | 0.64 |
+| WebKit | even | 4 | 5.6 | 3 of 598 | 30.0 | 0.38 / 1.24 / 1.50 | 73 / 75 | 222 / 252 | 0.16 | 0.65 |
+
+- A hidden zone has no draw call. With all zones hidden, the GPU needs 0.20 to 0.23 ms for the empty picture. To show them all took one frame of the usual length.
+- With no zone, the memory of the GPU grew from 83 to 120 MB in 560 m. No buffer was sent again.
+- The 8 late frames are all in WebKit, with 1 and 4 squares in a zone. The work of the game was 2 ms or less in each frame there. The cause is not known.
+- A square of 4.4 MB in 10 meshes, one made in each frame, shows after 10 frames (`games/labsquares/world_tests.blood`).
+
 ## Write it like this
 
 1. For transforms and culling, keep four objects together. See [batches.blood](../../bench/kernels/batches.blood).

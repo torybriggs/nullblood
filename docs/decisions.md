@@ -17,6 +17,7 @@ The base decisions and their reasons. To change one, bring a reason that is stro
 - **A game names the large parts of the renderer that it uses** (`engine/r3d/extra.blood`). The first download of a small 3D game stays below 150 KB.
 - **Safari gets 1 sample and a filter for the edges.** Safari runs the pixel shader for each sample. In Slumberfell, 4 samples took 10 times as long.
 - **The picture gets smaller when a device cannot hold 60 Hz** (`engine/gfx/pace.blood`). A measurement turns it off with `?pace=0`, so a number cannot hide behind a smaller picture.
+- **A dark line around forms is a second drawing of the model, not a pass that looks for edges.** On a phone, the edge pass took 0.8 to 2.1 ms and the second drawing 0.04 to 0.4 ms, and the edge pass was not calmer in motion.
 - **Bounce light traces the scene in voxels.** WebGPU has no ray tracing. A list of boxes would be work for each game.
 - **`if` in a pixel shader, not a WGSL `switch`.** The switch was slow on Apple GPUs: `docs/research/performance.md`.
 

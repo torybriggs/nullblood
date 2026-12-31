@@ -1,0 +1,375 @@
+namespace lablines
+
+/// Meters between two stations.
+const STEP: f32 = 14.0
+const TURN: f32 = 6.2831853
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    /// The small picture of a second camera at station 5.
+    eye: nullblood.r3d.Eye
+    lined: Vec<nullblood.r3d.Group> = []
+    heroes: Vec<Hero> = []
+    /// The leaves over the hero.
+    vines: Vec<nullblood.r3d.Group> = []
+    scale: f32 = 0.0
+}
+
+/// A figure of one skin or more. `pace`: meters from side to side. `first`: the hero, not an enemy.
+struct Hero { skins: Vec<nullblood.r3d.Mesh>, groups: Vec<nullblood.r3d.Group>, at: math.Vec3, material: nullblood.r3d.MaterialId, line: math.Vec3, pace: f32 = 0.0, first: bool = false, parts: Vec<Part> = [] }
+
+/// A stiff part of a figure at a bone. `at`: its place in the figure.
+struct Part { group: nullblood.r3d.Group, material: nullblood.r3d.MaterialId, bone: u64, at: math.Vec3 }
+
+/// What `open` keeps while it makes the world.
+struct Yard { lined: Vec<nullblood.r3d.Group> = [], heroes: Vec<Hero> = [], vines: Vec<nullblood.r3d.Group> = [], bare: bool = false }
+
+priv fn Yard.lined(y: Yard, move shape: nullblood.r3d.Shape) -> nullblood.r3d.Shape { if y.bare { shape } else { shape.lined() } }
+
+/// Mist: a card with a soft border.
+const MIST: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let a = 0.75 * smoothstep(1.0, 0.1, length(in.uv)) * (0.6 + 0.4 * value_noise(in.uv * 3 + frame.time.x * 0.2));
+    return vec4f(vec3f(0.75, 0.80, 0.9) * a, a);
+}
+"
+
+const GLASS: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).alpha = 0.35; (*s).color = vec3f(0.25, 0.5, 0.6); (*s).rough = 0.1; }
+"
+
+/// A flag in the wind. Its line is red at the free end.
+const FLAG: str = r"
+fn bend(in: BendIn) -> vec3f { return in.world + vec3f(0, 0, 0.35 * in.object.x * sin(in.object.x * 3 - in.time * 5)); }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = 1; }
+fn line_light(in: SurfaceIn, color: vec3f) -> vec3f { return mix(color, vec3f(1, 0.05, 0.02), smoothstep(0.6, 1.6, in.object.x)); }
+"
+
+/// A leaf card that moves in the wind, with 16 leaves and the holes between them.
+const VINE: str = r"
+fn bend(in: BendIn) -> vec3f { return in.world + vec3f(sin(in.time * 2.1 + in.seed * 40), 0.5 * sin(in.time * 3.3 + in.seed * 90), cos(in.time * 1.7 + in.seed * 60)) * 0.06; }
+fn leaf(uv: vec2f) -> f32 {
+    let cell = floor(uv * 2);
+    let turn = 6.28 * hash21(cell + 3);
+    let p = fract(uv * 2) - 0.5;
+    let q = vec2f(p.x * cos(turn) - p.y * sin(turn), p.x * sin(turn) + p.y * cos(turn));
+    return 0.42 - length(q * vec2f(1, 1.9));
+}
+fn cut(in: CutIn) -> f32 { return 0.5 + leaf(in.uv) * 8; }
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = 0.8; (*s).color *= 0.7 + 0.6 * hash21(floor(in.uv * 2) + 7); }
+"
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn paint(mut s: nullblood.r3d.Scene, color: u32) -> nullblood.r3d.MaterialId { s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(color), rough: 0.9, relief: 0.0, grain: 0.0 }) }
+
+/// A thing with a line.
+priv fn put(mut y: Yard, mut s: nullblood.r3d.Scene, move shape: nullblood.r3d.Shape, list: [nullblood.r3d.Instance], look: nullblood.r3d.Look = nullblood.r3d.STANDARD) {
+    y.lined.push(s.group(s.mesh(y.lined(shape)), list, look))
+}
+
+/// A house: rows of tiles, a wall with stones and a window with bars, a chimney.
+priv fn house(mut y: Yard, mut s: nullblood.r3d.Scene, x: f32) {
+    let (tile, wall, dark, stone) = (paint(mut s, 0xB0563A), paint(mut s, 0xC9B08A), paint(mut s, 0x4A3A34), paint(mut s, 0x8E8A84))
+    let tiles: Vec<nullblood.r3d.Instance> = []
+    for side in [-1.0f32, 1.0] { for row in 0u32..12 { for k in 0u32..22 {
+        let down = row.to_f32() * 0.27
+        let slope = 0.72f32
+        tiles.push(nullblood.r3d.Instance {
+            at: v(x - 3.15 + k.to_f32() * 0.3 + (row % 2).to_f32() * 0.15, 4.9 - down * slope.sin(), side * (0.1 + down * slope.cos()))
+            turn: math.Quat.from_rotation_x(side * (slope - 0.10)), material: tile
+            tint: math.Vec3.splat(0.8 + 0.2 * ((k * 7 + row * 13) % 5).to_f32() / 4.0)
+        })
+    } } }
+    put(mut y, mut s, nullblood.r3d.box(0.28, 0.06, 0.34, 0.01), tiles)
+    put(mut y, mut s, nullblood.r3d.box(6.0, 3.0, 4.0, 0.0), [nullblood.r3d.Instance { at: v(x, 1.5, 0.0), material: wall }])
+    put(mut y, mut s, nullblood.r3d.box(0.7, 1.8, 0.7, 0.03), [nullblood.r3d.Instance { at: v(x + 1.7, 5.0, 0.3), material: stone }, nullblood.r3d.Instance { at: v(x - 2.0, 0.4, 2.3), scale: v(1.0, 0.5, 1.0), material: stone }])
+    let stones: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..9 { for k in 0u32..2 { stones.push(nullblood.r3d.Instance { at: v(x - 3.0 + k.to_f32() * 6.0, 0.17 + i.to_f32() * 0.34, 1.93), scale: v(0.4 + 0.2 * (i % 2).to_f32(), 0.3, 0.3), material: stone }) } }
+    put(mut y, mut s, nullblood.r3d.box(1.0, 1.0, 1.0, 0.05), stones)
+    // The window: a dark plate and bars before it.
+    put(mut y, mut s, nullblood.r3d.box(1.2, 1.4, 0.06, 0.0), [nullblood.r3d.Instance { at: v(x + 0.6, 1.7, 2.0), material: dark }])
+    let bars: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..5 { bars.push(nullblood.r3d.Instance { at: v(x + 0.12 + i.to_f32() * 0.24, 1.7, 2.1), scale: v(0.04, 1.5, 0.04), material: stone }) }
+    put(mut y, mut s, nullblood.r3d.box(1.0, 1.0, 1.0, 0.0), bars)
+    // Round forms: with many sides, and with few sides and a smooth normal. The line must not show the few sides.
+    put(mut y, mut s, nullblood.r3d.sphere(0.5, 48), [nullblood.r3d.Instance { at: v(x - 0.9, 0.5, 3.4), material: tile }])
+    put(mut y, mut s, nullblood.r3d.sphere(0.5, 9), [nullblood.r3d.Instance { at: v(x + 0.4, 0.5, 3.4), material: tile }])
+    put(mut y, mut s, nullblood.r3d.cylinder(0.35, 1.0, 0.35, 0.0, 12), [nullblood.r3d.Instance { at: v(x + 1.7, 0.5, 3.4), material: wall }])
+}
+
+/// Thin bars in a circle, two rings and a ball in them.
+priv fn cage(mut y: Yard, mut s: nullblood.r3d.Scene, x: f32) {
+    let (iron, ball) = (paint(mut s, 0x6C6660), paint(mut s, 0xC2A24A))
+    let bars: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..20 { let a = i.to_f32() * TURN / 20.0; bars.push(nullblood.r3d.Instance { at: v(x + a.cos() * 1.5, 1.6, a.sin() * 1.5), material: iron }) }
+    put(mut y, mut s, nullblood.r3d.cylinder(0.022, 2.8, 0.022, 0.0, 8), bars)
+    put(mut y, mut s, nullblood.r3d.torus(1.5, 0.05), [nullblood.r3d.Instance { at: v(x, 0.25, 0.0), material: iron }, nullblood.r3d.Instance { at: v(x, 1.6, 0.0), material: iron }, nullblood.r3d.Instance { at: v(x, 3.0, 0.0), material: iron }])
+    put(mut y, mut s, nullblood.r3d.sphere(0.6), [nullblood.r3d.Instance { at: v(x, 0.8, 0.0), material: ball }])
+}
+
+priv fn figure_shape(sides: u32 = 0) -> nullblood.r3d.Shape {
+    let (body, head, limb): (u32, u32, u32) = if sides > 0 { (sides, sides, sides) } else { (32, 48, 20) }
+    let f = nullblood.r3d.Shape.new()
+    f.add(nullblood.r3d.capsule(0.26, 0.5, body), v(0.0, 1.15, 0.0))
+    f.add(nullblood.r3d.sphere(0.21, head), v(0.0, 1.85, 0.0))
+    for side in [-1.0f32, 1.0] {
+        f.add(nullblood.r3d.capsule(0.09, 0.55, limb), v(side * 0.36, 1.15, 0.0))
+        f.add(nullblood.r3d.capsule(0.11, 0.6, limb), v(side * 0.14, 0.45, 0.0))
+    }
+    f
+}
+
+/// Bones: 0 body, 1 left arm, 2 right arm, 3 left leg, 4 right leg.
+priv fn hold_of(p: math.Vec3) -> nullblood.r3d.Hold {
+    let side: u32 = if p.x < 0.0 { 0 } else { 1 }
+    if p.x.abs() > 0.265 { return nullblood.r3d.hold(0, 1 + side, 1.0) }
+    if p.y < 0.86 && p.x.abs() < 0.26 { return nullblood.r3d.hold(0, 3 + side, std.f32.smoothstep(0.86, 0.7, p.y)) }
+    nullblood.r3d.hold(0, 0, 0.0)
+}
+
+/// Two meters of cloth, in 24 parts.
+priv fn flag_shape() -> nullblood.r3d.Shape {
+    let f = nullblood.r3d.Shape.new()
+    let ring = [(0.6f32, 0.02f32), (-0.6, 0.02), (-0.6, -0.02), (0.6, -0.02)]
+    for i in 0u32..24 { for k in 0u64..4 {
+        let (p, q) = (ring[k], ring[(k + 1) % 4])
+        let n = v(0.0, p.1 - q.1, q.0 - p.0).scale(-1.0)
+        let (x, z) = (i.to_f32() / 12.0, (i + 1).to_f32() / 12.0)
+        let (a, b, c, d) = (f.vertex(v(x, q.0, q.1), n), f.vertex(v(z, q.0, q.1), n), f.vertex(v(x, p.0, p.1), n), f.vertex(v(z, p.0, p.1), n))
+        f.quad(a, b, c, d)
+    } }
+    for (x, side) in [(0.0f32, -1.0f32), (2.0, 1.0)] {
+        let c: Vec<u32> = []
+        for (y, z) in ring { c.push(f.vertex(v(x, y, z), v(side, 0.0, 0.0))) }
+        if side > 0.0 { f.triangle(c[0], c[1], c[2]); f.triangle(c[0], c[2], c[3]) } else { f.triangle(c[0], c[2], c[1]); f.triangle(c[0], c[3], c[2]) }
+    }
+    f
+}
+
+priv fn hero(mut y: Yard, mut s: nullblood.r3d.Scene, at: math.Vec3, color: u32, line: math.Vec3, pace: f32 = 0.0, first: bool = false, move shapes: Vec<nullblood.r3d.Shape> = []) {
+    if shapes.is_empty() { shapes.push(figure_shape()) }
+    let material = paint(mut s, color)
+    let (skins, groups): (Vec<nullblood.r3d.Mesh>, Vec<nullblood.r3d.Group>) = ([], [])
+    for shape in shapes {
+        let skin = s.skin(y.lined(shape.clone())) { p => hold_of(p) }
+        let group = s.place(skin, nullblood.r3d.Instance { at, material })
+        skins.push(skin)
+        groups.push(group)
+        y.lined.push(group)
+    }
+    y.heroes.push(Hero { skins: move skins, groups: move groups, at, material, line, pace, first })
+}
+
+/// The last figure gets a helmet, armor on the chest, two arms of iron, a cape and a long blade: seven more groups, and one of them is a skin.
+priv fn dress(mut y: Yard, mut s: nullblood.r3d.Scene) {
+    let i = y.heroes.len() - 1
+    let (iron, red) = (paint(mut s, 0x9AA0A8), paint(mut s, 0x8A2F3A))
+    let at = y.heroes[i].at
+    let parts: Vec<(nullblood.r3d.Shape, nullblood.r3d.MaterialId, u64, math.Vec3)> = [
+        (nullblood.r3d.sphere(0.25), iron, 0, v(0.0, 1.90, 0.0)), (nullblood.r3d.capsule(0.31, 0.2), iron, 0, v(0.0, 1.28, 0.0))
+        (nullblood.r3d.capsule(0.13, 0.12), iron, 1, v(-0.36, 1.42, 0.0)), (nullblood.r3d.capsule(0.13, 0.12), iron, 2, v(0.36, 1.42, 0.0))
+        (nullblood.r3d.box(0.07, 1.5, 0.02, 0.004), iron, 2, v(0.40, 1.35, 0.35)), (nullblood.r3d.box(0.34, 0.05, 0.05, 0.004), iron, 2, v(0.40, 0.75, 0.35))
+        (nullblood.r3d.box(0.75, 1.25, 0.05, 0.02), red, 0, v(0.0, 0.95, -0.36))
+    ]
+    for (shape, material, bone, place) in parts {
+        let group = s.place(s.mesh(y.lined(shape.clone())), nullblood.r3d.Instance { at: at.add(place), material })
+        y.lined.push(group)
+        y.heroes[i].parts.push(Part { group, material, bone, at: place })
+    }
+}
+
+/// A roof of leaf cards between the camera and a figure, on beams.
+priv fn roof(mut y: Yard, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, x: f32) {
+    let (green, wood) = (paint(mut s, 0x5C8A3A), paint(mut s, 0x7A5A3C))
+    let look = s.leaf_look(mut gpu, VINE, 0.1)
+    let r = nullblood.feel.Rand.stream(4, 7)
+    let cards: Vec<nullblood.r3d.Instance> = []
+    for _ in 0u32..48 {
+        let (a, b, c) = (r.unit(), r.unit(), r.unit())
+        cards.push(nullblood.r3d.Instance { at: v(x - 2.6 + 5.2 * a, 3.0 + 0.35 * c, -1.0 + 3.4 * b), turn: math.Quat.from_rotation_y(c * TURN).mul(math.Quat.from_rotation_x(0.5 * (a - b))), scale: math.Vec3.splat(0.35 + 0.2 * b), material: green, tint: math.Vec3.splat(0.7 + 0.5 * a) })
+    }
+    y.vines.push(s.group(s.mesh(nullblood.r3d.plane(2.0, 2.0)), cards, look))
+    let beams: Vec<nullblood.r3d.Instance> = []
+    for i in 0u32..4 { beams.push(nullblood.r3d.Instance { at: v(x - 2.4 + i.to_f32() * 1.6, 2.9, 0.7), scale: v(0.12, 0.12, 3.6), material: wood }) }
+    put(mut y, mut s, nullblood.r3d.box(1.0, 1.0, 1.0, 0.0), beams)
+}
+
+/// The body and what it wears: ten shapes, 30000 triangles.
+priv fn worn() -> Vec<nullblood.r3d.Shape> {
+    let list: Vec<nullblood.r3d.Shape> = []
+    for (radius, length, x, y, z) in [(0.26f32, 0.5f32, 0.0f32, 1.15f32, 0.0f32), (0.21, 0.0, 0.0, 1.85, 0.0), (0.25, 0.0, 0.0, 1.90, 0.0), (0.31, 0.2, 0.0, 1.28, 0.0), (0.24, 0.9, 0.0, 1.0, -0.2), (0.24, 0.0, 0.0, 0.9, 0.0), (0.09, 0.55, -0.36, 1.15, 0.0), (0.09, 0.55, 0.36, 1.15, 0.0), (0.11, 0.6, -0.14, 0.45, 0.0), (0.11, 0.6, 0.14, 0.45, 0.0)] {
+        let one = nullblood.r3d.Shape.new()
+        one.add(nullblood.r3d.capsule(radius, length, 54), v(x, y, z))
+        list.push(one)
+    }
+    list
+}
+
+/// An enemy: five shapes, 25000 triangles.
+priv fn uniform() -> Vec<nullblood.r3d.Shape> {
+    let list: Vec<nullblood.r3d.Shape> = []
+    for (radius, length, x, y, split) in [(0.21f32, 0.0f32, 0.0f32, 1.85f32, 1u32), (0.26, 0.5, 0.0, 1.15, 1), (0.30, 0.15, 0.0, 1.28, 1), (0.09, 0.55, 0.36, 1.15, 2), (0.11, 0.6, 0.14, 0.45, 2)] {
+        let one = nullblood.r3d.Shape.new()
+        one.add(nullblood.r3d.capsule(radius, length, if split == 2 { 49 } else { 70 }), v(x, y, 0.0))
+        if split == 2 { one.add(nullblood.r3d.capsule(radius, length, 49), v(-x, y, 0.0)) }
+        list.push(one)
+    }
+    list
+}
+
+/// The stations of the hero under leaves, of figures with many parts, and of a hero with eight enemies.
+priv fn party(mut y: Yard, mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu) {
+    let (wall, gold, red) = (paint(mut s, 0xB9A58C), v(1.0, 0.62, 0.12), v(0.9, 0.05, 0.03))
+    hero(mut y, mut s, v(STEP * 10.0, 0.0, 0.0), 0x3D6FA8, gold, 1.6, true)
+    roof(mut y, mut s, mut gpu, STEP * 10.0)
+    // Before the wall, and behind it: alone, before an enemy, and behind an enemy. The last one has the enemy in the open.
+    let plates: Vec<nullblood.r3d.Instance> = []
+    for (x, z) in [(-3.4f32, 2.2f32), (-1.4, 0.0), (0.7, 0.0)] { hero(mut y, mut s, v(STEP * 11.0 + x, 0.0, z), 0x3D6FA8, gold, 0.0, true); dress(mut y, mut s) }
+    hero(mut y, mut s, v(STEP * 11.0 + 1.0, 0.0, -0.9), 0xA8503D, red)
+    hero(mut y, mut s, v(STEP * 11.0 + 2.6, 0.0, -0.9), 0x3D6FA8, gold, 0.0, true)
+    hero(mut y, mut s, v(STEP * 11.0 + 2.5, 0.0, 0.2), 0xA8503D, red)
+    hero(mut y, mut s, v(STEP * 11.0 + 4.4, 0.0, -0.6), 0x3D6FA8, gold, 0.0, true)
+    hero(mut y, mut s, v(STEP * 11.0 + 4.1, 0.0, 0.8), 0xA8503D, red)
+    plates.push(nullblood.r3d.Instance { at: v(STEP * 11.0 + 0.6, 1.1, 1.2), scale: v(5.2, 2.2, 1.0), material: wall })
+    // Station 13: dressed figures that overlap behind a wall. Left two of one rank, right a hero before an enemy.
+    for (x, z, cloth, line, first) in [(-1.7f32, 0.0f32, 0x3D6FA8u32, gold, true), (-1.15, -0.9, 0x7A9A4A, gold, true), (1.2, 0.0, 0x3D6FA8, gold, true), (1.75, -0.9, 0xA8503D, red, false)] {
+        hero(mut y, mut s, v(STEP * 13.0 + x, 0.0, z), cloth, line, 0.0, first)
+        dress(mut y, mut s)
+    }
+    plates.push(nullblood.r3d.Instance { at: v(STEP * 13.0, 1.25, 1.2), scale: v(6.0, 2.5, 1.0), material: wall })
+    // A hero and eight enemies behind one wall. They are the last figures.
+    hero(mut y, mut s, v(STEP * 12.0, 0.0, 0.0), 0x3D6FA8, gold, 0.0, true, worn())
+    for i in 0u32..8 { hero(mut y, mut s, v(STEP * 12.0 - 3.5 + i.to_f32(), 0.0, -1.0 - (i % 3).to_f32() * 0.7), 0xA8503D, red, 0.0, false, uniform()) }
+    plates.push(nullblood.r3d.Instance { at: v(STEP * 12.0, 0.75, 1.2), scale: v(8.6, 1.5, 1.0), material: wall })
+    put(mut y, mut s, nullblood.r3d.box(1.0, 1.0, 0.3, 0.02), plates)
+}
+
+/// A wall and what stands around it at the stations 1 to 3 and 7.
+priv fn walls(mut y: Yard, mut s: nullblood.r3d.Scene) {
+    let (wall, gold, red) = (paint(mut s, 0xB9A58C), v(1.0, 0.62, 0.12), v(0.9, 0.05, 0.03))
+    let plate = nullblood.r3d.box(1.0, 1.0, 0.3, 0.02)
+    let at: fn(f32, f32) -> f32 = { station, x => STEP * station + x }
+    // Half of the figure, and an arm before the chest.
+    hero(mut y, mut s, v(at(1.0, 0.0), 0.0, 0.0), 0x3D6FA8, gold)
+    // Two of one team that hide each other, and an enemy behind them. The one in front shows its head and is before the wall of the second one.
+    hero(mut y, mut s, v(at(2.0, -0.3), 0.0, 0.0), 0x3D6FA8, gold)
+    hero(mut y, mut s, v(at(2.0, 0.15), 0.0, -1.0), 0x7A9A4A, gold)
+    hero(mut y, mut s, v(at(2.0, 1.1), 0.0, -0.6), 0xA8503D, red)
+    hero(mut y, mut s, v(at(2.0, -2.2), 0.0, 1.9), 0x3D6FA8, gold)
+    hero(mut y, mut s, v(at(2.0, -2.6), 0.0, 0.9), 0x7A9A4A, gold)
+    // To the knees in the ground, and with the back at a wall.
+    hero(mut y, mut s, v(at(3.0, -1.2), -0.55, 0.0), 0x3D6FA8, gold)
+    hero(mut y, mut s, v(at(3.0, 0.9), 0.0, 0.0), 0x3D6FA8, gold)
+    hero(mut y, mut s, v(at(7.0, 0.0), 0.0, 0.0), 0x3D6FA8, gold, 3.0)
+    let plates: Vec<nullblood.r3d.Instance> = []
+    for (x, z, w, h) in [(at(1.0, 0.9), 1.2f32, 1.6f32, 2.4f32), (at(2.0, 0.3), 1.2, 3.2, 1.45), (at(3.0, 0.9), -0.45, 1.6, 2.6), (at(7.0, -1.6), 1.2, 1.2, 2.4), (at(7.0, 1.0), 1.2, 1.6, 1.5)] {
+        plates.push(nullblood.r3d.Instance { at: v(x, h * 0.5, z), scale: v(w, h, 1.0), material: wall })
+    }
+    put(mut y, mut s, move plate, plates)
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        s.sun = nullblood.r3d.Sun { to: v(-0.5, 0.8, 0.7), power: 5.0, reach: 60.0 }
+        s.sky = nullblood.r3d.Sky { gradient: true, top: nullblood.r3d.rgb(0x7FA6C8), horizon: nullblood.r3d.rgb(0xDCE6EA), ground: nullblood.r3d.rgb(0x8A8070) }
+        s.bloom = 0.0
+        s.exposure = 0.8
+        let y = Yard { bare: w.bare }
+        let ground = paint(mut s, 0x9A9478)
+        let _ = s.place(s.mesh(nullblood.r3d.box(280.0, 1.0, 80.0, 0.0)), nullblood.r3d.Instance { at: v(80.0, -0.5, 0.0), material: ground })
+        house(mut y, mut s, 0.0)
+        walls(mut y, mut s)
+        // Bars before a figure, and a cage.
+        hero(mut y, mut s, v(STEP * 4.0, 0.0, -2.2), 0x3D6FA8, v(1.0, 0.62, 0.12))
+        cage(mut y, mut s, STEP * 4.0)
+        // A figure behind glass and behind mist.
+        let glass = s.look(mut gpu, GLASS, true)
+        let mist = s.look(mut gpu, MIST, true)
+        let card = s.mesh(nullblood.r3d.plane(2.0, 2.0))
+        let up = math.Quat.from_rotation_x(TURN * 0.25)
+        for (x, look) in [(-1.4f32, glass), (1.4f32, mist)] {
+            hero(mut y, mut s, v(STEP * 5.0 + x, 0.0, 0.0), 0x3D6FA8, v(1.0, 0.62, 0.12))
+            let _ = s.group(card, [nullblood.r3d.Instance { at: v(STEP * 5.0 + x + 0.5, 1.2, 1.0), turn: up, scale: v(0.8, 1.0, 1.2) }], look, false)
+        }
+        let block = nullblood.r3d.box(0.5, 0.5, 0.5, 0.04)
+        let grey = paint(mut s, 0x8E8A84)
+        // More stones than the processor sorts.
+        let stones: Vec<nullblood.r3d.Instance> = []
+        let r = nullblood.feel.Rand.stream(9, 2)
+        for i in 0u32..5000 {
+            let (a, b) = (r.unit(), r.unit())
+            stones.push(nullblood.r3d.Instance { at: v(STEP * 8.0 - 5.0 + (i % 50).to_f32() * 0.2 + a * 0.1, 0.1, 5.0 - (i / 50).to_f32() * 0.3), turn: math.Quat.from_rotation_y(a * TURN), scale: math.Vec3.splat(0.15 + 0.3 * b), material: grey })
+        }
+        put(mut y, mut s, block, stones)
+        let flag = s.leaf_look(mut gpu, FLAG, 0.8)
+        let cloth = flag_shape()
+        let linen = paint(mut s, 0xD8C8A0)
+        put(mut y, mut s, cloth, [nullblood.r3d.Instance { at: v(STEP * 9.0 - 1.5, 1.6, 0.0), material: linen }], flag)
+        party(mut y, mut s, mut gpu)
+        let eye = nullblood.r3d.Eye.open(mut gpu, mut s, nullblood.post.Part { x: 0.68, y: 0.04, wide: 0.28, high: 0.28 })
+        let p = Picture { s: move s, eye: move eye, lined: move y.lined, heroes: move y.heroes, vines: move y.vines }
+        p.fit(w, mut gpu)
+        p
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.s.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, _alpha: f32) {
+        p.fit(w, mut gpu)
+        let t = w.tune
+        let ink = nullblood.r3d.Line { width: if t.line > 0.5 { t.width } else { 0.0 }, color: v(0.010, 0.006, 0.008), reach: t.reach }
+        if !w.bare { for g in p.lined { p.s.set_line(g, ink) } }
+        for i in 0..p.heroes.len() {
+            let h = p.heroes[i]
+            // The last nine are those of station 12.
+            let off = w.bare || i + 9 >= p.heroes.len() + t.many.to_u64()
+            let line = nullblood.r3d.Line { width: if t.hidden > 0.5 && !off { t.width * 1.25 } else { 0.0 }, color: h.line, reach: t.reach, rank: if h.first && t.rank > 0.5 { 1 } else { 0 } }
+            for g in h.groups { p.s.set_hidden_line(g, line) }
+            for part in h.parts { p.s.set_hidden_line(part.group, line) }
+        }
+        for g in p.vines { p.s.set_cover(g, t.cover > 0.5) }
+        p.s.time = w.seconds
+        p.s.fog = nullblood.r3d.Fog { density: if t.view > 5.5 && t.view < 6.5 { 0.03 } else { 0.0 }, falloff: 0.02, from_sky: 0.0, color: nullblood.r3d.rgb(0xC4D0D6) }
+        p.s.camera = camera_of(t.view, if t.move_on { w.seconds } else { 0.0 })
+        for h in p.heroes {
+            let time = if t.still { 0.4 } else { w.seconds }
+            let a = (time * 1.5 + h.at.x).sin() * 0.5
+            let turn: fn(f32) -> math.Quat = { x => math.Quat.from_rotation_x(x) }
+            let bones: Vec<nullblood.r3d.Bone> = [nullblood.r3d.Bone {}]
+            for (x, y, k) in [(-0.36f32, 1.5f32, 1.0f32), (0.36, 1.5, -1.0), (-0.14, 0.8, -0.7), (0.14, 0.8, 0.7)] { let at = v(x, y, 0.0); bones.push(nullblood.r3d.Bone.new(at, at, turn(a * k))) }
+            for m in h.skins { p.s.pose(m, bones) }
+            for part in h.parts {
+                let i = part.bone
+                p.s.set(part.group, [nullblood.r3d.Instance { at: h.at.add(bones[i].turn.mul_vec3(part.at).add(bones[i].shift)), turn: bones[i].turn, material: part.material }])
+            }
+            if h.pace > 0.0 { for g in h.groups { p.s.set(g, [nullblood.r3d.Instance { at: h.at.add(v((time * if h.first { 1.2 } else { 3.0 }).sin() * h.pace, 0.0, 0.0)), material: h.material }]) } }
+        }
+        p.eye.camera = nullblood.r3d.Camera { eye: v(STEP * 5.0, 3.0, -7.0), target: v(STEP * 5.0, 1.0, 0.0), fov: 0.7 }
+        p.eye.on = t.view > 4.5 && t.view < 5.5
+        let eye = p.eye
+        p.s.draw_extra(mut gpu, { mut s, mut gpu, m => {
+            nullblood.r3d.skin_part(mut s, mut gpu, m)
+            eye.part(mut s, mut gpu, m)
+        } })
+        if eye.on { eye.show(mut gpu, p.s) }
+        p.eye = eye
+    }
+}
+
+/// Follows the knob that needs new images.
+priv fn Picture.fit(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu) {
+    if p.scale != w.tune.scale { p.scale = w.tune.scale; p.s.scale = p.scale; p.s.resize(mut gpu) }
+}
+
+priv fn camera_of(view: f32, seconds: f32) -> nullblood.r3d.Camera {
+    let i = view.round()
+    let x = i * STEP
+    let side = seconds * 0.4
+    if i > 5.5 && i < 6.5 { return nullblood.r3d.Camera { eye: v(-9.0 + side, 3.0, 9.0), target: v(40.0 + side, 0.5, -4.0), fov: 0.6 } }
+    // From above, through the leaves.
+    if i > 9.5 && i < 10.5 { return nullblood.r3d.Camera { eye: v(x + 0.4, 6.4, 5.6), target: v(x, 1.2, 0.0), fov: 0.7 } }
+    if i > 10.5 { return nullblood.r3d.Camera { eye: v(x + 0.4 + side, 2.6, 10.5), target: v(x + side, 1.1, 0.0), fov: 0.7 } }
+    let (eye, target) = if i < 0.5 { (v(x + 2.5, 5.2, 11.5), v(x, 2.2, 0.5)) } else { (v(x + 0.4, 1.9, 7.0), v(x, 1.1, 0.0)) }
+    nullblood.r3d.Camera { eye: eye.add(v(side, 0.0, 0.0)), target: target.add(v(side, 0.0, 0.0)), fov: 0.7 }
+}

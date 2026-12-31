@@ -13,7 +13,7 @@ import { live, PICTURE_STEPS, pictures } from './versus.js'
 import { where } from './where.js'
 import { GAMES as SAMPLED, samples } from './samples.js'
 import { STEPS as SLUMBERFELL, slumberfell } from './slumberfell.js'
-import { world, WORLDS } from './worlds.js'
+import { SQUARES, squares, world, WORLDS } from './worlds.js'
 
 const main = document.querySelector('main')
 const progress = document.querySelector('#progress')
@@ -49,6 +49,11 @@ const playStep = (game, quality, options) => {
     text: `${game}, ${QUALITY[quality]} quality`, run: () => play(game, { quality, ...options, scale: TIME }),
   }
 }
+
+const worldName = (kind, size) => WORLDS[kind] ? `${WORLDS[kind].name}: ${(WORLDS[kind].shown ?? Number)(size).toLocaleString('en')} ${WORLDS[kind].unit}` : `3D, ground that loads: ${size}`
+const worldStep = (kind, size, limit = 90) => ({
+  step: kind, target: WORLDS[kind].game, variant: `${size}`, text: worldName(kind, size), limit, leave: true, grows: true, run: (ctx) => world(kind, size, ctx.part, 6 * TIME),
+})
 
 const PLANS = {
   final: {
@@ -118,9 +123,21 @@ const PLANS = {
     button: 'How large can a world be? About 5 minutes', note: 'Opens a 2D cave and a 3D land in larger and larger sizes, with all of it in memory. Then it walks through 30 places that load on the way. The browser may give up and reload the page. That is a result too, and the test goes on by itself. Put the phone down first.',
     items: () => [
       { step: 'device', text: 'The phone', run: device },
-      ...Object.entries(WORLDS).flatMap(([kind, { name, unit, sizes, shown = (n) => n, limit = 90 }]) => sizes.map((size) => ({
-        step: kind, target: WORLDS[kind].game, variant: `${size}`, text: `${name}: ${shown(size).toLocaleString('en')} ${unit}`, limit, leave: true, grows: true, run: (ctx) => world(kind, size, ctx.part, 6 * TIME),
-      }))),
+      ...Object.entries(WORLDS).flatMap(([kind, { sizes, limit }]) => sizes.map((size) => worldStep(kind, size, limit))),
+    ],
+  },
+  ground: {
+    button: 'Worlds that load while you walk, about 3 minutes',
+    note: 'Put the phone down, tap once to start, and don\'t touch it until the page says Done. It walks through places and over ground that load on the way. Then it opens two large worlds with all of it in memory. You may hear some sound, and the page may reload by itself. There is nothing to watch or judge.',
+    items: () => [
+      { step: 'device', text: 'The phone', run: device },
+      // First, on the page of the tap: a new page has no sound.
+      worldStep('places', 30, 150),
+      ...Object.keys(SQUARES).map((variant) => ({
+        step: 'squares', target: 'labsquares', quality: 'medium', variant, text: `Ground that loads: ${Object.keys(SQUARES).indexOf(variant) + 1} of ${Object.keys(SQUARES).length}`, limit: 60, leave: true,
+        run: () => squares({ ...SQUARES[variant], seconds: 10 * TIME, count: false }),
+      })),
+      worldStep('vast', 16), worldStep('vast', 32),
     ],
   },
   main: {
@@ -365,7 +382,7 @@ function showWorlds(rows) {
   const table = document.createElement('table')
   const line = (...all) => { const row = table.insertRow(); for (const text of all) cell(row, text) }
   line('World', 'Start, ms', 'Game memory, MB', 'Slow frame, ms', 'Longest work, ms')
-  for (const { step, variant, world: w } of rows) line(`${WORLDS[step].name}: ${(WORLDS[step].shown ?? Number)(Number(variant)).toLocaleString('en')} ${WORLDS[step].unit}`, w.start.toFixed(0), w.memory.toFixed(0), w.slow.toFixed(1), w.work.toFixed(0))
+  for (const { step, variant, world: w } of rows) line(worldName(step, step === 'squares' ? variant : Number(variant)), w.start.toFixed(0), w.memory.toFixed(0), w.slow.toFixed(1), w.work.toFixed(0))
   main.append(table)
 }
 

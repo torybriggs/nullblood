@@ -182,7 +182,7 @@ pub fn Walker.tick(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInput)
     a.tick_on(mut w, c, i) { _, _ => NO_LAND }
 }
 
-/// One tick on a land: `land` gives its height and its slope along x and z. It runs up to 9 times, and up to 23 times more when a cliff stops the walker.
+/// One tick on a land: `land` gives its height and its slope along x and z. It runs 4 times in the open, about 50 times when a cliff stops the walker, and about 150 times in a corner.
 pub fn Walker.tick_on(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInput, land: (f32, f32) -> nullblood.land.Spot) -> WalkerStep {
     let out = WalkerStep {}
     let start = a.at
@@ -200,14 +200,17 @@ pub fn Walker.tick_on(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInp
         let _ = a.sweep(mut w, c, ride, false, mut out)
         // A steep land beside the floor holds it back.
         let spot = land(a.at.x, a.at.z)
-        if c.cliff(start, a.at, spot) || spot.y > a.at.y && std.f32.hypot(spot.gx, spot.gz) > std.f32.tan(c.steepest) { a.at = math.Vec3.new(start.x, a.at.y, start.z) }
+        let steep = spot.y > a.at.y && std.f32.hypot(spot.gx, spot.gz) > std.f32.tan(c.steepest)
+        if steep || c.cliff(start, a.at, spot) || c.crack(start, a.at, land) { a.at = math.Vec3.new(start.x, a.at.y, start.z) }
         // The floor is not a wall for its own passenger.
         out.walled = 0.0
         out.bumped = false
     }
     if a.grounded || a.climbed > 0.0 { a.carry = ride.scale(1.0 / nullblood.DT) }
-    a.push_out(w, c, mut out)
     let rode = a.at
+    a.push_out(w, c, mut out)
+    if a.at != rode && (c.cliff(rode, a.at, land(a.at.x, a.at.z)) || c.crack(rode, a.at, land)) { a.at = rode; out.squeezed = true }
+    rode = a.at
 
     if a.climbed > 0.0 {
         a.edge = a.edge.add(ride)
@@ -216,7 +219,7 @@ pub fn Walker.tick_on(mut a: Walker, mut w: World, c: WalkerConfig, i: WalkerInp
         if !i.thrown { a.steer(c, i) }
         a.leave(c, i, mut out)
         if a.grounded { a.walk(mut w, c, land, mut out) } else { a.fly(mut w, c, land, mut out) }
-        if c.climb > 0.0 { a.reach(w, c, i, out.walled > 0.0, mut out) }
+        if c.climb > 0.0 { a.reach(w, c, i, out.walled > 0.0, land, mut out) }
     }
 
     let gone = a.at.sub(rode)
@@ -350,6 +353,11 @@ priv fn Walker.walk(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f3
         let slope = if size > 0.001 { climb / size } else { 0.0 }
         let way = speed.scale(nullblood.DT / (1.0 + slope * slope).sqrt())
         let _ = a.sweep(mut w, c, way, true, mut out)
+        if c.crack(start, a.at, land) {
+            if out.walled == 0.0 { out.walled = speed.length() }
+            a.stay(w, c, start, land, mut out)
+            return
+        }
         let .Some(g) = a.find_floor(w, c, c.snap_down, land) else {
             a.leave_floor()
             return
@@ -368,14 +376,7 @@ priv fn Walker.walk(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f3
             }
             // No room for the head on that step, or a corner of cliffs.
             if cliff && out.walled == 0.0 { out.walled = speed.length() }
-            a.at = start
-            a.velocity.x = 0.0
-            a.velocity.z = 0.0
-            if a.find_floor(w, c, c.snap_down, land) is .Some(g) {
-                // The floor and a roof come together.
-                if !a.head_room(w, c, g.height - a.at.y - AIR * 2.0) { out.squeezed = true }
-                a.stand(g, 0.0)
-            }
+            a.stay(w, c, start, land, mut out)
             return
         }
         // Down over an edge, also with the first small step from a stand.
@@ -389,6 +390,17 @@ priv fn Walker.walk(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f3
     // Between two steep walls: stay.
     a.velocity.x = 0.0
     a.velocity.z = 0.0
+}
+
+/// Back to the start of a step, at rest.
+priv fn Walker.stay(mut a: Walker, w: World, c: WalkerConfig, start: math.Vec3, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
+    a.at = start
+    a.velocity.x = 0.0
+    a.velocity.z = 0.0
+    let .Some(g) = a.find_floor(w, c, c.snap_down, land) else { return }
+    // The floor and a roof come together.
+    if !a.head_room(w, c, g.height - a.at.y - AIR * 2.0) { out.squeezed = true }
+    a.stand(g, 0.0)
 }
 
 /// Back to the start of a step, with only the part of the speed that goes along a wall. `n` points out of it.
@@ -421,8 +433,9 @@ priv fn Walker.fly(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f32
     let drift = if out.jumped { math.Vec3.ZERO } else { a.carry }
     let pinched = a.sweep(mut w, c, a.velocity.add(drift).scale(nullblood.DT), false, mut out)
     for k in 0..2 {
-        if !c.cliff(start, a.at, land(a.at.x, a.at.z)) { break }
-        let side: Option<math.Vec3> = if k == 0 { c.cliff_side(start, a.at, land) } else { .None }
+        let cliff = c.cliff(start, a.at, land(a.at.x, a.at.z))
+        if !cliff && !c.crack(start, a.at, land) { break }
+        let side: Option<math.Vec3> = if cliff && k == 0 { c.cliff_side(start, a.at, land) } else { .None }
         a.at = math.Vec3.new(start.x, a.at.y, start.z)
         let .Some(n) = side else {
             if out.walled == 0.0 { out.walled = std.f32.hypot(a.velocity.x, a.velocity.z) }
@@ -482,7 +495,9 @@ priv fn Walker.fly(mut a: Walker, mut w: World, c: WalkerConfig, land: (f32, f32
 /// Out of a land that is too steep: sideways, because a way up is a way to climb it.
 priv fn Walker.leave_bank(mut a: Walker, mut w: World, c: WalkerConfig, spot: nullblood.land.Spot, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
     let side = flat(math.Vec3.new(-spot.gx, 0.0, -spot.gz))
+    let start = a.at
     let _ = a.sweep(mut w, c, side.scale((spot.y - a.at.y) / std.f32.hypot(spot.gx, spot.gz)), false, mut out)
+    if c.cliff(start, a.at, land(a.at.x, a.at.z)) || c.crack(start, a.at, land) { a.at = start }
     a.halt(side)
     a.at.y = std.f32.max(a.at.y, land(a.at.x, a.at.z).y)
 }
@@ -613,6 +628,45 @@ priv fn WalkerConfig.barred(c: WalkerConfig, from: math.Vec3, to: math.Vec3, lan
     c.cliff(from, to, spot) || spot.y > from.y && std.f32.hypot(spot.gx, spot.gz) > std.f32.tan(c.steepest)
 }
 
+/// Does this step go through a crack between two cliffs? The land knows the walker as a point, and two cliffs that touch at a corner leave a way for a point.
+/// So the step gets a width. First as wide as it is long: that finds each such corner of cliffs that are wider than 0.15 m, and costs two samples in the open.
+/// Then 16 and 256 times finer: that tells a crack from a narrow passage, and from the way back out of a corner.
+priv fn WalkerConfig.crack(c: WalkerConfig, from: math.Vec3, to: math.Vec3, land: (f32, f32) -> nullblood.land.Spot) -> bool {
+    let size = std.f32.hypot(to.x - from.x, to.z - from.z)
+    if size == 0.0 { return false }
+    let high = from.y + std.f32.max(c.step_up, size * std.f32.tan(c.steepest)) + 0.01
+    // A long step goes in parts of 0.1 m at most.
+    let wide = (size / 0.1).ceil()
+    let part = to.sub(from).scale(1.0 / wide)
+    let (fine, finest) = (part.scale(1.0 / 16.0), part.scale(1.0 / 256.0))
+    let k: f32 = 0.0
+    while k < wide {
+        let at = from.add(part.scale(k))
+        if shut(at, part, k > 0.0, high, land) {
+            for i in 0..16 {
+                let at = at.add(fine.scale(i.to_f32()))
+                if !shut(at, fine, k > 0.0 || i > 0, high, land) { continue }
+                for n in 0..16 {
+                    // A step that ends in a cliff is no crack: that is a wall, and the walker slides along it.
+                    if shut(at.add(finest.scale(n.to_f32())), finest, k > 0.0 || i + n > 0, high, land) { return land(to.x, to.z).y <= high }
+                }
+            }
+        }
+        k += 1.0
+    }
+    false
+}
+
+/// Is a cliff on one side of the start of this way, and one on the other side of its end, as far away as the way is long? At a corner where cliffs touch, two
+/// such places are always in them. With `starts` a cliff at the start counts too. `high` is the height of a cliff.
+priv fn shut(from: math.Vec3, way: math.Vec3, starts: bool, high: f32, land: (f32, f32) -> nullblood.land.Spot) -> bool {
+    if starts && land(from.x, from.z).y > high { return true }
+    // A little wider, for places right on an edge. A very short way is not exact far from the origin.
+    let wide = std.f32.max(0.0003 / std.f32.hypot(way.x, way.z), 1.02)
+    let (x, z, to) = (way.z * wide, -way.x * wide, from.add(way))
+    land(from.x + x, from.z + z).y > high && land(to.x - x, to.z - z).y > high || land(from.x - x, from.z - z).y > high && land(to.x + x, to.z + z).y > high
+}
+
 /// The direction out of the cliff that bars the way from `from` to `to`, or none in a corner. A cliff is only a jump of the height, with no slope that
 /// tells its side. So this looks for the foot of the cliff on that way, and from there for the smallest turn that is free: that is the way along it.
 /// It asks for the land up to 23 times, and only when a cliff is there.
@@ -672,7 +726,7 @@ priv fn Walker.push_out(mut a: Walker, w: World, c: WalkerConfig, mut out: Walke
 }
 
 /// Looks for an edge in front that it can climb, and starts.
-priv fn Walker.reach(mut a: Walker, w: World, c: WalkerConfig, i: WalkerInput, walled: bool, mut out: WalkerStep) {
+priv fn Walker.reach(mut a: Walker, w: World, c: WalkerConfig, i: WalkerInput, walled: bool, land: (f32, f32) -> nullblood.land.Spot, mut out: WalkerStep) {
     let way = flat(i.way)
     a.pushing = if walled && way != math.Vec3.ZERO { a.pushing + 1 } else { 0 }
     if a.pushing == 0 || a.velocity.y > 2.0 || (a.grounded && a.pushing < c.climb_wait) { return }
@@ -688,6 +742,8 @@ priv fn Walker.reach(mut a: Walker, w: World, c: WalkerConfig, i: WalkerInput, w
     if block_near(w, sphere(r), math.Quat.IDENTITY, a.at.add(xy(0.0, rise + r)), over, a.body) is .Some(_) { return }
     let above = a.at.add(c.middle()).add(xy(0.0, rise))
     if block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, above, over, a.body) is .Some(_) { return }
+    let top = a.at.add(xy(0.0, rise))
+    if c.crack(top, top.add(over), land) { return }
     a.leave_floor()
     a.over = over.add(xy(0.0, rise))
     a.edge = a.at.add(way.scale(c.radius + 0.08)).add(xy(0.0, rise))
@@ -712,7 +768,7 @@ priv fn Walker.climb(mut a: Walker, w: World, c: WalkerConfig, land: (f32, f32) 
     // A thing came into its way, also one that is lower than the capsule: it lets go.
     let r = c.radius * FOOT
     let feet = a.at.add(xy(0.0, a.over.y * (1.0 - was.y) + r))
-    let blocked = block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, a.at.add(c.middle()), go, a.body) is .Some(_)
+    let blocked = block_near(w, w.shapes[a.body], w.bodies[a.body].rotation, a.at.add(c.middle()), go, a.body) is .Some(_) || c.crack(a.at, a.at.add(go), land)
     if blocked || block_near(w, sphere(r), math.Quat.IDENTITY, feet, math.Vec3.new(go.x, 0.0, go.z), a.body) is .Some(_) {
         a.climbed = 0.0
         a.leave_floor()

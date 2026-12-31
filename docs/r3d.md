@@ -247,6 +247,21 @@ a menu. Examples: `games/labford` (map and split screen) and
 - Dense meshes show only the clusters that the first camera selected. `Mesh` levels also follow the first camera. A dense mesh shows only if its `seen_in` has bit 1.
 - The water of `nullblood.land` mirrors the sky and the banks at each level. `nullblood.land.Mirror` adds large things to it at ultra, but not on a phone or a tablet: `engine/land/mirror.blood`, example `games/slumberfell/land.blood`.
 
+## Lines
+
+| Call | |
+| --- | --- |
+| `shape.lined()` | The mesh of this shape can have a line. It keeps 8 bytes more for each vertex, and a skin keeps 16. In `mesh_levels`, each level needs it. Also in `skin` and `skin_with` |
+| `s.set_line(group, Line { width, color, reach })` | The line around each thing of the group |
+| `s.set_hidden_line(group, Line { width, color, reach, rank })` | The line around the parts that something hides |
+| `s.set_cover(group)` | For the hidden lines, a group with holes is solid |
+
+- The line is the mesh once more, a little wider and inside out. It goes out along one normal for each place, so a sharp corner has no gap.
+- `set_line` is one more draw call, and two in a scene with a prepass. `set_hidden_line` is two more, and three if a lower `rank` comes after it. A cover is one more. A group with both lines draws its usual line once more at the end, so glass or water in front of the group does not tint that line.
+- The hidden lines come last in the scene pass if the scene has no prepass (quality 0 and 1). With a prepass (quality 2 and 3, and `open(mut gpu, true)`) they have a pass of their own on a copy of the depth, before the TAA. There, effects of the stage `Over` draw after them and can cover them.
+- A scene with no line makes no pipeline, buffer or image for it.
+- How to use them, and what they cannot do: `skills/nullblood/references/draw-3d.md`. Example with each hard case: `games/lablines`.
+
 ## What each level draws
 
 | Quality | Edges | Sun shadow | More passes |

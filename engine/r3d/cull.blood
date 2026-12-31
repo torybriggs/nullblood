@@ -17,10 +17,10 @@ struct CullView { planes: [math.Vec4; 5], least: f32, grow: f32 }
 
 /// Instances that one draw call can show.
 @derive(Copy)
-struct Block { mesh: u32, kind: u32, glass: bool, shadow: bool, reach: f32, first: u32, count: u32, views: u32 = 1, large: Option<u32> = .None }
+struct Block { mesh: u32, kind: u32, glass: bool, shadow: bool, reach: f32, first: u32, count: u32, views: u32 = 1, line: u32 = 0, hidden: u32 = 0, cover: bool = false, large: Option<u32> = .None }
 
-/// The same mesh and shader.
-fn Block.same(a: Block, b: Block) -> bool { a.mesh == b.mesh && a.kind == b.kind && a.glass == b.glass && a.views == b.views }
+/// The same mesh, shader, lines and cover.
+fn Block.same(a: Block, b: Block) -> bool { a.mesh == b.mesh && a.kind == b.kind && a.glass == b.glass && a.views == b.views && a.line == b.line && a.hidden == b.hidden && a.cover == b.cover }
 
 /// A draw call of one view: `count` numbers from `first` in the list. If `large`, `first` is its number in the culler.
 @derive(Copy)
@@ -56,17 +56,22 @@ priv fn unit_plane(p: math.Vec4) -> math.Vec4 { p.scale(1.0 / math.Vec3.new(p.x,
 
 fn CullView.sees(v: CullView, x: f32, y: f32, z: f32, radius: f32) -> bool {
     let ahead = v.planes[0].x * x + v.planes[0].y * y + v.planes[0].z * z + v.planes[0].w
-    if ahead < 0.0 - radius || radius < v.least + v.grow * ahead { return false }
-    for i in 1..5 {
+    radius >= v.least + v.grow * ahead && v.holds(x, y, z, radius)
+}
+
+/// True if a part of the sphere is between the planes. The size does not count.
+fn CullView.holds(v: CullView, x: f32, y: f32, z: f32, radius: f32) -> bool {
+    for i in 0..5 {
         let p = v.planes[i]
         if p.x * x + p.y * y + p.z * z + p.w < 0.0 - radius { return false }
     }
     true
 }
 
-/// Adds the visible instances of one block. `radius` is the size of the mesh around its origin. `join`: the
-/// last span has the same mesh and shader, so it can take them.
-fn Culled.add(mut c: Culled, view: CullView, block: u32, mesh: u32, first: u32, count: u32, radius: f32, instances: [f32], join: bool, sizes: Option<Sizes>) {
+/// Adds the visible instances of one block. `reach`: how far its shader moves a point. `join`: the last span has the same mesh and
+/// shader, so it can take them. The size around the origin selects the level and says what is too small to see. `ball`, the smaller
+/// sphere of a mesh with its points far from the origin, only leaves out what is not in the view.
+fn Culled.add(mut c: Culled, view: CullView, block: u32, mesh: u32, first: u32, count: u32, radius: f32, ball: Option<math.Vec4>, instances: [f32], join: bool, sizes: Option<Sizes>) {
     let from = c.numbers.len()
     for i in first..(first + count) {
         let k = (i * INSTANCE_FLOATS).to_u64()
@@ -74,9 +79,20 @@ fn Culled.add(mut c: Culled, view: CullView, block: u32, mesh: u32, first: u32, 
         let a = o[0] * o[0] + o[4] * o[4] + o[8] * o[8]
         let b = o[1] * o[1] + o[5] * o[5] + o[9] * o[9]
         let d = o[2] * o[2] + o[6] * o[6] + o[10] * o[10]
-        let r = radius * std.f32.max(a, std.f32.max(b, d)).sqrt()
+        let scale = std.f32.max(a, std.f32.max(b, d)).sqrt()
+        let r = radius * scale
         if !view.sees(o[3], o[7], o[11], r) { continue }
         if sizes is .Some(level) && !level.has(o[3], o[7], o[11], r) { continue }
+        if ball is .Some(q) {
+            let (x, y, z) = (o[0] * q.x + o[1] * q.y + o[2] * q.z + o[3], o[4] * q.x + o[5] * q.y + o[6] * q.z + o[7], o[8] * q.x + o[9] * q.y + o[10] * q.z + o[11])
+            // The columns of a sheared matrix are not at right angles, and then it stretches more than its longest column.
+            let ab = (o[0] * o[1] + o[4] * o[5] + o[8] * o[9]).abs()
+            let ad = (o[0] * o[2] + o[4] * o[6] + o[8] * o[10]).abs()
+            let bd = (o[1] * o[2] + o[5] * o[6] + o[9] * o[10]).abs()
+            let most = std.f32.max(a + ab + ad, std.f32.max(b + ab + bd, d + ad + bd)).sqrt()
+            let rounding = (r + o[3].abs() + o[7].abs() + o[11].abs()) * 0.000001
+            if !view.holds(x, y, z, q.w * most + rounding) { continue }
+        }
         c.numbers.push(i)
     }
     let found = c.numbers.len() - from
