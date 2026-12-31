@@ -1,4 +1,4 @@
-// Test the documents for agents: node tools/harness/docs.mjs [--text]
+// Test the documents for agents: node tools/harness/docs.mjs [--text | --debug]
 // `--text` (in tools/check) needs no compiler: each path, link and `nullblood.` name exists, each page of the skill is in the table of AGENTS.md,
 // and SKILL.md has the form of agentskills.io. Without it (in tools/native-tests) it also compiles and runs the starters and each Blood block.
 // The word after ```blood says where a block belongs: `items` (in a file), `tick`, `draw`, `hear` (in that function), `open` (in View.open, with
@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { version, workspace } from '../lib/blood.mjs'
+import { testMode, version, workspace } from '../lib/blood.mjs'
 import { root } from '../lib/files.mjs'
 import { copyStarter } from '../lib/starter.mjs'
 
@@ -127,7 +127,7 @@ if (!process.argv.includes('--text')) {
     // The check reads each definition, the tests run what they reach. Each has its own store, so they run at the same time.
     const blood = (store, ...args) => promisify(execFile)('blood', args, { cwd: dir, maxBuffer: 64 << 20, env: { ...process.env, BLOOD_DB: `${process.env.BLOOD_DB ?? `${homedir()}/.cache/ichor/docs/${version}`}/${store}` } })
     if (!faults.length) {
-      const [, { stdout }] = await Promise.all([blood('check', 'check', '.'), blood('test', 'test', '--engine', 'native', 'games')])
+      const [, { stdout }] = await Promise.all([blood('check', 'check', '.'), blood('test', 'test', '--engine', 'native', ...testMode(process.argv.includes('--debug')), 'games')])
       console.log(stdout.trim().split('\n').pop(), `${count} blocks, 2 starters and the first page of the documents`)
     }
   } catch (e) {

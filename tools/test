@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// The tests of the engine and one game, or of all games: tools/test [game] [--shots TICK[,TICK...]] [--device phone]
+// The tests of the engine and one game, or of all games: tools/test [game] [--debug] [--shots TICK[,TICK...]] [--device phone]
 // It runs the Blood tests, each script in games/<game>/plays and each picture check. Each line ends with its seconds.
 // `--shots 60` is the edit loop in one command: it also takes a smoke picture to .build/<game>/shot.png, at the same time.
+// The Blood tests run in release mode, as a player gets the game. `--debug` is for the search of a fault: `dbg` prints, and a backtrace has names, but long tests are many times slower.
 // `--plays` is the part of the merge gate: only the builds, the scripts and the matches of two players, with no GPU.
 // A script that passed with the same game.wasm, the same text and the same harness passes again, so it does not run: `known`.
 // It also keeps a game in dist/ whose sources did not change.
@@ -12,7 +13,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, globSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { promisify } from 'node:util'
 import { args } from './lib/args.mjs'
-import { TEST_LIMIT } from './lib/blood.mjs'
+import { debugHint, TEST_LIMIT, testMode } from './lib/blood.mjs'
 import { root } from './lib/files.mjs'
 import { software } from './lib/os.mjs'
 import { closure, files, packages } from './lib/packages.mjs'
@@ -25,10 +26,10 @@ process.env.BLOOD_TEST_TIMEOUT_MS = TEST_LIMIT
 const run = (cmd, args) => promisify(execFile)(cmd, args, { maxBuffer: 64 << 20 })
 const names = (dir, suffix) => existsSync(dir) ? readdirSync(dir).filter(x => x.endsWith(suffix)).sort() : []
 const available = readdirSync('games').filter(g => existsSync(`games/${g}/package.blood`))
-const { values: o, positionals } = args(import.meta.url, { allowPositionals: true, options: { plays: { type: 'boolean' }, shots: { type: 'string' }, device: { type: 'string', default: 'desktop' } } })
+const { values: o, positionals } = args(import.meta.url, { allowPositionals: true, options: { plays: { type: 'boolean' }, debug: { type: 'boolean' }, shots: { type: 'string' }, device: { type: 'string', default: 'desktop' } } })
 const only = positionals[0]
-if (positionals.length > 1 || (only && !available.includes(only)) || (o.shots && (!only || o.plays))) {
-  console.error('Usage: tools/test [game] [--plays | --shots TICK]  (' + available.join(', ') + ')')
+if (positionals.length > 1 || (only && !available.includes(only)) || (o.shots && (!only || o.plays)) || (o.debug && o.plays)) {
+  console.error('Usage: tools/test [game] [--plays | [--debug] [--shots TICK]]  (' + available.join(', ') + ')')
   process.exit(2)
 }
 const begin = performance.now()
@@ -87,7 +88,7 @@ async function test(label, task) {
 
 async function blood() {
   const targets = only ? ['engine', 'games/' + only] : ['.']
-  const { stdout, stderr } = await heavy('blood', '--json', 'test', '--all-reaching', ...targets).catch(e => e)
+  const { stdout, stderr } = await heavy('blood', '--json', 'test', '--all-reaching', ...testMode(o.debug), ...targets).catch(e => e)
   let report
   try { report = JSON.parse(stdout) } catch { throw Error(stderr || stdout || 'no Blood report') }
   for (const c of report.choices ?? []) {
@@ -95,6 +96,7 @@ async function blood() {
     const pass = !c.refusal && o?.stop === 'Complete'
     line(pass, c.name, pass ? '' : [c.refusal, o?.detail, o?.stderr, o?.rerun].filter(Boolean).join(' '))
   }
+  if (!o.debug && report.choices?.some((c) => c.observation && c.observation.stop !== 'Complete')) console.log(debugHint(`tools/test ${only ?? '<game>'}`))
   if (!report.ok) throw Error(stderr || JSON.stringify(report.refusals ?? report).slice(0, 800))
   return report.passed + ' passed'
 }

@@ -38,7 +38,7 @@ Drag anywhere (a stick with a radius of 48 px), or use the arrow keys or WASD. A
 ## Test
 
 ```sh
-blood test games/gilt
+tools/test gilt
 blood test games/gilt -k script --show-output   # the replay of a whole run
 blood test games/gilt -k finger --show-output   # the same with touch drags on phone
 ```

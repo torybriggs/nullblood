@@ -5,7 +5,7 @@ A 2D game in Blood on Nullblood. Hold a thumb on the screen, and up to 32,768 dr
 ```sh
 tools/play myriad --device phone --script '60 idle; 2860 auto' --shots 10,700,1500,2900   # the pilot
 tools/listen --game myriad --play '60 idle; 2900 auto=1'                                     # the sound of a run
-blood test --engine native games/myriad
+tools/test myriad
 ```
 
 `auto` is the pilot. It knows the way through the veins.

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// All native Blood tests of the workspace, in groups, three at the same time: tools/native-tests [--documents | --known]
+// All native Blood tests of the workspace, in groups, three at the same time: tools/native-tests [--documents | --known] [--debug]
 // `--documents` runs only the code in the documents for agents. `--known` runs nothing: exit code 0 says that all passed before with the same files.
+// The tests run in release mode. `--debug` runs them as `blood test` alone does: do this for each new version of Blood. A pass counts only for its own mode.
 // Each group has its own store, so the groups do not stop each other. Each package is in one group. The last group is the code in the documents for agents.
 // A package passes again when its files, the files of its dependencies and this tool are the same. So it does not run a second time: `known`.
 // Blood refuses a target without a test, so a package without one does not go to Blood: `no tests`. That is not a pass.
@@ -8,12 +9,12 @@ import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { args } from './lib/args.mjs'
-import { stores, TEST_LIMIT } from './lib/blood.mjs'
+import { debugHint, stores, TEST_LIMIT, testMode } from './lib/blood.mjs'
 import { root } from './lib/files.mjs'
 import { closure, files, packages } from './lib/packages.mjs'
 import { keep, keyOf, known } from './lib/proved.mjs'
 
-const { values: o } = args(import.meta.url, { options: { documents: { type: 'boolean' }, known: { type: 'boolean' }, stop: { type: 'boolean' } } })
+const { values: o } = args(import.meta.url, { options: { debug: { type: 'boolean' }, documents: { type: 'boolean' }, known: { type: 'boolean' }, stop: { type: 'boolean' } } })
 process.chdir(root)
 process.env.PATH = process.env.HOME + '/.blood/bin:' + process.env.PATH
 process.env.BLOOD_TEST_TIMEOUT_MS = TEST_LIMIT
@@ -22,11 +23,12 @@ for (const dir of [store, '.build/tests']) mkdirSync(dir, { recursive: true })
 
 const all = packages()
 const TOOL = ['tools/native-tests', 'tools/lib/packages.mjs', 'tools/lib/blood.mjs', 'workspace.blood', 'package.lock'].filter((f) => existsSync(f))
-const key = (dir) => keyOf([...closure(all, dir), ...TOOL], 'native ' + dir)
-const docs = () => keyOf([...all.get('engine').files, ...files('{skills/nullblood/**/*,docs/first-game.md}'), 'tools/harness/docs.mjs', ...TOOL], 'native documents')
+const mode = o.debug ? 'debug' : 'release'
+const key = (dir) => keyOf([...closure(all, dir), ...TOOL], `native ${mode} ${dir}`)
+const docs = () => keyOf([...all.get('engine').files, ...files('{skills/nullblood/**/*,docs/first-game.md}'), 'tools/harness/docs.mjs', ...TOOL], `native ${mode} documents`)
 
 // The groups, each with the number of its store, the longest first. The slow packages are apart: Slumberfell, Afterglow, Heartstitch, Knell, Claim and Aurochs
-// in one group needed 462 s on 2026-12-28, and each other group 76 s or less. The tests of Slumberfell run for 313 s in total, so its group has 4 workers. The other packages follow in turn, and not in the group of Slumberfell or the
+// in one group needed 462 s in debug mode on 2026-12-28, and each other group 76 s or less. The tests of Slumberfell run for 313 s in total in that mode, so its group has 4 workers. The other packages follow in turn, and not in the group of Slumberfell or the
 // engine. A package stays in its group, because the store of the group knows it. Store 5 is the documents.
 const groups = new Map([[3, ['games/slumberfell']], [6, ['games/afterglow', 'games/aurochs']], [1, ['games/heartstitch', 'games/smelt']], [2, ['games/knell', 'games/claim', 'games/myriad']], [4, ['engine']]])
 const slow = [...groups.values()].flat(), open = [1, 2, 6]
@@ -37,13 +39,13 @@ const empty = [...all.keys()].filter((dir) => !tested(dir))
 
 if (o.known) process.exit(known(docs()) && [...all.keys()].every((dir) => empty.includes(dir) || known(key(dir))) ? 0 : 1)
 
-/** The failed tests of a run, each with its name and its reason, and the last lines. A run without the word `fail` is a fault of the compiler. */
-function faults(out) {
-  const lines = out.trimEnd().split('\n'), at = lines.flatMap((line, i) => /^ +fail /.test(line) ? [i] : [])
-  return [...at.flatMap((i) => lines.slice(Math.max(0, i - 1), i + 5)), ...lines.slice(at.length ? -1 : -40)].join('\n')
+/** The failed tests of a run (`fail`, `crash` or `timeout`), each with its name and its reason, and the last lines. A run without one is a fault of the compiler. */
+function faults(out, command) {
+  const lines = out.trimEnd().split('\n'), at = lines.flatMap((line, i) => /^ +(?!pass)\w+ cases=/.test(line) ? [i] : [])
+  return [...at.flatMap((i) => lines.slice(Math.max(0, i - 1), i + 5)), ...lines.slice(at.length ? -1 : -40), ...at.length && !o.debug ? [debugHint(command)] : []].join('\n')
 }
 
-// Three groups at the same time. Slumberfell needs as long as all others together in two places, so more groups only fill the processor (2026-12-29: 0 to 5 % free).
+// Three groups at the same time. Slumberfell needs as long as all others together in two places, so more groups only fill the processor (2026-12-29, debug mode: 0 to 5 % free).
 let places = 3
 const line = []
 const jobs = []
@@ -59,13 +61,13 @@ async function group(number, items, command) {
   if (line.length) line.shift()(); else places++
   const out = stdout + stderr
   writeFileSync(`.build/tests/${number}.log`, out)
-  if (error) { process.exitCode = 1; return faults(out) }
+  if (error) { process.exitCode = 1; return faults(out, number === 5 ? 'tools/native-tests --documents' : 'tools/test <game>') }
   for (const [item, make] of open) if (make() === keys.get(item)) keep(keys.get(item), note)
   return `${out.split('\n').find((l) => l.startsWith('ok listed=')) ?? out.trim()} ${note}`
 }
 
-const runs = (o.documents ? [] : [...groups]).map(([number, dirs]) => group(number, dirs.filter((d) => all.has(d) && !empty.includes(d)).map((d) => [d, () => key(d)]), (open) => ['blood', 'test', '--engine', 'native', ...open]))
-runs.push(group(5, [['documents', docs]], () => ['node', 'tools/harness/docs.mjs']))
+const runs = (o.documents ? [] : [...groups]).map(([number, dirs]) => group(number, dirs.filter((d) => all.has(d) && !empty.includes(d)).map((d) => [d, () => key(d)]), (open) => ['blood', 'test', '--engine', 'native', ...testMode(o.debug), ...open]))
+runs.push(group(5, [['documents', docs]], () => ['node', 'tools/harness/docs.mjs', ...o.debug ? ['--debug'] : []]))
 // In a proof the first group with a fault is the end, also when the others still run: exit code 3.
 if (o.stop) for (const run of runs) run.then((text) => { if (process.exitCode) { console.log(text); for (const job of jobs) job.kill(); process.exit(3) } })
 for (const run of runs) console.log(await run)

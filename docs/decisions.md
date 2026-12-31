@@ -32,6 +32,7 @@ The base decisions and their reasons. To change one, bring a reason that is stro
 
 - **One index, one skill, one page for each task.** `AGENTS.md` is always in the context of an agent, so it has only the index and the rules that differ from common practice. `skills/nullblood` has the rest.
 - **The examples in the documents are tests.** `tools/harness/docs.mjs` compiles each Blood block and plays both starters.
+- **The tests run in release mode, and `--debug` is for the search of a fault.** The two modes gave the same faults, on the same lines, and the same states in 26 stored plays of 9 games (Blood 0.0.26). After a small change of the engine, the native tests of a full proof need 47 s, not 276 s (one run each, M3 Max). Each new version of Blood gets one run with `tools/native-tests --debug`, because a plain `blood test` uses that mode.
 - **A tool returns the picture, the state and the times in one command.** An agent cannot see a game in another way.
 - **A capture proves a picture, and a measurement alone on the GPU proves a time.** A test cannot see a dark or ugly picture, and a time from a shared GPU is not valid.
 - **`tools/lib/os.sh` and `tools/lib/os.mjs` have what a Mac and Linux do in different ways.** A new tool asks them, so it works on the two from the start. A tool that needs a Mac says so in one line (`mac_only`, `needMac`), and so does a tool that needs a program that `tools/setup` does not install (`need`).

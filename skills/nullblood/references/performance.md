@@ -128,6 +128,18 @@ Safari compiles the shaders at the first visit. `tools/gpu tools/load <game>` me
 
 Times of the start, and what each step takes: `docs/research/performance.md`.
 
+## A large constant table makes a debug test slow
+
+In a dev build of Blood 0.0.26 (`tools/test --debug`, and `blood test` without `--release`), each `TABLE[i]`, `TABLE[i].x` and `TABLE.len()` on a `const TABLE: [Row; 128]` copies the whole table first. A release build does not,
+also not in WASM. So a player never pays for it, but a test does: a loop that reads two
+fields of `TABLE[i]`, over 128 rows of 64 bytes, took about 210 µs, and 2 µs with the first form below.
+
+- For a loop: `for row in TABLE`. If you need the number, put `let table = TABLE` before the loop, then use `table[i]` and `table.len()`. Both copy one time.
+- For one row: `let row = TABLE[i]` one time, then `row.x` and `row.y`. For a search, keep the ids in a small table of their own.
+- For a table that each tick reads, `match i { 0 => FIRST, _ => SECOND }` copies only one row.
+
+A table below about 1 kB is not worth a change. No game in this repository reads a larger one with an index.
+
 ## The time of a type check
 
 Use `tools/check` or `blood check .`: after a small edit they check only what changed. To check one package many times, run `blood check .` one time first, on the same store (the same `--db`, or none). Without it, Blood 0.0.26 checks the full package again when you take a constant out; a later version can be different.

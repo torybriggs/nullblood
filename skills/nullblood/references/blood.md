@@ -167,7 +167,7 @@ stop: it is in `.build/lint.txt`. Read it and decide. A test of `nullblood.no_al
 | `syntax_error: trailing brace closure` in `if` | `if xs.any({ x => x > 0.0 }) { }` |
 | `syntax_error: expected a newline or ';'` | One statement for each line |
 | `syntax_error` at `assert ok, "text"` | `assert` takes the condition only |
-| `hop.Picture is not bound` or about 12 equal errors from `web/<game>` | The game has no `Picture` now, but an older build had one. Run `tools/check`: it removes the old files. Then `tools/cpu blood test <game>` tests the rules alone. `tools/play` needs a `Picture`, also with `--headless` |
+| `hop.Picture is not bound` or about 12 equal errors from `web/<game>` | The game has no `Picture` now, but an older build had one. Run `tools/check`: it removes the old files. Then `tools/cpu blood test --release <game>` tests the rules alone. `tools/play` needs a `Picture`, also with `--headless` |
 | `blood trap: integer_overflow` | A `u32` went below 0. Compare first |
 | `blood trap: heap_budget_exceeded` | A tick asks for memory. The trap names the function. Reserve the list in `open` |
 | `Blood trap: assert failed, expression 9` | The engine or your game refuses a value. The lines below it name the functions, innermost first, but a small function has no line of its own. For the rules, `tools/play <game> --native --script ...` gives the file and the line. For the picture, look at each call in the function of the first line |

@@ -5,7 +5,7 @@ A 2D game in Blood on Nullblood. Tap, click or press Space when a falling star i
 ```sh
 tools/play knell --device phone --script '3310 auto=1' --shots 560,2300,3300   # the exact bot
 games/knell/shots look phone "560,2300,3300"                                   # one row of frames
-blood test games/knell
+tools/test knell
 ```
 
 `auto=1` starts the exact bot. A smaller number gives a player with errors: 0.8 is good, 0.5 is a beginner.

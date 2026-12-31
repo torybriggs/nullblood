@@ -32,7 +32,7 @@ The land is `engine/land`: one function gives the height in the simulation, in t
 ## Test
 
 ```sh
-blood test --engine native games/aurochs
+tools/test aurochs
 tools/play aurochs --headless --script games/aurochs/plays/win.play     # wins
 tools/play aurochs --headless --script games/aurochs/plays/night.play   # loses
 bench/herd/run           # the herd in Blood against two JavaScript files, in Node

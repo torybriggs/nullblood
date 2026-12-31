@@ -132,6 +132,12 @@ A bot that knows the way never does the strange thing. One of our trial games pa
 
 Files with the name `*_tests.blood` in the folder of the game. They run without a GPU and see the private parts of the game.
 
+**Use `tools/test <game>` for the usual work, and `tools/test <game> --debug` to look for a fault.** The first one runs these tests in release mode, as a player gets the game.
+The tests of our largest game then need 33 s after a small change, and 240 s with `--debug` (one run each, M3 Max). `blood test` alone is the debug mode too: add `--release`.
+
+In Blood 0.0.26 both modes find the same faults, on the same lines: an index outside of a list, a number that gets too large, a division by zero, a false `assert`, too much memory (`max_heap_allocs`).
+The numbers of a game are the same too. Only `--debug` gives the output of `dbg` and the names in the backtrace, and only there is a `@budget(max_buffer_copies: ...)` exact: release mode can miss a copy.
+
 ```blood items
 priv struct Runner {}
 impl nullblood.Bot<World> for Runner {

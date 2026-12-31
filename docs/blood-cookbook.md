@@ -20,7 +20,7 @@ For work on the engine: FFI, memory, SIMD, services. The syntax and the errors t
 export PATH="$HOME/.blood/bin:$PATH"
 export BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang   # Apple clang has no wasm32 target. On Linux: the clang of the system
 export BLOOD_DB=$HOME/.cache/ichor/db-<branch>     # one store for each worktree, outside the checkout
-blood test                    # inner loop: it also checks what the tests reach
+blood test --release          # inner loop: it also checks what the tests reach. Without --release: debug mode
 tools/check                   # run it before each commit. A warning of the linter stops it. Advice is in .build/lint.txt
 tools/build <game>            # unset BLOOD_DB first: it has one store for each game. Add --dev for a fast build
 blood map --sig 'std.simd.*'  # find an exact signature; do not guess

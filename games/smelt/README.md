@@ -8,7 +8,7 @@ tools/shot smelt --tune bench=1 --shots 60,260 --out .build/storm.png           
 node bench/smelt/careless.mjs 1 12 382 580                                                              # a player that does not know the way
 node bench/smelt/rivals.mjs 1 600                                                                      # Blood, JavaScript and C, equal digests
 tools/score S7                                                                                         # the score in the browser
-blood test --engine native games/smelt
+tools/test smelt
 ```
 
 `auto` is the pilot. It finds a way without rock and burns along it. The knob `bench` starts the worst moment: 1 is 1024 × 1024 cells, 2 is 4096 × 1024.

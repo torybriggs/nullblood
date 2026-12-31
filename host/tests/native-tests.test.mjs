@@ -28,10 +28,12 @@ test('only a changed package runs, also one that needs it, and a package without
   pack('nullblood', [], ok); pack('land', ['nullblood'], ok); pack('forge', ['land'], ok); pack('empty', ['nullblood'], '// test\n'); pack('other', ['nullblood'], ok)
   put(join(home, '.blood/bin/blood'), `#!/bin/sh
 shift 3
+mode=debug; [ "$1" != --release ] || { shift; mode=release; }
+echo $mode > "$HOME/mode"
 echo "$@" >> "$HOME/calls"
 case "$*" in *engine*) while [ -e "$HOME/slow" ]; do sleep 0.1; done ;; esac
 grep -qs '^test' $(for p in "$@"; do echo $p/*.blood; done) || { echo 'refused : no matching tests'; exit 1; }
-! grep -qs 'assert false' $(for p in "$@"; do echo $p/*.blood; done) || { echo 'x.a value is true (depth 0)'; echo '  fail cases=1: assert failed'; seq 60; echo 'listed=0 failed=1'; exit 1; }
+! grep -qs 'assert false' $(for p in "$@"; do echo $p/*.blood; done) || { echo 'x.a value is true (depth 0)'; echo '  fail cases=1: assert failed'; echo 'x.b falls (depth 0)'; echo '  crash cases=1: signal 11'; seq 60; echo 'listed=0 failed=1'; exit 1; }
 echo 'ok listed=0 failed=0'
 `, 0o755)
   const run = (...args) => {
@@ -45,6 +47,11 @@ echo 'ok listed=0 failed=0'
   assert.deepEqual(first.calls, ['engine', 'games/forge', 'games/land', 'games/other'])
   assert.match(first.text, /no tests: games\/empty/)
   assert.deepEqual(run().calls, [])
+  const mode = () => readFileSync(join(home, 'mode'), 'utf8').trim()
+  assert.equal(mode(), 'release')
+  assert.equal(run('--known', '--debug').code, 1) // A pass in release mode is no pass in debug mode.
+  assert.deepEqual([run('--debug').calls, mode()], [first.calls, 'debug'])
+  assert.deepEqual([run('--known', '--debug').code, run('--known').code], [0, 0])
   put(join(dir, 'games/empty/a.blood'), 'pub fn f() {}\n') // The only change is in a package without a test.
   assert.deepEqual([run().code, run().calls], [0, []])
   put(join(dir, 'games/other/out/copy.blood'), ok) // A benchmark writes and removes such a file during a proof.
@@ -55,7 +62,14 @@ echo 'ok listed=0 failed=0'
   const failed = run()
   assert.equal(failed.code, 1)
   assert.match(failed.text, /x\.a value is true.*\n  fail cases=1: assert failed/) // Also when many tests pass after it.
+  assert.match(failed.text, /x\.b falls.*\n  crash cases=1: signal 11/)
+  assert.match(failed.text, /tools\/test <game> --debug/)
   assert.deepEqual([run().code, run().calls], [1, ['games/other']]) // A fault is never known.
+  run('--debug')
+  put(join(dir, 'games/other/a.blood'), ok + '// debug\n')
+  run('--debug')
+  assert.deepEqual([run().calls, mode()], [['games/other'], 'release']) // A pass in debug mode is no pass in release mode.
+  put(join(dir, 'games/other/a.blood'), 'test "a" { assert false }\n')
   put(join(home, 'slow'), ''); put(join(dir, 'engine/a.blood'), ok + '// new\n')
   const stopped = run('--stop') // In a proof the fault does not wait for the slow engine, which goes on until its file is gone.
   assert.equal(stopped.code, 3, stopped.text)
