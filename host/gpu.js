@@ -1,6 +1,7 @@
 // Runs the command buffers that `engine/gfx/gpu.blood` writes. One loop, no per-object state.
 // The order of the commands is the order on the GPU. A queue write runs before each pass that is not
 // submitted yet, so an upload after a pass submits that pass first.
+import { createLate, decoded } from './late.js'
 import { createTimer } from './timer.js'
 
 const CREATE = [
@@ -181,8 +182,6 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
   // Files of the game as they came, so that a reset does not load them again. A decoded picture is large: it goes away after its upload.
   const files = new Map()
   const IMAGE = /\.(png|jpe?g|webp)$/i
-  const PLAIN = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }
-  const sized = (width, height) => ({ ...PLAIN, resizeWidth: width, resizeHeight: height, resizeQuality: 'high' })
   const coming = new Set() // The files and pictures whose answer the game waits for.
   const track = (work) => { coming.add(work); work.finally(() => coming.delete(work)) }
 
@@ -199,14 +198,6 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
       files.set(name, entry)
     }
     return entry
-  }
-
-  /** Decodes a picture at the size of `texture`. */
-  async function decoded(source, { width, height }) {
-    const whole = await createImageBitmap(source, PLAIN)
-    if (whole.width === width && whole.height === height) return whole
-    whole.close()
-    return createImageBitmap(source, sized(width, height))
   }
 
   const pictures = new Map() // The decoded pictures that a frame waits for, by name and size.
@@ -265,7 +256,34 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     over ??= nextFrame().then(() => { left = TEXELS; over = null })
   }
 
+  let downloads = Promise.resolve()
+  /** Waits until one more download can start: one in each frame of play. On a phone, a frame with 13 calls of `fetch` took 44 ms, and 6 ms is usual. */
+  const download = () => (limited ? (downloads = downloads.then(nextFrame)) : Promise.resolve())
+
+  const late = createLate()
   let line = Promise.resolve() // One late picture after the other, so only one is in memory as texels.
+
+  /** Copies a decoded picture, a part in each frame of play. The answer is true if all of it is there. */
+  async function putRows(image, texture, layer, live) {
+    const rows = Math.max(1, Math.floor(TEXELS / texture.width)), size = [texture.width, texture.height]
+    // A picture of more than one frame goes to a texture that nobody sees, and then all of it at once.
+    const aside = limited && rows < texture.height && device.createTexture({ label: 'late picture', size, format: texture.format, usage: 1 | 2 | 16 }) // COPY_SRC | COPY_DST | RENDER_ATTACHMENT
+    try {
+      for (let y = 0; y < texture.height; y += rows) {
+        const high = Math.min(rows, texture.height - y), part = await image.rows(y, high)
+        await room(texture.width * high)
+        if (live()) device.queue.copyExternalImageToTexture({ source: part.source, origin: [0, part.y] }, aside ? { texture: aside, origin: [0, y] } : { texture, origin: [0, y, layer] }, [texture.width, high])
+        part.close()
+        if (!live()) return false
+      }
+      if (aside) {
+        const copy = device.createCommandEncoder()
+        copy.copyTextureToTexture({ texture: aside }, { texture, origin: [0, 0, layer] }, size)
+        device.queue.submit([copy.finish()])
+      }
+      return true
+    } finally { if (aside) aside.destroy() }
+  }
 
   /**
    * Puts a picture in a texture while the game goes on, at the size of the texture. It is `size` bytes of a file, or with 0 the full file, and then no copy
@@ -277,28 +295,16 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     const live = () => started === epoch && objects[to] === texture // The game can destroy it during the wait.
     const wrong = (e) => { if (started === epoch) fail(`assets/${name}: ${e.message}`) }
     const bytes = size ? file(name).done.then(() => files.get(name).content && new Blob([new Uint8Array(files.get(name).content, offset, size)])).catch(wrong)
-      : fetch(`assets/${name}`).then((answer) => { if (!answer.ok) throw Error(`status ${answer.status}`); return answer.blob() }).catch(wrong)
+      : download().then(() => live() && fetch(`assets/${name}`)).then((answer) => {
+        if (answer && !answer.ok) throw Error(`status ${answer.status}`)
+        return answer && answer.blob()
+      }).catch(wrong)
     const work = line.then(async () => {
       const source = await bytes
-      const image = source && live() ? await decoded(source, texture).catch((e) => { if (!size) wrong(e) }) : undefined
-      const rows = Math.max(1, Math.floor(TEXELS / texture.width))
-      // A picture of more than one frame goes to a texture that nobody sees, and then all of it at once.
-      const parts = image && limited && rows < texture.height
-      const aside = parts && device.createTexture({ label: 'late picture', size: [texture.width, texture.height], format: texture.format, usage: 1 | 2 | 16 }) // COPY_SRC | COPY_DST | RENDER_ATTACHMENT
-      for (let y = 0; image && y < texture.height; y += rows) {
-        const high = Math.min(rows, texture.height - y)
-        await room(texture.width * high)
-        if (!live()) break
-        device.queue.copyExternalImageToTexture({ source: image, origin: [0, y] }, aside ? { texture: aside, origin: [0, y] } : { texture, origin: [0, y, layer] }, [texture.width, high])
-      }
-      if (aside && live()) {
-        const copy = device.createCommandEncoder()
-        copy.copyTextureToTexture({ texture: aside }, { texture, origin: [0, 0, layer] }, [texture.width, texture.height])
-        device.queue.submit([copy.finish()])
-      }
-      if (aside) aside.destroy()
+      const image = source && live() ? await late.open(source, texture).catch((e) => { if (!size) wrong(e) }) : undefined
+      const good = image && await putRows(image, texture, layer, live).catch(wrong)
       image?.close()
-      if (started === epoch) deliver(id, new Uint32Array([image && live() ? 1 : 0]).buffer)
+      if (started === epoch) deliver(id, new Uint32Array([good ? 1 : 0]).buffer)
     })
     line = work.catch(() => {})
     return work
@@ -523,6 +529,8 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     dropPictures()
     pictures.clear()
     coming.clear()
+    downloads = Promise.resolve()
+    late.end()
     line = Promise.resolve() // A download of the old run can take long.
     setQuiet(false)
     if (!loading?.opening) loading = null // `load` resets first and then fills the new list.

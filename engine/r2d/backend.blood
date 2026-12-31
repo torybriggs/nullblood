@@ -27,6 +27,9 @@ struct Backend {
     /// The first `bake` makes them.
     mesh_pipes: Option<MeshPipes> = .None
     plate_pipe: Option<PlatePipe> = .None
+    group_layers: Vec<GroupLayer> = []
+    /// The frames since a group had a layer.
+    rest: u32 = 0
     batches: Vec<Batch>
     lamps: Lamps
     hud_pass: nullblood.gfx.Pass
@@ -112,6 +115,7 @@ fn Backend.resize(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
     gpu.destroy_texture(b.screen.hdr)
     gpu.destroy_texture(b.screen.light.color)
     gpu.destroy_texture(b.screen.light.dir)
+    b.free_layers(mut gpu)
     b.screen = Screen.make(mut gpu, b.over)
     b.post.resize(mut gpu, b.screen.view)
     b.rebind(mut gpu)
@@ -123,9 +127,14 @@ priv fn Screen.make(mut gpu: nullblood.gfx.Gpu, over: bool) -> Screen {
         label: "r2d hdr", size: if over { nullblood.gfx.Extent { width: 1, height: 1 } } else { nullblood.gfx.Extent { width, height } }
         format: HDR, usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
     })
-    let view = gpu.view(nullblood.gfx.ViewDesc { texture: hdr })
-    let pass = gpu.pass(nullblood.gfx.PassDesc { label: "2D shapes", color_attachments: [nullblood.gfx.ColorAttachment { view }] })
+    let (view, pass) = clearing(mut gpu, "2D shapes", hdr, [0.0, 0.0, 0.0, 1.0])
     Screen { width, height, hdr, view, pass, light: LightMap.make(mut gpu, over) }
+}
+
+/// A pass that clears a texture and draws on it.
+fn clearing(mut gpu: nullblood.gfx.Gpu, move label: str, texture: nullblood.gfx.Texture, move clear: Vec<f32>) -> (nullblood.gfx.TextureView, nullblood.gfx.Pass) {
+    let view = gpu.view(nullblood.gfx.ViewDesc { texture })
+    (view, gpu.pass(nullblood.gfx.PassDesc { label: move label, color_attachments: [nullblood.gfx.ColorAttachment { view, clear_value: move clear }] }))
 }
 
 priv fn Backend.rebind(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
@@ -171,7 +180,7 @@ fn storage(mut gpu: nullblood.gfx.Gpu, move label: str, words: u64) -> nullblood
     gpu.buffer(nullblood.gfx.BufferDesc { label: move label, size: words * 4, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST })
 }
 
-priv fn texture(mut gpu: nullblood.gfx.Gpu, move label: str, width: u32, height: u32, move format: str, mips: u32, more: u32 = 0) -> nullblood.gfx.Texture {
+fn texture(mut gpu: nullblood.gfx.Gpu, move label: str, width: u32, height: u32, move format: str, mips: u32, more: u32 = 0) -> nullblood.gfx.Texture {
     gpu.texture(nullblood.gfx.TextureDesc {
         label: move label, size: nullblood.gfx.Extent { width, height }, format: move format, mip_level_count: mips
         usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_COPY_DST | more
@@ -221,7 +230,7 @@ priv fn over() -> nullblood.gfx.BlendPart { nullblood.gfx.BlendPart { src_factor
 fn blending(mix: bool) -> Option<nullblood.gfx.Blend> { if mix { .Some(nullblood.gfx.Blend { color: over(), alpha: over() }) } else { .None } }
 
 /// Premultiplied alpha. A shape that adds light writes alpha 0, so both blend modes share one pipeline.
-priv fn shape_pipeline(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, format: str, vertex: str, fragment: str, mix: bool = true) -> nullblood.gfx.RenderPipeline {
+fn shape_pipeline(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, format: str, vertex: str, fragment: str, mix: bool = true) -> nullblood.gfx.RenderPipeline {
     gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
         label: "r2d shapes", layout
         vertex: nullblood.gfx.VertexState { module, entry_point: vertex.clone() }
@@ -249,6 +258,8 @@ pub fn Canvas.upload(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
     if gpu.width != c.gl.screen.width || gpu.height != c.gl.screen.height { c.gl.resize(mut gpu) }
     if c.font.fresh != CLEAN { c.new_letters(mut gpu) }
     if c.script.wanted.len() + c.script.asked.len() > 0 { c.ask_letters(mut gpu) }
+    c.ready_groups(mut gpu)
+    c.ready_plates(mut gpu)
     let total: u64 = 0
     for b in c.buckets { total += b.len() }
     c.gl.reserve(mut gpu, total / STRIDE, c.points.len() / 2)
@@ -312,6 +323,7 @@ pub fn Canvas.draw_hud(c: Canvas, mut gpu: nullblood.gfx.Gpu) {
         gpu.lens.uses |= nullblood.debug.HUD
         if !gpu.lens.hud { return }
     }
+    c.draw_groups(mut gpu)
     gpu.begin(c.gl.hud_pass)
     // The debug menu lies there.
     if gpu.lens.free[2] > 0.0 { cut(mut gpu, c.free(gpu)) }
@@ -324,20 +336,22 @@ pub fn Canvas.draw_hud(c: Canvas, mut gpu: nullblood.gfx.Gpu) {
     gpu.end()
 }
 
-priv fn Canvas.draw_layers(c: Canvas, mut gpu: nullblood.gfx.Gpu, from: u64, to: u64) {
+/// Draws the shapes of these layers that belong to one group. 0: the canvas.
+fn Canvas.draw_layers(c: Canvas, mut gpu: nullblood.gfx.Gpu, from: u64, to: u64, group: u32 = 0) {
     let starts = c.gl.starts
     for i in from..to {
         let count = starts[i + 1] - starts[i]
         if count > 0 {
             gpu.bind_at(0, c.gl.group, i.to_u32() * LAYER_BYTES)
-            let (way, done) = (WAY_ANY, 0u32)
+            let (way, own, done) = (WAY_ANY, 0u32, 0u32)
             for run in c.runs {
                 if run.layer != i { continue }
-                c.draw_run(mut gpu, i, way, done, run.first)
+                if own == group { c.draw_run(mut gpu, i, way, done, run.first) }
                 way = run.way
+                own = run.group
                 done = run.first
             }
-            c.draw_run(mut gpu, i, way, done, count)
+            if own == group { c.draw_run(mut gpu, i, way, done, count) }
         }
         if i < WORLD_LAYERS { c.draw_quads(mut gpu, i) }
     }
@@ -348,16 +362,25 @@ priv fn Canvas.draw_run(c: Canvas, mut gpu: nullblood.gfx.Gpu, i: u64, way: u32,
     if from == to { return }
     let first = c.gl.starts[i] + from
     if i >= WORLD_LAYERS {
-        gpu.use_render(c.gl.hud)
-        if way == WAY_ANY {
-            gpu.draw(4, to - from, 0, first)
-            return
+        let clip = if way >= WAY_PLATE { c.plates[(way - WAY_PLATE).to_u64()].clip } else { way }
+        if clip != WAY_ANY {
+            let part = common(c.free(gpu), c.clips[(clip - WAY_CLIP).to_u64()])
+            if part[2] == 0 || part[3] == 0 { return }
+            cut(mut gpu, part)
         }
-        let part = common(c.free(gpu), c.clips[(way - WAY_CLIP).to_u64()])
-        if part[2] == 0 || part[3] == 0 { return }
-        cut(mut gpu, part)
-        gpu.draw(4, to - from, 0, first)
-        cut(mut gpu, c.free(gpu))
+        if way >= WAY_PLATE {
+            let group = c.plates[(way - WAY_PLATE).to_u64()].layer
+            if group > 0 && c.groups[(group - 1).to_u64()].slot == 0 {
+                c.draw_layers(mut gpu, WORLD_LAYERS, LAYERS, group)
+                gpu.bind_at(0, c.gl.group, i.to_u32() * LAYER_BYTES)
+            } else {
+                c.draw_plate(mut gpu, way - WAY_PLATE, first)
+            }
+        } else {
+            gpu.use_render(c.gl.hud)
+            gpu.draw(4, to - from, 0, first)
+        }
+        if clip != WAY_ANY { cut(mut gpu, c.free(gpu)) }
         return
     }
     if way >= WAY_PLATE {

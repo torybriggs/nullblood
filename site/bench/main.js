@@ -7,6 +7,7 @@ import { CASES, late } from './late.js'
 import { alive, forget, note, pageStart } from './memory.js'
 import { PARTS, parts } from './parts.js'
 import { momentOf } from './replay.js'
+import { drop, goesOn, save, take, unfinished } from './run.js'
 import { device, hashes, heat, play, QUALITY, sample, session, visit } from './steps.js'
 import { fingers, fold, sounds, taps } from './touch.js'
 import { live, PICTURE_STEPS, pictures } from './versus.js'
@@ -19,7 +20,6 @@ const main = document.querySelector('main')
 const progress = document.querySelector('#progress')
 const stop = document.querySelector('#stop')
 const games = await (await fetch('games.json')).json()
-const KEY = 'nullblood-bench'
 const LIMIT = 40 // seconds, for a step with no `limit` of its own.
 const query = new URLSearchParams(location.search)
 const TIME = Number(query.get('time') ?? 1) // `?time=0.1` makes the long steps shorter, to test the page.
@@ -28,7 +28,6 @@ const SLICE_MS = Number(query.get('slice') ?? Infinity) * 1000 // `?slice=12` st
 const sliceFrom = Number(sessionStorage.getItem('slice') ?? Date.now()) // A step can open a new page in the same slice.
 sessionStorage.setItem('slice', sliceFrom)
 const MOST_OLD = 8
-const FRESH_MS = 10 * 60_000 // After this time, a run that stopped does not continue.
 
 // These also run at low and high. All others run at medium only, so that START needs less than 5 minutes.
 const LEVELS = ['gilt', 'knell', 'myriad', 'lamplighter', 'labpost']
@@ -200,7 +199,8 @@ function moving(ctx, win) {
   return new Promise((resolve) => win.addEventListener('pointerdown', resolve, { once: true }))
 }
 
-const save = (run) => localStorage.setItem(KEY, JSON.stringify(run))
+/** The longest time of a step in seconds. */
+const limitOf = (item, hands) => item.limit ?? (hands ? 600 : LIMIT)
 const visible = () => document.hidden && new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }))
 
 /** Sends one record. A bad network must not stop the run. The answer can have the result of Node. */
@@ -223,7 +223,7 @@ async function attempt(item, ctx) {
   let hidden = false
   const watch = () => { hidden ||= document.hidden }
   document.addEventListener('visibilitychange', watch)
-  const limit = item.limit ?? (ctx.hands ? 600 : LIMIT)
+  const limit = limitOf(item, ctx.hands)
   const late = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`no result in ${limit} s`)), limit * 1000) })
   let result
   try {
@@ -265,7 +265,7 @@ document.addEventListener('visibilitychange', () => { if (lock && !document.hidd
 
 async function execute(run) {
   const { items } = PLANS[run.plan]
-  sessionStorage.setItem(KEY, run.id)
+  take(run)
   const plan = items().filter((item) => !STEPS?.length || [item.step, item.variant, item.quality].some((name) => STEPS.includes(name)))
   const wakeLock = await keepAwake()
   main.hidden = true
@@ -286,8 +286,7 @@ async function execute(run) {
     say(item.text)
     const stopped = run.started === run.next // The page died in this step before.
     run.started = run.next
-    run.time = Date.now()
-    save(run)
+    save(run, limitOf(item, hands))
     note(`${item.step} ${item.target ?? ''} ${item.quality ?? ''}`)
     await visible()
     const record = (result) => ({
@@ -426,7 +425,7 @@ function finish(run) {
 
 function begin(plan) {
   forget()
-  const run = { id: `${new Date().toISOString().slice(0, 19).replace(/\D/g, '')}-${crypto.randomUUID().slice(0, 4)}`, plan, start: Date.now(), time: Date.now(), next: 0, rows: [] }
+  const run = { id: `${new Date().toISOString().slice(0, 19).replace(/\D/g, '')}-${crypto.randomUUID().slice(0, 4)}`, plan, start: Date.now(), next: 0, rows: [] }
   save(run)
   return execute(run)
 }
@@ -448,32 +447,20 @@ async function buttons() {
   }
 }
 
-stop.onclick = () => { localStorage.removeItem(KEY); sessionStorage.removeItem(KEY); location.replace(location.pathname) }
+stop.onclick = () => { drop(); location.replace(location.pathname) }
 
-const old = JSON.parse(localStorage.getItem(KEY) ?? 'null')
 const auto = query.get('auto') === 'wold' ? 'slumberfell' : query.get('auto') // `wold`: a link from before 2026-12-29.
-const unfinished = old && !old.done && PLANS[old.plan] && Date.now() - old.time < FRESH_MS
-// The page or the browser loaded it again: continue. A person who opens the link gets the choice.
-// Safari reports `navigate` when it starts a page that it stopped, so the tab and the time say it too.
-const sameTab = sessionStorage.getItem(KEY) === old?.id && Date.now() - old?.time < 60_000
-const again = performance.getEntriesByType('navigation')[0]?.type === 'reload' || query.has('slice') || sameTab
-if (unfinished && again) execute(old)
+const old = unfinished()
+/** A tap keeps the screen on. */
+const tap = (text, answers) => { progress.hidden = false; return ask(text, answers, keepAwake) }
+if (old && PLANS[old.plan] && (query.has('slice') || goesOn(old, performance.getEntriesByType('navigation')[0]?.type) || await tap('The test isn\'t finished yet. Tap Continue, then leave the phone alone until the page says Done.', ['Continue', 'Start over']) === 'Continue')) execute(old)
 else if (PLANS[auto]) {
   // `?auto=main` starts with no tap, for a test in Safari on the Mac. A phone needs one tap, or it can go to sleep in the test.
-  if (navigator.maxTouchPoints && await keepAwake() !== 'on') {
-    progress.hidden = false
-    await ask('Tap Start and do what the page says.', ['START'], keepAwake)
-  }
+  if (navigator.maxTouchPoints && await keepAwake() !== 'on') await tap('Tap Start and do what the page says.', ['START'])
   begin(auto)
 }
 else {
+  progress.hidden = true
   main.innerHTML = '<h1>Test this device</h1><p>Pick a test. The page plays our games and times every frame. The results go only to the computer that serves this page.</p>'
   buttons()
-  if (unfinished) {
-    const b = document.createElement('button')
-    b.className = 'more'
-    b.textContent = `Continue the test that stopped: ${PLANS[old.plan].button}, step ${old.next + 1}`
-    b.onclick = () => execute(old)
-    main.append(b)
-  }
 }

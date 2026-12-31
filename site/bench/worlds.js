@@ -110,7 +110,8 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 /**
  * The player walks through `count` places of `labplaces`, `seconds` for each. A place comes before the player is there and goes after that.
  * `rounds`: the memory each time that all kinds of places came and went one time more. `joins`: from the first work on a place until the
- * last place is gone, the longest time between two frames, the longest work of one frame, when the place was complete, and when its sound was here. `sound` is the state of
+ * last place is gone, the longest time between two frames, the longest work of one frame, the longest time in `fetch` in one frame, the most
+ * downloads that started in one frame, when the place was complete, and when its sound was here. `sound` is the state of
  * the sound: a browser that waits for a touch has no sound here. `use(round)` can look at the process.
  */
 export async function places(count, seconds, use) {
@@ -123,15 +124,24 @@ export async function places(count, seconds, use) {
     const { nullblood, win } = session, { audio } = nullblood
     await Promise.race([audio.start().catch(() => {}), sleep(1000)])
     nullblood.tune('speed', 48 / seconds)
-    const real = win.requestAnimationFrame
+    const real = win.requestAnimationFrame, download = win.fetch
+    let inside = false
+    win.fetch = (...all) => {
+      const from = win.performance.now(), answer = download.apply(win, all), ms = win.performance.now() - from, mine = frames.at(-1)
+      if (mine) { mine.fetches++; mine.fetchMs += ms; if (!inside) mine.work += ms } // The host starts some of them after the callback, in the same frame.
+      return answer
+    }
     win.requestAnimationFrame = (callback) => real.call(win, (now) => {
-      const from = win.performance.now()
+      const last = frames.at(-1), from = win.performance.now()
+      if (last?.at !== now) frames.push({ at: now, work: 0, fetchMs: 0, fetches: 0 }) // The host waits for a frame too when it loads a picture.
+      const mine = frames.at(-1)
+      inside = true
       callback(now)
-      const work = win.performance.now() - from, last = frames.at(-1)
-      if (last?.at === now) last.work += work; else frames.push({ at: now, work }) // The host waits for a frame too when it loads a picture.
+      inside = false
+      mine.work += win.performance.now() - from
       if (last && now - last.at > 45) long.push({ ms: round(now - last.at), at: now, tick: nullblood.state().tick, round: rounds.length + 1, workBefore: round(last.work) })
     })
-    const first = lines.length, limit = performance.now() + (count + 3) * seconds * 1500
+    const first = lines.length, limit = performance.now() + (count + 3) * Math.max(seconds, 1) * 1500 // A place needs 0.7 s to load.
     for (let i = first; rounds.length < count / KINDS;) {
       if (performance.now() > limit) throw Error(`only ${rounds.length} rounds: ${JSON.stringify(lines.slice(-4))}`)
       await sleep(20)
@@ -143,12 +153,13 @@ export async function places(count, seconds, use) {
       rounds.push({ wasmMb: mb(m.wasm), gpuMb: mb(m.gpu), objects: m.objects, peakMb: mb(m.peak), soundMb: heard?.bytes && mb(heard.bytes), gaps: heard?.gaps, jumps: heard?.jumps, process: await use?.(rounds.length) })
     }
     win.requestAnimationFrame = real
+    win.fetch = download
     const at = (what, n) => lines.find((l) => l.what === what && l.n === n)?.at
     const joins = []
     for (let n = 1; n < count; n++) {
       const [from, to, ready, sounds] = [at('begins', n), at('goes', n - 1), at('ready', n), at('sounds', n)], part = frames.filter((f) => f.at >= from - 20 && f.at <= to + 40)
       if (!part.length) continue // It came before the measurement.
-      joins.push({ longestMs: round(Math.max(...part.slice(1).map((f, i) => f.at - part[i].at))), workMs: round(Math.max(...part.map((f) => f.work))), readyMs: ready && round(ready - from), soundMs: sounds && round(sounds - from), late: !ready || ready > from + seconds * 600 })
+      joins.push({ longestMs: round(Math.max(...part.slice(1).map((f, i) => f.at - part[i].at))), workMs: round(Math.max(...part.map((f) => f.work))), fetchMs: round(Math.max(...part.map((f) => f.fetchMs))), fetches: Math.max(...part.map((f) => f.fetches)), readyMs: ready && round(ready - from), soundMs: sounds && round(sounds - from), late: !ready || ready > from + seconds * 600 })
     }
     // What came in the time from 100 ms before a long frame until its end: the steps of the places, and the files.
     const files = win.performance.getEntriesByType('resource').map((r) => ({ name: r.name.split('/').at(-1), at: r.responseEnd }))

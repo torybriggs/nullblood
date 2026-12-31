@@ -224,14 +224,57 @@ let far = c.load_plate(mut g, "cave.webp", 1280, 720)              // one time, 
 // In each `draw`, before the ground:
 c.parallax[0] = 0.14
 c.on(0)
-c.plate(far, 0.0, 0.0, 32.0, 18.0, nullblood.r2d.Style {}, 24.0)       // the middle, the size, and how far its border goes on
+c.plate(far, 0.0, 0.0, 32.0, 18.0, nullblood.r2d.Style {}, past: 24.0) // the middle, the size, and how far its border goes on
 ```
 
-- `fill` of the style multiplies its colors. A layer has its place in the order of the calls. World layers only.
+- `fill` of the style multiplies its colors. A layer has its place in the order of the calls.
 - With a parallax of `k`, the picture needs the size view + (room - view) · `k`. Else a border shows. `past` hides it on a tall screen.
 - Keep it light and with low contrast where the hero is. Draw a dark gradient over its high part, so that beams of light show.
 - One of 1280 x 720 is 30 KB as WebP and 3.7 MB of GPU memory. `far.free(mut g)` gives it back. To load one
   during play, add `true` after the size: the game does not wait for the file, and the plate shows when it is there. Example: `games/heartstitch/art/vista.blood`.
+
+## A picture in the HUD
+
+A portrait, a map or a card is a plate too. It works in a 2D game and over a 3D scene.
+
+```blood open
+let c = nullblood.r2d.Canvas.open(mut g, nullblood.r2d.Atlas.new(64), true)   // true: over a 3D scene
+let face = c.load_plate(mut g, "face.webp", 192, 192)
+// In each `draw`:
+c.hud()
+c.plate(face, 80.0, 80.0, 96.0, 96.0, nullblood.r2d.Style {}, round: 16.0)      // the middle, the size and the corners, in points
+```
+
+- `round` is the radius of the corners. The border is smooth. `push`, `clip` and `fade_hud` work as with a shape, and so does the order of the calls.
+- `fill` multiplies the colors, and its alpha fades the picture: `nullblood.r2d.Style.of(nullblood.r2d.WHITE.alpha(0.5))`.
+- Make the file about as large as it is on the screen: 96 points are 192 pixels, because the canvas has at most 2 pixels for each point. A plate has no smaller copies of itself, so a file more than two times too large flickers when it moves.
+- Memory is 4 bytes for each pixel of the file: 0.15 MB for this one. For very many small pictures, use the atlas (`assets.md`).
+- A picture with a transparent part keeps the color of its edge there too. If that part is black, the edge gets a dark line. Many tools make it black: `cwebp -exact` does not.
+- To load a picture when a menu opens, add `true` after the size. The plate is clear until the file is there. `g.result(face.came)` gives one word when it comes, and your fade can start then.
+- `c.plate_of(mut g, view)` makes a plate from a texture that your own passes draw. Multiply the alpha into its colors, and use a format that
+  a sampler can filter. After you make the texture again, make the plate again too. The picture of an `Eye` of `r3d` does not go here: it is light, with no tone curve.
+
+## A part of the HUD that fades as one
+
+If you give each shape of a card a lower alpha, the shapes behind show through the ones in front. A group fades like one flat picture.
+
+```blood draw
+let show = std.f32.min(w.t.to_f32() * nullblood.DT, 1.0)
+p.c.hud()
+p.c.group(mut g, show)                                                  // 0 is clear, 1 is whole
+p.c.round_rect(180.0, 120.0, 240.0, 120.0, 16.0, nullblood.r2d.Style.of(nullblood.r2d.INK))
+let _ = p.c.text("A CARD", 90.0, 130.0, nullblood.r2d.Type { size: 28.0 })
+p.c.ungroup()
+```
+
+- Call it in each frame, also at 0 and at 1. Then its pipeline compiles before the first fade.
+- At 1 the shapes draw on the canvas, and at 0 nothing draws. Neither has a layer.
+- Between 0 and 1 the group has a layer as large as the canvas: 4 bytes for each pixel, 8.3 MB at 1920 x 1080. The engine frees it 300 frames after
+  the last fade. Two groups that fade at the same time have two layers, so put one group around the whole menu.
+- A plate, a text and a `clip` work in a group. It lies on the layer of the HUD where it begins. A group in a group is not possible.
+- The layer took 0.01 to 0.03 ms of GPU time at 1902 x 1074 on an M3 Max, in WebKit, with two runs. A phone is calculated, not measured: 0.02 to 0.14 ms.
+- `fade_hud` weakens the group as one shape. So the pause menu can fade the HUD while your card is open. Call `ungroup` before `g.pause.draw`.
+- Shapes that add light (`blend: .Add`) can look a little darker or brighter at 1 than just below it, because the layer cannot hold more than white.
 
 ## Images and crowds
 

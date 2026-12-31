@@ -84,7 +84,8 @@ The seed or your level text makes the world again at each start. The save needs 
 
 - One picture of 1024 x 1024 takes 4 MB on the graphics card, and the page keeps a second copy of about the same size. A few small pictures that
   repeat cost the same in a world of any size. A large picture of its own for each place is what fills a phone, long before the tiles do.
-- Load the pictures that you always need in `View.open`. For pictures that come and go in play, use `nullblood.gfx.Shelf`, as in the next part.
+- Load the pictures that you always need in `View.open`. For pictures that come and go in play, use `nullblood.gfx.Shelf`, as in the next part. Don't
+  call `g.load_image` during play: the game stands still until that file is there.
 - In 3D, a mesh for each piece of land is the simple way, and it's fine up to about 1 km. For more, use `nullblood.land`: it keeps one number for each
   square meter, and a land 2 km wide starts in a quarter of a second.
 - A `Forest` draws every tree up to the horizon unless you set `forest.reach` in meters. Set it where the haze hides the trees. In a land 8 km wide,
@@ -133,8 +134,8 @@ fn leave(r: Room, mut s: nullblood.r3d.Scene, mut shelf: nullblood.gfx.Shelf) {
 
 - Let the place of the player in `World` decide what loads and what goes, and never let `World` wait for `ready`. A slow phone would then play a
   different game from a fast one. `ready` is only for the picture and the sound. If a player can arrive too early, make the way there longer.
-- The engine spreads the upload over frames: at most 1 MB of meshes and one picture of 1024 x 1024 in each. The work of making a shape is yours to
-  spread, so make one or two in a frame.
+- The engine spreads the load over frames: it starts one download of a picture, and sends at most 1 MB of meshes and one picture of 1024 x 1024, in
+  each. So you can ask for all the pictures of a place at once. The work of making a shape is yours to spread, so make one or two in a frame.
 - Overlap the two places. Load the next one well before the door, and free the last one a few steps after it.
 - The engine drops its own copy of a mesh as soon as the GPU has it, so there's no long list of points that grows and doubles. But a page never
   gives memory back: it keeps the most it ever needed. So what counts is how much you make in one frame, and that includes `open`. In the walk
@@ -155,9 +156,13 @@ fn leave(r: Room, mut s: nullblood.r3d.Scene, mut shelf: nullblood.gfx.Shelf) {
 
 `games/labplaces` does all of this with places of 13 pictures, 0.94 million triangles and a minute of sound each. We walked through 30 of them, 1.7
 seconds for each, on the same laptop. A new place was complete after 0.7 seconds. The memory was the same after each round, about 300 MB with two
-places loaded. Chrome dropped no frame. In Safari's engine the longest frame at a door was usually about 27 ms, and 41 ms at worst.
+places loaded. In a faster walk, 0.8 seconds for each place, neither Chrome nor Safari's engine dropped a frame, and the longest one took 21 ms.
+Safari used to stop at the doors to decode the pictures. The engine now does that work in the background.
 One door took 0.27 seconds, once in ten runs, and we never found out why, so walk through your own doors in Safari.
-We haven't measured it on a phone yet.
+
+On a modern iPhone the same walk also had each place complete after 0.7 seconds, and the memory stayed the same: 221 MB on the GPU and 64 MB for the
+game. But one frame at most doors took about 45 ms. We think that's the 13 downloads that started in it, so the engine now starts one per frame. We
+haven't measured that on a phone yet.
 
 ## Ground made while the player walks
 

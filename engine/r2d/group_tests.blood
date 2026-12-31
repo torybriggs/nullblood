@@ -1,0 +1,95 @@
+namespace nullblood.r2d
+
+priv fn Canvas.frame_with(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+    gpu.clear()
+    c.begin(gpu, Camera {})
+    c.hud()
+    c.circle(10.0, 10.0, 5.0, Style {})
+    c.group(mut gpu, alpha)
+    c.circle(20.0, 10.0, 5.0, Style {})
+    c.on(2)
+    c.clip(Area { x: 0.0, y: 0.0, w: 50.0, h: 50.0 })
+    c.circle(30.0, 10.0, 5.0, Style {})
+    c.unclip()
+    c.ungroup()
+    c.circle(40.0, 10.0, 5.0, Style {})
+}
+
+priv fn alpha_of(c: Canvas, layer: u64, n: u64) -> f32 { halves(c.buckets[layer][n * STRIDE + 7]).1 }
+
+test "a group that fades is one plate, and the fade of the HUD weakens it one time" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    c.frame_with(mut gpu, 0.5)
+    c.fade_hud(0.5)
+    c.end_over(mut gpu)
+    // Its own shapes stay whole. The plate, the shape before it and the one after it are on the canvas.
+    let own = WORLD_LAYERS
+    assert alpha_of(c, own, 0) == 0.5 && alpha_of(c, own, 1) == 1.0 && alpha_of(c, own, 2) == 0.25 && alpha_of(c, own, 3) == 0.5
+    assert alpha_of(c, own + 2, 0) == 1.0
+    assert c.plates.len() == 1 && c.gl.group_layers.len() == 1
+    // First the layer: two shapes, the second one in its clip. Then the canvas: the shape, the plate, the shape.
+    assert shown(gpu) == [1u32, 4, 0, 2, 3]
+}
+
+test "a group at 1 draws directly, one at 0 draws nothing, and both have no layer" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    c.frame_with(mut gpu, 1.0)
+    c.end_over(mut gpu)
+    // The shape before it, its two shapes at its place, the shape after it. Shape 2 is the plate.
+    assert shown(gpu) == [0u32, 1, 4, 3] && c.gl.group_layers.len() == 0
+    // The pipeline is there before the first fade.
+    assert c.gl.plate_pipe is .Some(pipe) && pipe.hud is .Some
+    c.frame_with(mut gpu, 0.0)
+    c.end_over(mut gpu)
+    assert shown(gpu) == [0u32, 2] && c.plates.len() == 0 && c.gl.group_layers.len() == 0
+}
+
+test "a whole group is one picture too when the menu fades the HUD" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    c.frame_with(mut gpu, 1.0)
+    c.fade_hud(0.5)
+    c.end_over(mut gpu)
+    assert shown(gpu) == [1u32, 4, 0, 2, 3] && alpha_of(c, WORLD_LAYERS, 1) == 1.0 && alpha_of(c, WORLD_LAYERS, 2) == 0.5
+    c.frame_with(mut gpu, 1.0)
+    c.fade_hud(0.0)
+    c.end_over(mut gpu)
+    assert shown(gpu).len() == 0
+}
+
+test "the layer of a group goes away some seconds after the last fade, and with another size of the canvas" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    for alpha in [0.5f32, 1.0] { c.frame_with(mut gpu, alpha); c.end_over(mut gpu) }
+    assert c.gl.group_layers.len() == 1
+    for _ in 1..LAYER_STAYS { c.frame_with(mut gpu, 1.0); c.end_over(mut gpu) }
+    assert c.gl.group_layers.len() == 0
+    c.frame_with(mut gpu, 0.5)
+    c.end_over(mut gpu)
+    c.resize(mut gpu)
+    assert c.gl.group_layers.len() == 0
+}
+
+test "a game with no group and no plate makes nothing for them" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = Canvas.open(mut gpu, Atlas.new(64), true)
+    c.begin(gpu, Camera {})
+    c.hud()
+    c.circle(10.0, 10.0, 5.0, Style {})
+    c.end_over(mut gpu)
+    assert c.gl.plate_pipe is .None && c.gl.group_layers.len() == 0
+}
+
+/// The first shape of each draw.
+priv fn shown(gpu: nullblood.gfx.Gpu) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let at: u64 = 0
+    while at < gpu.words.len() {
+        let head = gpu.words[at]
+        if (head & 255) == 12 { found.push(gpu.words[at + 4]) }
+        at += (head >> 8).to_u64()
+    }
+    found
+}

@@ -1,9 +1,8 @@
-/// A plate is one large painted picture behind a game, with its own texture. So it takes no room in the atlas, and a game can have some.
+/// A plate is one picture with its own texture: a painting behind a game, or a card in the HUD. So it takes no room in the atlas.
 ///
 ///     let far = c.load_plate(mut gpu, "cave.webp", 1152, 864)                      // one time, in `open`
 ///     c.parallax[1] = 0.14; c.on(1); c.plate(far, 0.0, 8.0, 24.0, 18.0, Style {})  // the middle, then the size, in units
-///
-/// Outside of its size the texels of its border continue for `past` units. So a tall screen has no empty strip.
+///     c.hud(); c.plate(face, 80.0, 80.0, 96.0, 96.0, Style {}, round: 16.0)        // in points
 namespace nullblood.r2d
 
 /// The numbers of the plates of a frame start here, far after those of the meshes.
@@ -16,15 +15,40 @@ pub struct Plate {
     group: nullblood.gfx.BindGroup
     /// With `late`: `gpu.result(plate.came)` gives one word when the picture is there. A fade can start then.
     pub came: nullblood.gfx.Readback = nullblood.gfx.Readback { id: 0 }
+    /// The colors have their alpha in them.
+    mixed: bool = false
 }
 
-struct PlatePipe { layout: nullblood.gfx.BindLayout, pipeline: nullblood.gfx.RenderPipeline }
+/// How a plate ends. Give one field by its name, at the end of the call: `round: 16.0`.
+@derive(Copy)
+pub struct Border {
+    /// The texels of its border continue for so many units. So a tall screen has no empty strip.
+    pub past: f32 = 0.0
+    /// The radius of its corners.
+    pub round: f32 = 0.0
+}
+
+/// How the shader reads the picture: colors beside their alpha, colors with their alpha in them, or the pixels of the layer of a group.
+const PLATE_FILE: u32 = 0
+const PLATE_MIXED: u32 = 1
+const PLATE_LAYER: u32 = 2
+
+/// A plate in a frame. `clip` is a way of the HUD. `layer` is the number of a group, and then its layer is the picture.
+struct Placed { picture: nullblood.gfx.BindGroup, layer: u32, hud: bool, clip: u32 }
+
+/// Each of the two pipelines exists only in a game that needs it.
+@derive(Copy)
+struct PlatePipe {
+    layout: nullblood.gfx.BindLayout
+    all: nullblood.gfx.PipelineLayout
+    module: nullblood.gfx.Shader
+    world: Option<nullblood.gfx.RenderPipeline> = .None
+    hud: Option<nullblood.gfx.RenderPipeline> = .None
+}
 
 /// Asks for `games/<name>/assets/<file>`. The page waits for it. The file gets the size `w` × `h`.
 /// `late` is for a call during play: the game goes on, and the plate is clear until its picture is there.
-pub fn Canvas.load_plate(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, file: str, w: u32, h: u32, late: bool = false) -> Plate
-    requires !c.gl.over
-{
+pub fn Canvas.load_plate(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, file: str, w: u32, h: u32, late: bool = false) -> Plate {
     if c.gl.plate_pipe is .None { c.gl.plate_pipe = .Some(PlatePipe.make(mut gpu, c.gl.layout)) }
     let .Some(pipe) = c.gl.plate_pipe else { return Plate { texture: nullblood.gfx.Texture { id: 0 }, group: nullblood.gfx.BindGroup { id: 0 } } }
     let texture = gpu.texture(nullblood.gfx.TextureDesc {
@@ -35,43 +59,70 @@ pub fn Canvas.load_plate(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, file: str, w
     Plate { came, texture, group: gpu.bind_group("r2d plate", pipe.layout, [nullblood.gfx.Bind.view(0, gpu.view(nullblood.gfx.ViewDesc { texture }))]) }
 }
 
-/// Gives the memory of the picture back.
+/// A plate from a texture that the game draws itself, with its alpha multiplied into its colors. The texture stays yours.
+/// After you make it again, for example in `resize`, make the plate again too.
+pub fn Canvas.plate_of(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, view: nullblood.gfx.TextureView) -> Plate {
+    let pipe = c.gl.plate_pipe ?? PlatePipe.make(mut gpu, c.gl.layout)
+    c.gl.plate_pipe = .Some(pipe)
+    Plate { mixed: true, texture: nullblood.gfx.Texture { id: 0 }, group: gpu.bind_group("r2d plate", pipe.layout, [nullblood.gfx.Bind.view(0, view)]) }
+}
+
+/// Gives the memory of a loaded picture back.
 pub fn Plate.free(p: Plate, mut gpu: nullblood.gfx.Gpu) {
+    if p.texture.id == 0 { return }
     let _ = gpu.result(p.came)
     gpu.destroy_texture(p.texture)
 }
 
-/// Draws a plate on the current world layer with its middle at (x, y). From the style it takes `fill`, which multiplies the colors.
-/// It does not draw in the HUD.
-pub fn Canvas.plate(mut c: Canvas, p: Plate, x: f32, y: f32, w: f32, h: f32, s: Style, past: f32 = 0.0) {
-    if c.base != 0 { return }
+/// Draws a plate of this canvas on the current layer with its middle at (x, y). From the style it takes `fill`, which multiplies the colors.
+/// A plate in the HUD has a smooth border, one in the world only with `round`, so that tiles have no gap.
+pub fn Canvas.plate(mut c: Canvas, p: Plate, x: f32, y: f32, w: f32, h: f32, s: Style, border: Border = Border {})
+    requires border.past == 0.0 || border.round == 0.0
+{
+    if w <= 0.0 || h <= 0.0 { return }
+    c.put_plate(p.group, 0, x, y, w, h, s.fill, border, if p.mixed { PLATE_MIXED } else { PLATE_FILE })
+}
+
+fn Canvas.put_plate(mut c: Canvas, picture: nullblood.gfx.BindGroup, layer: u32, x: f32, y: f32, w: f32, h: f32, fill: Color, border: Border, kind: u32) {
     c.push(x, y)
     let f = c.frame
     c.pop()
     let n = c.plates.len().to_u32()
     c.turn_to(WAY_PLATE + n)
-    c.plates.push(p)
+    c.plates.push(Placed { picture, layer, hud: c.base != 0, clip: c.clipped })
     append(mut c.buckets[c.layer], [
-        f.x.to_bits(), f.y.to_bits(), half2(w * 0.5, h * 0.5), half2(f.ax, f.ay), half2(f.bx, f.by), 0, half2(s.fill.r, s.fill.g), half2(s.fill.b, s.fill.a)
-        half2(past, 0.0), 0, 0, 0, 0, 0, 0, 0
+        f.x.to_bits(), f.y.to_bits(), half2(w * 0.5, h * 0.5), half2(f.ax, f.ay), half2(f.bx, f.by), 0, half2(fill.r, fill.g), half2(fill.b, fill.a)
+        half2(border.past, std.num.min(border.round, std.num.min(w, h) * 0.5)), 0, 0, 0, 0, 0, 0, kind
     ])
 }
 
-fn Canvas.draw_plate(c: Canvas, mut gpu: nullblood.gfx.Gpu, n: u32, at: u32) {
+/// Makes the pipelines that the plates need. `load_plate` made the shader, so a game with no plate does not load its text.
+/// A canvas over a 3D picture has them only in its HUD, and then no menu waits for one.
+fn Canvas.ready_plates(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
     let .Some(pipe) = c.gl.plate_pipe else { return }
-    gpu.use_render(pipe.pipeline)
-    gpu.bind(1, c.plates[n.to_u64()].group)
+    let over = c.gl.over
+    if pipe.world is .None && !over { pipe.world = .Some(shape_pipeline(mut gpu, pipe.all, pipe.module, HDR, "vs", "fs")) }
+    if pipe.hud is .None && (over || c.grouped || c.plates.any { p => p.hud }) {
+        let hud = shape_pipeline(mut gpu, pipe.all, pipe.module, nullblood.gfx.CANVAS_FORMAT, "vs", "fs")
+        pipe.hud = .Some(hud)
+        // The game can stop the compiler during play (`Gpu.compile_rest`).
+        if c.grouped { gpu.need(hud) }
+    }
+    c.gl.plate_pipe = .Some(pipe)
+}
+
+fn Canvas.draw_plate(c: Canvas, mut gpu: nullblood.gfx.Gpu, n: u32, at: u32) {
+    let one = c.plates[n.to_u64()]
+    let .Some(pipe) = c.gl.plate_pipe else { return }
+    let .Some(way) = if one.hud { pipe.hud } else { pipe.world } else { return }
+    gpu.use_render(way)
+    gpu.bind(1, if one.layer > 0 { c.gl.group_layers[(c.groups[(one.layer - 1).to_u64()].slot - 1).to_u64()].picture } else { one.picture })
     gpu.draw(4, 1, 0, at)
 }
 
-priv fn PlatePipe.make(mut gpu: nullblood.gfx.Gpu, main: nullblood.gfx.BindLayout) -> PlatePipe {
+fn PlatePipe.make(mut gpu: nullblood.gfx.Gpu, main: nullblood.gfx.BindLayout) -> PlatePipe {
     let layout = gpu.bind_layout("r2d plate", [nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float")])
-    let module = gpu.shader("r2d plate", PLATE_WGSL.clone())
-    PlatePipe { layout, pipeline: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
-        label: "r2d plate", layout: gpu.pipeline_layout([main, layout]), vertex: nullblood.gfx.VertexState { module }
-        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: HDR.clone(), blend: blending(true) }] })
-        primitive: nullblood.gfx.Primitive { topology: "triangle-strip" }
-    }) }
+    PlatePipe { layout, all: gpu.pipeline_layout([main, layout]), module: gpu.shader("r2d plate", PLATE_WGSL.clone()) }
 }
 
 /// The structs and the bindings of group 0 match those of the shapes.
@@ -82,18 +133,30 @@ struct Inst { pos: vec2f, ext: u32, ax: u32, by: u32, bits: u32, fill: vec2u, pa
 @group(0) @binding(2) var<storage, read> insts: array<Inst>;
 @group(0) @binding(4) var smooth_sampler: sampler;
 @group(1) @binding(0) var picture: texture_2d<f32>;
-struct Varying { @builtin(position) clip: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) fill: vec4f }
+struct Varying {
+    @builtin(position) clip: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) fill: vec4f,
+    // Half of the size, the radius of the corners, and the pixels for each unit: 0 without a smooth border.
+    @location(2) @interpolate(flat) box: vec4f, @location(3) @interpolate(flat) kind: u32
+}
 @vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Varying {
     let i = insts[id];
     let size = unpack2x16float(i.ext);
-    let p = (vec2f(f32(v & 1), f32(v >> 1)) * 2 - 1) * (size + unpack2x16float(i.past.x).x);
-    let w = i.pos + unpack2x16float(i.ax) * p.x + unpack2x16float(i.by) * p.y;
-    return Varying(vec4f(layer.m.xy * w.x + layer.m.zw * w.y + layer.t, 0, 1), vec2f(0.5) + p / size * vec2f(0.5, -0.5), vec4f(unpack2x16float(i.fill.x), unpack2x16float(i.fill.y)));
+    let ax = unpack2x16float(i.ax); let by = unpack2x16float(i.by);
+    let past = unpack2x16float(i.past.x);
+    let px = select(0.0, layer.px * sqrt(abs(ax.x * by.y - ax.y * by.x)), past.x == 0 && (past.y > 0 || layer.up < 0));
+    let p = (vec2f(f32(v & 1), f32(v >> 1)) * 2 - 1) * (size + select(past.x, 0.5 / px, px > 0));
+    let w = i.pos + ax * p.x + by * p.y;
+    return Varying(vec4f(layer.m.xy * w.x + layer.m.zw * w.y + layer.t, 0, 1), vec2f(p.x, -p.y * layer.up), vec4f(unpack2x16float(i.fill.x), unpack2x16float(i.fill.y)), vec4f(size, past.y, px), i.p.y);
 }
 @fragment fn fs(v: Varying) -> @location(0) vec4f {
+    if (v.kind == 2) { return textureLoad(picture, vec2u(v.clip.xy), 0) * v.fill.a; }
     let half_texel = 0.5 / vec2f(textureDimensions(picture));
-    let c = textureSampleLevel(picture, smooth_sampler, clamp(v.uv, half_texel, 1 - half_texel), 0);
-    let a = c.a * v.fill.a;
-    return vec4f(c.rgb * v.fill.rgb * a, a);
+    let c = textureSampleLevel(picture, smooth_sampler, clamp(0.5 + 0.5 * v.p / v.box.xy, half_texel, 1 - half_texel), 0);
+    var a = v.fill.a;
+    if (v.box.w > 0) {
+        let q = abs(v.p) - v.box.xy + v.box.z;
+        a *= saturate(0.5 - (length(max(q, vec2f(0))) + min(max(q.x, q.y), 0) - v.box.z) * v.box.w);
+    }
+    return vec4f(c.rgb * v.fill.rgb * select(c.a, 1, v.kind == 1), c.a) * a;
 }
 "

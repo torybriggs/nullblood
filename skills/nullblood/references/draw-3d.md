@@ -170,7 +170,9 @@ What they cannot do:
   ground has a line.
 - A hidden line is over glass, water, smoke and particles, and the fog does not cover it. Only what a game draws at the moment `Over` can cover it, at quality 2 and 3.
   A group with both lines also shows its usual line over glass and water in front of it. The picture of a second camera has no hidden lines.
-- Each line draws the mesh of the group again, and a hidden line does it two or three times. For eight large figures that matters: give the line only to those who need it now.
+- Each line draws the mesh of the group again, and a hidden line does it two or three times. On a modern iPhone at medium, the hidden line of one hero (30,000 triangles)
+  costs too little to measure. The lines of that hero and eight enemies (25,000 triangles each) add 0.16 ms to a picture of 2.76 ms. So give a line to the figures that
+  need it now, and not to a whole crowd. The numbers: "Lines" in `docs/r3d.md`.
 
 ## A second camera: split screen, map, mirror
 

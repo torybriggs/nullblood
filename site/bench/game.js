@@ -88,26 +88,28 @@ async function openOnce(name, query, prepare) {
   const loaded = new Promise((resolve) => { frame.onload = resolve })
   frame.src = `/${name}/index.html?${query}`
   document.body.append(frame)
-  let messages = []
+  const messages = []
   const logs = []
   const devices = []
   const marks = {} // ms since the start of the game page.
   const objects = []
   const sounds = []
   let memory
-  /** Frees all that the game made. The browser would free some of it only when it collects the old page. */
+  /**
+   * The game leaves first. It would draw one more frame with things that are gone, and its last record would call that a fault of the game.
+   * Then all that it made goes away. The browser would free some of it only when it collects the old page.
+   */
   const close = async () => {
     note(`${name}?${query}: close`)
-    messages = [] // `destroy` makes the game report a lost device. That is not a fault of the game.
     const win = frame.contentWindow
     if (win?.nullblood) remember(win.nullblood)
-    for (const sound of sounds) sound.close().catch(() => {})
-    memory?.free()
-    for (const device of devices.splice(0)) device.destroy()
-    // The game goes away with its document. A frame that is only removed can keep the document alive.
+    // A frame that is only removed can keep the document alive.
     const empty = new Promise((resolve) => { frame.onload = resolve; setTimeout(resolve, 500) })
     frame.src = 'about:blank'
     await empty
+    for (const sound of sounds) sound.close().catch(() => {})
+    memory?.free()
+    for (const device of devices.splice(0)) device.destroy()
     frame.remove()
   }
   try {

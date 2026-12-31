@@ -17,7 +17,7 @@ c.circle(x, y, r, nullblood.r2d.Style.neon(GOLD.times(2.0), 20.0))        // mor
 c.push(x, y, turn, squash, stretch); c.polygon([..], style); c.pop()  // also ellipse ring arc line taper ngon star path
 c.sprite(coin, x, y, w, h, nullblood.r2d.Style { flash: 0.5, edge: WHITE })
 c.crowd(mut gpu, w.bullets, [nullblood.r2d.Look { image: coin, ink: GOLD.ink() }], .Add)   // very many sprites
-c.plate(far, x, y, w, h, nullblood.r2d.Style {}, 24.0)                    // a painting from c.load_plate, behind the game
+c.plate(far, x, y, w, h, nullblood.r2d.Style {}, past: 24.0)              // a painting from c.load_plate, behind the game. In the HUD: a card, `round: 16.0`
 c.light(nullblood.r2d.Light { x, y, radius: 250.0, size: 4.0, height: 32.0, color: GOLD.times(2.0) })
 c.block_rect(x, y, w, h)                                              // it stops light. Also block_circle, block_line
 c.seep = 1.0                                                          // light fades that far into a blocker. 0: it ends at its border
@@ -25,6 +25,7 @@ c.ambient = NIGHT; c.air = 0.05                                       // base li
 c.post = nullblood.post.Settings { agx: false, bloom: 0.2, vignette: 0.5 }
 c.hud()                                                               // the next shapes are the HUD; c.safe has the insets
 c.clip(nullblood.r2d.Area { x, y, w, h })                                 // the next shapes of the HUD only show in it, until c.unclip()
+c.group(mut gpu, show); card(mut c); c.ungroup()                      // a part of the HUD that fades as one picture
 let width = c.text("NULLBLOOD", x, y, nullblood.r2d.Type { size: 40.0, weight: 0.06, track: 0.2, align: .Center })
 c.number(score, x, y, nullblood.r2d.Type {})                              // no allocation
 c.text_fit("NOUVEAU RECORD", x, y, room, t)                           // one line that gets smaller to fit

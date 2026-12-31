@@ -260,6 +260,17 @@ a menu. Examples: `games/labford` (map and split screen) and
 - `set_line` is one more draw call, and two in a scene with a prepass. `set_hidden_line` is two more, and three if a lower `rank` comes after it. A cover is one more. A group with both lines draws its usual line once more at the end, so glass or water in front of the group does not tint that line.
 - The hidden lines come last in the scene pass if the scene has no prepass (quality 0 and 1). With a prepass (quality 2 and 3, and `open(mut gpu, true)`) they have a pass of their own on a copy of the depth, before the TAA. There, effects of the stage `Over` draw after them and can cover them.
 - A scene with no line makes no pipeline, buffer or image for it.
+- What hidden lines cost on a modern iPhone, in Safari, in ms for one picture at 1902 x 1074. Measured on 2026-12-31 with `games/lablines` of commit c960b48b, in one visit.
+  The ways took turns, and each number is the middle of 6 values. The figures stand behind walls:
+
+  | Quality | No line | A hero, 30,000 triangles | The hero and eight enemies of 25,000 |
+  | --- | ---: | ---: | ---: |
+  | 1 medium | 2.76 | 2.77 | 2.92 |
+  | 0 low | 2.57 | 2.58 | 2.70 |
+
+  The 6 values of one way differ by up to 0.11 ms, so the line of one hero is too small to measure. A hero under leaves takes 3.19 ms with no line, 3.20 with the line and
+  3.18 with `set_cover` at medium: also no difference. The pictures were drawn one after the other with no pause. In a game that runs at 60 pictures a second the
+  phone lowers the clock of its GPU, so the same work takes more ms there. Later repairs of the lines are not in this commit. One of them can add one draw to the hero.
 - How to use them, and what they cannot do: `skills/nullblood/references/draw-3d.md`. Example with each hard case: `games/lablines`.
 
 ## What each level draws

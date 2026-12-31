@@ -155,7 +155,7 @@ stop: it is in `.build/lint.txt`. Read it and decide. A test of `nullblood.no_al
 | `undeclared_dep` for `math` | `Dep { name: "math", source: .Blood, caps: [] }` in `package.blood`, as in the starter |
 | `trait_impl: no impl of std.Eq` | `@derive(Eq)` |
 | `invalid_copy` | A struct with a `Vec` or a `str` cannot be `Copy` |
-| `unsupported_type: ... (or labeled call argument)` | Arguments have no names: `f(x, true)` |
+| `unsupported_type: ... (or labeled call argument)` | Arguments have no names: `f(x, true)`. Only the fields of a struct that comes last do: `c.plate(.., style, round: 16.0)` |
 | `unsupported_type: A names its fields` | Two or more named fields use braces: `.A { x: 1.0, y: 2.0 }` |
 | `invalid_inout_argument` | A method that changes its value needs a named one: `let r = make()`, then `r.next()` |
 | `unsupported closure` in a `let` | A closure that uses a local goes directly into a call. For a helper write a `fn` with parameters. One that uses no local needs its type: `let f: fn(u64) -> u64 = { x => x + 1 }` |

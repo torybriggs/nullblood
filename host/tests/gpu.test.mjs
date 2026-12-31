@@ -451,12 +451,14 @@ test('a late picture does not stop the game, takes a part of each frame, and lea
   const name = (word) => { const b = new TextEncoder().encode(word.padEnd(8, ' ').trim()); const w = new Uint32Array(2); new Uint8Array(w.buffer).set(b); return [b.length, ...w] }
   const late = (id, texture, layer, word) => [(9 << 8) | 26, id, texture, layer, 0, 0, ...name(word)]
   const run = (...c) => { const u = new Uint32Array(c.flat()); host.run(u.buffer, 0, u.length, 0, 0) }
-  const next = async () => { for (const f of frames.splice(0)) f(); await settle(); await settle() }
+  const next = async () => { await settle(); for (const f of frames.splice(0)) f(); await settle(); await settle() }
   host.limit()
   run(create(2, 1, { label: 'large', size: { width: 2048, height: 1024 } }), late(10, 2, 3, 'wall.png'), late(11, 2, 4, 'wall.png'))
   assert.equal(host.waits(), false)
   assert.equal(host.loads(), true)
-  await settle(); await settle()
+  assert.equal(asked, 0, 'no download starts in the frame that asks')
+  await next()
+  assert.equal(asked, 1, 'one download starts in each frame')
   assert.deepEqual(log, [[0, 0, 2048, 512]]) // Not in the texture of the game yet: it would show a half picture.
   assert.equal(open, 1)
   await next()
@@ -467,13 +469,14 @@ test('a late picture does not stop the game, takes a part of each frame, and lea
   assert.deepEqual(answers, [[10, 1], [11, 1]])
   assert.equal(asked, 2, 'the page keeps no file')
   run(late(12, 2, 0, 'no.png'))
-  await settle(); await settle()
+  await next()
   assert.deepEqual(answers[2], [12, 0])
   assert.match(errors.join(), /no.png: status 404/)
   // The game frees the texture before the picture is there.
   await next()
   run(late(13, 2, 0, 'wall.png'), [(2 << 8) | 2, 2])
-  await settle(); await settle()
+  await next()
+  assert.equal(asked, 3, 'a picture that nobody needs is no download')
   assert.equal(log.length, 6)
   assert.deepEqual(answers[3], [13, 0])
   assert.equal(open, 0)
@@ -482,12 +485,12 @@ test('a late picture does not stop the game, takes a part of each frame, and lea
   const { fetch } = globalThis
   globalThis.fetch = () => new Promise(() => {})
   run(create(3, 1, { label: 'old', size: { width: 1024, height: 1024 } }), late(14, 3, 0, 'wall.png'))
-  await settle()
+  await next()
   globalThis.fetch = fetch
   host.reset()
   await next()
   run(create(2, 1, { label: 'new', size: { width: 1024, height: 1024 } }), late(15, 2, 1, 'wall.png'))
-  await settle(); await settle()
+  await next()
   assert.deepEqual(answers.slice(4), [[15, 1]])
   assert.deepEqual(log.slice(6), [[0, 0, 1, 1024, 1024]])
 })

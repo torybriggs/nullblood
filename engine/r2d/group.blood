@@ -1,0 +1,91 @@
+/// A group fades as one picture. If each shape fades alone, the shapes behind it show through it.
+///
+///     c.hud(); c.group(mut gpu, show); draw_card(mut c); c.ungroup()        // in each frame, also when `show` is 0 or 1
+///
+/// Only a group that shows in part has a layer: a texture of the size of the canvas, 4 bytes for each pixel. A whole group draws its shapes
+/// on the canvas, at the same place. `fade_hud` weakens a group too, and then it gets a layer.
+namespace nullblood.r2d
+
+/// The way of a layer when the next shape must start a run.
+const WAY_NEW: u32 = 0xffff_ffff
+/// The group of shapes that nobody sees.
+const HIDDEN: u32 = 0xffff_ffff
+/// The frames for which the layers stay after the last fade: a menu that opens again soon finds it.
+const LAYER_STAYS: u32 = 300
+
+/// The group with the number `id`, from 1. `from` is the layer of the HUD where it began. `slot` is the number of its layer, or 0 if it is whole.
+@derive(Copy)
+struct Group { id: u32, from: u64, alpha: f32, slot: u32 = 0 }
+
+@derive(Copy)
+struct GroupLayer { texture: nullblood.gfx.Texture, pass: nullblood.gfx.Pass, picture: nullblood.gfx.BindGroup }
+
+/// The next shapes of the HUD are one group, until `ungroup`. `alpha` is the opacity of the whole. The group lies on the layer of the HUD
+/// where it begins, and its own shapes can use all layers.
+pub fn Canvas.group(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, alpha: f32)
+    requires c.base == WORLD_LAYERS && c.open is .None
+{
+    // Before the first fade, so that no fade waits.
+    c.grouped = true
+    if c.gl.plate_pipe is .None { c.gl.plate_pipe = .Some(PlatePipe.make(mut gpu, c.gl.layout)) }
+    let id = if alpha > 0.0 { c.groups.len().to_u32() + 1 } else { HIDDEN }
+    let group = Group { id, from: c.layer, alpha: std.f32.min(alpha, 1.0) }
+    if id != HIDDEN { c.groups.push(group) }
+    c.open = .Some(group)
+    c.inside = id
+    c.new_runs()
+}
+
+/// Ends the group. The next shapes go to the layer of the HUD where it began.
+pub fn Canvas.ungroup(mut c: Canvas) {
+    let .Some(group) = c.open else { return }
+    c.open = .None
+    c.layer = group.from
+    c.inside = 0
+    c.new_runs()
+    if group.id == HIDDEN { return }
+    let (frame, clipped, (w, h)) = (c.frame, c.clipped, c.hud_size())
+    c.frame = Frame {}
+    c.clipped = WAY_ANY
+    // The shader reads the pixel below it, so the plate only has to cover the screen.
+    c.put_plate(nullblood.gfx.BindGroup { id: 0 }, group.id, w * 0.5, h * 0.5, w + 8.0, h + 8.0, WHITE.alpha(group.alpha), Border {}, PLATE_LAYER)
+    c.frame = frame
+    c.clipped = clipped
+}
+
+priv fn Canvas.new_runs(mut c: Canvas) { for layer in WORLD_LAYERS..LAYERS { c.ways[layer] = WAY_NEW } }
+
+/// Gives a layer to each group that shows in part. Some seconds after the last one, the memory of all layers goes back.
+fn Canvas.ready_groups(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    let .Some(pipe) = c.gl.plate_pipe else { return }
+    let used: u32 = 0
+    for n in 0..c.groups.len() {
+        if c.groups[n].alpha >= 1.0 { continue }
+        used += 1
+        c.groups[n].slot = used
+        if c.gl.group_layers.len() < used.to_u64() { c.gl.group_layers.push(GroupLayer.make(mut gpu, pipe.layout)) }
+    }
+    c.gl.rest = if used > 0 { 0 } else { c.gl.rest + 1 }
+    if c.gl.rest == LAYER_STAYS { c.gl.free_layers(mut gpu) }
+}
+
+fn Backend.free_layers(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
+    for old in b.group_layers { gpu.destroy_texture(old.texture) }
+    b.group_layers.clear()
+}
+
+priv fn GroupLayer.make(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout) -> GroupLayer {
+    let texture = texture(mut gpu, "r2d group", gpu.width, gpu.height, nullblood.gfx.CANVAS_FORMAT.clone(), 1, nullblood.gfx.TEXTURE_TARGET)
+    let (view, pass) = clearing(mut gpu, "2D group", texture, [0.0, 0.0, 0.0, 0.0])
+    GroupLayer { texture, pass, picture: gpu.bind_group("r2d group", layout, [nullblood.gfx.Bind.view(0, view)]) }
+}
+
+/// Draws the groups that show in part, each on its layer.
+fn Canvas.draw_groups(c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    for group in c.groups {
+        if group.slot == 0 { continue }
+        gpu.begin(c.gl.group_layers[(group.slot - 1).to_u64()].pass)
+        c.draw_layers(mut gpu, WORLD_LAYERS, LAYERS, group.id)
+        gpu.end()
+    }
+}

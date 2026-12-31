@@ -43,6 +43,8 @@ struct Run {
     layer: u64
     first: u32
     way: u32
+    /// The group that it belongs to. 0: the canvas.
+    group: u32
 }
 
 /// `Vertical` runs from `fill` at the top to `to` at the bottom. `Radial` runs from the center out.
@@ -136,7 +138,13 @@ pub struct Canvas {
     runs: Vec<Run>
     /// The meshes of this frame.
     meshes: Vec<MeshDraw> = []
-    plates: Vec<Plate> = []
+    plates: Vec<Placed> = []
+    /// The groups of this frame that a player can see, the one that is open, and the number of the one that the next shapes belong to.
+    groups: Vec<Group> = []
+    open: Option<Group> = .None
+    inside: u32 = 0
+    /// The game uses groups, so their pipeline is made before the first fade.
+    grouped: bool = false
     /// The pipeline of the last shape in each layer.
     ways: [u32; 16] = [0; 16]
     /// The clips of this frame in pixels (x, y, width, height), and the way of the next shapes in the HUD.
@@ -207,6 +215,9 @@ pub fn Canvas.begin(mut c: Canvas, gpu: nullblood.gfx.Gpu, camera: Camera) {
     c.runs.clear()
     c.meshes.clear()
     c.plates.clear()
+    c.groups.clear()
+    c.open = .None
+    c.inside = 0
     c.clips.clear()
     c.clipped = WAY_ANY
     c.ways = [WAY_ANY; 16]
@@ -250,23 +261,37 @@ priv fn Canvas.pixel(c: Canvas, at: f32, size: f32) -> u32 { std.num.clamp((at *
 
 /// Multiplies the opacity of all that is in the HUD now by `k`. What comes after it is not changed. The menu clears the screen for
 /// itself with it, and a title can go away while the buttons of the game come.
-pub fn Canvas.fade_hud(mut c: Canvas, k: f32) {
+pub fn Canvas.fade_hud(mut c: Canvas, k: f32)
+    requires c.open is .None
+{
     if c.cover is .Some(cover) { c.cover(Cover { amount: cover.amount * k, ..cover }) }
     if k <= 0.0 {
         c.runs.retain { r => r.layer < WORLD_LAYERS }
-        for layer in WORLD_LAYERS..LAYERS { c.ways[layer] = WAY_ANY }
-    }
-    for layer in WORLD_LAYERS..LAYERS {
-        if k <= 0.0 {
+        for layer in WORLD_LAYERS..LAYERS {
+            c.ways[layer] = WAY_ANY
             c.buckets[layer].clear()
-            continue
         }
-        for i in 0..c.buckets[layer].len() / STRIDE {
-            // The opacity of the three colors, and the power of the glow: the high half of each word.
-            for at in [7u64, 9, 11, 13] {
-                let w = c.buckets[layer][i * STRIDE + at]
-                c.buckets[layer][i * STRIDE + at] = (w & 0xffff) | (half(halves(w).1 * k) << 16)
+        c.groups.clear()
+        return
+    }
+    for n in 0..c.groups.len() { c.groups[n].alpha *= k }
+    for layer in WORLD_LAYERS..LAYERS {
+        // The shapes of a group stay as they are: the group is one of the shapes on the canvas.
+        let (group, from) = (0u32, 0u64)
+        for n in 0..c.runs.len() + 1 {
+            let last = n == c.runs.len()
+            if !last && c.runs[n].layer != layer { continue }
+            let to = if last { c.buckets[layer].len() / STRIDE } else { c.runs[n].first.to_u64() }
+            for i in from..if group == 0 { to } else { from } {
+                // The opacity of `fill` and `to`, the high half of each word. The shader multiplies the outline and the glow by it too.
+                for at in [7u64, 9] {
+                    let w = c.buckets[layer][i * STRIDE + at]
+                    c.buckets[layer][i * STRIDE + at] = (w & 0xffff) | (half(halves(w).1 * k) << 16)
+                }
             }
+            if last { break }
+            group = c.runs[n].group
+            from = to
         }
     }
 }
@@ -519,7 +544,7 @@ priv fn Canvas.choose(mut c: Canvas, best: u32, size: u32) {
 /// The next shapes of this layer are a new run.
 fn Canvas.turn_to(mut c: Canvas, way: u32) {
     c.ways[c.layer] = way
-    c.runs.push(Run { layer: c.layer, first: (c.buckets[c.layer].len() / STRIDE).to_u32(), way })
+    c.runs.push(Run { layer: c.layer, first: (c.buckets[c.layer].len() / STRIDE).to_u32(), way, group: c.inside })
 }
 
 @inline
