@@ -210,16 +210,17 @@ pub struct Scene {
     quality: Quality
     dense_parts: Dense = Dense {}
     zones: Zones = Zones {}
-    // Instances, materials, and the geometry of skins and dense meshes: a copy in memory, and the GPU buffers that `flush` fills.
-    vertices: Vec<u32> = []
-    indices: Vec<u32> = []
+    // The geometry of skins and dense meshes. `flush` sends it.
+    vertices: Pile = Pile {}
+    indices: Pile = Pile {}
     meshes: Vec<MeshRange> = []
     materials: Vec<f32> = []
     batches: Vec<Batch> = []
     instances: Vec<f32> = []
     /// The device permits this many instances in one buffer.
     most: u32
-    uploaded: Uploaded = Uploaded {}
+    /// The GPU does not have the last change of a material.
+    repaint: bool = true
     buffers: Buffers
     world_layout: nullblood.gfx.BindLayout
     light_layout: nullblood.gfx.BindLayout
@@ -304,20 +305,13 @@ struct Drawn { calls: u64 = 0, triangles: u64 = 0 }
 @derive(Copy)
 struct ScreenPasses { ao: nullblood.post.Ao, reflections: nullblood.post.Reflections, shafts: nullblood.post.Shafts, taa: nullblood.post.Taa }
 
-/// What the GPU has: word counts, and buffer sizes in words.
-@derive(Copy)
-struct Uploaded { vertices: u64 = 0, indices: u64 = 0, materials: u64 = 0 }
-
+/// The rooms are in words.
 @derive(Copy)
 struct Buffers {
     frame: nullblood.gfx.Buffer
     lights: nullblood.gfx.Buffer
     masks: nullblood.gfx.Buffer
     mask_bytes: u64
-    vertices: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
-    vertex_room: u64 = 0
-    indices: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
-    index_room: u64 = 0
     materials: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
     material_room: u64 = 0
     /// This frame and the previous frame take turns.
@@ -550,7 +544,7 @@ fn Scene.light_with(s: Scene, mut gpu: nullblood.gfx.Gpu, occlusion: nullblood.g
 
 pub fn Scene.material(mut s: Scene, m: Material) -> MaterialId {
     pack_material(mut s.materials, m)
-    s.uploaded.materials = 0
+    s.repaint = true
     MaterialId { index: s.materials.len().to_u32() / MATERIAL_FLOATS - 1 }
 }
 
@@ -559,7 +553,7 @@ pub fn Scene.set_material(mut s: Scene, id: MaterialId, m: Material) {
     pack_material(mut data, m)
     let at = (id.index * MATERIAL_FLOATS).to_u64()
     for i in 0..data.len() { s.materials[at + i] = data[i] }
-    s.uploaded.materials = 0
+    s.repaint = true
 }
 
 /// Its data goes to the GPU at the next `draw`, and the scene keeps no copy. `zone`: it goes away with that zone (`zone.blood`).
@@ -594,21 +588,22 @@ pub fn Scene.skin(mut s: Scene, shape: Shape, weigh: math.Vec3 -> Hold) -> Mesh 
 /// The same with the bones of each vertex in a list, for a model from a file.
 pub fn Scene.skin_with(mut s: Scene, shape: Shape, holds: [Hold]) -> Mesh {
     assert shape.count() < 1 << (32 - LOOK_BITS)
-    let rest = s.vertices.len().to_u32() / VERTEX_WORDS
-    for _ in 0..3 { s.vertices.append_copy(shape.words) }
-    // The normals of the shell at rest, and those of now.
-    let shell = if shape.line { s.vertices.len().to_u32() } else { 0 }
+    // Only the shape at rest goes up. `skin.blood` writes the two other places, and the turned normals of the shell.
+    let rest = s.vertices.push(shape.words).to_u32() / VERTEX_WORDS
+    s.vertices.skip(shape.words.len() * 2)
+    let shell: u32 = 0
     if shape.line {
         let normals = shape.shell()
-        for _ in 0..2 { s.vertices.append_copy(normals) }
-        while s.vertices.len() % VERTEX_WORDS.to_u64() != 0 { s.vertices.push(0) }
+        shell = s.vertices.push(normals).to_u32()
+        s.vertices.skip(normals.len())
+        // The next one starts at a whole vertex.
+        while s.vertices.len % VERTEX_WORDS.to_u64() != 0 { s.vertices.skip(1) }
     }
     let index = s.mesh_places(1)
     s.meshes[index.to_u64()] = MeshRange {
-        first: s.indices.len().to_u32(), count: shape.indices.len().to_u32(), base: rest + shape.count(), radius: shape.radius(), back: shape.count()
+        first: s.indices.push(shape.indices).to_u32(), count: shape.indices.len().to_u32(), base: rest + shape.count(), radius: shape.radius(), back: shape.count()
         shell: if shape.line { shell + shape.count() * 2 } else { 0 }
     }
-    s.indices.append_copy(shape.indices)
     s.skins.add(index, rest, shape, holds, shell)
     Mesh { index }
 }
@@ -888,14 +883,14 @@ priv fn scramble(x: u32) -> u32 {
 /// All ids from before are dead, also those of zones. Skins and dense meshes have no such removal.
 pub fn Scene.wipe(mut s: Scene) {
     assert s.skins.list.is_empty() && s.dense_parts.parts.is_empty()
-    s.vertices.clear()
-    s.indices.clear()
+    s.vertices.wipe()
+    s.indices.wipe()
     s.meshes.clear()
     s.batches.clear()
     s.instances.clear()
     s.lights.clear()
     s.materials.clear()
-    s.uploaded = Uploaded {}
+    s.repaint = true
     s.zones.wipe()
     s.arranged = false
     s.moved = true
@@ -1475,40 +1470,26 @@ fn Scene.cull_view(mut s: Scene, view: CullView, dark: bool, large: bool, focal:
 /// culls counts in full.
 pub fn Scene.load(s: Scene) -> (u64, u64) { (s.drawn.calls, s.drawn.triangles) }
 
-/// Sends new content to the GPU. A buffer that is too small gets a larger one.
+/// Sends new content to the GPU.
 priv fn Scene.flush(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
-    let storage = nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
-    if s.vertices.len() != s.uploaded.vertices || s.buffers.vertex_room == 0 {
-        let old = s.buffers.vertex_room
-        s.buffers.vertices = grown(mut gpu, "vertices", s.buffers.vertices, mut s.buffers.vertex_room, std.num.max(s.vertices.len(), VERTEX_WORDS.to_u64()), nullblood.gfx.BUFFER_VERTEX | storage)
-        if s.buffers.vertex_room != old { s.unlink() }
-        let from = if s.buffers.vertex_room == old { s.uploaded.vertices } else { 0 }
-        if s.vertices.len() > from { gpu.write_u32(s.buffers.vertices, from.to_u32() * 4, s.vertices.view_of()[from..]) }
-        s.uploaded.vertices = s.vertices.len()
-    }
-    if s.indices.len() != s.uploaded.indices {
-        let old = s.buffers.index_room
-        s.buffers.indices = grown(mut gpu, "indices", s.buffers.indices, mut s.buffers.index_room, s.indices.len(), nullblood.gfx.BUFFER_INDEX | nullblood.gfx.BUFFER_COPY_DST)
-        let from = if s.buffers.index_room == old { s.uploaded.indices } else { 0 }
-        gpu.write_u32(s.buffers.indices, from.to_u32() * 4, s.indices.view_of()[from..])
-        s.uploaded.indices = s.indices.len()
-    }
-    if s.uploaded.materials == 0 {
-        let old = s.buffers.material_room
-        s.buffers.materials = grown(mut gpu, "materials", s.buffers.materials, mut s.buffers.material_room, s.materials.len(), storage)
-        if s.buffers.material_room != old { s.unlink() }
+    let storage = nullblood.gfx.BUFFER_STORAGE
+    // The bind group has the vertices, so an empty scene has a small buffer.
+    if s.vertices.send(mut gpu, "vertices", nullblood.gfx.BUFFER_VERTEX | storage, VERTEX_WORDS) { s.unlink() }
+    if s.indices.len > 0 { let _ = s.indices.send(mut gpu, "indices", nullblood.gfx.BUFFER_INDEX) }
+    if s.repaint {
+        let old = s.buffers.materials
+        s.buffers.materials = grown(mut gpu, "materials", old, mut s.buffers.material_room, s.materials.len(), storage)
+        if s.buffers.materials != old { s.unlink() }
         gpu.write_f32(s.buffers.materials, 0, s.materials)
-        s.uploaded.materials = s.materials.len()
+        s.repaint = false
     }
     let all = std.num.max(s.instances.len(), INSTANCE_FLOATS.to_u64())
-    if all > s.buffers.instance_room {
-        let room = s.buffers.instance_room
-        s.buffers.now = grown(mut gpu, "instances", s.buffers.now, mut room, all, storage)
-        room = s.buffers.instance_room
-        s.buffers.before = grown(mut gpu, "instances", s.buffers.before, mut room, all, storage)
-        s.buffers.instance_room = room
+    let had = s.buffers.instance_room
+    if all > had {
+        let room = had
+        s.buffers.now = grown(mut gpu, "instances", s.buffers.now, mut room, all, storage, had)
+        s.buffers.before = grown(mut gpu, "instances", s.buffers.before, mut s.buffers.instance_room, all, storage, had)
         s.unlink()
-        for b in mut s.batches { b.known = 0 }
     }
     // Take turns: the buffer of the previous frame has the previous places.
     let even = s.frame % 2 == 0
@@ -1550,7 +1531,7 @@ fn Scene.world_groups(s: Scene, mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx
             nullblood.gfx.Bind.buffer(1, a, 0, s.buffers.instance_room * 4), nullblood.gfx.Bind.buffer(2, b, 0, s.buffers.instance_room * 4)
             nullblood.gfx.Bind.buffer(3, s.buffers.materials, 0, s.buffers.material_room * 4)
             nullblood.gfx.Bind.buffer(4, s.buffers.lights, 0, LIGHT_BYTES), nullblood.gfx.Bind.buffer(5, masks, 0, mask_bytes)
-            nullblood.gfx.Bind.buffer(6, s.buffers.vertices, 0, s.buffers.vertex_room * 4)
+            nullblood.gfx.Bind.buffer(6, s.vertices.buffer, 0, s.vertices.room * 4)
         ]))
     }
     out
@@ -1576,17 +1557,6 @@ priv fn Run.send(r: Run, mut gpu: nullblood.gfx.Gpu, buffer: nullblood.gfx.Buffe
 priv fn Scene.unlink(mut s: Scene) {
     s.worlds.clear()
     if !s.dense_parts.parts.is_empty() { s.dense_parts.parts[0].culls.clear() }
-}
-
-/// Gives the same buffer if it has room for `words`, or a new one of double size.
-priv fn grown(mut gpu: nullblood.gfx.Gpu, label: str, old: nullblood.gfx.Buffer, mut room: u64, words: u64, usage: u32) -> nullblood.gfx.Buffer {
-    if words <= room { return old }
-    if room > 0 { gpu.destroy_buffer(old) }
-    // The device has a limit for the size of a storage buffer in a bind group.
-    let most = gpu.caps.storage_binding_bytes.to_u64() / 4
-    if words > most { gpu.log("r3d: ${label} needs ${words * 4} bytes, but this device permits ${most * 4}") }
-    room = std.num.max(words, std.num.min(std.num.max(room * 2, 1024), most))
-    gpu.buffer(nullblood.gfx.BufferDesc { label: label.clone(), size: room * 4, usage })
 }
 
 fn Scene.sun_maps(s: Scene) -> u32 { std.num.min(s.shadow_pass.layers.len().to_u32(), std.num.max(s.sun.maps, 1)) }

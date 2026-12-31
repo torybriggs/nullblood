@@ -4,7 +4,7 @@
 ///     let arm = s.skin(shape) { p => nullblood.r3d.hold(0, 1, std.f32.smoothstep(0.4, 0.6, p.y)) }
 ///     s.pose(arm, [nullblood.r3d.Bone {}, nullblood.r3d.Bone.new(elbow, elbow, turn)])
 ///
-/// The vertices of a skin have three places in the vertex buffer: rest, now and the frame before.
+/// The vertices of a skin have three places in the vertex buffer: rest, now and the frame before. Only the first one is an upload.
 namespace nullblood.r3d
 
 /// The bones that move one vertex. The parts have a sum of 1.
@@ -45,21 +45,25 @@ const BACK: u32 = 3
 struct Skins {
     list: Vec<Skin> = []
     /// Two words for each vertex: four numbers, four parts.
-    holds: Vec<u32> = []
+    holds: Pile = Pile {}
     bones: Vec<f32> = []
     gpu: Vec<SkinPass> = []
 }
 
+@derive(Copy)
 struct SkinPass {
     pass: nullblood.gfx.ComputePass
     pipeline: nullblood.gfx.ComputePipeline
-    group: nullblood.gfx.BindGroup
-    holds: nullblood.gfx.Buffer
-    bones: nullblood.gfx.Buffer
-    jobs: nullblood.gfx.Buffer
-    /// The sizes for which this was made.
-    skins: u64
-    vertices: nullblood.gfx.Buffer
+    layout: nullblood.gfx.BindLayout
+    group: nullblood.gfx.BindGroup = nullblood.gfx.BindGroup { id: 0 }
+    bones: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    bone_room: u64 = 0
+    jobs: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    job_room: u64 = 0
+    /// The number of skins that have a job.
+    skins: u64 = 0
+    /// The buffer that `group` has.
+    vertices: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
 }
 
 priv fn Bone.write(b: Bone, mut out: Vec<f32>, at: u64) {
@@ -75,19 +79,20 @@ priv fn write_rows(x: math.Vec3, y: math.Vec3, z: math.Vec3, shift: math.Vec3, m
 /// `holds` has one entry for each vertex.
 fn Skins.add(mut s: Skins, mesh: u32, rest: u32, shape: Shape, holds: [Hold], shell: u32) {
     assert holds.len() == shape.count().to_u64()
-    let first = s.holds.len().to_u32() / 2
+    let words = Vec.with_capacity<u32>(holds.len() * 2)
     let most: u32 = 0
     for h in holds {
         let (a, b): (u32, u32) = (0, 0)
         for k in 0..4 {
             assert h.bones[k] < 256
-            if h.parts[k] > 0.0 { most = std.num.max(most, h.bones[k]) }
-            a |= (h.bones[k] & 255) << (k.to_u32() * 8)
+            // The shader also reads a bone with no part, so that is the first one.
+            if h.parts[k] > 0.0 { most = std.num.max(most, h.bones[k]); a |= h.bones[k] << (k.to_u32() * 8) }
             b |= unorm8(h.parts[k]) << (k.to_u32() * 8)
         }
-        s.holds.push(a)
-        s.holds.push(b)
+        words.push(a)
+        words.push(b)
     }
+    let first = s.holds.push(words).to_u32() / 2
     let bones = s.bones.len().to_u32() / BONE_FLOATS
     let room = most + 1
     for _ in 0..(room * BONE_FLOATS) { s.bones.push(0.0) }
@@ -142,23 +147,19 @@ priv fn Skins.posed(mut s: Skins, index: u64) -> f32 {
 /// Name this in the draw call of a scene with a skin.
 pub fn skin_part(mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment) {
     match moment {
-        .Upload => s.skins.prepare(mut gpu, s.buffers.vertices, s.buffers.vertex_room * 4, s.culled.spans, s.glow is .Some(_))
-        .Bend => if gpu.skins > 0 { s.skins.run(mut gpu) }
+        .Upload => s.skins.prepare(mut gpu, s.vertices, s.culled.spans, s.glow is .Some(_))
+        .Bend => s.skins.run(mut gpu)
         _ => {}
     }
 }
 
 /// `spans`: the draws of all views, also of the shadows. A skin that no view draws keeps its old vertices, and moves in the
 /// first frame that shows it. `all`: the scene has probes, which read each mesh.
-fn Skins.prepare(mut s: Skins, mut gpu: nullblood.gfx.Gpu, vertices: nullblood.gfx.Buffer, bytes: u64, spans: [Span], all: bool) {
+fn Skins.prepare(mut s: Skins, mut gpu: nullblood.gfx.Gpu, vertices: Pile, spans: [Span], all: bool) {
     gpu.skins = 0
     if s.list.is_empty() { return }
-    if s.gpu.is_empty() || s.gpu[0].skins != s.list.len() || s.gpu[0].vertices != vertices {
-        if !s.gpu.is_empty() { for b in [s.gpu[0].holds, s.gpu[0].bones, s.gpu[0].jobs] { gpu.destroy_buffer(b) } }
-        s.gpu.clear()
-        s.gpu.push(SkinPass.open(mut gpu, s, vertices, bytes))
-        for k in mut s.list { k.dirty = 2; k.shown = false }
-    }
+    if s.gpu.is_empty() { s.gpu.push(SkinPass.open(mut gpu)) }
+    s.link(mut gpu, vertices)
     for k in mut s.list {
         let shown = all || spans.any { d => d.mesh == k.mesh }
         // The place of the frame before is old too, so it moves two times now. Without that it has a false speed on the screen.
@@ -170,6 +171,7 @@ fn Skins.prepare(mut s: Skins, mut gpu: nullblood.gfx.Gpu, vertices: nullblood.g
 }
 
 fn Skins.run(mut s: Skins, mut gpu: nullblood.gfx.Gpu) {
+    if !s.list.any({ k => k.shown && k.dirty > 0 }) { return }
     gpu.begin_compute(s.gpu[0].pass)
     gpu.use_compute(s.gpu[0].pipeline)
     for i in 0..s.list.len() {
@@ -183,31 +185,41 @@ fn Skins.run(mut s: Skins, mut gpu: nullblood.gfx.Gpu) {
     gpu.end()
 }
 
-priv fn SkinPass.open(mut gpu: nullblood.gfx.Gpu, s: Skins, vertices: nullblood.gfx.Buffer, bytes: u64) -> SkinPass {
+/// Gives new skins their weights and jobs, and room for their bones.
+priv fn Skins.link(mut s: Skins, mut gpu: nullblood.gfx.Gpu, vertices: Pile) {
+    let p = s.gpu[0]
+    let new = p.vertices != vertices.buffer
+    if p.skins != s.list.len() {
+        let storage = nullblood.gfx.BUFFER_STORAGE
+        let (bones, jobs) = (p.bones, p.jobs)
+        if s.holds.send(mut gpu, "skin holds", storage) { new = true }
+        p.bones = grown(mut gpu, "bones", bones, mut p.bone_room, s.bones.len(), storage)
+        p.jobs = grown(mut gpu, "skin jobs", jobs, mut p.job_room, s.list.len() * SKIN_JOB_BYTES.to_u64() / 4, nullblood.gfx.BUFFER_UNIFORM)
+        if p.bones != bones || p.jobs != jobs { new = true }
+        for i in 0..s.list.len() {
+            let k = s.list[i]
+            gpu.write_u32(p.jobs, i.to_u32() * SKIN_JOB_BYTES, [k.rest, k.count, k.holds, k.bones, k.shell])
+        }
+        p.skins = s.list.len()
+    }
+    if new {
+        p.vertices = vertices.buffer
+        p.group = gpu.bind_group("skin", p.layout, [
+            nullblood.gfx.Bind.buffer(0, vertices.buffer, 0, vertices.room * 4), nullblood.gfx.Bind.buffer(1, s.holds.buffer, 0, s.holds.room * 4)
+            nullblood.gfx.Bind.buffer(2, p.bones, 0, p.bone_room * 4), nullblood.gfx.Bind.buffer(3, p.jobs, 0, 32)
+        ])
+    }
+    s.gpu[0] = p
+}
+
+priv fn SkinPass.open(mut gpu: nullblood.gfx.Gpu) -> SkinPass {
     let stage = nullblood.gfx.STAGE_COMPUTE
-    let storage = nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST
     let layout = gpu.bind_layout("skin", [
         nullblood.gfx.Slot.buffer(0, stage, "storage"), nullblood.gfx.Slot.buffer(1, stage, "read-only-storage")
         nullblood.gfx.Slot.buffer(2, stage, "read-only-storage"), nullblood.gfx.Slot.buffer(3, stage, "uniform", true)
     ])
     let module = gpu.shader("skin", SKIN_SHADER.clone())
-    let holds = gpu.buffer(nullblood.gfx.BufferDesc { label: "skin holds", size: s.holds.len() * 4, usage: storage })
-    let bones = gpu.buffer(nullblood.gfx.BufferDesc { label: "bones", size: s.bones.len() * 4, usage: storage })
-    let jobs = gpu.buffer(nullblood.gfx.BufferDesc { label: "skin jobs", size: s.list.len() * SKIN_JOB_BYTES.to_u64(), usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
-    gpu.write_u32(holds, 0, s.holds)
-    for i in 0..s.list.len() {
-        let k = s.list[i]
-        gpu.write_u32(jobs, i.to_u32() * SKIN_JOB_BYTES, [k.rest, k.count, k.holds, k.bones, k.shell])
-    }
-    SkinPass {
-        pass: gpu.compute_pass("skin")
-        pipeline: gpu.compute_pipeline("skin", gpu.pipeline_layout([layout]), module, "skin")
-        group: gpu.bind_group("skin", layout, [
-            nullblood.gfx.Bind.buffer(0, vertices, 0, bytes), nullblood.gfx.Bind.buffer(1, holds, 0, s.holds.len() * 4)
-            nullblood.gfx.Bind.buffer(2, bones, 0, s.bones.len() * 4), nullblood.gfx.Bind.buffer(3, jobs, 0, 32)
-        ])
-        holds, bones, jobs, skins: s.list.len(), vertices
-    }
+    SkinPass { pass: gpu.compute_pass("skin"), pipeline: gpu.compute_pipeline("skin", gpu.pipeline_layout([layout]), module, "skin"), layout }
 }
 
 const SKIN_SHADER: str = r"
@@ -222,7 +234,7 @@ struct Job { rest: u32, count: u32, hold: u32, bone: u32, shell: u32 }
     let rest = (job.rest + id.x) * 7;
     let now = rest + job.count * 7;
     let before = now + job.count * 7;
-    for (var k = 0u; k < 5; k++) { vertices[before + k] = vertices[now + k]; }
+    for (var k = 0u; k < 3; k++) { vertices[before + k] = vertices[now + k]; }
     let who = unpack4xU8(holds[job.hold + id.x].x);
     let packed = unpack4x8unorm(holds[job.hold + id.x].y);
     let part = packed / dot(packed, vec4f(1));
@@ -239,6 +251,7 @@ struct Job { rest: u32, count: u32, hold: u32, bone: u32, shell: u32 }
     vertices[now] = at.x; vertices[now + 1] = at.y; vertices[now + 2] = at.z;
     vertices[now + 3] = pack2x16snorm(m.xy);
     vertices[now + 4] = pack2x16snorm(vec2f(m.z, end.y));
+    vertices[now + 5] = vertices[rest + 5]; vertices[now + 6] = vertices[rest + 6];
     if (job.shell == 0) { return; }
     let at_rest = job.shell + id.x * 2;
     let far = unpack2x16snorm(vertices[at_rest + 1]);

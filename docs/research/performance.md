@@ -318,6 +318,27 @@ Run it again: `tools/gpu node bench/worlds/run.mjs squares '{"block":2,"seconds"
 - The 8 late frames are all in WebKit, with 1 and 4 squares in a zone. The work of the game was 2 ms or less in each frame there. The cause is not known.
 - A square of 4.4 MB in 10 meshes, one made in each frame, shows after 10 frames (`games/labsquares/world_tests.blood`).
 
+## Skins: the points are only on the GPU
+
+`games/labherd` has creatures of 6,390 points with a line, 0.8 MB each on the GPU. It starts with 6, and more come during play. MacBook Pro with an
+M3 Max, Chrome, one run each, 2026-12-30. No phone measured it. Before, the memory of the game kept all points, and a full buffer sent all of them again.
+
+| New creatures | Game memory, before | now | Largest upload of a frame, before | now | Most memory in GPU buffers, before | now |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 18 MB | 8 MB | 5.8 MB | 0.4 MB | 15 MB | 15 MB |
+| 10 in one frame | 45 MB | 15 MB | 13 MB | 4.3 MB | 18 MB | 18 MB |
+| 10, one in each frame | 45 MB | 8 MB | 11 MB | 0.4 MB | 30 MB | 26 MB |
+| 40 in one frame | 139 MB | 45 MB | 38 MB | 17 MB | 43 MB | 43 MB |
+| 40, one in each frame | 144 MB | 8 MB | 21 MB | 0.4 MB | 59 MB | 74 MB |
+
+- Slumberfell has 105 MB of game memory at its start, and had 128 MB. Its GPU buffers are the same, 49 MB.
+- A picture of Slumberfell in WebKit took between 2.1 % less and 1.3 % more time than before in seven views, -0.2 % on average, in one valid run; the
+  title was the slowest, by about 0.04 ms, and we did not prove that this is noise.
+- While a buffer grows, the old one and the new one are there together. So the most memory is above the end. A buffer doubles up to 4 MB, and then
+  grows by half. Calculated for each load from 1 to 100 creatures, one in each frame, the most is 1.9 times the used size, and 2.6 times at worst.
+  Always double gives 2.1 and 3.0. The last row is a size where doubling had luck.
+- All new skins of one frame are one growth. The GPU copies the old points, so old skins keep their pose, and TAA sees no jump.
+
 ## Write it like this
 
 1. For transforms and culling, keep four objects together. See [batches.blood](../../bench/kernels/batches.blood).

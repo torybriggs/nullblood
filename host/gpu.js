@@ -482,7 +482,10 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
           case 18: pass.setViewport(a, b, c, d, 0, 1); break
           case 19: pass.setScissorRect(a, b, c, d); break
           case 20: console.log(readText(memory, at, u, i + 1)); break
-          case 21: open().copyBufferToBuffer(get(a), b, get(c), d, u[i + 5]); break
+          case 21:
+            open().copyBufferToBuffer(get(a), b, get(c), d, u[i + 5])
+            past()?.copied(a, b, c, d, u[i + 5])
+            break
           case 22: open().copyTextureToTexture({ texture: get(a) }, { texture: get(b) }, [c, d, u[i + 5]]); break
           case 23: reads.push(read(open(), a, get(b), c, d)); break
           case 24: sendFile(a, readText(memory, at, u, i + 2)); break

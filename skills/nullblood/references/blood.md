@@ -5,6 +5,8 @@ Contents: the differences that matter, values and lists, data, chance, the linte
 [Blood, a programming language](https://blood-lang.org), version 0.0.26. `tools/check` decides. For exact signatures of the standard library use `blood map --sig 'std.f32.*'`. More of the
 language: `blood guide`, and the skill that comes with Blood: `~/.blood/default/share/skill/SKILL.md`. FFI, SIMD and engine work: `docs/blood-cookbook.md`.
 
+In the usual work, use `tools/check` or `blood check .`. A check of one package, `blood check games/<name>`, can cost as much as a full run after you take a constant out: see [The time of a type check](performance.md#the-time-of-a-type-check).
+
 ## The differences that matter
 
 - No imports. Write the full path: `nullblood.r2d.Color`, `math.Vec3`, `std.f32.sin(x)`.

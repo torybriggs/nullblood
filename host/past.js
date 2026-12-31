@@ -34,11 +34,15 @@ function createUploads(write) {
     keep(id, offset, bytes) {
       let to = buffers.get(id)
       if (!to || to.length < offset + bytes.length) {
-        const more = new Uint8Array(offset + bytes.length)
+        const more = new Uint8Array(Math.max(offset + bytes.length, (to?.length ?? 0) * 2)) // Many small uploads can make it longer.
         if (to) more.set(to)
         buffers.set(id, to = more)
       }
       to.set(bytes, offset)
+    },
+    /** A buffer that got too small gives its bytes to a larger one. */
+    copied(from, at, to, offset, count) {
+      if (buffers.has(from)) this.keep(to, offset, buffers.get(from).slice(at, at + count))
     },
     drop: (id) => buffers.delete(id),
     copy: (before) => new Map([...buffers].map(([id, bytes]) => [id, copy(bytes, before?.get(id))])),
@@ -47,9 +51,13 @@ function createUploads(write) {
         const bytes = buffers.get(id)
         const words = new Int32Array(bytes.buffer)
         pages.forEach((page, p) => {
-          if (page.every((word, i) => word === words[p * WORDS + i])) return
-          words.set(page, p * WORDS)
-          write(id, p * PAGE, page)
+          const other = (word, i) => word !== words[p * WORDS + i]
+          const first = page.findIndex(other)
+          if (first < 0) return
+          // Only from the first change to the last one: the rest of the page can have words of a compute shader.
+          const part = page.slice(first, page.findLastIndex(other) + 1)
+          words.set(part, p * WORDS + first)
+          write(id, p * PAGE + first * 4, part)
         })
       }
     },
@@ -180,6 +188,7 @@ export function withPast(game, { decoder, every = 60, limit = 96 << 20 } = {}) {
     stats: () => ({ ...stats, marks: marks.length, bytes: size, seconds: (end - first()) / 60 }),
     // The GPU side calls these.
     upload: (id, offset, bytes) => uploads?.keep(id, offset, bytes),
+    copied: (...a) => uploads?.copied(...a),
     change(id) { broken = true; uploads?.drop(id) },
   }
   let shown = null

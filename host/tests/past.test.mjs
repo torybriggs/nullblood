@@ -95,3 +95,20 @@ test('a change of the GPU objects starts the past again, and an upload comes bac
   game.frame(0)
   assert.equal(game.past.first(), 5)
 })
+
+test('a buffer that grows on the GPU keeps its uploads, and what a shader wrote stays', () => {
+  const plain = counter(), written = []
+  const game = withPast(plain, { every: 10, decoder: { write: (id, at, words) => written.push([id, at, ...words]) } })
+  const upload = (id, at, ...words) => game.past.upload(id, at, new Uint8Array(new Int32Array(words).buffer))
+  game.open()
+  upload(7, 0, 1, 2, 3)
+  game.past.copied(7, 0, 9, 0, 12)
+  game.past.copied(5, 0, 9, 0, 12) // A shader filled this one, so its bytes are not known.
+  game.past.change(7)
+  upload(9, 20, 5)
+  for (let i = 0; i < 21; i++) game.frame(0)
+  upload(9, 4, 8)
+  upload(9, 20, 6)
+  game.past.seek(4)
+  assert.deepEqual(written, [[9, 4, 2, 3, 0, 0, 5]])
+})

@@ -307,7 +307,8 @@ A zone is a part of the scene that comes and goes during play. The other meshes 
 | `s.free_zone(zone)` | Gives all memory back. The ids of its meshes and groups are dead: a call with one ends the game and says why |
 
 - During play a frame sends 1 MB of the meshes of zones. In a capture and before the first frame, all of it goes at once.
-- The scene keeps no copy of a mesh after the upload. The only exceptions are skins and dense meshes, which cannot be in a zone.
+- The scene keeps no copy of the points of a mesh after the upload. Skins and dense meshes cannot be in a zone: they share buffers that only get longer.
+  A skin has 92 bytes for each point on the GPU, and 108 with `lined()`. A new one during play sends 36 or 44 of them, and nothing of the others.
 - Materials and looks stay with the scene. Pictures: `nullblood.gfx.Shelf`. How to use all of it for one place: `skills/nullblood/references/large-worlds.md`.
 - Example: `games/labplaces`. `bench/worlds/run.mjs places` measures it.
 

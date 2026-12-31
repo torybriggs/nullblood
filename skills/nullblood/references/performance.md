@@ -1,6 +1,6 @@
 # Make a game fast, and measure it
 
-Contents: the budget, the rules for ticks, the rules for the picture, how to measure, the first load, what the numbers do not show.
+Contents: the budget, the rules for ticks, the rules for the picture, how to measure, the first load, the time of a type check, what the numbers do not show.
 
 ## The budget
 
@@ -127,3 +127,7 @@ Safari compiles the shaders at the first visit. `tools/gpu tools/load <game>` me
 - A frame time is correct only after `await nullblood.settled`.
 
 Times of the start, and what each step takes: `docs/research/performance.md`.
+
+## The time of a type check
+
+Use `tools/check` or `blood check .`: after a small edit they check only what changed. To check one package many times, run `blood check .` one time first, on the same store (the same `--db`, or none). Without it, Blood 0.0.26 checks the full package again when you take a constant out; a later version can be different.

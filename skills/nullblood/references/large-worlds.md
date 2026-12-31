@@ -146,8 +146,10 @@ fn leave(r: Room, mut s: nullblood.r3d.Scene, mut shelf: nullblood.gfx.Shelf) {
   the mesh's own origin. A piece of ground with its points at x = 300 counts as 300 m large, so it never gets a simpler level and is never too small
   for a shadow map. The engine still skips such a mesh when the camera can't see it, except in three cases: its look has a `bend`, it has more than
   4,096 copies, or it's a dense mesh. Those are drawn in every frame, even behind the player.
-- Materials and looks belong to the whole scene, so make them once in `open`. A skinned figure or a dense mesh can't be in a zone. Make those in
-  `open` too: they share one buffer, and a new one during play can send all of them again.
+- Materials and looks belong to the whole scene, so make them once in `open`. A skinned figure or a dense mesh can't be in a zone, and
+  the scene never gives its memory back. You can still make a new figure during play: only its own points go to the GPU, 0.4 MB for one of 6,400
+  points. Making that figure took 3 ms on a fast laptop, and we haven't measured it on a phone, so make one per frame. When a figure leaves, hide
+  it with `s.set(group, [])` and use it again for the next one.
 - A sound that plays when you free its file fades out quickly, with no click.
 - In 2D, `c.load_plate(mut g, file, width, height, true)` loads a painting during play, and `plate.free(mut g)` gives it back.
 

@@ -13,7 +13,8 @@ test('a new game changes no shared file, so a newer engine merges with no confli
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
   for (const name of Object.keys(env)) if (/^GIT_(?!CONFIG_)/.test(name)) delete env[name]
-  const git = (...args) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t', ...args], { cwd: dir, env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return r.stdout.trim() }
+  // Without `maintenance.auto`, Git can still write in the folder after the last command, while the test removes it.
+  const git = (...args) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t', '-c', 'maintenance.auto=false', ...args], { cwd: dir, env, encoding: 'utf8' }); assert.equal(r.status, 0, r.stdout + r.stderr); return r.stdout.trim() }
   for (const path of ['tools/new', 'tools/lib', 'skills/nullblood/assets', 'site/games.json', 'workspace.blood']) { mkdirSync(dirname(join(dir, path)), { recursive: true }); cpSync(join(root, path), join(dir, path), { recursive: true }) }
   git('init', '-q', '-b', 'main'); git('add', '.'); git('commit', '-qm', 'engine 1'); git('branch', 'engine')
   for (const args of [['hop'], ['hill', '3d']]) assert.equal(spawnSync('tools/new', args, { cwd: dir }).status, 0)

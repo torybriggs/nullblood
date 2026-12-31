@@ -1,0 +1,87 @@
+namespace nullblood.r3d
+
+/// What a frame does to one buffer: the words of uploads, the uploads, and the words of copies into it.
+priv fn traffic(gpu: nullblood.gfx.Gpu, buffer: nullblood.gfx.Buffer) -> (u32, u32, u32) {
+    let (at, words, uploads, copied): (u64, u32, u32, u32) = (0, 0, 0, 0)
+    while at < gpu.words.len() {
+        let head = gpu.words[at]
+        if (head & 255) == 3 && gpu.words[at + 1] == buffer.id { words += gpu.words[at + 4]; uploads += 1 }
+        if (head & 255) == 21 && gpu.words[at + 3] == buffer.id { copied += gpu.words[at + 5] / 4 }
+        at += (head >> 8).to_u64()
+    }
+    (words, uploads, copied)
+}
+
+priv fn many(count: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(i) }
+    out
+}
+
+test "a pile sends each word one time, and the GPU copies the old ones when it grows" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 0)
+    let p = Pile {}
+    assert p.push([1, 2, 3]) == 0
+    p.skip(2)
+    assert p.push([4]) == 5 && p.push([]) == 6 && p.waits.len() == 2
+    assert p.send(mut gpu, "test", nullblood.gfx.BUFFER_STORAGE) && p.waits.is_empty() && p.room == 1024
+    assert traffic(gpu, p.buffer) == (4, 2, 0)
+    gpu.clear()
+    assert !p.send(mut gpu, "test", nullblood.gfx.BUFFER_STORAGE) && traffic(gpu, p.buffer) == (0, 0, 0)
+    let _ = p.push(many(1100))
+    assert p.send(mut gpu, "test", nullblood.gfx.BUFFER_STORAGE) && p.room == 2048
+    assert traffic(gpu, p.buffer) == (1100, 1, 6)
+    // After a wipe the old words have no worth.
+    gpu.clear()
+    p.wipe()
+    assert p.push(many(3000)) == 0 && p.send(mut gpu, "test", nullblood.gfx.BUFFER_STORAGE)
+    assert traffic(gpu, p.buffer) == (3000, 1, 0)
+}
+
+test "a large buffer grows by half, and a load gets the room that it needs at one time" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 0)
+    let (b, room) = (nullblood.gfx.Buffer { id: 0 }, 0u64)
+    let sizes: Vec<u64> = []
+    for words in [10u64, 1025, LARGE_ROOM, LARGE_ROOM + 1, LARGE_ROOM * 4] {
+        b = grown(mut gpu, "test", b, mut room, words, nullblood.gfx.BUFFER_STORAGE)
+        sizes.push(room)
+    }
+    assert sizes == [1024, 2048, LARGE_ROOM, LARGE_ROOM * 3 / 2, LARGE_ROOM * 4]
+}
+
+test "many new skins in one frame are one growth, with only their shapes at rest, and an old skin keeps its pose" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    let first = sphere(0.5, 16).lined()
+    let _ = s.place(s.skin(first) { _ => hold(0) }, Instance {})
+    s.draw_extra(mut gpu, skin_part)
+    s.draw_extra(mut gpu, skin_part)
+    let (old, held, pipeline) = (s.vertices.buffer, s.vertices.len, s.skins.gpu[0].pipeline)
+    let shape = sphere(0.5, 24)
+    for i in 0..20 { let _ = s.place(s.skin(shape) { _ => hold(0) }, Instance { at: math.Vec3.X.scale(i.to_f32() * 0.1) }) }
+    gpu.clear()
+    s.draw_extra(mut gpu, skin_part)
+    assert s.vertices.buffer != old && traffic(gpu, s.vertices.buffer) == (shape.words.len().to_u32() * 20, 20, held.to_u32())
+    assert traffic(gpu, s.skins.holds.buffer).0 == shape.count() * 2 * 20
+    // The old skin does not move again, and no pipeline is new.
+    assert gpu.skins == 20 && s.skins.list[0].dirty == 0 && s.skins.gpu[0].pipeline == pipeline
+    gpu.clear()
+    s.draw_extra(mut gpu, skin_part)
+    assert gpu.skins == 0 && traffic(gpu, s.vertices.buffer) == (0, 0, 0)
+}
+
+test "instances keep their places when their buffer grows" {
+    let gpu = nullblood.gfx.Gpu.new(320, 192, 0)
+    let s = Scene.open(mut gpu)
+    let ball = s.mesh(sphere(0.5, 8))
+    let _ = s.place(ball, Instance {})
+    for _ in 0..3 { s.draw(mut gpu) }
+    let had = s.buffers.instance_room.to_u32()
+    let many: Vec<Instance> = []
+    for i in 0..200 { many.push(Instance { at: math.Vec3.X.scale(i.to_f32()) }) }
+    let _ = s.group(ball, many)
+    gpu.clear()
+    s.draw(mut gpu)
+    // Each of the two buffers gets the old ones from its own past, and only the new ones as an upload.
+    for b in [s.buffers.now, s.buffers.before] { assert traffic(gpu, b) == (200 * INSTANCE_FLOATS, 1, had) }
+}

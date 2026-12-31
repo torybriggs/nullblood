@@ -1,0 +1,61 @@
+/// A GPU buffer that only gets longer: the vertices of skins and dense meshes, their indices, and the weights of skins.
+/// New words wait here until the next frame. Then they leave the memory of the game, and only the GPU has them.
+/// A buffer that is full gets a larger one, and the GPU copies the old words. So an upload has only the new words.
+namespace nullblood.r3d
+
+struct Pile {
+    buffer: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    /// Sizes in words. `room`: the buffer. `len`: all words, also those that wait. `sent`: the ones that the GPU has.
+    room: u64 = 0
+    len: u64 = 0
+    sent: u64 = 0
+    /// Each part with its place.
+    waits: Vec<(u64, Vec<u32>)> = []
+}
+
+/// The answer is the place of the first word.
+@inline(never)
+fn Pile.push(mut p: Pile, words: Vec<u32>) -> u64 {
+    let at = p.len
+    if !words.is_empty() { p.waits.push((at, words.clone())) }
+    p.len += words.len()
+    at
+}
+
+/// Leaves room for words that only the GPU writes.
+fn Pile.skip(mut p: Pile, words: u64) { p.len += words }
+
+/// Removes all words. The buffer stays.
+fn Pile.wipe(mut p: Pile) { p = Pile { buffer: p.buffer, room: p.room } }
+
+/// Sends what waits. The answer is true if the buffer is new, so its bind groups are old. It has room for `least` words or more.
+@inline(never)
+fn Pile.send(mut p: Pile, mut gpu: nullblood.gfx.Gpu, label: str, usage: u32, least: u32 = 1) -> bool {
+    let old = p.buffer
+    p.buffer = grown(mut gpu, label, old, mut p.room, std.num.max(p.len, least.to_u64()), usage, p.sent)
+    for (at, words) in p.waits { gpu.write_u32(p.buffer, at.to_u32() * 4, words) }
+    p.waits.clear()
+    p.sent = p.len
+    p.buffer != old
+}
+
+/// Below this size a new buffer has two times the room, and above it one and a half times: the old one and the new one are
+/// there together for a moment, and a phone stops a page that uses too much. 4 MB.
+const LARGE_ROOM: u64 = 1 << 20
+
+/// Gives the same buffer if it has room for `words`, or a larger one with the first `held` words of the old one.
+@inline(never)
+fn grown(mut gpu: nullblood.gfx.Gpu, label: str, old: nullblood.gfx.Buffer, mut room: u64, words: u64, usage: u32, held: u64 = 0) -> nullblood.gfx.Buffer {
+    if words <= room { return old }
+    let had = room
+    // The device has a limit for the size of a storage buffer in a bind group.
+    let most = gpu.caps.storage_binding_bytes.to_u64() / 4
+    if words > most { gpu.log("r3d: ${label} needs ${words * 4} bytes, but this device permits ${most * 4}") }
+    let more = if had < LARGE_ROOM { std.num.max(had * 2, 1024) } else { had + had / 2 }
+    room = std.num.max(words, std.num.min(more, most))
+    let copies = nullblood.gfx.BUFFER_COPY_DST | nullblood.gfx.BUFFER_COPY_SRC
+    let new = gpu.buffer(nullblood.gfx.BufferDesc { label: label.clone(), size: room * 4, usage: usage | copies })
+    if held > 0 { gpu.copy_buffer(old, 0, new, 0, held.to_u32() * 4) }
+    if had > 0 { gpu.destroy_buffer(old) }
+    new
+}
