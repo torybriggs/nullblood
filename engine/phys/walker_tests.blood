@@ -808,3 +808,161 @@ test "on a flat land the player can look up, and with a steep land behind the wa
         assert boom.target.sub(boom.eye).distance(aim.look()) < 0.001
     }
 }
+
+/// A land at 0 with cliffs of 4 m. `out` is how far a place is in front of the cliff: below 0 is the high land.
+priv fn high(out: f32) -> nullblood.land.Spot { nullblood.land.Spot { y: if out < 0.0 { 4.0 } else { 0.0 }, gx: 0.0, gz: 0.0 } }
+
+/// How it moves in front of a cliff of the land, or of the same wall as a body if `solid`, for 3 s: the place at the end. The wall goes along `wall`
+/// (a turn around y), the hero starts at it, and the stick is `lean` into it. In the air it glides on a wind that holds its height.
+priv fn beside(wall: f32, lean: f32, solid: bool, air: bool) -> math.Vec3 {
+    let r = Room.open(false)
+    let (side, start) = (way_of(wall + std.f32.PI * 0.5), v(0.0, if air { 1.0 } else { 0.0 }, 0.0))
+    if solid {
+        let _ = r.wall(v(0.0, -0.5, 0.0), v(80.0, 1.0, 80.0))
+        let _ = r.wall(side.scale(r.c.radius + 0.002 + 0.5).add(xy(0.0, 2.0)), v(1.0, 8.0, 60.0), math.Quat.from_rotation_y(wall))
+    }
+    r.a.place(mut r.w, r.c, start, 0.0)
+    r.a.grounded = !air
+    for _ in 0..180 {
+        let input = WalkerInput { way: way_of(wall + lean), glide: air, lift: if air { r.c.glide_fall } else { 0.0 } }
+        let _ = r.a.tick_on(mut r.w, r.c, input) { x, z => if solid { NO_LAND } else { high(0.002 - x * side.x - z * side.z) } }
+        assert r.a.at.y < 1.4
+    }
+    r.a.at
+}
+
+test "it slides along a cliff of the land as along a wall, on the ground and in the air" {
+    for air in [false, true] {
+        for wall in [0.0f32, 30.0, 45.0, 77.0, 200.0] {
+            for lean in [20.0f32, 45.0, 70.0] {
+                let k = std.f32.PI / 180.0
+                let (body, land) = (beside(wall * k, lean * k, true, air), beside(wall * k, lean * k, false, air))
+                let way = way_of(wall * k)
+                let (far, near) = (body.dot(way), land.dot(way))
+                assert far > 3.0 && (near - far).abs() < 0.05 * far
+                assert land.sub(way.scale(near)).sub(xy(0.0, land.y)).length() < 0.03
+            }
+        }
+    }
+}
+
+/// Its place in each of these ticks on a land with cliffs, with the stick at `way`.
+priv fn along(start: math.Vec3, air: bool, ticks: u32, way: (math.Vec3) -> math.Vec3, out: (f32, f32) -> f32) -> Vec<math.Vec3> {
+    let r = Room.open(false)
+    r.a.place(mut r.w, r.c, start.add(xy(0.0, if air { 1.0 } else { 0.0 })), 0.0)
+    r.a.grounded = !air
+    let places: Vec<math.Vec3> = []
+    for _ in 0..ticks {
+        let input = WalkerInput { way: way(r.a.at), glide: air, lift: if air { r.c.glide_fall } else { 0.0 } }
+        let _ = r.a.tick_on(mut r.w, r.c, input) { x, z => high(out(x, z)) }
+        assert r.a.at.y < 1.4 && out(r.a.at.x, r.a.at.z) >= 0.0
+        places.push(r.a.at)
+    }
+    places
+}
+
+test "straight into a cliff of the land it stops, also from a gap, and does not drift" {
+    for air in [false, true] {
+        for gap in [0.0f32, 0.01, 0.043, 0.5] {
+            for turn in [0.0f32, 0.6, 2.5] {
+                let into = way_of(turn)
+                let places = along(math.Vec3.ZERO, air, 180, { _ => into }) { x, z => gap - x * into.x - z * into.z }
+                let last = places[179]
+                let side = last.x * into.z - last.z * into.x
+                assert side.abs() < 0.005
+                assert places[120].sub(last).length() < 0.005
+            }
+        }
+    }
+}
+
+test "in a corner of two cliffs it stands still" {
+    for air in [false, true] {
+        for turn in [0.3f32, 0.8, 1.2] {
+            let places = along(v(-2.0, 0.0, -1.0), air, 240, { _ => way_of(turn) }) { x, z => std.f32.min(-x, -z) }
+            let last = places[239]
+            assert last.x > -0.09 && last.z > -0.09
+            for t in 180..240 { assert places[t].sub(last).length() < 0.002 }
+        }
+    }
+}
+
+test "it goes around the corner of a cliff and along a round one" {
+    for air in [false, true] {
+        // The high land is x > 0 with z < 0. The stick goes into it and past its end.
+        let corner = along(v(-0.01, 0.0, -3.0), air, 180, { _ => way_of(0.7) }) { x, z => std.f32.max(-x, z) }
+        assert corner[179].x > 1.0 && corner[179].z > 0.0
+        // From inside a round wall and from outside of one, always half of the way into it: how far around it comes.
+        let inside = along(v(0.0, 0.0, 3.99), air, 180, { at => flat(at).add(v(at.z, 0.0, -at.x).normalize_or_zero()).scale(0.7071) }) { x, z => 4.0 - std.f32.hypot(x, z) }
+        let outside = along(v(0.0, 0.0, 4.01), air, 180, { at => flat(at).neg().add(v(at.z, 0.0, -at.x).normalize_or_zero()).scale(0.7071) }) { x, z => std.f32.hypot(x, z) - 4.0 }
+        for places in [inside, outside] {
+            let way: f32 = 0.0
+            for t in 1..180 { way += places[t].sub(places[t - 1]).length() }
+            let straight = beside(0.0, std.f32.PI * 0.25, false, air).z
+            assert (way - straight).abs() < 0.05 * straight
+        }
+    }
+}
+
+test "at a cliff it asks for the land less than 30 times in a tick" {
+    for air in [false, true] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, xy(0.0, if air { 1.0 } else { 0.0 }), 0.0)
+        r.a.grounded = !air
+        let most: u32 = 0
+        for t in 0u32..120 {
+            let asked: u32 = 0
+            let input = WalkerInput { way: way_of(if t < 60 { 0.8 } else { std.f32.PI * 0.5 }), glide: air, lift: if air { r.c.glide_fall } else { 0.0 } }
+            let _ = r.a.tick_on(mut r.w, r.c, input) { x, _ => asked += 1; high(0.002 - x) }
+            most = std.num.max(most, asked)
+        }
+        assert most > 10 && most < 30
+    }
+}
+
+test "on its way along a cliff of the land a body stops it, and a low roof too" {
+    for air in [false, true] {
+        for low in [false, true] {
+            let r = Room.open(false)
+            let _ = if low { r.wall(v(0.0, 2.0, 5.0), v(6.0, 2.0, 2.0)) } else { r.wall(v(0.0, 1.0, 5.0), v(6.0, 6.0, 2.0)) }
+            r.a.place(mut r.w, r.c, xy(0.0, if air { 0.6 } else { 0.0 }), 0.0)
+            r.a.grounded = !air
+            for _ in 0..180 {
+                let input = WalkerInput { way: way_of(0.6), glide: air, lift: if air { r.c.glide_fall } else { 0.0 } }
+                let _ = r.a.tick_on(mut r.w, r.c, input) { x, _ => high(0.002 - x) }
+                assert r.a.at.z < 4.0 - r.c.radius + 0.01 && r.a.at.x < 0.01
+            }
+            assert r.a.at.z > 3.5
+        }
+    }
+}
+
+test "it slides along a narrow steep cliff too, and does not go up" {
+    for air in [false, true] {
+        let r = Room.open(false)
+        r.a.place(mut r.w, r.c, v(-0.02, if air { 1.0 } else { 0.0 }, 0.0), 0.0)
+        r.a.grounded = !air
+        for _ in 0..180 {
+            let input = WalkerInput { way: way_of(std.f32.PI * 0.25), glide: air, lift: if air { r.c.glide_fall } else { 0.0 } }
+            let _ = r.a.tick_on(mut r.w, r.c, input) { x, _ => cliff(x) }
+            assert r.a.at.y < 1.3 && r.a.at.x < 0.15
+        }
+        let straight = beside(0.0, std.f32.PI * 0.25, true, false).z // A glide comes down on the steep side, and then it runs.
+        assert (r.a.at.z - straight).abs() < 0.05 * straight
+    }
+}
+
+test "`walled` is the speed into a cliff of the land, as for a body" {
+    for lean in [0.35f32, 1.2] {
+        let into = [0.0f32, 0.0]
+        for solid in [false, true] {
+            let r = Room.open(solid)
+            if solid { let _ = r.wall(v(0.802, 2.0, 0.0), v(1.0, 8.0, 60.0)) }
+            for t in 0..60 {
+                let step = r.a.tick_on(mut r.w, r.c, WalkerInput { way: way_of(lean) }) { x, _ => if solid { NO_LAND } else { high(0.002 - x) } }
+                if t >= 30 { into[if solid { 1u64 } else { 0 }] += step.walled / 30.0 }
+            }
+        }
+        assert into[0] > 0.0 && (into[0] - into[1]).abs() < 0.1
+    }
+}

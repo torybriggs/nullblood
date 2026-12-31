@@ -64,6 +64,8 @@ More moves, each off until you ask for it:
 - **A large land.** Do not make triangles. Give the height as a function: `hero.tick_on(mut room, config, input) { x, z => w.ground.at(x, z) }`. The answer is
   `nullblood.land.Spot { y, gx, gz }`: the height and its slope along x and z. The higher one of the land and the bodies holds the feet, so bridges, stairs and
   lifts are bodies on top. `boom.step_on(..)` keeps the camera above the same land. Loose bodies do not feel the land: put a fixed box below them.
+  Where the height jumps by more than a step, the land is a wall, and the hero slides along it as along a wall of bodies. The function runs up to 9 times in a tick,
+  and up to 32 times while such a wall stops the hero.
 - **A climb.** `climb: 1.6` in the config is the highest edge, above the feet. A jump into a wall catches its edge. On the ground the hero climbs when the player holds the
   way into it for `climb_wait` ticks. `step.caught` starts it, and `hero.climbed` goes from 0 to 1. It also works on a lift, but not on a loose thing.
 - **A glide.** `WalkerInput { glide: true }` in the air: `glide_fall`, `glide_speed`, `glide_ticks`, and `hero.gliding` for the picture.
