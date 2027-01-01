@@ -442,6 +442,10 @@ its scene at 951 x 537. "Beside" is the memory on the GPU that goes away after t
   gives BC to all its chips from the family Apple9 (A17 Pro, M3), and to some of Apple7 and Apple8 in iPadOS. Safari on a modern iPhone names `texture-compression-bc` in the record of our test page.
 - Swaps: after 12 new paintings in the browser and 30 in the desktop host, the number of objects is that of the start, with all views, groups and passes. A swap uses 50 new numbers
   for objects, and the tables of the hosts keep the empty places: calculated 0.4 KB for each swap in the browser and 3 to 7 KB in the desktop host, until the game starts again.
+- A new packed painting gets clear blocks in the frame of its load, from one buffer of 256 KB. Without them BC7 was opaque black until the picture came, in Chrome and in WebKit.
+  For 4620 x 2600 this takes 0.08 ms on the thread of the page and 2.7 ms on the GPU, in WebKit (median of 24). The frames: a load each 0.75 s, and the builds without and with the
+  fill took turns (two runs, 32 loads for each). In the six frames after a load, 4 were above 20 ms without the fill and 2 with it. Other jobs used the processor then, so these two
+  numbers compare the builds, and the table above has the frames of a quiet Mac. Not measured on a phone.
 - On a modern iPhone in Safari, 951 x 537 at scale 2, `7bd80962`, one run for each row, six loads one after the other in 8 s. "Most" is all memory of the game on the GPU:
 
   | Painting | Longest frame | Frames above 25 ms | Ready, median | Most |

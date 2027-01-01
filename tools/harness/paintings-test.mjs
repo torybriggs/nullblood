@@ -1,7 +1,9 @@
 // The large pictures of `nullblood.gfx.Paintings`: each level has the colors of the file, packed and as rgba8, and a load leaves nothing in memory.
-// Use the build of labpaint: tools/harness/paintings-test.mjs [DIST]
+// Use the build of labpaint: tools/harness/paintings-test.mjs [DIST]. With a build of the desktop host (native/build labpaint) it also runs there.
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
+import { libraries, out, runNative, system } from '../../native/lib.mjs'
 import { openGame } from '../lib/browser.mjs'
 import { root } from '../lib/files.mjs'
 import { underGPU } from './run.mjs'
@@ -11,7 +13,9 @@ const [dist = join(root, 'dist')] = process.argv.slice(2)
 
 /** Runs in the page before the game: it keeps the device, and each texture and buffer that is not destroyed. */
 function watch() {
-  const paint = window.paint = { textures: new Set(), buffers: new Set() }
+  const paint = window.paint = { textures: new Set(), buffers: new Set(), said: [] }
+  const log = console.log
+  console.log = (...words) => { paint.said.push(words.join(' ')); log(...words) }
   for (const [name, list] of [['createTexture', paint.textures], ['createBuffer', paint.buffers]]) {
     const make = GPUDevice.prototype[name]
     GPUDevice.prototype[name] = function (desc) {
@@ -132,6 +136,7 @@ for (const [seed, format, full, small, most] of [[1, 'bc7-rgba-unorm-srgb', 42.5
     // The last number has all objects of the host: also the views, the groups and the passes.
     const count = () => page.evaluate(() => [window.paint.textures.size, window.paint.buffers.size, nullblood.perf().gpuObjects])
     const start = await count()
+    await page.evaluate(() => nullblood.tune('probe', 1))
     for (let round = 1; round <= 12; round++) {
       await page.evaluate(async (round) => {
         nullblood.tune('again', 1)
@@ -144,7 +149,18 @@ for (const [seed, format, full, small, most] of [[1, 'bc7-rgba-unorm-srgb', 42.5
     await page.evaluate(() => nullblood.still())
     assert.deepEqual(await page.evaluate(rest), [], 'a freed load leaves nothing')
     assert.deepEqual(await count(), start, 'the wall has one painting, as at the start')
+    // `games/labpaint/probe.blood` reads each new painting in the frame of its load. The last ones come after a painting that the game freed.
+    const clear = (await page.evaluate(() => window.paint.said)).filter((line) => line.endsWith('is clear before its picture comes')).map((line) => line.split(' is clear')[0])
+    assert.deepEqual(clear, ['the wall', 'the creature', 'a bad painting', ...Array(12).fill('a new painting')], format)
     assert.deepEqual(errors, [])
   } finally { await browser.close() }
 }
-console.log('the levels have the colors of the file, and a load leaves nothing')
+
+// The probe stops the game at a painting that is not clear, and `runNative` then fails.
+if (existsSync(join(out, 'games', `labpaint.${libraries[system]}`))) {
+  for (const seed of [1, 2]) {
+    const frames = Array.from({ length: 30 }, () => [['step', 1], ['draw', 0]]).flat()
+    await runNative('labpaint', [['open', seed, 2, 640, 360, 1, 0, 0, 0, 0], ['pace', -1], ...frames, ['event', ['probe', 1]], ['event', ['again', 10]], ...frames, ...frames], { gpu: true })
+  }
+} else console.log('the desktop host did not run: it needs native/build labpaint')
+console.log('a painting is clear until it comes, the levels have the colors of the file, and a load leaves nothing')

@@ -167,6 +167,20 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     for (const user of link.users) release(user)
   }
 
+  /**
+   * Copies the `bytes` bytes of equal blocks in `buffer` to all levels of a new packed texture, again and again. It submits its own commands,
+   * before all others of this frame, so the game can ask for it in a pass.
+   */
+  function fillBlocks(buffer, bytes, texture) {
+    const own = device.createCommandEncoder({ label: 'fill blocks' })
+    for (let mipLevel = 0; mipLevel < texture.mipLevelCount; mipLevel++) {
+      const [wide, high] = [texture.width, texture.height].map((texels) => Math.ceil(Math.max(1, texels >> mipLevel) / 4) * 4) // A level of 2 texels has a full block too.
+      const bytesPerRow = Math.ceil(wide / 64) * 256, rows = Math.floor(bytes / bytesPerRow) * 4
+      for (let y = 0; y < high; y += rows) own.copyBufferToTexture({ buffer, bytesPerRow }, { texture, mipLevel, origin: [0, y] }, [wide, Math.min(rows, high - y)])
+    }
+    device.queue.submit([own.finish()])
+  }
+
   function read(encoder, id, from, offset, size) {
     const to = device.createBuffer({ label: 'read', size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST })
     try { encoder.copyBufferToBuffer(from, offset, to, 0, size) } catch (e) { to.destroy(); throw e }
@@ -562,6 +576,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
           case 34: opened.get(a)?.close(); break
           case 35: open().copyBufferToTexture({ buffer: get(a), offset: b, bytesPerRow: c }, { texture: get(d), mipLevel: u[i + 5] }, [u[i + 6], u[i + 7]]); break
           case 36: track(tellCompiled(a, b)); break
+          case 37: fillBlocks(get(a), b, get(c)); break
           case 27: pass.setPipeline(objects[a] ?? get(b)); break
           case 28: setQuiet(a === 0); break
           case 30: sendLetters(a, new Float32Array(u.buffer, u.byteOffset + (i + 2) * 4, 1)[0], c, readText(memory, at, u, i + 4)); break

@@ -1,0 +1,57 @@
+/// Reads a new painting on the GPU before its picture comes. All of its numbers must be 0, on each level: a game binds a painting at once.
+/// It is the same check in the browser and in the desktop host. A fault goes to the log, and one frame later it stops the game.
+namespace labpaint
+
+/// The largest numbers of 32 x 32 texels of each level, from the first texel to the last.
+const PROBE: str = r"
+@group(0) @binding(0) var painting: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> most: u32;
+@compute @workgroup_size(1) fn main() {
+    var all = vec4f(0);
+    for (var level = 0u; level < textureNumLevels(painting); level++) {
+        let last = vec2f(textureDimensions(painting, level) - 1);
+        for (var i = 0u; i < 1024; i++) { all = max(all, textureLoad(painting, vec2u(last * vec2f(vec2u(i % 32, i / 32)) / 31), level)); }
+    }
+    most = pack4x8unorm(all);
+}
+"
+
+struct Probe {
+    layout: nullblood.gfx.BindLayout
+    pipeline: nullblood.gfx.ComputePipeline
+    pass: nullblood.gfx.ComputePass
+    most: nullblood.gfx.Buffer
+    asked: Vec<(str, nullblood.gfx.Readback)> = []
+    bad: bool = false
+}
+
+fn Probe.open(mut g: nullblood.gfx.Gpu) -> Probe {
+    let layout = g.bind_layout("probe", [
+        nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_COMPUTE, "float"), nullblood.gfx.Slot.buffer(1, nullblood.gfx.STAGE_COMPUTE, "storage")
+    ])
+    Probe {
+        layout, pipeline: g.compute_pipeline("probe", g.pipeline_layout([layout]), g.shader("probe", PROBE.clone()), "main"), pass: g.compute_pass("probe")
+        most: g.buffer(nullblood.gfx.BufferDesc { label: "probe", size: 4, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_SRC })
+    }
+}
+
+/// Call it in the frame of the load, outside a pass.
+fn Probe.look(mut p: Probe, mut g: nullblood.gfx.Gpu, move name: str, it: nullblood.gfx.Painting) {
+    let group = g.bind_group("probe", p.layout, [nullblood.gfx.Bind.view(0, it.view), nullblood.gfx.Bind.buffer(1, p.most, 0, 4)])
+    g.begin_compute(p.pass)
+    g.use_compute(p.pipeline)
+    g.bind(0, group)
+    g.dispatch(1)
+    g.end()
+    p.asked.push((name, g.read(p.most, 0, 4)))
+}
+
+fn Probe.poll(mut p: Probe, mut g: nullblood.gfx.Gpu) {
+    assert !p.bad // One frame after the fault, so that the text is in the log.
+    for (name, read) in std.mem.replace(mut p.asked, []) {
+        let .Some(words) = g.result(read) else { p.asked.push((name.clone(), read)); continue }
+        if words[0] == 0 { g.log("$name is clear before its picture comes"); continue }
+        p.bad = true
+        g.log("FAULT: $name is not clear before its picture comes: alpha, blue, green and red go up to ${words[0]}")
+    }
+}

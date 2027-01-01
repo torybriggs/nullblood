@@ -19,7 +19,7 @@ test('each command for the GPU is in both hosts', () => {
 
 test('the desktop host takes the commands of `Paintings.load` and `free` also in a pass, as the browser does', () => {
   const native = read('native/src/gpu.c')
-  for (const op of [2, 32, 34, 36]) {
+  for (const op of [2, 32, 34, 36, 37]) {
     const body = native.split(new RegExp(`\\bcase ${op}:\\s`))[1].split(/\bcase \d+:/)[0]
     assert.doesNotMatch(body, /UPLOAD\(\)|!render && !compute/, `command ${op}`)
   }

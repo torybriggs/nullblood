@@ -500,7 +500,28 @@ static WGPURenderPassEncoder begin_render(uint32_t id) {
 }
 
 /// The number of operands that a command needs at least. A text has its length as its last operand.
-static const uint8_t OPERANDS[37] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1, 6, 2, 1, 7, 2};
+static const uint8_t OPERANDS[38] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1, 6, 2, 1, 7, 2, 3};
+
+/// Copies the `bytes` bytes of equal blocks in `buffer` to all levels of a new packed texture, again and again. It submits its own commands, before all
+/// others of this frame, so the game can ask for it in a pass.
+static void fill_blocks(WGPUBuffer buffer, uint32_t bytes, WGPUTexture texture) {
+    WGPUCommandEncoder own = wgpuDeviceCreateCommandEncoder(device, NULL);
+    for (uint32_t level = 0; level < wgpuTextureGetMipLevelCount(texture); level++) {
+        uint32_t wide = wgpuTextureGetWidth(texture) >> level, high = wgpuTextureGetHeight(texture) >> level;
+        wide = wide ? (wide + 3) / 4 * 4 : 4; // A level of 2 texels has a full block too.
+        high = high ? (high + 3) / 4 * 4 : 4;
+        uint32_t row = (wide + 63) / 64 * 256, rows = bytes / row * 4;
+        WGPUTexelCopyBufferInfo from = {.layout = {.bytesPerRow = row, .rowsPerImage = WGPU_COPY_STRIDE_UNDEFINED}, .buffer = buffer};
+        for (uint32_t y = 0; y < high; y += rows) {
+            WGPUTexelCopyTextureInfo to = {.texture = texture, .mipLevel = level, .origin = {0, y, 0}, .aspect = WGPUTextureAspect_All};
+            wgpuCommandEncoderCopyBufferToTexture(own, &from, &to, &(WGPUExtent3D){wide, high - y < rows ? high - y : rows, 1});
+        }
+    }
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(own, NULL);
+    wgpuQueueSubmit(queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    wgpuCommandEncoderRelease(own);
+}
 
 static bool left_out(uint32_t id) { return id < link_count && links[id].shared && links[id].shared->left_out; }
 
@@ -672,6 +693,11 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
                 WGPUTexelCopyBufferInfo from = {.layout = {.offset = b, .bytesPerRow = c, .rowsPerImage = WGPU_COPY_STRIDE_UNDEFINED}, .buffer = buffer};
                 WGPUTexelCopyTextureInfo to = {.texture = texture, .mipLevel = u[i + 5], .aspect = WGPUTextureAspect_All};
                 wgpuCommandEncoderCopyBufferToTexture(open_encoder(), &from, &to, &(WGPUExtent3D){u[i + 6], u[i + 7], 1});
+                break;
+            }
+            case 37: {
+                WGPUTexture texture = get(c, TEXTURE);
+                if ((buffer = get(a, BUFFER)) && texture) fill_blocks(buffer, b, texture);
                 break;
             }
             case 31: text = text_at(u + i + 1, &size); host_stop("%.*s", (int)size, text); gpu_cut(); break;

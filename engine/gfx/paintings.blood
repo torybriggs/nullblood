@@ -16,6 +16,8 @@ const STRIP: u32 = 256
 const LEVELS: u32 = 7
 /// The distance between the numbers of two levels in `Strips.sizes`.
 const SLOT: u32 = 256
+/// The bytes of clear blocks that `Paintings.load` copies again and again: some rows of the widest painting.
+const CLEAR: u32 = 262144
 
 pub struct Paintings {
     half: Mips
@@ -44,6 +46,8 @@ struct Fit {
     /// A block has `side` x `side` texels and `bytes` bytes. rgba8 has blocks of one texel.
     side: u32
     bytes: u32
+    /// `CLEAR` bytes of clear blocks, if the blocks need them: the zero bytes of a new packed texture are black on some devices, and not clear.
+    clear: Option<Buffer>
 }
 
 struct Entry { texture: Texture, file: str, width: u32, height: u32, state: EntryState = .Waits }
@@ -99,9 +103,10 @@ pub fn Paintings.load(mut p: Paintings, mut gpu: Gpu, file: str, width: u32, hei
     let texture = gpu.texture(TextureDesc {
         label: "painting $file", size: if fits { Extent { width, height } } else { Extent { width: 4, height: 4 } }
         mip_level_count: if fits { painting_levels(width, height) } else { 1 }
-        format: if p.packed() { "bc7-rgba-unorm-srgb" } else { "rgba8unorm-srgb" }
+        format: if p.packed() && fits { "bc7-rgba-unorm-srgb" } else { "rgba8unorm-srgb" }
         usage: TEXTURE_BINDING | TEXTURE_COPY_DST
     })
+    if fits && p.fit.clear is .Some(blocks) { gpu.fill_blocks(blocks, CLEAR, texture) }
     p.list.push(Entry { texture, file: file.clone(), width, height, state: if fits { .Waits } else { .Bad } })
     if p.job is .None { p.next(mut gpu) }
     Painting { texture, view: gpu.view(ViewDesc { texture }) }
@@ -264,8 +269,17 @@ fn Fit.open(mut gpu: Gpu, packed: bool) -> Fit {
     let module = gpu.shader("painting", if packed { "$FIT_WGSL$BC7_WGSL" } else { "$FIT_WGSL$RGBA8_WGSL" })
     Fit {
         layout, pipeline: gpu.compute_pipeline("painting", gpu.pipeline_layout([layout]), module, "main"), pass: gpu.compute_pass("painting")
-        side: if packed { 4 } else { 1 }, bytes: if packed { 16 } else { 4 }
+        side: if packed { 4 } else { 1 }, bytes: if packed { 16 } else { 4 }, clear: if packed { .Some(clear_blocks(mut gpu)) } else { .None }
     }
+}
+
+/// A clear BC7 block is mode 6 with two ends of 0: bit 6 is 1, and all others are 0.
+fn clear_blocks(mut gpu: Gpu) -> Buffer {
+    let words: Vec<u32> = []
+    for i in 0..CLEAR / 4 { words.push(if i % 4 == 0 { 0x40 } else { 0 }) }
+    let blocks = gpu.buffer(BufferDesc { label: "clear blocks", size: CLEAR.to_u64(), usage: BUFFER_COPY_SRC | BUFFER_COPY_DST })
+    gpu.write_u32(blocks, 0, words)
+    blocks
 }
 
 /// Both shaders read one level of the strip and write its blocks.

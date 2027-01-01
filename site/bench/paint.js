@@ -17,7 +17,7 @@ export async function paint(variant, seconds) {
   let running = true
   const session = await openGame('labpaint', `stats=0&seed=${seed}&pace=0&quality=medium&scale=${Math.min(devicePixelRatio, 2)}`, (win) => {
     const log = win.console.log.bind(win.console), { prototype } = win.GPUDevice, { createShaderModule, createComputePipelineAsync } = prototype
-    win.console.log = (text) => { if (/painting/.test(text)) lines.push({ text, at: win.performance.now() }); else log(text) }
+    win.console.log = (text) => { if (/both paintings|painting is on its way|has a new painting/.test(text)) lines.push({ text, at: win.performance.now() }); else log(text) }
     // The browser keeps a shader that it knows. So a constant in this one is a little different each time, and the start is cold.
     prototype.createShaderModule = function (desc) {
       return createShaderModule.call(this, desc.label === 'painting' ? { ...desc, code: desc.code.replaceAll('0.0031308', (0.0031308 + Math.random() * 1e-6).toFixed(10)) } : desc)
