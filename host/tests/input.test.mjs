@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { bindInput, releases } from '../input.js'
+import { bindInput, knobsOf, releases } from '../input.js'
 
 const window = new EventTarget()
 globalThis.addEventListener = window.addEventListener.bind(window)
@@ -226,4 +226,15 @@ test('a contact of the mouse that the page ends is still one of the mouse, also 
   assert.deepEqual(take().filter((e) => typeof e[0] === 'number').map((e) => e.slice(5)), [[true, true], [false, true]])
   const p = { id: 1, at: { x: 0.5, y: 0.5 }, held: true }
   assert.deepEqual(releases({ down: [], named: [], pointers: [{ ...p, mouse: true }, p], width: 9, height: 9 }).slice(2).map((e) => e.slice(5)), [[false, true], [false]])
+})
+
+test('the knobs of a link are numbers, and a fault is a value that no knob takes', () => {
+  assert.deepEqual(knobsOf('?seed=2&tune=spot=2,lamp=-6.5'), [['spot', 2], ['lamp', -6.5]])
+  assert.deepEqual(knobsOf('?tune=spot,lamp=,depth=deep'), [['spot', NaN], ['lamp', NaN], ['depth', NaN]])
+  assert.deepEqual(knobsOf('?paused'), [])
+})
+
+test('a match ignores the knobs of a link, because the other device does not get them', () => {
+  assert.deepEqual(knobsOf('?duel=1&tune=spot=2'), [])
+  assert.deepEqual(knobsOf('?tune=spot=2&duel'), [])
 })

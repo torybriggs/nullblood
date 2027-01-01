@@ -382,7 +382,11 @@ static void forget(Answer *a) {
     free(a);
 }
 
+static bool needs; // The last picture needs an answer that is not there yet (`Gpu.need_file`).
+bool gpu_needs(void) { return needs; }
+
 void gpu_deliver(bool wait) {
+    needs = false;
     if (!device || lost) return;
     wgpuDevicePoll(device, wait, NULL);
     for (Answer **at = &answers; *at;) {
@@ -500,7 +504,7 @@ static WGPURenderPassEncoder begin_render(uint32_t id) {
 }
 
 /// The number of operands that a command needs at least. A text has its length as its last operand.
-static const uint8_t OPERANDS[38] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1, 6, 2, 1, 7, 2, 3};
+static const uint8_t OPERANDS[39] = {0, 3, 1, 4, 10, 1, 1, 0, 1, 2, 3, 3, 4, 5, 2, 2, 3, 2, 4, 4, 1, 5, 5, 4, 2, 3, 6, 2, 1, 1, 4, 1, 6, 2, 1, 7, 2, 3, 1};
 
 /// Copies the `bytes` bytes of equal blocks in `buffer` to all levels of a new packed texture, again and again. It submits its own commands, before all
 /// others of this frame, so the game can ask for it in a pass.
@@ -531,6 +535,7 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
     WGPUComputePassEncoder compute = NULL;
     uint32_t pass = 0;
     bool pass_out = false, pipe_out = false;
+    needs = false;
     passes = 0;
     pictures++;
     Shared **dead = NULL; // A submit fails if it uses a destroyed object, so destroy after the last one.
@@ -702,6 +707,7 @@ void gpu_run(const uint32_t *u, size_t count, const float *staging, size_t stagi
             }
             case 31: text = text_at(u + i + 1, &size); host_stop("%.*s", (int)size, text); gpu_cut(); break;
             case 28: case 29: break; // No pipeline is late here.
+            case 38: for (Answer *it = answers; it; it = it->next) if (it->id == a) needs = true; break;
             // Letters that the font of the engine does not have. This host has no fonts, so it answers "no ink" and half of the size as the width.
             case 30: memcpy(&size_of_letter, &b, 4); later(a)->advance = size_of_letter / 2; break;
         }

@@ -101,19 +101,19 @@ test "a file with changed bytes gives an error or a model, and never a trap" (se
     assert good > 0
 }
 
+/// The bytes of a file as the host gives them.
+priv fn words_of(bytes: [u8]) -> Vec<u32> {
+    let words: Vec<u32> = []
+    for i in 0..bytes.len() / 4 { words.push(std.bytes.load_u32_le(bytes, i * 4)) }
+    words
+}
+
 test "a mesh can have a part with bones and then a part with none" {
     let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
     let s = nullblood.r3d.Scene.open(mut gpu)
     let m = Models.open(mut gpu, mut s)
     for _ in 0..2 { let _ = m.body(mut gpu, "mixed.glb") }
-    let bytes = sample(",{'attributes':{'POSITION':0},'indices':4,'material':0}")
-    let words: Vec<u32> = []
-    for i in 0..bytes.len() / 4 {
-        let w: u32 = 0
-        for k in 0..4u64 { w = w | (bytes[i * 4 + k].to_u32() << (8 * k.to_u32())) }
-        words.push(w)
-    }
-    gpu.deliver(m.files[0].answer.id, words)
+    gpu.deliver(m.files[0].answer.id, words_of(sample(",{'attributes':{'POSITION':0},'indices':4,'material':0}")))
     m.update(mut gpu, mut s)
     for w in m.files[0].waits { gpu.deliver(nullblood.gfx.load_of(if w.color { m.colors } else { m.data }, w.layer), [1]) }
     m.update(mut gpu, mut s)
@@ -122,6 +122,38 @@ test "a mesh can have a part with bones and then a part with none" {
     assert m.bodies[0].draws.len() == 2 && m.bodies[1].draws.len() == 2
     assert m.bodies[0].draws[0].rig is .Some(_) && m.bodies[0].draws[1].rig is .None
     assert m.bodies[0].draws[1].mesh == m.bodies[1].draws[1].mesh && m.bodies[0].draws[0].mesh != m.bodies[1].draws[0].mesh
+}
+
+/// The answers that the last commands wait for (`OP_NEED_FILE`).
+priv fn needed(mut gpu: nullblood.gfx.Gpu) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let at: u64 = 0
+    while at < gpu.words.len() {
+        if gpu.words[at] & 255 == 38 { ids.push(gpu.words[at + 1]) }
+        at += (gpu.words[at] >> 8).to_u64()
+    }
+    gpu.words.clear()
+    ids
+}
+
+test "a picture that needs a body waits for its file, then for its pictures, and then for nothing" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = nullblood.r3d.Scene.open(mut gpu)
+    let m = Models.open(mut gpu, mut s)
+    let body = m.body(mut gpu, "mixed.glb")
+    let _ = needed(mut gpu)
+    m.update(mut gpu, mut s)
+    m.need(mut gpu, body)
+    assert needed(mut gpu) == [m.files[0].answer.id] && !m.ready(body)
+    gpu.deliver(m.files[0].answer.id, words_of(sample(",{'attributes':{'POSITION':0},'indices':4,'material':0}")))
+    m.update(mut gpu, mut s)
+    m.need(mut gpu, body)
+    let ids = needed(mut gpu)
+    assert ids.len() == m.files[0].waits.len() && !ids.is_empty() && !m.ready(body)
+    for id in ids { gpu.deliver(id, [1]) }
+    m.update(mut gpu, mut s)
+    m.need(mut gpu, body)
+    assert needed(mut gpu).is_empty() && m.ready(body) && m.bodies[0].made
 }
 
 test "a mesh in centimeters with the scale in its bones gets its size in meters, and its bones lose the scale" {

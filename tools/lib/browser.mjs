@@ -13,6 +13,9 @@ export const CHROME_FLAGS = [...GPU_FLAGS, '--disable-audio-output', '--disable-
 /** Headless Chrome on the real GPU. `args` are more flags. */
 export const openChrome = (args = [], more = {}) => chromium.launch({ ...CHROME, headless: true, args: [...CHROME_FLAGS, ...args], ...more })
 
+/** A page fades into the next one only if both ask for it and the new page is fast. Chrome reports the other cases as faults of the page, and they are none. */
+export const noFade = (e) => /ViewTransition|^Transition was aborted/.test(e.message)
+
 // The cross-origin headers give the page a clock step of 5 us in place of 100 us.
 const ISOLATED = { 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp' }
 

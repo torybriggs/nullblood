@@ -3,8 +3,8 @@
 // the values of a person. The menu gives its settings as one text, `name=value;name=value`, and the page saves it for each game.
 
 const ON = 'nullblood.debug'
-/** The pages that a tool drives, and those that must be equal each time. */
-const EQUAL = ['paused', 'seed', 'record', 'rewind', 'live', 'duel', 'edit']
+/** The links of the pages that a tool drives, and of those that must be equal each time. They have no save and no values of a person, so a run depends only on its inputs. */
+export const EQUAL = ['paused', 'seed', 'tune', 'record', 'rewind', 'live', 'duel', 'edit']
 
 /** The settings without what counts for one load only: the place of the player, and the mark of a changed game. */
 export const plain = (text) => text.split(';').filter((part) => !part.startsWith('@')).join(';')

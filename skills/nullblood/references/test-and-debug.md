@@ -291,6 +291,9 @@ Other ways:
   at a time, and the knobs of the game. Your game needs no code for it: `menu.md`, "The debug menu".
 - `?record`, then `copy(JSON.stringify(nullblood.log()))` in the console, gives a file for `tools/play hop --replay FILE`.
 - `?stats=1` shows the frame rate, `?quality=0` to `3` sets the level, `?seed=7` sets the seed.
+- `?tune=level=3,speed=6.5` sets knobs of the game (`fn knobs`) before the first `draw`, so a link can open one place of the game. `Sim.open` and
+  `View.open` have run by then with the usual values: build the place in `draw` or in `tick`. Such a page has an empty save, and a recording keeps the values.
+  A match (`?duel`) ignores them.
 - `tools/play hop --script FILE --record .build/log.json` makes the same kind of file from a script. `--native` runs it as native Blood.
 
 The hash of a run has the seed, the input and the text of `state`. A field that is not in `state` can hide a difference.

@@ -1,4 +1,5 @@
 #include "game.h"
+#include "gpu.h"
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,9 +111,15 @@ void game_open(uint32_t seed, uint32_t quality, const Screen *screen, const uint
 }
 
 // The time of the processor is not known here: `submit` can wait for the GPU. `engine/gfx/pace.blood`
-void game_frame(double seconds) { CALL(frame, handle, seconds, 0); }
+void game_frame(double seconds) {
+    CALL(frame, handle, seconds, 0);
+    while (gpu_needs() && !problem[0]) { gpu_deliver(false); CALL(frame, handle, 0, 0); } // The files are on this disk. Nobody sees the picture without them.
+}
 void game_step(uint32_t ticks) { CALL(step, handle, ticks); }
-void game_draw(float alpha) { CALL(draw, handle, alpha); }
+void game_draw(float alpha) {
+    CALL(draw, handle, alpha);
+    while (gpu_needs() && !problem[0]) { gpu_deliver(false); CALL(draw, handle, alpha); }
+}
 void game_resize(const Screen *screen) { CALL(resize, handle, (const float *)screen, sizeof *screen / sizeof(float)); }
 void game_key(const char *code, bool down) { CALL(key, handle, (const uint8_t *)code, strlen(code), down); }
 void game_pulse(const char *code) { game_key(code, true); game_key(code, false); }

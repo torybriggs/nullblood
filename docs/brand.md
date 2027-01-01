@@ -3,7 +3,7 @@
 Read this before you change a page, a picture or a word that a visitor sees. `site/style.css` has the values. This page has the rules.
 
 **The idea.** Blood of the type Rh-null is so rare that people call it golden blood. And [Blood, the programming language](https://blood-lang.org), has no null value. So one drop holds
-both: an empty mesh, and full gold. The headline is "Every world starts at null."
+both: an empty mesh, and full gold. The headline is "Games with a pulse.": short, alive, and true for the games and for the names from blood.
 
 ## The sign: the cut
 

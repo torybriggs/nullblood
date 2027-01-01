@@ -32,8 +32,11 @@ All rules, sizes and formats: "Sound files" in `docs/audio/README.md`. Example: 
 
 ## Pictures
 
-The page waits for each file that `open` asks for, and so does a capture. A file that is asked for later stops the game until it is
-there, so ask in `open`. For pictures that come and go during play use `nullblood.gfx.Shelf`: the game does not wait for them, and it can free
+The first picture waits for each file that `View.open` asks for. After that, `gpu.load_file` stops nothing: to start a large file with no
+wait, ask for it in the first `draw`, and draw without it until `gpu.result` gives the words. A model works the same way (`models.body`).
+If a scene must not begin without a file, mark it where you need it: "A scene that needs its model" below.
+A picture of `load_image` is different: the frame that asks for it uses it, so a picture that is asked for later stops the game until it is
+there. Ask for it in `open`. A capture waits for all of them. For pictures that come and go during play use `nullblood.gfx.Shelf`: the game does not wait for them, and it can free
 them ("Places that come and go" in `large-worlds.md`). One picture above about 2048 x 2048 belongs in
 `nullblood.gfx.Paintings`, which packs it to a quarter of the memory ("One large painting" in the same page). A file is resized to its place. A game that uses none of these calls does not download their code.
 
@@ -98,6 +101,31 @@ models.show(mut s, fox, math.Mat4.from_translation(math.Vec3.ZERO), "Run", w.t.t
 - `tools/blender games/<game>/assets/fox.glb` tells the size, the triangles, the clips and the faults of a file, and makes a picture of it. It also makes
   the `.glb` from a Blender file: `model.md`, "Blender".
 - Example: `games/labmodel`.
+
+### A scene that needs its model
+
+The rules can't know when a download ends, so the picture tells it. Ask for the file early, and mark it only where the scene can't be without it:
+
+```blood items
+/// In each `draw`. `near`: the boss comes soon. `night`: the scene with the boss.
+fn draw_boss(mut g: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, mut models: nullblood.asset.Models, mut boss: Option<nullblood.asset.Body>, near: bool, night: bool, seconds: f32) {
+    models.update(mut g, mut s)
+    if near && boss is .None { boss = .Some(models.body(mut g, "boss.glb")) }    // it loads while the player walks
+    let .Some(body) = boss else { return }
+    if !night { return }
+    models.need(mut g, body)                                                     // only the rest of the load stops the game
+    models.show(mut s, body, math.Mat4.IDENTITY, "Idle", seconds)
+}
+```
+
+- While the body is not there, the player sees the last picture and no tick runs. Then the game draws the same tick again with the body in it.
+  So the scene begins at the same tick in each run, and a recording stays equal.
+- One frame can run some ticks before it draws. So put the mark at the start of the scene, not at its first blow.
+- For other files: `gpu.need_file(file)` in each `draw` that can't show its scene without the words. `gpu.result` gives them in the next `draw`.
+- After one second a small line moves at the bottom of the screen. Sound that plays goes on. A tap or a key of that time counts at the next tick.
+- A file that is missing or broken stops nothing, and after a minute the game goes on in any case. Then `models.ready` is false: the scene must be
+  possible without the body.
+- Later stays the normal way. Each mark is a stop that a player with a slow line feels.
 
 ### From a walk to a run
 

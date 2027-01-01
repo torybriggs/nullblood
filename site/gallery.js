@@ -94,6 +94,11 @@ function card(game, verb, index) {
 
 const cards = (games, verb) => games.map((game) => card(game, verb))
 
+for (const video of document.querySelectorAll('.film video')) {
+  const { ariaLabel: alt, width, height, dataset: { poster: src } } = video
+  if (still) video.replaceWith(el('img', { loading: 'lazy', src, alt, width, height }))
+  else { near.observe(video); watch.observe(video) }
+}
 $('#show').append(...data.show.map((game, i) => card(game, 'Play', i)))
 $('#games .grid').append(...cards(data.games, 'Play'))
 $('#lab .grid').append(...cards(data.lab, 'Open'))

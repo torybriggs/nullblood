@@ -14,6 +14,19 @@ export const releases = ({ down, named, pointers, width, height }) => [
   ...pointers.filter((p) => p.held).map((p) => [p.id, p.at.x, p.at.y, width, height, false, ...(p.mouse ? [true] : [])]),
 ]
 
+/**
+ * The knobs of a link, `?tune=spot=2,lamp=6.5`, as `[name, value]`. A value that is no number is NaN, which no knob takes.
+ * A match has none: a device sends only its inputs, so a knob on one side makes two different worlds.
+ */
+export function knobsOf(search) {
+  const query = new URLSearchParams(search)
+  if (query.has('duel')) return []
+  return (query.get('tune') ?? '').split(',').filter(Boolean).map((pair) => {
+    const [name, value] = pair.split('=')
+    return [name, value ? Number(value) : NaN]
+  })
+}
+
 /** The signals that add up until the tick. */
 export const MOTION = /^:(mouse[XY]|wheel)=/
 

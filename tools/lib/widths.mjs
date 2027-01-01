@@ -2,7 +2,7 @@
 // and the window of a phone page grows with a page that is too wide. So each element and each text is compared with the width of the document.
 
 /** A small phone, the sizes of a modern iPhone, a folding phone closed and open, upright and on its side, and the border between the two layouts. */
-export const WIDTHS = [[320, 568], [360, 740], [375, 667], [382, 580], [390, 760], [402, 780], [430, 830], [594, 368], [669, 743], [699, 900], [700, 900], [720, 900], [951, 537]]
+export const WIDTHS = [[320, 568], [360, 740], [375, 667], [382, 580], [390, 760], [402, 780], [430, 830], [594, 368], [669, 743], [699, 900], [700, 900], [720, 900], [768, 1024], [951, 537], [1440, 900]]
 
 /** Runs in the page. The box of the large drop goes past the side by design, and its header cuts it: nothing else may do this. Gives a text for each fault, and nothing if all is inside. */
 export const past = () => {

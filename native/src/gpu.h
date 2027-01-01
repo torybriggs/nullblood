@@ -37,6 +37,8 @@ void gpu_run(const uint32_t *words, size_t count, const float *staging, size_t s
 void gpu_assets(const char *folder);
 /// Gives finished reads and files to the game. Call it outside the calls of the game. With `wait`, all of them.
 void gpu_deliver(bool wait);
+/// True if the last picture needs a file that the game does not have yet: `gpu_deliver`, and then the game draws again with no tick.
+bool gpu_needs(void);
 /// Destroys the objects of the game, for a new run or another game.
 void gpu_reset(void);
 

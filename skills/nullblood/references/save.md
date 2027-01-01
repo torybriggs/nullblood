@@ -63,7 +63,7 @@ A game whose own rules show or change the settings keeps a copy in `World` and n
 In a test: `let text = nullblood.saved(mut a)`, then `nullblood.restore(mut b, text)` with a new `World`. Add a text from the last version of your game,
 and `games/afterglow/world_tests.blood` has examples.
 
-In a browser: play, load the page again and look at the best score. In the console, `localStorage['nullblood/<game>']` is the text. `?seed`, `?paused`, `?record`, `?rewind`
+In a browser: play, load the page again and look at the best score. In the console, `localStorage['nullblood/<game>']` is the text. `?seed`, `?tune`, `?paused`, `?record`, `?rewind`
 and `?duel` start without it. `nullblood.reset()` stops the save for that page.
 
 ## The contract of the host

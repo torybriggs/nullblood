@@ -72,6 +72,17 @@ export function ready() {
   setTimeout(() => { for (const old of document.querySelectorAll('#still, #wait, #tap')) old.remove() }, 400) // The canvas needs 0.3 s to cover it.
 }
 
+let since, line // When a wait in play started, and the sign for a long one.
+/** Call it in each frame. A game that stands still for more than a second shows a small moving line, so that nobody takes it for a fault. */
+export function showWait(on) {
+  if (!on) { since = undefined; line?.remove(); line = undefined; return }
+  since ??= performance.now()
+  if (line || performance.now() - since < 1000) return
+  line = Object.assign(document.createElement('div'), { id: 'wait', className: 'again' })
+  line.append(document.createElement('i'))
+  document.body.append(line)
+}
+
 /** Counts the time in ms that the page is hidden, from now on. A hidden page draws no frame, so a start behind another app looks slow. */
 export function countHidden() {
   let total = 0, since = document.hidden ? performance.now() : undefined

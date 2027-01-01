@@ -11,6 +11,8 @@ const CREATE = [
 const CANVAS = 1 // The id of the canvas view in `engine/gfx/desc.blood`.
 const text = new TextDecoder()
 const TEXELS = 1 << 20 // The most texels of late pictures that go to the GPU in one frame of play: 4 MB.
+/** The longest time in ms that the game stands still for a file. */
+const LONGEST = 60_000
 
 /** Blood reads whole words. */
 function padded(bytes) {
@@ -197,7 +199,36 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
   const files = new Map()
   const IMAGE = /\.(png|jpe?g|webp)$/i
   const coming = new Set() // The files and pictures whose answer the game waits for.
-  const track = (work) => { coming.add(work); work.finally(() => coming.delete(work)) }
+  const owed = new Map() // The same for each answer that a frame can need, by its id.
+  const track = (work, id) => {
+    coming.add(work)
+    if (id !== undefined) owed.set(id, work)
+    work.finally(() => { coming.delete(work); settled(id, work) })
+  }
+
+  let lacking = [] // The answers that the frame of now needs and does not have (`Gpu.need_file`). `early` finds them.
+  let stand = null // The game stands still for these answers: a timer for each id, and the promise of the last one.
+  /** An answer came, or it never comes. After a reset the ids start again, so the work says which one it is. */
+  function settled(id, work) {
+    if (owed.get(id) !== work) return
+    owed.delete(id)
+    if (!stand?.ids.has(id)) return
+    clearTimeout(stand.ids.get(id))
+    stand.ids.delete(id)
+    if (!stand.ids.size) endStand()
+  }
+  function endStand() {
+    for (const timer of stand?.ids.values() ?? []) clearTimeout(timer)
+    stand?.resolve()
+    stand = null
+  }
+  /** Nothing ticks until the answer is there. A line that hangs must not hold the game for always: then it goes on, and the answer can still come. */
+  function standFor(id) {
+    const work = owed.get(id)
+    if (!work || stand?.ids.has(id)) return
+    stand ??= { ids: new Map(), ...Promise.withResolvers() }
+    stand.ids.set(id, setTimeout(() => { console.warn(`A file did not come in ${LONGEST / 1000} s. The game goes on without it.`); settled(id, work) }, LONGEST))
+  }
 
   /** Starts to load a file, or gives the one that is there. */
   function file(name) {
@@ -242,7 +273,7 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
   function sendFile(id, name) {
     const started = epoch
     const entry = file(name)
-    track(entry.done.then(() => { if (entry.content && started === epoch) deliver(id, entry.content) }).catch((e) => fail(`assets/${name}: ${e.message}`)))
+    track(entry.done.then(() => { if (entry.content && started === epoch) deliver(id, entry.content) }).catch((e) => fail(`assets/${name}: ${e.message}`)), id)
   }
 
   /** Draws a letter or a word for the game. A capture waits for it. */
@@ -398,9 +429,10 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
    * Runs `open`, which makes the objects of a game and draws its first picture. The page stays alive while the pipelines
    * of that picture compile, all at the same time (but see `oneAtATime`). A pipeline that `View.open` asks for with
    * `Gpu.need` compiles during the first draw. The commands run after that. `finish` compiles the other pipelines.
+   * The first picture also waits for each file that the game asks for before `firstDraw`.
    */
   async function load(open, tell) {
-    loading = { ...waiting(), opening: true }
+    loading = { ...waiting(), opening: true, keeps: true }
     open()
     loading.opening = false
     helpers?.close()
@@ -408,6 +440,9 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
   }
 
   const waiting = () => ({ files: [], needs: new Set(), buffers: [] })
+
+  /** From here on, a file that a `draw` asks for stops nothing: the game asks for its words in each `draw`. */
+  function firstDraw() { if (loading) loading.keeps = false }
 
   /** Waits for what the held command buffers need, and runs them. `tell` gets the part that is ready, 0 to 1. */
   async function resume(tell = () => {}) {
@@ -444,19 +479,29 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
     if (!on) wake()
   }
 
-  /** True if a command buffer uses a pipeline that is not compiled yet, or one that it makes itself, or loads a picture that is not there yet. */
+  /**
+   * True if a command buffer uses a pipeline that is not compiled yet, or one that it makes itself, or loads a picture that is not there yet.
+   * It also fills `lacking`. Such a buffer runs at once, because it can ask for the file itself, but nobody sees its picture.
+   */
   function early(memory, at, count) {
     const u = new Uint32Array(memory, at, count)
-    const own = new Set()
+    const own = new Set(), asks = new Set()
+    let waits = false
+    lacking = []
     const late = (id) => own.has(id) || pending.has(links.get(id)?.first)
     for (let i = 0; i < count && u[i] >>> 8; i += u[i] >>> 8) {
       const op = u[i] & 255, id = u[i + 1]
       if (op === 1) own.add(id)
-      else if (op === 25) { if (!objects[id] || !picture(readText(memory, at, u, i + 3), objects[id]).settled) return true }
-      else if ((op === 8 || op === 29) && late(id) || op === 27 && late(id) && late(u[i + 2])) return true
+      else if (op === 24 || op === 26) asks.add(id)
+      else if (op === 38) { if (owed.has(id) || asks.has(id)) lacking.push(id) }
+      else if (op === 25) { if (!objects[id] || !picture(readText(memory, at, u, i + 3), objects[id]).settled) waits = true }
+      else if ((op === 8 || op === 29) && late(id) || op === 27 && late(id) && late(u[i + 2])) waits = true
     }
-    return false
+    return waits
   }
+
+  /** The canvas of a frame that lacks an answer: the player keeps the last picture. It goes away after the submit. */
+  const unseen = () => device.createTexture({ label: 'unseen', size: [context.canvas.width, context.canvas.height], format: 'bgra8unorm', viewFormats: ['bgra8unorm-srgb'], usage: 16 }) // RENDER_ATTACHMENT
 
   /** Makes the objects of a command buffer and keeps a copy of the rest for later. */
   function hold(memory, at, count, staging, stagingCount) {
@@ -468,8 +513,10 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
       else if (op === 1) create(u[i + 1], u[i + 2], readText(memory, at, u, i + 3))
       else if (op === 8 || op === 29) loading.needs.add(links.get(u[i + 1])?.first)
       else if (op === 27 && pending.has(links.get(u[i + 1])?.first)) loading.needs.add(links.get(u[i + 2])?.first)
-      else if (op === 24) loading.files.push(file(readText(memory, at, u, i + 2)).done)
-      else if (op === 25) loading.files.push(picture(readText(memory, at, u, i + 3), get(u[i + 1])).done)
+      else if (op === 24) { // The download starts now. `run` gives the words to the game, never in the same frame.
+        const { done } = file(readText(memory, at, u, i + 2))
+        if (loading.keeps) loading.files.push(done)
+      } else if (op === 25) loading.files.push(picture(readText(memory, at, u, i + 3), get(u[i + 1])).done)
     }
     // Now, and not in `resume`: a first draw that makes large meshes runs while the browser compiles.
     for (const id of loading.needs) pending.get(id)?.compile()
@@ -491,7 +538,7 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
    */
   function run(memory, at, count, staging, stagingCount, made = false) {
     if (closed) return
-    const waits = !loading && !made && early(memory, at, count)
+    const waits = !loading && early(memory, at, count) && !made
     if (waits) loading = waiting()
     try { if (loading) hold(memory, at, count, staging, stagingCount) } catch (e) { if (waits) loading = null; throw e }
     if (waits) loading.done = resume().catch((e) => fail(e.message))
@@ -533,7 +580,11 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
           case 5: {
             const { desc, canvasTargets } = get(a)
             for (const [attachment, key] of canvasTargets) {
-              canvas ??= context.getCurrentTexture().createView({ format: 'bgra8unorm-srgb' })
+              if (!canvas) {
+                const to = lacking.length ? unseen() : context.getCurrentTexture()
+                if (lacking.length) dead.push(to)
+                canvas = to.createView({ format: 'bgra8unorm-srgb' })
+              }
               attachment[key] = canvas
             }
             label = desc.label
@@ -570,7 +621,7 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
           case 23: reads.push(read(open(), a, get(b), c, d)); break
           case 24: sendFile(a, readText(memory, at, u, i + 2)); break
           case 25: upload(); putImage(a, b, readText(memory, at, u, i + 3)); break
-          case 26: track(putPart(a, b, c, d, u[i + 5], readText(memory, at, u, i + 6)).catch((e) => fail(`assets: ${e.message}`))); break
+          case 26: track(putPart(a, b, c, d, u[i + 5], readText(memory, at, u, i + 6)).catch((e) => fail(`assets: ${e.message}`)), a); break
           case 32: openPicture(a, b, c, d, u[i + 5], readText(memory, at, u, i + 6)); track(putNextRows(a, a)); break
           case 33: track(putNextRows(a, b)); break
           case 34: opened.get(a)?.close(); break
@@ -581,7 +632,7 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
           case 28: setQuiet(a === 0); break
           case 30: sendLetters(a, new Float32Array(u.buffer, u.byteOffset + (i + 2) * 4, 1)[0], c, readText(memory, at, u, i + 4)); break
           case 31: stop(readText(memory, at, u, i + 1)); break
-          case 29: break // `early` and `hold` have waited for it.
+          case 29: case 38: break // `early` and `hold` look at them.
           default: throw Error('unknown command')
         }
         i = next
@@ -596,6 +647,7 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
     } finally { for (const o of dead) o.destroy() }
     timer.read()
     for (const r of reads) r.start()
+    for (const id of lacking) standFor(id)
   }
 
   function reset() {
@@ -609,6 +661,8 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
     dropPictures()
     pictures.clear()
     coming.clear()
+    owed.clear()
+    endStand()
     downloads = Promise.resolve()
     late.end()
     for (const it of opened.values()) it.close()
@@ -625,11 +679,13 @@ export function createDecoder(device, context, fail, deliver, { folder = 'assets
   }
 
   return {
-    run, load, finish, reset, close,
+    run, load, firstDraw, finish, reset, close,
     /** Does `work` after the pictures that wait for a pipeline, or now: a canvas with another size does not fit them. */
     after: (work) => { if (loading) loading.buffers.push(work); else work() },
-    /** True while a frame waits for a pipeline. The game must not run then. */
-    waits: () => loading !== null,
+    /** True while a frame waits for a pipeline, for a picture of `load_image` or for an answer that it needs (`Gpu.need_file`). The game must not run then. */
+    waits: () => loading !== null || stand !== null,
+    /** Ends when that frame has what it waits for. After a needed answer the game must draw again, with no tick. */
+    enough: () => stand?.promise ?? loading?.done,
     /** From now on a late picture takes only a part of each frame. Before that, and in a capture, it goes to the GPU at once. */
     limit: () => { limited = true },
     /** True if a pipeline compiled since the last call. In Safari that stops the pictures, so their times say nothing about the game. */

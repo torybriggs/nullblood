@@ -352,6 +352,186 @@ test('a file comes with padded words, never during the call, and not after a res
   assert.deepEqual(f.errors, [])
 })
 
+/** A drawer whose downloads end by hand: `f.arrive()`. `f.load(id)` is the command of `load_file`, for a file with the name `name`. */
+function loader(name) {
+  const f = drawer(), answer = Promise.withResolvers()
+  f.asked = []
+  globalThis.fetch = (path) => { f.asked.push(path); return answer.promise }
+  f.arrive = () => answer.resolve({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) })
+  f.load = (id) => [(4 << 8) | 24, id, 1, name.charCodeAt(0)]
+  return f
+}
+
+test('a frame in play that waits for a pipeline does not wait for a file that it asks for', async () => {
+  const f = loader('a')
+  await f.host.load(() => f.run(f.pass, f.pipeline(4, 'later')))
+  f.run(f.load(7), f.use(4))
+  assert.equal(f.host.waits(), true)
+  assert.deepEqual(f.asked, ['assets/a']) // The download does not wait for the pipeline.
+  f.waiting[0]()
+  await settle()
+  assert.equal(f.host.waits(), false)
+  assert.equal(f.host.loads(), true) // So a capture still waits for the file.
+  assert.deepEqual(f.used, ['later'])
+  assert.deepEqual(f.delivered, [])
+  f.arrive()
+  await settle()
+  assert.deepEqual(f.delivered, [7])
+  assert.equal(f.host.loads(), false)
+  assert.equal(f.asked.length, 1)
+  assert.deepEqual(f.errors, [])
+})
+
+test('the first picture waits for a file of `View.open`, and not for a file of the first draw', async () => {
+  for (const [name, inOpen] of [['b', true], ['c', false]]) {
+    const f = loader(name)
+    let up = false
+    const loaded = f.host.load(() => {
+      f.run(f.pass, f.pipeline(4, 'first'), inOpen ? f.load(7) : [])
+      f.host.firstDraw()
+      f.run(f.use(4), inOpen ? [] : f.load(7))
+    }).then(() => { up = true })
+    f.waiting[0]()
+    await settle()
+    assert.equal(up, !inOpen)
+    assert.deepEqual(f.asked, [`assets/${name}`])
+    f.arrive()
+    await loaded
+    await settle()
+    assert.deepEqual(f.used, ['first'])
+    assert.deepEqual(f.delivered, [7])
+    assert.deepEqual(f.errors, [])
+  }
+})
+
+test('a reset during the wait gives no file to the new game', async () => {
+  const f = loader('d')
+  await f.host.load(() => f.run(f.pass, f.pipeline(4, 'later')))
+  f.run(f.load(7), f.use(4))
+  f.host.reset()
+  f.waiting[0]()
+  f.arrive()
+  await settle()
+  assert.deepEqual(f.delivered, [])
+  assert.deepEqual(f.used, [])
+  assert.deepEqual(f.errors, [])
+})
+
+/** A loader with a canvas. `f.seen` has the canvas of each picture: 'canvas', or 'unseen'. `f.show` draws one, and `f.need(id)` is the command of `need_file`. */
+function shower(name) {
+  const f = loader(name), { device } = f
+  f.seen = []
+  const view = (kind) => ({ createView: () => kind, destroy() {} })
+  const texture = device.createTexture
+  device.createTexture = (desc) => desc.label === 'unseen' ? view('unseen') : texture(desc)
+  device.createCommandEncoder = () => ({
+    finish() {}, beginComputePass: () => ({ setPipeline: (p) => f.used.push(p.desc.label), end() {} }),
+    beginRenderPass: ({ colorAttachments: [{ view }] }) => { f.seen.push(view); return { end() {} } },
+  })
+  f.host = createDecoder(device, { canvas: { width: 4, height: 4 }, getCurrentTexture: () => view('canvas') }, (e) => f.errors.push(e), (id) => f.delivered.push(id), { timing: false })
+  f.run = (...commands) => { const u = new Uint32Array(commands.flat()); f.host.run(u.buffer, 0, u.length, 0, 0) }
+  f.run(f.pass, create(8, 10, { label: 'show', colorAttachments: [{ view: { $: 1 }, loadOp: 'clear', storeOp: 'store' }] }))
+  f.show = [(2 << 8) | 5, 8, (1 << 8) | 7]
+  f.need = (id) => [(2 << 8) | 38, id]
+  return f
+}
+
+test('a picture that needs a file from before stands still, with no shader to wait for, and nobody sees it', async () => {
+  const f = shower('e')
+  f.run(f.load(7), f.show)
+  assert.equal(f.host.waits(), false)
+  f.run(f.show, f.need(7)) // The mark comes after the pass.
+  assert.equal(f.host.waits(), true)
+  assert.deepEqual(f.seen, ['canvas', 'unseen'])
+  let over = false
+  f.host.enough().then(() => { over = true })
+  await settle()
+  assert.equal(over, false)
+  f.arrive()
+  await settle()
+  assert.equal(over, true)
+  assert.equal(f.host.waits(), false)
+  assert.deepEqual(f.delivered, [7])
+  f.run(f.show, f.need(7)) // The mark of a file that came does nothing.
+  assert.equal(f.host.waits(), false)
+  assert.deepEqual(f.seen, ['canvas', 'unseen', 'canvas'])
+  assert.equal(f.asked.length, 1)
+  assert.deepEqual(f.errors, [])
+})
+
+test('a picture can ask for a file and need it, also while it waits for a pipeline', async () => {
+  const f = shower('f')
+  await f.host.load(() => f.run(f.pipeline(4, 'later')))
+  f.run(f.load(7), f.need(7), f.use(4), f.show)
+  f.waiting[0]()
+  await settle()
+  assert.deepEqual([f.used, f.seen, f.host.waits()], [['later'], ['unseen'], true])
+  f.arrive()
+  await settle()
+  assert.deepEqual([f.delivered, f.host.waits()], [[7], false])
+  assert.deepEqual(f.errors, [])
+})
+
+test('a file that fails ends the wait, and its mark does nothing after that', async () => {
+  const f = shower('g')
+  globalThis.fetch = async () => ({ ok: false, status: 404 })
+  f.run(f.load(7), f.need(7), f.show)
+  assert.equal(f.host.waits(), true)
+  await settle()
+  assert.equal(f.host.waits(), false)
+  f.run(f.need(7), f.show)
+  assert.equal(f.host.waits(), false)
+  assert.deepEqual([f.seen, f.delivered, f.errors], [['unseen', 'canvas'], [], ['assets/g: status 404']])
+})
+
+test('a line that hangs holds the game for a minute only', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(console, 'warn', () => {})
+  const f = shower('h')
+  f.run(f.load(7), f.need(7), f.show)
+  t.mock.timers.tick(59_999)
+  assert.equal(f.host.waits(), true)
+  t.mock.timers.tick(1)
+  assert.equal(f.host.waits(), false)
+  f.run(f.need(7), f.show)
+  assert.equal(f.host.waits(), false)
+  f.arrive()
+  await settle()
+  assert.deepEqual(f.delivered, [7]) // The game can still use it.
+  assert.deepEqual(f.errors, [])
+})
+
+test('a reset ends the wait, and the old file does not end one of the new game', async () => {
+  const f = shower('i')
+  f.run(f.load(7), f.need(7), f.show)
+  f.host.reset()
+  assert.equal(f.host.waits(), false)
+  const other = Promise.withResolvers()
+  globalThis.fetch = () => other.promise
+  const u = new Uint32Array([(4 << 8) | 24, 7, 1, 'j'.charCodeAt(0), ...f.need(7)])
+  f.host.run(u.buffer, 0, u.length, 0, 0)
+  f.arrive()
+  await settle()
+  assert.equal(f.host.waits(), true)
+  assert.deepEqual(f.delivered, [])
+  other.resolve({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) })
+  await settle()
+  assert.equal(f.host.waits(), false)
+  assert.deepEqual(f.delivered, [7])
+  assert.deepEqual(f.errors, [])
+})
+
+test('a picture that needs a late picture of the same frame starts it', async () => {
+  const f = shower('k')
+  f.run(create(3, 1, { label: 't', size: [2, 2] }))
+  globalThis.fetch = async () => ({ ok: false, status: 404 })
+  f.run([(8 << 8) | 26, 7, 3, 0, 0, 0, 1, 'k'.charCodeAt(0)], f.need(7), f.show)
+  assert.equal(f.host.waits(), true)
+  await settle(); await settle()
+  assert.equal(f.host.waits(), false)
+  assert.deepEqual(f.delivered, [7]) // 0: a bad picture.
+})
+
 test('the other pipeline draws, with no wait, until the best one is compiled', async () => {
   const f = drawer()
   const use = [(2 << 8) | 6, 9, (3 << 8) | 27, 4, 5, (1 << 8) | 7]

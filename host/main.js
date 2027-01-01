@@ -1,15 +1,15 @@
 // The page: canvas, device, keys and clock. `window.nullblood` is the agent interface.
 // `?paused` stops the clock, so only a script moves the game. `?seed=` and `?quality=` (0 to 3, or low to ultra) set the run,
-// and `?scale=` sets the canvas pixels for each CSS pixel. `?pace=0` keeps the size of the 3D picture. `?rewind=1` shows a bar to go back in time, `?stats` shows the speed (`?stats=0` hides it), and `?duel=1` starts a match with another device.
+// and `?scale=` sets the canvas pixels for each CSS pixel. `?tune=name=value,name=value` sets knobs of the game before its first picture. `?pace=0` keeps the size of the 3D picture. `?rewind=1` shows a bar to go back in time, `?stats` shows the speed (`?stats=0` hides it), and `?duel=1` starts a match with another device.
 // `?edit` opens the level editor of a game with levels, and `?live` follows the code (`tools/serve --live`). To look for the cause of late frames:
 // `?debug` turns on the debug menu (`debug.js`): F1, or the row in the pause. `?readback=0` removes the GPU times (`1` turns them on in a public copy, which has none), and `?telemetry=0` sends one record when the page goes away, not one each 10 s, and no inputs.
 import { compilesApart, createHelpers, createMark } from './apart.js'
 import { createAudio } from './audio.js'
-import { createDebug, debugText, plain } from './debug.js'
+import { createDebug, debugText, EQUAL, plain } from './debug.js'
 import { createDecoder, oneAtATime } from './gpu.js'
-import { bindInput } from './input.js'
+import { bindInput, knobsOf } from './input.js'
 import { hasLeft, here, onLeave } from './leave.js'
-import { errors, fail, firstTap, isStopped, keepAwake, bindBack, countHidden, noWebGPU, progress, ready, stop, hideControls, bindMute, followMenu, pictureCounts } from './page.js'
+import { errors, fail, firstTap, isStopped, keepAwake, bindBack, countHidden, noWebGPU, progress, ready, stop, hideControls, bindMute, followMenu, pictureCounts, showWait } from './page.js'
 import { createSave } from './save.js'
 import { createStats, wantsStats } from './stats.js'
 import { createClock, reportSession } from './telemetry.js'
@@ -51,8 +51,7 @@ async function start() {
   // First of all, so that a fault in the start of the game does not stop it. With `?edit`, the editor listens itself.
   const follow = telemetry && query.has('live') && !['edit', 'paused', 'rewind', 'duel'].some((k) => query.has(k))
     ? (await here(import('./live.js'))).createLive(location.pathname.split('/').at(-2), () => running?.()) : undefined
-  // A script, a recording, the time machine, a match, the editor, a live page and a start with a seed have an empty save, so a run depends only on its inputs.
-  let save = ['paused', 'record', 'rewind', 'duel', 'edit', 'live', 'seed'].some((k) => query.has(k)) ? undefined
+  let save = EQUAL.some((k) => query.has(k)) ? undefined
     : createSave(location.pathname.split('/').at(-2), { calm: matchMedia('(prefers-reduced-motion: reduce)').matches, language: navigator.language,
       onFull: (letters) => fail(`This browser has no more room for your progress (${letters.toLocaleString('en')} letters). What you do from now on may be gone at your next visit.`) })
   // The player can select a quality in a game: 1 is low. It counts at the start only, so a new one loads the page again.
@@ -176,8 +175,12 @@ async function start() {
     audio.reset()
     begun = { screen: start.screen ?? screen(), saved: start.saved ?? '', debug: start.debug ?? debugStart.text }
     game.open(seed, quality, begun.screen, caps, begun.debug)
+    decoder.firstDraw() // `View.open` is over.
     game.paceStart(firstMs)
     controls.reset(seed)
+    for (const [name, value] of start.knobs ?? []) { // As inputs before the first tick, so a log has them.
+      try { controls.tune(name, value) } catch (e) { if (e.trap) throw e; fail(`?tune: ${e.message}`) }
+    }
     if (begun.debug) game.draw(0) // The rows of the debug menu come from the first picture.
     if (start.saved) game.recall(start.saved)
   }
@@ -191,7 +194,7 @@ async function start() {
       controls.resize(screen())
       quiet = false
       ticks = game.ticks()
-    } else reset(Number(query.get('seed') ?? 1), { saved: save?.read() })
+    } else reset(Number(query.get('seed') ?? 1), { saved: save?.read(), knobs: knobsOf(location.search) })
     if (firstTap() && !query.has('paused')) controls.press(firstTap())
     running = () => {
       if (!isStopped()) controls.releaseAll()
@@ -208,6 +211,10 @@ async function start() {
     return new Promise(() => {})
   }))
   await loaded
+  while (decoder.waits()) { // The first picture needs a file (`Gpu.need_file`), so the next one is the first that a person sees.
+    await here(decoder.enough())
+    game.draw(0)
+  }
   load.pipelines = performance.now()
   /** The pipelines that the first picture did not use. They come after it. */
   const rest = (polite) => here(decoder.finish(polite)).then(() => { load.rest = performance.now(); compiled.keep() })
@@ -240,7 +247,9 @@ async function start() {
     try {
       if (held) { clock.pause(); return } // A gamepad must not play the game behind the sheet.
       controls.poll()
-      if (decoder.waits() || measures) { clock.pause(); return } // A new part of the picture compiles. The game stands still.
+      const waits = decoder.waits()
+      showWait(waits)
+      if (waits || measures) { clock.pause(); return } // A new part of the picture compiles, or it needs a file. The game stands still, and the next frame has no tick.
       if (fit()) controls.resize(screen())
       const from = performance.now()
       if (decoder.compiled()) game.disturb()

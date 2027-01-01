@@ -2,7 +2,7 @@
 // There is no server, so the browser keeps the level, and a file goes out and in. `games/lablevel/check.mjs` tests the editor itself.
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { openChrome } from './browser.mjs'
+import { noFade, openChrome } from './browser.mjs'
 import { withSafari } from './safari.mjs'
 
 const KEY = 'nullblood/lablevel.level.yard'
@@ -35,7 +35,7 @@ export async function checkEditor({ base, out, check: all, inside, without }) {
     const page = await (await browser.newContext({ acceptDownloads: true, ...options })).newPage()
     const check = (ok, text) => all(ok, `editor, ${name}: ${text}`)
     await page.addInitScript(listen)
-    page.on('pageerror', (e) => check(false, e.message))
+    page.on('pageerror', (e) => check(noFade(e), e.message))
     page.on('response', (r) => check(r.ok() || r.status() === 304, `${r.status()} ${r.url()}`))
     page.on('request', (r) => check(inside(r), `a request leaves the pack: ${r.method()} ${r.url()}`))
     const text = () => page.evaluate(() => nullblood.edit.level.text())
