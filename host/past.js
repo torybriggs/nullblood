@@ -69,7 +69,7 @@ function createUploads(write) {
  * `every` is the number of ticks between two copies. The oldest copies go away above `limit` bytes.
  */
 export function withPast(game, { decoder, every = 60, limit = 96 << 20 } = {}) {
-  let memory = game.exports.memory
+  const memory = () => game.exports.memory.buffer // Not kept: a game that lives again after a trap has a new one.
   const uploads = decoder && createUploads(decoder.write)
   let marks = [] // { tick, at: the number of events before it, pages, buffers }
   let log = [] // [tick, ...event], as in the recordings of tools/play.
@@ -90,7 +90,7 @@ export function withPast(game, { decoder, every = 60, limit = 96 << 20 } = {}) {
   function mark() {
     const from = performance.now()
     const last = marks.at(-1)
-    const m = { tick: game.ticks(), at: log.length, tuned: new Map(game.tuned), pages: copy(new Uint8Array(memory.buffer), last?.pages), buffers: uploads?.copy(last?.buffers) }
+    const m = { tick: game.ticks(), at: log.length, tuned: new Map(game.tuned), pages: copy(new Uint8Array(memory()), last?.pages), buffers: uploads?.copy(last?.buffers) }
     m.bytes = own(m.pages, last?.pages)
     for (const [id, pages] of m.buffers ?? []) m.bytes += own(pages, last?.buffers.get(id))
     marks.push(m)
@@ -136,7 +136,8 @@ export function withPast(game, { decoder, every = 60, limit = 96 << 20 } = {}) {
     const to = Math.max(first(), Math.min(end, Math.round(tick)))
     const m = marks.findLast((one) => one.tick <= to)
     if (!m) return to
-    const words = new Int32Array(memory.buffer)
+    game.revive?.(m.pages.length * PAGE)
+    const words = new Int32Array(memory())
     m.pages.forEach((page, p) => words.set(page, p * WORDS))
     uploads?.restore(m.buffers)
     game.tuned?.clear()
@@ -195,7 +196,7 @@ export function withPast(game, { decoder, every = 60, limit = 96 << 20 } = {}) {
   return {
     ...game, past,
     get exports() { return game.exports },
-    close() { game.close(); clear(); memory = null },
+    close() { game.close(); clear() },
     open(...a) { game.open(...a); begin() },
     recall(...a) { game.recall(...a); begin() },
     resize(...a) {
@@ -203,7 +204,7 @@ export function withPast(game, { decoder, every = 60, limit = 96 << 20 } = {}) {
       if (uploads) clear() // The pictures of the old size are gone.
       else log.push([game.ticks(), 'screen', ...a])
     },
-    result(...a) { game.result(...a); broken = true },
+    result(...a) { if (!game.stopped?.()) { game.result(...a); broken = true } },
     frame(seconds) {
       if (target === null) { shown = null; game.frame(seconds); keep(); return }
       if (shown !== target) seek(shown = target)

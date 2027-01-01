@@ -68,6 +68,8 @@ If you'd rather wait with the update, you can go back to where you were. Do it b
 git reset --hard ORIG_HEAD
 ```
 
+That works even if the update came with a newer Blood. The older one stays on your computer, and `workspace.blood` says which of the two a copy of the engine uses. There's one exception: if you've made the newer Blood your default, it refuses to work on the older engine. Then put the older version in front of each command, like `BLOOD_TOOLCHAIN=0.0.26 tools/check`. The first build after an update takes a little longer, because Blood doesn't share its stored results between versions.
+
 If you work with an agent, you can also ask for all of this:
 
 ```text
@@ -83,7 +85,7 @@ Nothing in an update touches the folder of your game, as long as none of ours ha
 A few files are shared, and an update can change them too:
 
 - `site/games.json` gets a card for your game when it's [ready for the gallery](../skills/nullblood/references/ship.md). If Git reports a conflict there, open the file, keep both cards and delete the lines that start with `<<<<<<<`, `=======` and `>>>>>>>`.
-- `package.lock` changes if you add another Blood package to your game. In a conflict, take the engine's version and let Blood add yours again: `git checkout --theirs package.lock`, then `~/.blood/bin/blood pkg lock`.
+- `package.lock` changes if you add another Blood package to your game. In a conflict, take the engine's version and let Blood add yours again: `git checkout --theirs package.lock`, then `tools/setup`, which gets the Blood that the new engine needs, then `~/.blood/bin/blood pkg lock`.
 - You can change the engine too. Put that in a commit of its own. If we later change the same lines, that's the part you'll have to sort out. If it's a bug, please [tell us](../CONTRIBUTING.md) instead, and you'll get the fix with an update.
 
 After a conflict, run `git add` with the name of each file you sorted out. Once they're all done, `git commit --no-edit` finishes the update, and you can go on with `tools/setup` and the checks.

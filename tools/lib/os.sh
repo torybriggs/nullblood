@@ -1,5 +1,5 @@
 # What a Mac and Linux do in different ways: `. tools/lib/os.sh`. A new tool gets it from here, and `os.mjs` gives it to JavaScript.
-# `clang_path` is a clang for WebAssembly, 16 or later, which finds its `wasm-ld`. It prints nothing if there is none.
+# `clang_path` is a clang for WebAssembly, `clang_least` or later, which finds its `wasm-ld`. It prints nothing if there is none.
 # `chrome_path` is Google Chrome, or on Linux also Chromium. It prints nothing if there is none.
 # `with_lock FILE COMMAND...` waits for the lock of a file, and COMMAND takes the place of this program. `try_lock` does not wait and comes back.
 # `low_class COMMAND...` starts a command behind the other programs.
@@ -37,9 +37,11 @@ Darwin*)
   now_ms() { perl -MTime::HiRes=time -e 'printf "%d", 1000 * time'; }
   ;;
 *)
+  # Blood 0.0.30 takes no older one. On ARM the native tests need two versions more, and one clang does both jobs here.
+  clang_least() { case $(uname -m) in *aarch64) echo 18 ;; *) echo 16 ;; esac; }
   clang_path() {
     for one in clang clang-23 clang-22 clang-21 clang-20 clang-19 clang-18 clang-17 clang-16; do
-      one=$(command -v $one) && [ "$("$one" -dumpversion | cut -d. -f1)" -ge 16 ] && command -v "$("$one" -print-prog-name=wasm-ld)" > /dev/null || continue
+      one=$(command -v $one) && [ "$("$one" -dumpversion | cut -d. -f1)" -ge "$(clang_least)" ] && command -v "$("$one" -print-prog-name=wasm-ld)" > /dev/null || continue
       echo "$one"
       return
     done

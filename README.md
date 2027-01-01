@@ -29,7 +29,7 @@ tools/setup
 tools/start gilt
 ```
 
-`tools/setup` tells you what's missing, then installs it: LLVM from Homebrew (the big one, about 2 GB on disk), Blood 0.0.26 in `~/.blood`, and one npm package. On Linux you install LLVM yourself: `tools/setup` prints the command for apt, dnf or pacman and stops, and you run it again afterwards. It never uses sudo, and if you already have another version of Blood, that stays your default. Run `tools/setup --look` to see the list without installing anything. `tools/start` builds a game and opens it in your browser. Leave it running while you work: when you save a file, the page updates. Swap `gilt` for any other folder in `games/`. Besides the 10 games, it holds smaller examples such as `kite` and `claim`, and test scenes, which mostly start with `lab`.
+`tools/setup` tells you what's missing, then installs it: LLVM from Homebrew (the big one, about 2 GB on disk), Blood 0.0.30 in `~/.blood`, and one npm package. On Linux you install LLVM yourself: `tools/setup` prints the command for apt, dnf or pacman and stops, and you run it again afterwards. It never uses sudo, and if you already have another version of Blood, that stays your default. Run `tools/setup --look` to see the list without installing anything. `tools/start` builds a game and opens it in your browser. Leave it running while you work: when you save a file, the page updates. Swap `gilt` for any other folder in `games/`. Besides the 10 games, it holds smaller examples such as `kite` and `claim`, and test scenes, which mostly start with `lab`.
 
 | You need | Notes |
 | --- | --- |

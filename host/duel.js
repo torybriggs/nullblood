@@ -14,12 +14,14 @@ export function openLink(game, seat, seed) {
     take(text) {
       let list
       try { list = JSON.parse(text) } catch { return }
-      if (!Array.isArray(list)) return
+      if (!Array.isArray(list) || game.stopped()) return
       const words = Uint32Array.from(list)
-      const at = game.exports.blood_alloc(words.byteLength, 16) >>> 0
-      new Uint32Array(game.exports.memory.buffer, at, words.length).set(words)
-      game.call('nullblood_link_take', link, at, words.length)
-      game.exports.blood_free(at, words.byteLength)
+      game.guard(() => {
+        const at = game.exports.blood_alloc(words.byteLength, 16) >>> 0
+        new Uint32Array(game.exports.memory.buffer, at, words.length).set(words)
+        game.call('nullblood_link_take', link, at, words.length)
+        game.exports.blood_free(at, words.byteLength)
+      })
     },
     /** `tick`, `settled`, the `stats` of `Link` and the state of the world that is final. */
     report: () => JSON.parse(game.call('nullblood_link_report', link)),
@@ -76,7 +78,7 @@ export function withPartner(game, address, fail) {
     }
     socket.onclose = () => {
       if (closed) return
-      link?.close()
+      if (!game.stopped()) link?.close()
       say(link ? 'THE OTHER PLAYER LEFT' : 'NO CONNECTION')
       link = null
       away = told = false

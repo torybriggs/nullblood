@@ -224,15 +224,16 @@ async function start() {
   const measure = async () => {
     if (firstMs !== 0 || quality > 1) return
     measures = true
-    const away = hidden()
-    await here(device.queue.onSubmittedWorkDone())
-    const from = performance.now()
-    for (let i = 0; i < 4; i++) game.draw(0)
-    await here(device.queue.onSubmittedWorkDone())
-    const ms = (performance.now() - from) / 4
-    if (pictureCounts(ms, away, hidden())) firstMs = ms
-    game.paceStart(firstMs)
-    measures = false
+    try {
+      const away = hidden()
+      await here(device.queue.onSubmittedWorkDone())
+      const from = performance.now()
+      for (let i = 0; i < 4; i++) game.draw(0)
+      await here(device.queue.onSubmittedWorkDone())
+      const ms = (performance.now() - from) / 4
+      if (pictureCounts(ms, away, hidden())) firstMs = ms
+      game.paceStart(firstMs)
+    } catch (e) { if (!e.trap) throw e } finally { measures = false } // After a trap the next frame tells it, and the button for a report still comes.
   }
 
   let store
@@ -266,11 +267,12 @@ async function start() {
   const perf = () => ({
     ...(debug ? { debug: debug.text } : {}), // The values of a person can make a picture slow or fast.
     ...clock.summary(), ...decoder.times(), loadMs: { hidden: hidden(), ...load }, shaders: { known, workers: 0, ...helpers?.report() },
-    gpuObjects: decoder.count(), memory: game.exports.memory.buffer.byteLength,
-    renderScale: game.pace(), sceneWidth: game.sceneSize()[0], sceneHeight: game.sceneSize()[1], firstPictureMs: firstMs, ticks: game.ticks(), droppedTicks: game.dropped(),
-    skins: game.skins(),
-    // The sum of all bytes that the game asked for since its start. It never goes down. The memory in use is `memory`.
-    heapAskedBytes: Number(game.exports.nullblood_heap_bytes()),
+    gpuObjects: decoder.count(), memory: game.exports.memory.buffer.byteLength, firstPictureMs: firstMs, ticks,
+    ...(game.stopped() ? {} : { // A game after a trap answers nothing, and the record of its error must still go out.
+      renderScale: game.pace(), sceneWidth: game.sceneSize()[0], sceneHeight: game.sceneSize()[1], ticks: game.ticks(), droppedTicks: game.dropped(), skins: game.skins(),
+      // The sum of all bytes that the game asked for since its start. It never goes down. The memory in use is `memory`.
+      heapAskedBytes: Number(game.exports.nullblood_heap_bytes()),
+    }),
   })
   /** What the debug menu shows of the device. */
   function facts() {
@@ -325,7 +327,7 @@ async function start() {
 
   /** Where the player is: what the game says of itself, its hash, and how many inputs came before this. `cut`: some of them did not fit in the log. */
   function place() {
-    if (isStopped()) return {}
+    if (isStopped() || game.stopped()) return {}
     const { events, cut } = reports ? controls.log(ticks) : {}
     return { state: JSON.parse(game.state()), hash: game.hash(), inputs: events?.length, cut }
   }

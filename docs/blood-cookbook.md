@@ -1,16 +1,16 @@
 # Blood cookbook
 
 For work on the engine: FFI, memory, SIMD, services. The syntax and the errors that each game meets are in
-[The Blood language](../skills/nullblood/references/blood.md): read it first. Version: v0.0.26. All `blood` blocks come from [`docs/research/blood-snippets/`](research/blood-snippets/), which passes `blood check` and `blood test`. We tried the rows about the language again with 0.0.26 on 2026-12-29. The rows about the linker, capabilities, services and virtual time are from 0.0.25, and "docs only" is not tried.
+[The Blood language](../skills/nullblood/references/blood.md): read it first. Version: v0.0.30. All `blood` blocks come from [`docs/research/blood-snippets/`](research/blood-snippets/), which passes `blood check` and `blood test`. The snippets pass again with 0.0.30 on 2027-01-01. We tried the rows about the language with 0.0.26 on 2026-12-29. The rows about the linker, capabilities, services and virtual time are from 0.0.25, and "docs only" is not tried.
 
 ## Seven rules
 
 1. **Kernels take slices, not structs.** A loop on `mut x: [f32], v: [f32]` was about 6 times faster than the same loop on `e.swarm.x[i]` (100,000 items in wasm: 9 µs against 59 µs). A struct loop can be fast while it has one caller, and become slow when you add a second. Slices were fast in each case.
 2. **Only the web shell package has FFI.** All other packages are pure Blood with `caps: []`. The linker flag for host imports breaks native tests in the package that has it.
 3. **Blood has no mutable globals.** Keep state in one struct, in a `std.hot` box. The host holds the `u64` handle.
-4. **A trap in a box kills that box.** Treat each trap as the end of that engine instance.
+4. **A trap in a box kills that box.** Treat each trap as the end of that engine instance. In the browser the whole module ends: since 0.0.27 each later call into it traps too, also `blood_alloc` and `blood_free`. Only `__blood_last_trap_ptr` still answers. `host/wasm.js` keeps the first trap and gives it again. To go back to an earlier moment after a trap, `host/past.js` puts the old memory in a new instance: the stack pointer is not in the memory, and a trap does not put it back.
 5. **Do not allocate in a frame.** Reserve at start, use `.clear()`, and prove it with `@budget(max_heap_allocs: 0)`.
-6. **Call `std.f32.sin(x)`** and its family from `std`. They give the same bits in native and wasm, for one version of Blood. A new version can change a last bit: 0.0.26 changed `math.Quat.mul_vec3` and `std.f64.exp`. So record golden hashes again after a change of version.
+6. **Call `std.f32.sin(x)`** and its family from `std`. They give the same bits in native and wasm, for one version of Blood. A new version can change a last bit: 0.0.26 changed `math.Quat.mul_vec3` and `std.f64.exp`, and 0.0.30 calculates `dot` and `cross` of `math` in `f64`. So record golden hashes again after a change of version.
 7. **Write `pub` or `priv` on each item of the engine.** With no mark an item is public, so each game can call it. The exception for a `priv` method is in `skills/nullblood/references/blood.md`.
    No imports: use the full path, such as `engine.Engine`.
 

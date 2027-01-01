@@ -52,6 +52,20 @@ export async function createSession({ game, seed = 1, device = 'desktop', qualit
   const screen = () => sim.past.events().findLast((e) => e[1] === 'screen')?.[2] ?? start.screen
   const now = () => { const s = sim.snapshot(); return { tick: s.tick, hash: sim.hash(s) } }
   let tuned = false
+  /** A trap ends the game. So the run goes back to the newest tick where the game still answers, and the next command works. */
+  function recover() {
+    const { end, first } = sim.past
+    for (let to = end(), less = 1; ; to = Math.max(first(), to - less), less *= 2) {
+      try { sim.past.seek(to); sim.past.resume(); break } catch (e) { if (!e.trap || to === first()) throw e }
+    }
+    age++
+  }
+  const alive = (act) => (command) => {
+    try { return act(command) } catch (e) {
+      if (e.trap) { recover(); e.message += `\nThe run is now at tick ${tick()}.` }
+      throw e
+    }
+  }
   const cut = () => { sim.past.at = sim.past.events().length; sim.past.resume() } // No key or finger stays down.
 
   function go(to) {
@@ -142,6 +156,7 @@ export async function createSession({ game, seed = 1, device = 'desktop', qualit
     },
     close: closeChrome,
   }
+  for (const name of ['do', 'state', 'screen', 'back', 'to', 'tune']) session[name] = alive(session[name])
   if (told) {
     advance({ start: 0, stop: told.log.ticks, events: told.log.events }, { ...sim, draw: undefined })
     cut()

@@ -78,6 +78,13 @@ function linux(t, programs) {
   return computer(t, { uname: 'echo Linux aarch64', brew: undefined, clang: clang('19.1.7', 'wasm-ld'), 'wasm-ld': '', perl: '', lsof: '', ps: '', flock: '', 'apt-get': '', ...programs(clang) })
 }
 
+test('clang 17 is enough on Linux without ARM, and a Mac with an older Apple clang gets a line', (t) => {
+  assert.match(linux(t, (clang) => ({ uname: 'echo Linux x86_64', clang: clang('17.0.6', 'wasm-ld') })).setup().stdout, /ready/)
+  const mac = (version) => computer(t, { clang: `echo ${version}` }).setup().stdout
+  assert.match(mac('16.0.0'), /Apple clang is version 16\.[^]*ready/)
+  assert.doesNotMatch(mac('21.0.0'), /Apple clang/)
+})
+
 test('setup on Linux gets Blood and the package, and no clang', (t) => {
   const c = linux(t, () => ({})), first = c.setup()
   assert.equal(first.status, 0, first.stderr)
@@ -90,6 +97,7 @@ test('setup on Linux gives the command for the packages that are missing, and in
   for (const [programs, says] of [
     [() => ({ clang: undefined }), /wasm-ld is missing\.\nRun: sudo apt-get install clang lld/],
     [(clang) => ({ clang: clang('14.0.0', 'wasm-ld') }), /your clang is 14\.0\.0/],
+    [(clang) => ({ clang: clang('17.0.6', 'wasm-ld') }), /clang 18 or later[^]*your clang is 17\.0\.6[^]*older than 18/],
     [(clang) => ({ clang: clang('19.1.7', 'wasm-ld-none') }), /wasm-ld is missing/],
     [() => ({ flock: undefined, 'apt-get': undefined, dnf: '' }), /missing: flock\.\nRun: sudo dnf install/],
     [() => ({ clang: undefined, 'apt-get': undefined, pacman: '' }), /Run: sudo pacman -S/],

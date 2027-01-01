@@ -126,6 +126,8 @@ Safari compiles the shaders at the first visit. `tools/gpu tools/load <game>` me
   so that no frame stops later.
 - The browser compiles in another process. So let `open` make the pipelines, call `gpu.need(pipeline)` for those of the first picture, and make slow
   meshes in the first `draw`. Both then run at the same time. `games/slumberfell/land.blood` does it: `Land.build` makes the giant.
+- Chrome starts each function in a slow form, and a call that runs already never changes to the fast one. So put the inner work of a long loop that runs one time
+  in a function that the loop calls many times, with `@inline(never)`. Else the compiler can join the two. For `Reducer.reduce` in `engine/r3d/dense_build.blood` this took 0.5 s off a start of 1.7 s.
 - The page shows a still until then: `tools/still <game>` makes it. Do it again when the first picture changes.
 - A frame time is correct only after `await nullblood.settled`.
 
@@ -133,9 +135,9 @@ Times of the start, and what each step takes: `docs/research/performance.md`.
 
 ## A large constant table makes a debug test slow
 
-In a dev build of Blood 0.0.26 (`tools/test --debug`, and `blood test` without `--release`), each `TABLE[i]`, `TABLE[i].x` and `TABLE.len()` on a `const TABLE: [Row; 128]` copies the whole table first. A release build does not,
+In a dev build of Blood 0.0.30 (`tools/test --debug`, and `blood test` without `--release`), each `TABLE[i]`, `TABLE[i].x` and `TABLE.len()` on a `const TABLE: [Row; 128]` copies the whole table first, if a row has a `str`. A table of numbers only is fast. A release build does not copy,
 also not in WASM. So a player never pays for it, but a test does: a loop that reads two
-fields of `TABLE[i]`, over 128 rows of 64 bytes, took about 210 µs, and 2 µs with the first form below.
+fields of `TABLE[i]`, over 128 rows of 64 bytes, took about 160 µs, and 1.5 µs with the first form below.
 
 - For a loop: `for row in TABLE`. If you need the number, put `let table = TABLE` before the loop, then use `table[i]` and `table.len()`. Both copy one time.
 - For one row: `let row = TABLE[i]` one time, then `row.x` and `row.y`. For a search, keep the ids in a small table of their own.
@@ -145,4 +147,4 @@ A table below about 1 kB is not worth a change. No game in this repository reads
 
 ## The time of a type check
 
-Use `tools/check` or `blood check .`: after a small edit they check only what changed. To check one package many times, run `blood check .` one time first, on the same store (the same `--db`, or none). Without it, Blood 0.0.26 checks the full package again when you take a constant out; a later version can be different.
+Use `tools/check` or `blood check .`: after a small edit they check only what changed. To check one package many times, run `blood check .` one time first, on the same store (the same `--db`, or none). Without it, Blood 0.0.30 checks the full package again when you take a constant out of it; a later version can be different.

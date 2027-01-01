@@ -170,7 +170,7 @@ if (globalThis.AudioWorkletProcessor) {
       this.port.onmessage = ({ data }) => this.guard(() => {
         if (data.measure) { this.port.postMessage({ ...this.stats, bytes: this.e.memory.buffer.byteLength }); this.clear(); return }
         if (data.file) { this.give(data); return }
-        if (data.reset) { this.e.nullblood_audio_reset(this.synth); return }
+        if (data.reset) { if (!this.dead) this.e.nullblood_audio_reset(this.synth); return }
         this.feed(data.state)
         this.feed(data.cues)
         if (data.cues.length) this.stats.postMs = Math.max(this.stats.postMs, Date.now() - data.at)

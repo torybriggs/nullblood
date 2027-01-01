@@ -18,7 +18,7 @@ export function slow(t) {
   writeFileSync(join(dir, 'head'), '#!/bin/sh\nsleep 2.1\nPATH=${PATH#*:}; exec head "$@"\n', { mode: 0o755 })
   return `${dir}:${process.env.PATH}`
 }
-/** A PATH where the first `rm` of a lock stops after its files and before its folder, until another job has the lock. */
+/** A PATH where the first `rm` of a lock stops after its files and before its folder, until another job has the lock. That job must hold it until `met()`: a look each 0.05 s can miss a short one. */
 export function halfway(t, lock) {
   const dir = mkdtempSync(join(tmpdir(), 'nullblood-halfway-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -29,12 +29,13 @@ for f; do
   if [ -f "$f/pid" ] && mkdir '${dir}/once' 2>/dev/null; then
     find "$f" -mindepth 1 -delete
     i=0; until [ -e '${lock}/pid' ] || [ $i -ge 1200 ]; do sleep 0.05; i=$((i + 1)); done
+    : > '${dir}/met'
     rmdir "$f" || bad=1
   else rm -rf "$f" || bad=1; fi
 done
 exit $bad
 `, { mode: 0o755 })
-  return { path: `${dir}:${process.env.PATH}`, used: () => existsSync(join(dir, 'once')) }
+  return { path: `${dir}:${process.env.PATH}`, met: () => until(() => existsSync(join(dir, 'met'))) }
 }
 /** A PATH where a job stops at its first `mkdir` of this folder, until the test calls `go`. */
 export function before(t, folder) {

@@ -2,7 +2,7 @@
 
 Contents: the differences that matter, values and lists, data, chance, the linter, errors and their repairs.
 
-[Blood, a programming language](https://blood-lang.org), version 0.0.26. `tools/check` decides. For exact signatures of the standard library use `blood map --sig 'std.f32.*'`. More of the
+[Blood, a programming language](https://blood-lang.org), version 0.0.30. `tools/check` decides. For exact signatures of the standard library use `blood map --sig 'std.f32.*'`. More of the
 language: `blood guide`, and the skill that comes with Blood: `~/.blood/default/share/skill/SKILL.md`. FFI, SIMD and engine work: `docs/blood-cookbook.md`.
 
 In the usual work, use `tools/check` or `blood check .`. A check of one package, `blood check games/<name>`, can cost as much as a full run after you take a constant out: see [The time of a type check](performance.md#the-time-of-a-type-check).
@@ -171,6 +171,7 @@ stop: it is in `.build/lint.txt`. Read it and decide. A test of `nullblood.no_al
 | `blood trap: integer_overflow` | A `u32` went below 0. Compare first |
 | `blood trap: heap_budget_exceeded` | A tick asks for memory. The trap names the function. Reserve the list in `open` |
 | `Blood trap: assert failed, expression 9` | The engine or your game refuses a value. The lines below it name the functions, innermost first, but a small function has no line of its own. For the rules, `tools/play <game> --native --script ...` gives the file and the line. For the picture, look at each call in the function of the first line |
-| Each call fails after a trap | Read the first error. The others follow from it |
+| Each call fails after a trap | Blood lets no call into a module after a trap. Each later call gives the text of the first one. Load the page again |
+| `duplicate_definition` of a test | A test and a `fn` with the same name stop each other: `test "walk"` beside `fn walk`. Say in the test what is true: `test "a guard walks to the goal"` |
 
 `gpu.log("${x}")` prints from the picture, but not in a frame that ends with a trap. `gpu.stop("the reason and the repair")` ends the game with your text: use it in the picture in place of `assert`. In a test, `let _ = dbg(x)` prints. `dbg` prints nothing in the browser. In the rules, put the value in `state`.

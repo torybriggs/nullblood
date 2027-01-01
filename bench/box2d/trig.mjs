@@ -1,4 +1,4 @@
-// The sin, cos and atan2 of Blood's std (std/math/trig.blood, atan.blood at v0.0.26), bit for bit.
+// The sin, cos and atan2 of Blood's std (std/math/trig.blood, atan.blood at v0.0.30), bit for bit.
 // Copyright (c) 2026 Anomaly, MIT: THIRD-PARTY-NOTICES.md.
 // With these functions in `Math`, planck and `nullblood.box2d` must give the same bits.
 const HALF_PI = [1.570796325802803, 9.920935739593517e-10, 5.721188709663575e-18, 1.6446256936324258e-26], HALF_PI_TAIL = HALF_PI[2] + HALF_PI[3];

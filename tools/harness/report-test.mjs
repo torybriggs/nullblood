@@ -13,13 +13,13 @@ const REPORTS = mkdtempSync(join(tmpdir(), 'nullblood-reports-')), env = { ...pr
 const server = spawn(process.execPath, ['tools/serve', '0'], { cwd: root, env, stdio: ['ignore', 'pipe', 'inherit'] })
 const reports = (...a) => execFileSync(join(root, 'tools/reports'), a, { cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
 let browser
-// With `BOOM`, each call of the game fails, as after a trap.
+// With `BOOM`, the next call gives the same memory back two times: a true trap, and each later call traps too.
 const init = `try { localStorage['nullblood/kite'] ??= 'best=5\\n' } catch {}
   const open = WebAssembly.instantiate
   WebAssembly.instantiate = async (...a) => {
     const { exports: real } = (await open(...a)).instance
     const exports = Object.fromEntries(Object.entries(real).map(([name, value]) => [name, typeof value === 'function' && name.startsWith('nullblood_')
-      ? (...b) => { if (window.BOOM) throw Error('boom'); return value(...b) } : value]))
+      ? (...b) => { if (window.BOOM) { window.BOOM = false; const at = real.blood_alloc(32, 16); real.blood_free(at, 32); real.blood_free(at, 32) } return value(...b) } : value]))
     return { instance: { exports } }
   }`
 try {
@@ -70,7 +70,7 @@ try {
   await page.click('.report [value=send]')
   await page.waitForFunction(() => /is saved/.test(document.querySelector('.report p').textContent))
   const stopped = JSON.parse(reports('show'))
-  assert.equal(stopped.stopped, 'boom')
+  assert.match(stopped.stopped, /^Blood trap/)
   assert.ok(stopped.tick > tick && stopped.errors.length === 1)
   console.log(`a run of ${tick} ticks with a turned phone and a save plays again to the same state`)
 } finally {

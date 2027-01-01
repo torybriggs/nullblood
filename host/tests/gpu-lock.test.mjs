@@ -204,14 +204,13 @@ test('GPU_FIRST puts a measurement before the captures that wait', async (t) => 
 })
 
 for (const kind of ['capture', 'alone']) test(`a job that takes the GPU while the last one (${kind}) still frees it causes no error`, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'nullblood-gpu-')), { path, used } = halfway(t, join(dir, 'lock'))
+  const dir = mkdtempSync(join(tmpdir(), 'nullblood-gpu-')), { path, met } = halfway(t, join(dir, 'lock'))
   const { lines, begun, waits, first, end, ...more } = machine(t, { PATH: path }, dir)
   const jobs = [more[kind]('a', HELD)]
   await begun('a')
-  jobs.push(first('A')); await waits(1)
-  end('a')
+  jobs.push(first('A', HELD)); await waits(1)
+  end('a'); await met(); end('A')
   await all(jobs)
-  assert.ok(used())
   assert.deepEqual(lines(), ['+a', '-a', '+A', '-A'])
   assert.deepEqual(readdirSync(dir).filter((f) => f.startsWith('lock.') && /\d$/.test(f) || f === 'lock'), [])
 })

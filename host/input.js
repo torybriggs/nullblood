@@ -61,7 +61,7 @@ export function bindInput(canvas, game, { record = new URLSearchParams(location.
   let closed = false
   let cut = false // An event did not fit in the log.
   function send(event) {
-    if (closed) return // The browser releases a key or a finger after the player left.
+    if (closed || game.stopped?.()) return // The browser releases a key or a finger after the player left, and after a trap nobody takes it.
     applyInput(game, event)
     if (typeof event[0] === 'string' && typeof event[1] === 'number') tuned.set(...event)
     if (events?.length < MOST) events.push([game.ticks(), ...event])
@@ -95,7 +95,7 @@ export function bindInput(canvas, game, { record = new URLSearchParams(location.
 
   // The mouse that turns the view. The browser gives it only after a click or a key, and Escape always takes it back.
   const held = () => document.pointerLockElement === canvas
-  const wants = () => !!canvas.requestPointerLock && !!game.asks?.().mouse
+  const wants = () => !!canvas.requestPointerLock && !game.stopped?.() && !!game.asks?.().mouse
   let left = false // The left button is down.
   let fresh = true // It went down after the lock: the click that starts a game is not a shot.
   let asked = false // This press asked for the lock. The game does not get it.

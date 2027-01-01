@@ -73,7 +73,7 @@ The polynomials, the state-variable filter and `poly_blep` in `dsp.blood`, and t
 
 - Copyright (c) 2026 Anomaly
 - License: MIT, [text below](#mit-license)
-- Source: `std/math/trig.blood` and `std/math/atan.blood` in https://github.com/anomalyco/blood, version 0.0.26
+- Source: `std/math/trig.blood` and `std/math/atan.blood` in https://github.com/anomalyco/blood, version 0.0.30
 
 We translated `sin`, `cos` and `atan2` to JavaScript.
 

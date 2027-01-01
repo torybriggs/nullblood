@@ -11,21 +11,22 @@ const text = new TextDecoder()
 export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {}) {
   let answer = ''
   let failed = null
+  let trapped // The first trap. Blood refuses each call into a module after one, so a later call tells this one again.
   const env = {
-    // An error must not cross the Blood code: it would leave the game taken from its box.
-    // `guard` throws it when the call has returned.
-    nullblood_submit(at, count, staging, stagingCount) {
-      try { submit(e.memory.buffer, at >>> 0, count, staging >>> 0, stagingCount) } catch (error) { failed ??= error }
-    },
+    nullblood_submit: (at, count, staging, stagingCount) => submit(e.memory.buffer, at >>> 0, count, staging >>> 0, stagingCount),
     nullblood_reply: (at, size) => { answer = text.decode(new Uint8Array(e.memory.buffer, at >>> 0, size)) },
     nullblood_sound: (state, stateSize, cues, cuesSize) => sound(
       new Uint8Array(e.memory.buffer, state >>> 0, stateSize).slice(), new Uint8Array(e.memory.buffer, cues >>> 0, cuesSize).slice()),
     nullblood_rumble: rumble,
   }
+  // An error must not cross the Blood code: it would leave the game taken from its box, and Blood takes no call after it.
+  // `guard` throws it when the call has returned.
+  for (const [name, fn] of Object.entries(env)) env[name] = (...values) => { try { fn(...values) } catch (error) { failed ??= error } }
   // A build from before the engine got its name, 2026-12-29, says `ichor_`. The tools run such builds: an old visit, an old reference.
   for (const name of Object.keys(env)) env[name.replace('nullblood_', 'ichor_')] = env[name]
-  let e = (await WebAssembly.instantiate(bytes, { env })).instance.exports // The only reference to the memory of the game. `close` drops it.
-  if (e.ichor_open) e = Object.fromEntries(Object.entries(e).map(([name, value]) => [name.replace('ichor_', 'nullblood_'), value]))
+  const named = ({ exports }) => exports.ichor_open ? Object.fromEntries(Object.entries(exports).map(([name, value]) => [name.replace('ichor_', 'nullblood_'), value])) : exports
+  const { module, instance } = await WebAssembly.instantiate(bytes, { env })
+  let e = named(instance) // The only reference to the memory of the game. `close` drops it.
   e.__wasm_call_ctors?.()
   const scratch = e.blood_alloc(128, 16) >>> 0
   let game = 0n
@@ -41,8 +42,13 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
 
   // A Blood trap is a WebAssembly `unreachable`. The module keeps what failed and where.
   const guard = (fn) => {
+    if (trapped) throw trapped
     let result
-    try { result = fn() } catch (error) { throw trapError(e, error) }
+    try { result = fn() } catch (error) {
+      const told = trapError(e, error)
+      if (told.trap) trapped = told
+      throw told
+    }
     if (failed) {
       const error = failed
       failed = null
@@ -52,16 +58,15 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
   }
 
   /** Calls an export with a list in the memory of the game: its place and its length, then `values`. */
-  const lend = (name, bytes, size, values, result) => {
+  const lend = (name, bytes, size, values, result) => guard(() => {
     const room = bytes.length || 1
     const at = e.blood_alloc(room, 16) >>> 0
     new Uint8Array(e.memory.buffer, at).set(bytes)
     answer = ''
-    const value = guard(() => e[name](game, at, bytes.length / size, ...values))
-    const given = result(at, value)
+    const given = result(at, e[name](game, at, bytes.length / size, ...values))
     e.blood_free(at, room)
     return given
-  }
+  })
 
   const snapshot = () => guard(() => {
     e.nullblood_state(game)
@@ -74,6 +79,23 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
   })
   return {
     get exports() { return e },
+    /** True after a trap: each call then throws that trap. Ask before a call that only tidies up or reports. */
+    stopped: () => trapped !== undefined,
+    /**
+     * Call it before you put back a copy of the whole memory, of `size` bytes. After a trap it makes a new instance for the copy:
+     * the old one is dead, and its stack pointer, which is not in the memory, stays where the trap left it.
+     */
+    revive(size) {
+      if (trapped) {
+        e = named(new WebAssembly.Instance(module, { env }))
+        trapped = undefined
+        failed = null
+      }
+      const more = size - e.memory.buffer.byteLength // A new instance starts small, and a later copy can be larger than the first one.
+      if (more > 0) e.memory.grow(Math.ceil(more / 65536))
+    },
+    /** For `duel.js`: runs `fn`, which calls the exports. A trap in it ends the game, as in each other call. */
+    guard,
     /** For `duel.js`: a call of an export with the game as its first value. The answer is what the game replied, or the result. */
     call: (name, ...values) => guard(() => { answer = ''; return e[name](game, ...values) ?? answer }),
     /** The same with a text as the first value after the game. The level editor uses it, and its server, which has no open game. */
@@ -99,12 +121,15 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
       })
     },
     resize: (screen) => guard(() => e.nullblood_resize(game, floats(screen), screen.length)),
-    /** Gives the bytes of a finished GPU read to the game. */
+    /** Gives the bytes of a finished GPU read to the game. A read can end after the game stopped: then nobody wants it. */
     result(id, buffer) {
-      const at = e.blood_alloc(buffer.byteLength, 16) >>> 0
-      new Uint8Array(e.memory.buffer, at).set(new Uint8Array(buffer))
-      guard(() => e.nullblood_result(game, id, at, buffer.byteLength / 4))
-      e.blood_free(at, buffer.byteLength)
+      if (trapped) return
+      guard(() => {
+        const at = e.blood_alloc(buffer.byteLength, 16) >>> 0
+        new Uint8Array(e.memory.buffer, at).set(new Uint8Array(buffer))
+        e.nullblood_result(game, id, at, buffer.byteLength / 4)
+        e.blood_free(at, buffer.byteLength)
+      })
     },
     /** Gives the saved text of earlier visits to the game. */
     recall(saved) {
@@ -168,6 +193,8 @@ export function placesOf(stack) {
 }
 
 function trapError(e, error) {
+  // A call that goes too deep ends the module too, but it is an error of the browser and not a trap of Blood.
+  if (/call stack|recursion/i.test(error.message)) return Object.assign(Error(`Blood trap: calls that are too deep\n  in ${placesOf(`${error.stack}`).join('\n  from ')}`, { cause: error }), { trap: true })
   if (!(error instanceof WebAssembly.RuntimeError)) return error
   const [kind, expr] = new Uint32Array(e.memory.buffer, e.__blood_last_trap_ptr() >>> 0, 2)
   return Object.assign(Error(`Blood trap: ${TRAPS[kind] ?? `kind ${kind}`}, expression ${expr}\n  in ${placesOf(`${error.stack}`).join('\n  from ')}`, { cause: error }), { trap: true })
