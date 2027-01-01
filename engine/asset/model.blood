@@ -19,6 +19,8 @@ pub struct Models {
     data: nullblood.gfx.Shelf
     files: Vec<File>
     bodies: Vec<BodyParts>
+    /// `can_dissolve` ran, so each look of the files gets a shader for holes.
+    dissolves: bool = false
     /// What is wrong with a file. It is empty if all is well.
     pub problem: str = ""
 }
@@ -43,11 +45,11 @@ struct ScenePaint { material: nullblood.r3d.MaterialId, layers: math.Vec4, holes
 @derive(Copy)
 struct Wait { layer: u32, color: bool }
 
-struct BodyParts { file: u64, draws: Vec<PartDraw>, made: bool }
+struct BodyParts { file: u64, draws: Vec<PartDraw>, made: bool, guise: nullblood.r3d.GuiseId = nullblood.r3d.NO_GUISE }
 
 /// One part of one node.
 @derive(Copy)
-struct PartDraw { node: u64, rig: Option<u32>, mesh: nullblood.r3d.Mesh, group: nullblood.r3d.Group, material: nullblood.r3d.MaterialId, layers: math.Vec4 }
+struct PartDraw { node: u64, rig: Option<u32>, mesh: nullblood.r3d.Mesh, group: nullblood.r3d.Group, material: nullblood.r3d.MaterialId, layers: math.Vec4, unit: f32 = 1.0 }
 
 /// `colors` and `data` are the most pictures that all models together can have: color and glow, and roughness and normals.
 /// Each picture gets the size `side`; 0 selects it for the quality.
@@ -137,9 +139,9 @@ priv fn Models.put(mut m: Models, mut s: nullblood.r3d.Scene, body: Body, place:
     let .Some(glb) = m.files[b.file].glb else { return }
     for d in b.draws {
         // The bones of a skin move it already, and the place of its node has no effect.
-        let to = if d.rig is .Some(r) { s.pose_matrices(d.mesh, glb.skins[r.to_u64()].bones(places)); place } else { place.mul(places[d.node]) }
+        let to = if d.rig is .Some(r) { s.pose_matrices(d.mesh, glb.skins[r.to_u64()].bones(places, d.unit)); place } else { place.mul(places[d.node]) }
         s.fill(d.group, 1) { mut out =>
-            nullblood.r3d.Instance { material: d.material, data: d.layers }.write(mut out, 0)
+            nullblood.r3d.Instance { material: d.material, data: d.layers, guise: b.guise }.write(mut out, 0)
             let rows = [to.x_axis.x, to.y_axis.x, to.z_axis.x, to.w_axis.x, to.x_axis.y, to.y_axis.y, to.z_axis.y, to.w_axis.y, to.x_axis.z, to.y_axis.z, to.z_axis.z, to.w_axis.z]
             for i in 0..rows.len() { out[i] = rows[i] }
         }
@@ -147,6 +149,16 @@ priv fn Models.put(mut m: Models, mut s: nullblood.r3d.Scene, body: Body, place:
 }
 
 pub fn Models.hide(mut m: Models, mut s: nullblood.r3d.Scene, body: Body) { for d in m.bodies[body.index.to_u64()].draws { s.set(d.group, []) } }
+
+/// The body has this guise in the next `show`: frost, a flash, a shield (`r3d/guise.blood`). `nullblood.r3d.NO_GUISE` takes it away.
+pub fn Models.wear(mut m: Models, body: Body, guise: nullblood.r3d.GuiseId) { m.bodies[body.index.to_u64()].guise = guise }
+
+/// All bodies can dissolve, fade and be a hologram with gaps. Call it in `open`, after `Scene.open_guises`.
+pub fn Models.can_dissolve(mut m: Models, mut s: nullblood.r3d.Scene) {
+    m.dissolves = true
+    s.can_dissolve(m.look)
+    for thin in m.thin { if thin is .Some(look) { s.can_dissolve(look) } }
+}
 
 priv fn Models.report(mut m: Models, mut gpu: nullblood.gfx.Gpu, file: u64, why: str) {
     m.problem = "${m.files[file].name}: $why"
@@ -205,7 +217,9 @@ priv fn Models.build(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood
         for k in 0..parts.len() {
             let p = parts[k]
             let rig = if p.holds.is_empty() { Option<u32>.None } else { n.skin }
-            let made = if rig is .Some(_) { s.skin_with(p.shape, p.holds) } else {
+            // Some files have the scale of a part in its bones, and its mesh in other units. The patterns of a surface are in meters, so the mesh gets the scale.
+            let unit = if rig is .Some(r) { glb.skins[r.to_u64()].unit(glb.pose(.None, 0.0)) } else { 1.0 }
+            let made = if rig is .Some(_) { if unit == 1.0 { s.skin_with(p.shape, p.holds) } else { let shape = nullblood.r3d.Shape.new(); shape.add(p.shape, math.Vec3.ZERO, math.Quat.IDENTITY, unit); s.skin_with(shape, p.holds) } } else {
                 let one = shared[mesh.to_u64()][k] ?? s.mesh(p.shape)
                 shared[mesh.to_u64()][k] = .Some(one)
                 one
@@ -214,7 +228,7 @@ priv fn Models.build(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullblood
             if p.dyed { layers.z += if glb.materials[p.material.to_u64()].plain() { 2048.0 } else { 4096.0 } }
             let look = if holes || two_sided { m.thin_look(mut gpu, mut s, two_sided) } else { m.look }
             let group = s.group(made, [], look)
-            draws.push(PartDraw { node: i, rig, mesh: made, group, material, layers })
+            draws.push(PartDraw { node: i, rig, mesh: made, group, material, layers, unit })
         }
     }
     m.bodies[body].draws = move draws
@@ -228,6 +242,7 @@ priv fn Models.thin_look(mut m: Models, mut gpu: nullblood.gfx.Gpu, mut s: nullb
     let through = if two_sided { "fn through() -> f32 { return 0.4; }" } else { "" }
     let look = s.leaf_look(mut gpu, "${nullblood.r3d.WGSL_BUMP}$MODEL_CODE$MODEL_HOLES$through", 0.0, two_sided, false, .Some(m.layout), .Some(m.group))
     m.thin[k] = .Some(look)
+    if m.dissolves { s.dissolve_later(look) }
     look
 }
 

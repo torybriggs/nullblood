@@ -4,7 +4,7 @@ namespace nullblood.fx
 priv fn pooled(pool: u32) -> Calls { Calls { pool } }
 priv const LIVES: Puff = Puff { life: 1.0, vary: 0.0, hits: .Jump }
 
-/// Each block that lives, in its places of the ring.
+/// Each block that lives, in its places of the ring, and the list of blocks in the order of the ring.
 priv fn apart(e: Calls) -> bool {
     let used: Vec<bool> = Vec.filled<bool>(e.pool.to_u64(), false)
     for c in e.crowds {
@@ -14,19 +14,54 @@ priv fn apart(e: Calls) -> bool {
             used[at] = true
         }
     }
-    true
+    let (ring, end) = (e.pool.to_u64(), 0u64)
+    for (place, size) in e.blocks {
+        let start = (place + ring - e.next) % ring
+        if size > 0 && (start < end || !e.crowds.any({ c => c.pool == place && (c.room * c.family()).to_u64() == size })) { return false }
+        if size > 0 { end = start + size }
+    }
+    end <= ring && e.blocks.filter({ b => b.1 > 0 }).len() == e.crowds.filter({ c => c.room > 0 }).len()
 }
 
 test "the crowds of a pool never share a place, and the ring goes round" {
-    let e = pooled(1000)
+    let (e, rounds, old) = (pooled(1000), 0u32, 0u64)
     for i in 0..1200 {
         let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.X.scale((i.to_f32() * 0.1).sin()))
         e.flow(LIVES, Source { at: math.Vec3.ZERO }, 200.0)
         e.flow(Puff { life: 0.4, ..LIVES }, Source { at: math.Vec3.X }, 100.0)
         if i % 90 == 0 { e.burst(LIVES, Source { at: math.Vec3.Y }, 60) }
         assert apart(e) && e.lost == 0
+        if e.next < old { rounds += 1 }
+        old = e.next
     }
-    assert e.next > 3000
+    assert rounds > 3
+}
+
+test "a crowd with a long life does not block the pool for the others" {
+    let e = pooled(4096)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(Puff { life: 20.0, ..LIVES }, Source { at: math.Vec3.ZERO }, 10)
+    for i in 1..2400 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO)
+        e.flow(Puff { life: 0.5, ..LIVES }, Source { at: math.Vec3.X }, 500.0)
+        assert e.lost == 0 && apart(e)
+    }
+}
+
+test "blocks of all sizes and lives take the gaps of a small pool and never share a place" {
+    let e = pooled(600)
+    let lost: u32 = 0
+    for i in 0u32..3000 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO)
+        for k in 0u32..3 {
+            let n = (i * 7919 + k * 104729) % 101
+            if n < 12 { e.burst(Puff { life: 0.1 + (n % 7).to_f32() * 0.4, ..LIVES }, Source { at: math.Vec3.ZERO }, 1 + n * n) }
+        }
+        lost += e.lost
+        assert apart(e)
+    }
+    // It was full at times.
+    assert lost > 0
 }
 
 test "a full pool makes no thing in the place of an old one, and counts it" {
@@ -42,6 +77,63 @@ test "a full pool makes no thing in the place of an old one, and counts it" {
 }
 
 priv fn word(crowds: [f32], c: u64, i: u64) -> u32 { crowds[c * CROWD + i].to_bits() }
+
+/// One burst of `count` things that live for `life` seconds. True: all of them found room.
+priv fn fits(mut e: Calls, count: u32, life: f32) -> bool {
+    let lost = e.lost
+    e.burst(Puff { life, ..LIVES }, Source { at: math.Vec3.ZERO }, count)
+    assert apart(e)
+    e.lost == lost
+}
+
+test "a call that found no room starts in the first frame with room for it" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    assert fits(mut e, 30, 9.0) && fits(mut e, 20, 0.2) && fits(mut e, 50, 9.0)
+    let waited: u32 = 0
+    for i in 1..60 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO)
+        let room = e.crowds.len() < 3
+        assert fits(mut e, 1, 9.0) == room
+        if room { break }
+        waited += 1
+    }
+    assert waited > 10
+    // The rest of the gap is free for a small call, also after a large family found nothing.
+    let two = Child { kind: e.child(Puff { life: 9.0 }), count: 30 }
+    e.burst(Puff { child: two, ..LIVES }, Source { at: math.Vec3.ZERO }, 1)
+    assert e.lost == 31 && fits(mut e, 19, 9.0) && !fits(mut e, 1, 9.0)
+}
+
+test "free places before and behind the newest block are one gap" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    // The newest block ends first, so `next` is in the middle of 60 free places.
+    assert fits(mut e, 20, 9.0) && fits(mut e, 20, 9.0) && fits(mut e, 30, 0.2)
+    for i in 1..30 { let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO) }
+    assert e.crowds.len() == 2
+    assert fits(mut e, 55, 9.0) && fits(mut e, 5, 9.0) && !fits(mut e, 1, 9.0)
+}
+
+test "a full pool makes one search, and no more until a block ends" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    assert fits(mut e, 100, 0.2) && !fits(mut e, 1, 0.2)
+    // A search would find these free places. Only the end of a block starts one again.
+    for b in mut e.blocks { b.1 = 0 }
+    for _ in 0..50 { e.burst(Puff { life: 0.2, ..LIVES }, Source { at: math.Vec3.ZERO }, 1) }
+    assert e.crowds.len() == 1 && e.lost == 51
+    let _ = e.begin(1.9, math.Vec3.ZERO)
+    assert fits(mut e, 100, 0.2)
+}
+
+test "after a jump in time, a full pool is empty" {
+    let e = pooled(100)
+    let _ = e.begin(9.0, math.Vec3.ZERO)
+    assert fits(mut e, 100, 9.0) && !fits(mut e, 1, 9.0)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    assert fits(mut e, 100, 9.0)
+}
 
 test "a thing has room for its children and for theirs, and no more levels" {
     let e = pooled(1000)

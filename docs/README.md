@@ -11,6 +11,8 @@ The documentation site is made from these files. [pages.json](pages.json) lists 
 ## Use the engine
 
 - [The 3D scene](r3d.md): every field of a scene, with examples
+- Platelet, the particle system: [the guide](../skills/nullblood/references/effects.md), and [the code](../engine/fx/README.md)
+- Tincture, the shaders and special effects: [on one object](../skills/nullblood/references/guises.md), [glass](../skills/nullblood/references/glass.md), [on the whole screen](../skills/nullblood/references/screen-effects.md), [on a sprite](../skills/nullblood/references/sprite-guises.md), and [your own](../skills/nullblood/references/shaders.md)
 - [Game feel](feel.md): the calls for timing, springs, camera shake and slow motion
 - [Audio](audio/README.md): how sound and music work
 - [Devices](devices.md): screen sizes, testing on a phone, what we've measured there

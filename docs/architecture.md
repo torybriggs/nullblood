@@ -20,7 +20,8 @@ engine/draw, model  2D art and 3D objects that code makes
 engine/level, data  levels from text with the editor, and tile maps
 engine/box2d        the exact numbers of planck.js, for a port
 engine/ui, debug    the pause, the settings and lists, and the debug menu
-engine/fx           CPU and GPU particles
+engine/fx           Platelet, the particle system, and the CPU particles
+                    (Tincture, the shaders and effects, is in r3d: guise, behind; in r2d: guise; in post: effects)
 engine/duel         two players on two devices: prediction and rollback
 engine/audio        synth voices and mixer in Blood. A game sends commands to `synth.wasm` in the audio thread
 host/               JavaScript: load wasm, decode commands, WebGPU, input events, audio output

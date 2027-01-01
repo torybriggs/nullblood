@@ -1,0 +1,557 @@
+/// The WGSL of `effects.blood`. Each effect is one value with all its text. A game links only the values that it names, so a new effect needs no
+/// change of `choose`. The bits give the order in which `choose` puts them: shock first, and the effect of the game last.
+namespace nullblood.post
+
+/// A screen effect for `choose`. Its text is WGSL. A line `//~name` starts a part, and the part goes to the line `//~name` of `FRAME`, at the end of this
+/// file. Only the first letter of the name counts. `reads`: the images of the scene, 1 depth, 2 normal, 4 motion.
+/// `mine`: the code of a game. It is one piece of the part `code`, and no line in it starts a part.
+/// `shared` is what more than one effect uses, each thing in its place: depth, normal, motion, `place_at`, noise, `spread`.
+pub struct Effect { bit: u32, reads: u32 = 0, shared: [str; 6] = ["", "", "", "", "", ""], text: str, mine: str = "" }
+
+/// A shock wave: `Scene.shock`, `Canvas.shock`, `Post.shock`.
+pub const SHOCK: Effect = Effect {
+    bit: 1, reads: 1, shared: [SEE_DEPTH, "", "", "", "", ""]
+    text: r"
+//~bend
+            if (b.hot == 0) {
+                if (show_.motion == 0) { continue; }
+                // A thin shell of thick air, with thin air behind it.
+                let far = length(d);
+                let x = (far-b.wide)/b.high;
+                if (abs(x) > 4) { continue; }
+                // Things between the eye and the shell stay still, with a soft change.
+                let shell = b.far*(1-2*b.wide*show_.ahead.w);
+                let behind = smoothstep(shell-0.15*b.far-0.001,shell+0.10*b.far,depth_at(uv));
+                let front = exp(-x*x*select(2.2,7.0,x > 0));
+                let back = exp(-(x+1.5)*(x+1.5)*1.4);
+                let way = d/max(far,1e-4);
+                // More than this and the picture would fold over itself.
+                go -= behind*way/aspect*(front-0.45*back)*min(b.power*0.11,b.high*0.24);
+                shine += behind*(front*(0.9-0.6*way.y)-0.3*back)*saturate(b.power*4);
+            }
+//~after
+    rgb = max(rgb*(1+0.16*b.z),vec3f(0));
+"
+}
+
+/// Hot air over a fire: `Scene.heat`, `Canvas.heat`, `Post.heat`.
+pub const HEAT: Effect = Effect {
+    bit: 2, reads: 1, shared: [SEE_DEPTH, "", "", "", NOISE, ""]
+    text: r"
+//~bend
+            if (b.hot != 0) {
+                let p = vec2f(d.x/b.wide,-d.y/b.high);
+                if (abs(p.x) > 1.4 || p.y < -0.15 || p.y > 1 || depth_at(uv) < b.far*0.97) { continue; }
+                let side = 1-smoothstep(0.0,0.45+0.75*sqrt(saturate(p.y)),abs(p.x+0.25*(cloud(vec2f(3,p.y*3+show_.time*1.6))-0.5)));
+                let mask = side*smoothstep(-0.15,0.05,p.y)*(1-smoothstep(0.10,1.0,p.y));
+                // Rolls of air that rise. The small ones ride on the large ones and go faster.
+                let q = vec2f(d.x,d.y)/b.wide;
+                let slow = vec2f(cloud(q*vec2f(4.2,2.2)+vec2f(0,show_.time*3.4)),cloud(q*vec2f(3.8,2.4)+vec2f(41,show_.time*3.1)))-0.5;
+                let quick = vec2f(cloud(q*vec2f(19,8.5)+slow*2.5+vec2f(7,show_.time*9.0)),cloud(q*vec2f(18,9.0)+slow*2.5+vec2f(77,show_.time*8.2)))-0.5;
+                go += (slow*0.40+quick*0.60)*vec2f(1,0.7)*mask*b.power*b.wide*0.10/aspect;
+            }
+"
+}
+
+/// `Effects.water`, and so on: each has the name of its field.
+pub const WATER: Effect = Effect {
+    bit: 4, reads: 3, shared: [SEE_DEPTH, SEE_NORMAL, "", PLACE, NOISE, SPREAD]
+    text: r"
+//~code
+const BEAMS: i32 = select(6,14,HAS_FINE);
+fn under_water(uv: vec2f, light: vec3f) -> vec3f {
+    let aspect = show_.size.x/show_.size.y;
+    let z = select(9+16*(1-uv.y),min(depth_at(uv),200.0),HAS_DEPTH);
+    let deep = show_.water.rgb*(1.25-1.0*uv.y);
+    // Red goes first, and then the green.
+    let through = exp(-z*vec3f(0.115,0.040,0.030));
+    // Lamps get weak in the water, and it spreads their light around them.
+    let lamp = max(light.r,max(light.g,light.b));
+    let halo = spread(uv);
+    var rgb = (light/(1+0.02*z*max(lamp-1,0.0))+halo/(1+halo)*1.6)*through*vec3f(0.62,0.95,1.0);
+    if (HAS_DEPTH && z < 60) {
+        // The waves above draw a net of light on all things. It lies in the world, along the light.
+        let p = place_at(uv); let t = show_.time;
+        let q = p.xz*1.15+p.y*vec2f(0.55,0.35);
+        let turn = vec2f(cloud(q*0.9+t*0.23),cloud(q*0.9+19-t*0.21))*1.3;
+        let a = cloud(q*1.7+turn+vec2f(t*0.31,0)); let b = cloud(q*1.9-turn+vec2f(37,t*0.27));
+        let net = pow(saturate(1-abs(a-b)*mix(1.9,3.4,cloud(q*0.5+7))),7.0)*(0.35+1.1*cloud(q*0.7-t*0.1));
+        // Light from above lies on the floor, and a wall has only a little of it.
+        let flat_ = select(0.5,0.12+0.88*smoothstep(0.1,0.8,normal_at(uv).y),HAS_NORMAL);
+        rgb *= 0.82+3.6*net*flat_*exp(-z*0.13);
+    }
+    rgb += deep*(1-exp(-z*0.055));
+    // The same waves send soft beams through the water. They stand in the world, so near things are before them.
+    let eye = show_.eye.xyz; let way = place_at(uv)-eye;
+    let ray = normalize(way);
+    rgb += show_.water.rgb*vec3f(1.5,1.3,1.1)*smoothstep(0.02,0.55,ray.y)*(1-exp(-z*0.05))*1.6;
+    let long = min(select(z,length(way),HAS_DEPTH),26.0);
+    var beams = 0.0;
+    // Each pixel starts at a different distance, and near pixels share the distances evenly, so a few steps show no grain.
+    let start = fract(52.9829189*fract(dot(floor(pixel_),vec2f(0.06711056,0.00583715))));
+    for (var i=0; i<BEAMS; i++) {
+        let far = (f32(i)+start)/f32(BEAMS)*long;
+        let p = eye+ray*far;
+        let q = p.xz+p.y*vec2f(0.55,0.35);
+        beams += smoothstep(0.56,0.92,cloud(q*1.5+show_.time*vec2f(0.19,0.11))*0.6+cloud(q*0.55-show_.time*0.13)*0.55)*exp(-far*0.06);
+    }
+    rgb += show_.water.rgb*vec3f(1.9,1.35,1.1)*beams*long*0.154/f32(BEAMS)*(0.55+0.9*(1-uv.y));
+    // Small grains drift in the beams.
+    for (var i=0; i<3; i++) {
+        let n = f32(i); let size = 7.0+5.0*n;
+        let q = (uv*vec2f(aspect,1)+show_.ahead.xz*vec2f(1.6,0.3)+vec2f(0.008,-0.011)*show_.time*(1+0.5*n))*size+n*17;
+        let c = vec2f(chance(q+5),chance(q+71))*0.7+0.15;
+        let d = length(fract(q)-c)*(1+2*chance(q+31));
+        rgb += show_.water.rgb*3.0*step(0.45,chance(q+13))*smoothstep(0.030,0.008,d)*step(2.5-0.5*n,z);
+    }
+    return mix(light,rgb,show_.water.a);
+}
+//~sway
+    if (show_.water.a > 0) {
+        let t = show_.time; let p = uv*aspect;
+        let sway = vec2f(sin(p.y*7.3+t*1.1)+0.6*sin(p.y*13.1-t*1.7+p.x*3),0.7*sin(p.x*6.1+t*0.9)+0.5*sin(p.x*11.7+t*1.4+p.y*4));
+        go += sway*0.0038*show_.water.a/aspect;
+    }
+//~after
+    if (show_.water.a > 0) { rgb = under_water(v.uv,rgb); }
+"
+}
+
+pub const BLUR: Effect = Effect {
+    bit: 8, shared: ["", "", "", "", NOISE, ""]
+    text: r"
+//~code
+const TAPS: i32 = select(14,28,HAS_FINE);
+//~light
+    if (show_.blur.z > 0) {
+        // The middle stays sharp, so the eye has a place to rest.
+        let out = show_.blur.xy-v.uv;
+        let way = out*show_.blur.z*1.2*smoothstep(0.07,0.58,length(out*vec2f(show_.size.x/show_.size.y,1)));
+        let shift = chance(pixel_);
+        var sum = vec3f(0); var all = 0.0;
+        for (var i=0; i<TAPS; i++) {
+            // Strong in the middle and weak at both ends: a hard end would show as a second, sharp edge.
+            let t = (f32(i)+shift)/f32(TAPS);
+            let w = t*(1-t)+0.01;
+            sum += read(saturate(v.uv+way*(t-0.35)))*w; all += w;
+        }
+        rgb = mix(rgb,sum/all,saturate(length(way*show_.size)/3));
+    }
+"
+}
+
+pub const PIXELS: Effect = Effect {
+    bit: 16
+    text: r"
+//~code
+const SIDE: i32 = select(3,4,HAS_FINE);
+//~place
+    if (show_.cell > 0) { at = (floor(at*show_.size/show_.cell)+0.5)*show_.cell/show_.size; }
+//~read
+    if (show_.cell > 0) {
+        // The mean of the square: one read would sparkle when the camera moves.
+        rgb = vec3f(0);
+        for (var i=0; i<SIDE*SIDE; i++) {
+            let x = read(inside(v.uv+((vec2f(f32(i%SIDE),f32(i/SIDE))+0.5)/f32(SIDE)-0.5)*show_.cell/show_.size));
+            rgb += x/(1+max(x.r,max(x.g,x.b)));
+        }
+        rgb = unweigh(rgb/f32(SIDE*SIDE));
+    } else
+"
+}
+
+pub const DAMAGE: Effect = Effect {
+    bit: 32, shared: ["", "", "", "", NOISE, ""]
+    text: r"
+//~ink
+    if (show_.damage.a > 0) {
+        let q = (uv*2-1)*vec2f(0.92,1.0);
+        let turn = normalize(q+vec2f(1e-4,0));
+        // A thick edge that is not even, as a liquid is not. Thin veins grow from it to the middle.
+        let bend = cloud(q*3);
+        let vein = pow(1-abs(2*cloud(turn*6+q*1.6+bend*1.3)-1),5)*smoothstep(0.35,0.95,length(q));
+        let edge = length(q)+0.42*vein+0.46*(clouds(turn*2.2+vec2f(q.x*q.y*1.6,show_.time*0.22))-0.5)+0.10*(cloud(q*9+vec2f(0,show_.time*0.1))-0.5);
+        let a = show_.damage.a;
+        let k = smoothstep(1.02-0.50*a,1.46-0.46*a,edge);
+        let y = dot(rgb,vec3f(0.2126,0.7152,0.0722));
+        // The color stains the picture as glass does, and it gets dark outside.
+        let dye = show_.damage.rgb/max(max(show_.damage.r,max(show_.damage.g,show_.damage.b)),1e-3);
+        rgb = mix(rgb,vec3f(y),0.60*a*smoothstep(0.1,1.0,length(q)))*(1-0.55*a*smoothstep(0.55,1.5,length(q)));
+        rgb = mix(rgb,dye*(0.12+0.88*y)*(1-0.66*k),k);
+    }
+"
+}
+
+pub const FLASH: Effect = Effect {
+    bit: 64, shared: ["", "", "", "", NOISE, ""]
+    text: r"
+//~ink
+    if (show_.flash.a > 0) {
+        // A print of two tones, as one drawn frame of a fight: the light is strong near the blow, and dark things get darker.
+        let y = dot(rgb,vec3f(0.2126,0.7152,0.0722));
+        let far = length((uv-vec2f(show_.blur.w,show_.spare))*vec2f(show_.size.x/show_.size.y,1));
+        let near = exp(-far*far*2.5);
+        // Dark rays point at the blow.
+        let d = uv-vec2f(show_.blur.w,show_.spare);
+        let ray = atan2(d.y,d.x*show_.size.x/show_.size.y)*15;
+        let rays = smoothstep(0.55,0.75,cloud(vec2f(ray,5)))*smoothstep(0.10+0.2*chance(vec2f(floor(ray),8)),0.60,far);
+        // The first frame is nearly white, and only the darkest things stay as shapes.
+        let hot = smoothstep(0.72,0.95,show_.flash.a);
+        let print = show_.flash.rgb*(smoothstep(0.10-0.08*near-0.09*hot*(1-near),mix(0.72-0.22*near,0.15+0.10*far,hot),y)*(0.70+0.40*near)*(1-0.8*rays)+0.02);
+        rgb = mix(rgb,print+show_.flash.rgb*near*0.012,saturate(show_.flash.a*(0.62+0.6*near)));
+    }
+"
+}
+
+pub const COLORS: Effect = Effect {
+    bit: 128
+    text: r"
+//~code
+fn bayer(p: vec2f) -> f32 {
+    let q = vec2u(p)&vec2u(7u);
+    let x = q.x^q.y; let y = q.y;
+    return (f32(((x&1u)<<5u)|((y&1u)<<4u)|((x&2u)<<2u)|((y&2u)<<1u)|((x&4u)>>1u)|((y&4u)>>2u))+0.5)/64;
+}
+fn curve(x: vec3f) -> vec3f { return pow(max(x,vec3f(0)),vec3f(1/2.2)); }
+fn uncurve(x: vec3f) -> vec3f { return pow(max(x,vec3f(0)),vec3f(2.2)); }
+//~ink
+    if (show_.steps > 0) {
+        let side = max(show_.cell,floor(1.5+1.6*show_.point));
+        let n = max(show_.steps-1,1.0);
+        let t = mix(0.5,bayer(floor(uv*show_.size/side)),show_.pattern);
+        // The pattern mixes dark and light of one color. A pattern for each of red, green and blue would put colored dots on gray.
+        let s = curve(saturate(rgb)); let top = max(s.r,max(s.g,s.b));
+        let pale = 1-min(s.r,min(s.g,s.b))/max(top,1e-3);
+        let hue = 1-(1-s/max(top,1e-3))*floor(pale*5+t)/5/max(pale,1e-3);
+        if (show_.inks[0].w > 1) {
+            // The nearest color of the palette. The pattern moves a place to the next one, so it shows at the borders.
+            let want = s+(t-0.5)*1.1/sqrt(show_.inks[0].w);
+            var best = 9.0;
+            for (var i=0; i<i32(show_.inks[0].w); i++) {
+                let d = want-curve(show_.inks[i].rgb); let far = dot(d*d,vec3f(0.35,0.45,0.20));
+                if (far < best) { best = far; rgb = show_.inks[i].rgb; }
+            }
+        } else { rgb = uncurve(hue*floor(top*n+t)/n); }
+    }
+"
+}
+
+pub const HALFTONE: Effect = Effect {
+    bit: 256
+    text: r"
+//~code
+// How much of the paper the dots of one ink cover, for a screen that is turned by an angle.
+fn dots(ink: f32, turn: vec2f) -> f32 {
+    let p = pixel_/show_.dots;
+    let q = vec2f(p.x*turn.x-p.y*turn.y,p.x*turn.y+p.y*turn.x)*6.2831853;
+    let hill = 0.5+0.25*(cos(q.x)+cos(q.y));
+    let soft = 1.7/show_.dots;
+    return smoothstep(-soft,soft,ink-1+hill*0.96+0.02*ink);
+}
+//~ink
+    if (show_.dots > 0) {
+        // Dots mix light, so the ink counts in light. A little of the curve keeps the forms in the dark.
+        let s = pow(saturate(rgb*1.15),vec3f(0.55));
+        // Black ink is for the dark only: in the middle it would be louder than the colors.
+        let black = pow(1-max(s.r,max(s.g,s.b)),2.9);
+        var ink = saturate((1-s-0.75*black)/(1-0.75*black));
+        // Equal inks print a red gray, so a middle tone gets more cyan. A full tone stays pure.
+        ink = mix(ink*vec3f(1.15,0.85,0.85),ink,ink*ink*ink);
+        let paper = vec3f(0.97,0.95,0.90);
+        rgb = paper*mix(vec3f(1),vec3f(0.01,0.50,0.72),dots(ink.r,vec2f(0.966,0.259)))
+            *mix(vec3f(1),vec3f(0.80,0.03,0.45),dots(ink.g,vec2f(0.259,0.966)))
+            *mix(vec3f(1),vec3f(0.98,0.74,0.02),dots(ink.b,vec2f(1,0)))
+            *mix(vec3f(1),vec3f(0.03,0.028,0.035),dots(saturate(black*1.12-0.06),vec2f(0.707,0.707)));
+    }
+"
+}
+
+/// A lost signal: rows that jump, colors that separate, and blocks from another place.
+pub const GLITCH: Effect = Effect {
+    bit: 512, shared: ["", "", "", "", NOISE, ""]
+    text: r"
+//~tear
+    let g = show_.glitch;
+    if (g > 0) {
+        // Six new patterns in a second and no more, because fast light and dark is a danger. Between two of them the rows slide back to their place.
+        let beat = floor(show_.time*6);
+        let loose = 0.15+0.85*exp(-4*fract(show_.time*6));
+        // Bands of the picture take turns. So one place gets three patterns in a second at most, in a bright picture too.
+        let on = step(0.5,fract(0.5*(beat+floor(uv.y*7))));
+        let hard = step(1-0.5*g,chance(vec2f(beat,3)));
+        let row = floor(uv.y*mix(9,34,chance(vec2f(beat,11))));
+        let jump = on*(chance(vec2f(row,beat))-0.5)*step(1-0.60*g,chance(vec2f(row,beat+50)));
+        let line = floor(uv.y*show_.size.y/(2*show_.point));
+        let tear = on*(chance(vec2f(line,beat))-0.5)*step(1-0.10*g,chance(vec2f(line,beat+90)));
+        var at = uv; at.x += (jump*0.30*(0.12+hard)+tear*(0.03+0.09*hard))*g*loose;
+        let block = floor(uv*vec2f(14,22));
+        let gone = on*step(1-0.10*g*hard,chance(block+beat*7));
+        at += gone*vec2f(chance(block+3)-0.5,(chance(block+9)-0.5)*0.3)*0.6;
+        at = fract(at);
+        let split = vec2f(gone*0.010+(0.0015+0.0038*hard)*(chance(vec2f(row,beat+29))-0.25)*2+abs(jump)*0.009*hard,0)*g*on;
+        // Red goes one way, and green and blue stay together: three ways would make a rainbow.
+        var rgb = vec3f(inked(fract(at+split)).r,inked(fract(at-split)).gb);
+        return rgb*(1+0.5*tear)+max(chance(pixel_/show_.point+beat*31)-0.72,0.0)*0.35*g*abs(jump)*2;
+    }
+"
+}
+
+/// An old tube.
+pub const CRT: Effect = Effect {
+    bit: 1024, shared: ["", "", "", "", "", SPREAD]
+    text: r"
+//~code
+// One line of a tube at `y` lines from its middle. A bright beam is wider.
+fn beam(light: vec3f, y: f32) -> vec3f {
+    let wide = mix(vec3f(0.20),vec3f(0.40),sqrt(saturate(light)));
+    let x = y/wide;
+    return light*exp(-0.5*x*x)*0.37/wide;
+}
+//~glass
+    if (show_.tube > 0) {
+        let k = show_.tube;
+        let q = v.uv*2-1;
+        let aspect = vec2f(show_.size.x/show_.size.y,1);
+        // The glass is round to both sides.
+        let round_ = k*min(aspect.x,1.0);
+        let p = q*(1+round_*vec2f(0.035,0.050)*q.yx*q.yx)*(1+0.012*round_);
+        let uv = p*0.5+0.5;
+        let corner = 0.07*round_;
+        let e = abs(p)*aspect-aspect+corner;
+        let rim = length(max(e,vec2f(0)))-corner;
+        let glass = 1-smoothstep(-2.0,1.5,rim*show_.size.y*0.5);
+        let y = uv.y*show_.lines-0.5;
+        let near = floor(y); let f = y-near;
+        let a = broken(vec2f(uv.x,(near+0.5)/show_.lines));
+        let b = broken(vec2f(uv.x,(near+1.5)/show_.lines));
+        // Lines thinner than three pixels would make a moire.
+        let clear = smoothstep(1.6,3.2,show_.size.y/show_.lines);
+        let tube = mix(mix(a,b,f),beam(a,f)+beam(b,1-f),clear);
+        // Three stripes of phosphor, in whole pixels: three to five points.
+        let stripe = fract(v.uv.x*show_.size.x/max(3.0,floor(1.5*show_.point)*3))*3;
+        let mask = mix(vec3f(1),vec3f(0.62)+1.14*vec3f(f32(stripe < 1),f32(stripe >= 1 && stripe < 2),f32(stripe >= 2)),0.70);
+        // The picture is fresh where the beam was last.
+        let fresh = 1-0.05*show_.motion*fract(uv.y-show_.time*0.7);
+        let dim = 1-0.50*smoothstep(0.2,2.0,dot(p,p));
+        rgb = tube*mask*fresh*dim*1.32;
+        // The glass spreads the light around bright things.
+        let haze = spread(saturate(uv));
+        rgb += haze/(1+haze)*0.85*dim;
+        // A little light of the room on the glass.
+        rgb += 0.010*smoothstep(1.3,0.0,length(q-vec2f(-0.55,-0.75)));
+        rgb *= glass;
+        if (k < 0.25) { rgb = mix(broken(v.uv),rgb,k*4); }
+    } else
+"
+}
+
+/// An effect of your own: WGSL with `fn effect(in: EffectIn) -> vec3f`. See `skills/nullblood/references/screen-effects.md`.
+pub fn own(code: str) -> Effect {
+    let depth = names(code, "depth") || names(code, "place") || names(code, "DEPTH")
+    let normal = names(code, "normal") || names(code, "NORMAL")
+    let motion = names(code, "motion") || names(code, "MOTION")
+    Effect {
+        bit: OWN, reads: (if depth { 1 } else { 0 }) | (if normal { 2 } else { 0 }) | (if motion { 4 } else { 0 })
+        shared: [if depth { SEE_DEPTH } else { NO_DEPTH }, if normal { SEE_NORMAL } else { NO_NORMAL }, if motion { SEE_MOTION } else { NO_MOTION }, PLACE, NOISE, ""]
+        text: EFFECT_IN, mine: "$code\n"
+    }
+}
+const OWN: u32 = 2048
+
+priv fn names(code: str, word: str) -> bool { std.text.contains(code, word) }
+
+/// What an effect of a game gets. The guide says what each field is.
+const EFFECT_IN: str = r"
+//~head
+    values = show_.values;
+//~after
+    rgb = effect(EffectIn(v.uv,show_.size,show_.point,show_.time,rgb,depth_at(v.uv),place_at(v.uv),normal_at(v.uv),motion_at(v.uv)));
+//~code
+var<private> values: array<vec4f,4>;
+struct EffectIn {
+    uv: vec2f,
+    size: vec2f,
+    point: f32,
+    time: f32,
+    color: vec3f,
+    depth: f32,
+    place: vec3f,
+    normal: vec3f,
+    motion: vec2f,
+}
+// The light at another place of the picture. A place outside gives the edge.
+fn color_at(uv: vec2f) -> vec3f { return glowing(Pixel(vec4f(pixel_,0,1),saturate(uv)),read(saturate(uv))); }
+"
+
+const SEE_DEPTH: str = r"
+//~head
+    HAS_DEPTH = show_.eye.w > 0;
+//~code
+@group(1) @binding(1) var depth_image: texture_depth_2d;
+var<private> HAS_DEPTH: bool;
+fn depth_at(uv: vec2f) -> f32 {
+    if (!HAS_DEPTH) { return FAR; }
+    let size = vec2f(textureDimensions(depth_image));
+    let z = textureLoad(depth_image,vec2i(clamp(uv*size,vec2f(0),size-1)),0);
+    return min(show_.up.w/max(z,1e-9),FAR);
+}
+"
+const NO_DEPTH: str = "//~code\nconst HAS_DEPTH: bool = false;\nfn depth_at(uv: vec2f) -> f32 { return FAR; }\n"
+
+const SEE_NORMAL: str = r"
+//~head
+    HAS_NORMAL = show_.eye.w > 0;
+//~code
+@group(1) @binding(2) var normal_image: texture_2d<f32>;
+var<private> HAS_NORMAL: bool;
+fn normal_at(uv: vec2f) -> vec3f {
+    if (!HAS_NORMAL) { return -show_.ahead.xyz; }
+    let size = vec2f(textureDimensions(normal_image));
+    let e = textureLoad(normal_image,vec2i(clamp(uv*size,vec2f(0),size-1)),0).xy;
+    var n = vec3f(e,1-abs(e.x)-abs(e.y));
+    if (n.z < 0) { n = vec3f((1-abs(n.yx))*select(vec2f(-1),vec2f(1),n.xy >= vec2f(0)),n.z); }
+    return normalize(show_.right.xyz*n.x+show_.up.xyz*n.y-show_.ahead.xyz*n.z);
+}
+"
+const NO_NORMAL: str = "//~code\nconst HAS_NORMAL: bool = false;\nfn normal_at(uv: vec2f) -> vec3f { return -show_.ahead.xyz; }\n"
+
+const SEE_MOTION: str = r"
+//~head
+    HAS_MOTION = show_.eye.w > 0;
+//~code
+@group(1) @binding(3) var motion_image: texture_2d<f32>;
+var<private> HAS_MOTION: bool;
+fn motion_at(uv: vec2f) -> vec2f {
+    if (!HAS_MOTION) { return vec2f(0); }
+    let size = vec2f(textureDimensions(motion_image));
+    return textureLoad(motion_image,vec2i(clamp(uv*size,vec2f(0),size-1)),0).xy;
+}
+"
+const NO_MOTION: str = "//~code\nconst HAS_MOTION: bool = false;\nfn motion_at(uv: vec2f) -> vec2f { return vec2f(0); }\n"
+
+const PLACE: str = r"
+//~code
+fn place_at(uv: vec2f) -> vec3f {
+    let q = (uv*2-1)*vec2f(show_.size.x/show_.size.y,-1)*show_.ahead.w;
+    return show_.eye.xyz+(show_.ahead.xyz+show_.right.xyz*q.x+show_.up.xyz*q.y)*select(1.0,depth_at(uv),HAS_DEPTH);
+}
+"
+
+const NOISE: str = r"
+//~code
+// A value from 0 to 1 for each whole place, and the same with soft steps between.
+fn chance(p: vec2f) -> f32 {
+    var h = bitcast<vec2u>(vec2i(floor(p)))*vec2u(1597334677u,3812015801u);
+    var n = (h.x^h.y)*1597334677u;
+    n = (n^(n>>15u))*2246822519u;
+    return f32((n^(n>>13u))>>8u)/16777216.0;
+}
+fn cloud(p: vec2f) -> f32 {
+    let i = floor(p); let f = p-i; let u = f*f*(3-2*f);
+    return mix(mix(chance(i),chance(i+vec2f(1,0)),u.x),mix(chance(i+vec2f(0,1)),chance(i+vec2f(1,1)),u.x),u.y);
+}
+fn clouds(p: vec2f) -> f32 { return cloud(p)*0.6+cloud(p*2.07+13.7)*0.27+cloud(p*4.13+31.1)*0.13; }
+"
+
+const SPREAD: str = r"
+//~code
+// The light that spreads around bright things. Without bloom its image is old, so there is none.
+fn spread(uv: vec2f) -> vec3f { return textureSampleLevel(detail,lin,uv,0).rgb*f32(c.light.y > 0); }
+"
+
+/// The last pass with its gaps. A line `//~name` takes the parts of that name from all chosen effects, in the order of their bits. A number takes the
+/// part of `FINISH`, and the start takes part 0. `bend` gives where the light of a place comes from (xy), and the shine of a wave front (z).
+/// `lit` is the light at a place after all that bends or blurs it. `inked` is its color on the screen. `broken` is the picture that the screen gets.
+const FRAME: str = r"
+@group(0) @binding(4) var<uniform> mode: u32;
+struct Bent { at: vec2f, wide: f32, high: f32, far: f32, power: f32, hot: f32, spare: f32 }
+struct Show {
+    size: vec2f, point: f32, time: f32,
+    motion: f32, spare_a: f32, spare_b: f32, spare_c: f32,
+    water: vec4f,
+    blur: vec4f,
+    cell: f32, steps: f32, pattern: f32, dots: f32,
+    tube: f32, lines: f32, glitch: f32, spare: f32,
+    damage: vec4f,
+    flash: vec4f,
+    values: array<vec4f,4>,
+    bent: array<Bent,8>,
+    // `w`: 1 in `eye` if the scene gives its images, the near distance in `up`, and the tangent of half the view angle in `ahead`.
+    eye: vec4f, right: vec4f, up: vec4f, ahead: vec4f,
+    // `w`: the number of colors in the first one, and the number of bends in the second one.
+    inks: array<vec4f,16>,
+}
+@group(1) @binding(0) var<uniform> show_: Show;
+var<private> pixel_: vec2f;
+const FAR: f32 = 100000;
+//~flags
+//~code
+fn plain(v: Pixel) -> vec3f {
+    let q = v.uv*2-1;
+    let at = v.uv;
+    var rgb: vec3f;
+//~2
+//~3
+    return rgb;
+}
+fn glowing(v: Pixel, scene: vec3f) -> vec3f {
+    let at = v.uv;
+    var rgb = scene;
+//~4
+    return rgb;
+}
+fn graded(q: vec2f, light: vec3f) -> vec3f {
+    var rgb = light;
+//~5
+    return rgb;
+}
+fn bend(uv: vec2f) -> vec3f {
+    if (!HAS_BENDS) { return vec3f(0); }
+    var go = vec2f(0); var shine = 0.0;
+    let aspect = vec2f(show_.size.x/show_.size.y,1);
+    for (var i=0; i<i32(show_.inks[1].w); i++) {
+        let b = show_.bent[i];
+        let d = (uv-b.at)*aspect;
+//~bend
+    }
+//~sway
+    return vec3f(go,shine);
+}
+// Outside the picture its mirror image is better than its last line.
+fn inside(uv: vec2f) -> vec2f { return 1-abs(1-abs(uv)); }
+fn lit(from_: vec2f) -> vec3f {
+    var at = from_;
+//~place
+    let b = bend(at);
+    let v = Pixel(vec4f(pixel_,0,1),inside(at+b.xy));
+    var rgb: vec3f;
+//~read
+    { rgb = plain(v); }
+//~light
+    // Thick air and water split the colors a little.
+    let split = b.xy*0.14;
+    if (HAS_SPLITS && any(abs(split*show_.size) > vec2f(0.4))) {
+        let mid = read(v.uv);
+        rgb = max(rgb+vec3f(read(inside(v.uv+split)).r-mid.r,0,read(inside(v.uv-split)).b-mid.b),vec3f(0));
+    }
+    rgb = glowing(v,rgb);
+//~after
+    return rgb;
+}
+fn inked(uv: vec2f) -> vec3f {
+    var rgb = graded(uv*2-1,lit(uv));
+//~ink
+    return rgb;
+}
+fn broken(uv: vec2f) -> vec3f {
+//~tear
+    return inked(uv);
+}
+@fragment fn show(v: Pixel) -> @location(0) vec4f {
+    pixel_ = v.uv*show_.size;
+    var rgb: vec3f;
+//~head
+//~glass
+    { rgb = broken(v.uv); }
+//~6
+"

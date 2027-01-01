@@ -16,11 +16,15 @@ Before you work on a game, read `games/<name>/AGENTS.md` if it is there: it has 
 | Write a `.blood` file, or `tools/check` gives an error | `skills/nullblood/references/blood.md` |
 | Draw shapes, sprites, text or a HUD | `skills/nullblood/references/draw-2d.md` |
 | Draw a character, a prop or a 2D scene in code, with no art file | `skills/nullblood/references/draw-sprites.md` |
+| Make a sprite flash, glow at its edge, burn away or change its colors, or write WGSL for a sprite | `skills/nullblood/references/sprite-guises.md` |
 | Make a 2D level from tiles, by hand or in Tiled | `skills/nullblood/references/tile-maps.md` |
 | Draw a 3D scene, a camera, light, a mesh or a texture | `skills/nullblood/references/draw-3d.md`, all fields: `docs/r3d.md` |
 | Grow trees, grass or bushes, or move flags and cloth in the wind | `skills/nullblood/references/plants.md` |
-| Make fire, smoke, sparks, dust, rain, snow, falling leaves, trails, or words in a 3D world | `skills/nullblood/references/effects.md` |
+| Use Platelet, the particle system: make fire, smoke, sparks, dust, rain, snow, falling leaves, trails, or words in a 3D world | `skills/nullblood/references/effects.md` |
+| Use Tincture, the shaders and effects: make one object flash, glow, freeze, get wet, turn to stone, dissolve or fade, or give it a shield | `skills/nullblood/references/guises.md` |
+| Make glass, ice, a drink in a bottle, or hot air that shakes the picture | `skills/nullblood/references/glass.md` |
 | Write WGSL, a look or a pipeline | `skills/nullblood/references/shaders.md` |
+| Change the whole picture: a shock wave, heat, water, pixels, an old tube, a flash, or an effect of your own | `skills/nullblood/references/screen-effects.md` |
 | Read keys, touch, mouse or gamepad, or lay out a phone screen | `skills/nullblood/references/input.md`, sizes and links: `docs/devices.md` |
 | Move a character, collide, throw or break things | `skills/nullblood/references/physics.md` |
 | Make a figure walk, wave, look, speak or show a face, or draw a crowd | `skills/nullblood/references/characters.md` |

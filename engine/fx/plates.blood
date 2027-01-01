@@ -1,0 +1,99 @@
+/// Thin round plates: coins, confetti, scales. A plate is a flat thing in the world, so it gets thin when it turns, and it takes its light from its own
+/// normal. `tumble` turns it in the air, and a `Home` says how it lies.
+namespace nullblood.fx
+
+/// A plate with a color: paper, lacquer, a petal. For 3D only.
+pub const PLATE: Cell = Cell { page: 800 }
+/// A plate of metal. It mirrors the sky of the scene and the first lamps, and a lamp with a large `radius` gives a large, soft reflection. For 3D only.
+pub const METAL_PLATE: Cell = Cell { page: 801 }
+
+/// The code that only some games need, and the room for a form: the last value of `Effects.open`. A game that does not call `plates` or `forms` does not
+/// download this code, and the shaders of its effects are not longer.
+/// Each text takes the place of a mark in a shader: `//PLATE_LIGHT` is for `light`. A mark with no code goes away.
+pub struct Parts {
+    places: u32 = 0
+    place: str = "", quad: str = "", light: str = "", shade: str = ""
+    homes: str = "", born: str = "", pull: str = "", turn: str = "", look: str = ""
+}
+
+/// For a `PLATE` or a `METAL_PLATE` without a form.
+pub fn plates() -> Parts { Parts { place: PLATE_PLACE.clone(), quad: PLATE_QUAD.clone(), light: PLATE_LIGHT.clone(), shade: PLATE_SHADE.clone() } }
+
+/// The pixel shader.
+fn Parts.pixels(p: Parts, code: str) -> str { code.replace("//PLATE_LIGHT", p.light).replace("//PLATE_SHADE", p.shade) }
+
+/// A compute shader. It reads the places at the number `binding`, and `count` is its name for how many there are.
+fn Parts.things(p: Parts, code: str, binding: u32, count: str) -> str {
+    code.replace("//PLATE_PLACE", p.place).replace("//PLATE_QUAD", p.quad).replace("//HOME_CODE", p.homes).replace("//HOME_BORN", p.born).replace("//HOME_PULL", p.pull)
+        .replace("//HOME_TURN", p.turn).replace("//HOME_LOOK", p.look).replace("HOME_BINDING", "$binding").replace("HOME_COUNT", count)
+}
+
+/// In `place` of `order.blood`.
+priv const PLATE_QUAD: str = "if (k.cell.x == 800 || k.cell.x == 801) { quads[slot] = plate_of(k, c, thing, i); } else"
+/// In the pixel shader of `quads.blood`.
+priv const PLATE_SHADE: str = r"if (page >= 800 && page < 802) {
+        let p = plate(v, dir, v.uv * 2 - 1, length(vec2f(length(dx), length(dy))) * 1.4);
+        alpha *= p.a;
+        if (alpha < 0.002) { return vec4f(0); }
+        rgb = p.rgb;
+    } else"
+
+/// The quad of a plate. In `first` is how much its upper end is under the next one, and `next` is the color of its back.
+priv const PLATE_PLACE: str = r"
+fn turn_by(q: vec4f, v: vec3f) -> vec3f { return v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+fn plate_of(k: Kind, c: Crowd, m: Thing, i: u32) -> Quad {
+    var thing = m;
+    let l = luck_of(c.ids.y + i);
+    // In the air each one has its own pose, and it turns around a line in its plane.
+    var turn = to_unit4(vec4f(l.q.w, l.o.xy, l.r.x) * 2 - 1);
+    var angle = thing.flip;
+    var metal = f32(k.cell.x > 800);
+    var under = 0.0;
+    //HOME_TURN
+    let way = vec2f(cos(l.r.z * TAU), sin(l.r.z * TAU)) * sin(angle * 0.5);
+    let spun = vec4f(way, 0, cos(angle * 0.5));
+    let side = turn_by(turn, turn_by(spun, vec3f(1, 0, 0))) * thing.size;
+    let long = turn_by(turn, turn_by(spun, vec3f(0, 1, 0))) * thing.size;
+    return Quad(vec4f(thing.at - long, c.floor), vec4f(thing.at + long, max(k.soft * c.size, 0.01)), side, pack2x16unorm(vec2f(under, 0)), side, 0,
+        thing.color, thing.color, select(pack4x8unorm(vec4f(thing.color.rgb, 0.4)), bitcast<u32>(k.image.x), bitcast<u32>(k.image.x) != 0), 800 + metal * 0.99, k.shine, k.lit);
+}
+fn to_unit4(v: vec4f) -> vec4f { return v / max(length(v), 1e-6); }
+"
+
+/// The light of a plate. It mirrors the sky, and the first lamps as round boxes of light: a lamp with the radius 1 is a large window.
+priv const PLATE_LIGHT: str = r"
+/// `q` is the place on the plate from -1 to 1, and `pixel` the size of a pixel there.
+fn plate(v: Air, dir: vec3f, q: vec2f, pixel: f32) -> vec4f {
+    let r = length(q);
+    let cover = saturate((1 - r) / max(pixel, 1e-3) + 0.5);
+    if (cover <= 0) { return vec4f(0); }
+    let flat_n = unit(cross(v.right, v.up));
+    let back = dot(dir, flat_n) > 0;
+    // A little round, and more at its edge, so that each one catches a light.
+    let n = unit(select(flat_n, -flat_n, back) + (v.right * q.x + v.up * q.y) * (0.16 + 0.5 * smoothstep(0.62, 1.0, r)));
+    let metal = saturate(fract(v.extra.y) * 1.02);
+    let color = select(v.color.rgb, unpack4x8unorm(bitcast<u32>(v.extra.x)).rgb, back);
+    let edge = pow(1 - saturate(dot(-dir, n)), 5.0);
+    let bright = mix(mix(vec3f(0.05), color, metal), vec3f(1), edge * (1 - 0.35 * metal));
+    let way = reflect(dir, n);
+    var mirror = sky_mirror(way, 0.12) + frame.sunlight.rgb * v.sun * (4 * pow(max(dot(way, frame.sun.xyz), 0.0), 60.0));
+    var soft = sky_diffuse(n) + frame.sunlight.rgb * (v.sun * max(dot(n, frame.sun.xyz), 0.0) / PI);
+    for (var k = 0u; k < min(u32(frame.time.z), 6u); k++) {
+        let lamp = lights[k];
+        let to = lamp.at - v.world;
+        let d2 = dot(to, to);
+        let reach = min(d2 / (lamp.range * lamp.range), 1.0);
+        let power = lamp.color * ((1 - reach * reach) * (1 - reach * reach));
+        let along = dot(to, way);
+        // How far the mirrored line passes from the middle of the lamp.
+        let miss = sqrt(max(d2 - along * along, 0.0)) / lamp.radius;
+        mirror += power * (smoothstep(1.15, 0.45, miss) * f32(along > 0) / (PI * lamp.radius * lamp.radius));
+        soft += power * (max(dot(to, n), 0.0) / sqrt(d2) / (d2 + lamp.radius * lamp.radius) / PI);
+    }
+    // Fine scratches make a part of the reflection of a metal wide and dull.
+    var light = mirror * bright + soft * color * (1 - 0.75 * metal);
+    // The next plate lies over this end and keeps the light from it.
+    light *= 1 - 0.72 * smoothstep(0.0, 0.95, q.y) * v.rect.x;
+    return vec4f(mix(color, light, v.extra.w), cover);
+}
+"

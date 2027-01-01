@@ -2,7 +2,7 @@
 /// The tests of Blood run no shader, so they cannot see a fault in WGSL.
 namespace nullblood.fx
 
-pub struct Proof { calls: Calls, eye: Eye, own: Vec<f32>, total: u32, quads: nullblood.gfx.Readback, sorted: nullblood.gfx.Readback, counted: nullblood.gfx.Readback, got: Vec<Vec<u32>> = [] }
+pub struct Proof { calls: Calls, eye: Eye, own: Vec<f32>, total: u32, quads: nullblood.gfx.Readback, sorted: nullblood.gfx.Readback, counted: nullblood.gfx.Readback, ways: [nullblood.gfx.Readback; 2], got: Vec<Vec<u32>> = [] }
 
 priv const PROOF_ROOM: u32 = 8192
 priv const AHEAD: math.Vec3 = math.Vec3.Z
@@ -17,14 +17,27 @@ pub fn Proof.start(mut gpu: nullblood.gfx.Gpu) -> Proof {
     let calls = busy()
     let heap = Heap { room: PROOF_ROOM }
     for i in 0..300 { heap.put(board(math.Vec3.Z.scale((i * 37 % 300).to_f32() * 0.05), eye, 0.1, 0.2, 0.3, math.Vec4.ONE, 2.0)) }
+    let ways = [short(mut gpu, frame, heap.words[..100 * QUAD], mut calls, FEW), short(mut gpu, frame, heap.words[..100 * QUAD], mut calls, 0)]
     let order = Order.open(mut gpu, frame, PROOF_ROOM, 0)
     let tops = Weather.open(mut gpu).tops_view
     let total = order.send(mut gpu, heap.words, mut calls, tops)
     order.sorting(calls).run(mut gpu, total)
     Proof {
         calls: move calls, eye, own: move heap.words, total
-        quads: gpu.read(order.quads, 0, total * QUAD.to_u32() * 4), sorted: gpu.read(order.sorted, 0, total * 4), counted: gpu.read(order.calls, 0, 16)
+        quads: gpu.read(order.quads, 0, total * QUAD.to_u32() * 4), sorted: gpu.read(order.sorted, 0, total * 4), counted: gpu.read(order.calls, 0, 16), ways
     }
+}
+
+/// The order of a short list. With `few` 0 the long way sorts it.
+priv fn short(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, words: [f32], mut calls: Calls, few: u32) -> nullblood.gfx.Readback {
+    // Quads of the processor, and things that are not there.
+    let order = Order.open(mut gpu, frame, FEW, 0)
+    order.few = few
+    let tops = Weather.open(mut gpu).tops_view
+    let total = order.send(mut gpu, words, mut calls, tops)
+    assert total == FEW
+    order.sorting(calls).run(mut gpu, total)
+    gpu.read(order.sorted, 0, total * 4)
 }
 
 /// Two seconds of things with state, then a rewind and the same two seconds in the same pool. The bits must be the same, and nothing may be in a
@@ -106,6 +119,7 @@ priv fn busy() -> Calls {
         let _ = c.begin(now, math.Vec3.new((now * 3.0).sin() * 3.0, 0.0, 1.0))
         for p in puffs { c.flow(p, near, 700.0) }
         c.flow(puffs[0], Source { at: math.Vec3.X.scale(now * 4.0 - 160.0) }, 200.0)
+        c.flow(Puff { life: 1.0, speed: 4.0, wide: 0.8, lift: -9.8, bounce: 0.5, drift: 0.8, swirl: 0.1, trail: 0.4 }, near, 60.0)
         if i == 20 { for p in puffs { c.burst(p, near, 200) } }
     }
     c
@@ -113,10 +127,12 @@ priv fn busy() -> Calls {
 
 /// Nothing until the GPU answers. Then a line that starts with "ok", or the fault.
 pub fn Proof.poll(mut p: Proof, mut gpu: nullblood.gfx.Gpu) -> Option<str> {
-    if p.got.len() == 3 { return .None }
-    let next = [p.quads, p.sorted, p.counted][p.got.len()]
+    if p.got.len() == 5 { return .None }
+    let next = [p.quads, p.sorted, p.counted, p.ways[0], p.ways[1]][p.got.len()]
     if gpu.result(next) is .Some(words) { p.got.push(move words) }
-    if p.got.len() < 3 { return .None }
+    if p.got.len() < 5 { return .None }
+    for i in 0..FEW.to_u64() { if p.got[3][i] != p.got[4][i] { return .Some("fault: the two ways to sort differ at $i") } }
+    if p.got[3][0] == 0xffffffff || p.got[3][FEW.to_u64() - 1] != 0xffffffff { return .Some("fault: a short list needs things that are there and things that are not") }
     .Some(p.verdict(p.got[0], p.got[1], p.got[2][1].to_u64()))
 }
 
@@ -128,14 +144,16 @@ priv fn Proof.verdict(p: Proof, quads: [u32], sorted: [u32], live: u64) -> str {
     let few = p.total / 200
     for c in p.calls.crowds {
         let k = p.calls.kinds[c.kind.to_u64()]
-        for i in 0..c.count {
+        let bends = k.puff.bends
+        for number in 0..c.count * (1 + bends) {
             if slot >= p.total.to_u64() { break }
+            let (i, part) = (number / (1 + bends), number % (1 + bends))
             let m = thing_of(k, c, i, p.calls.now, false)
             expected[slot] = m.t >= 0.0
             if m.t >= 0.0 {
                 there += 1
                 let one = Heap { room: 1 }
-                one.put(quad_of(k, c, m, p.eye))
+                one.put(if part > 0 { trail_of(k, c, i, part, bends, m, p.calls.now, p.eye) } else { quad_of(k, c, m, p.eye) })
                 let part = differs(one.words, quads[slot * QUAD..slot * QUAD + QUAD])
                 if part is .Some(j) {
                     far += 1

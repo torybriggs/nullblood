@@ -158,12 +158,19 @@ export async function loadGame(bytes, submit, sound = () => {}, rumble = () => {
 
 const TRAPS = { 1: 'integer overflow', 4: 'index out of bounds', 5: '`requires` failed', 9: 'assert failed' }
 
-/** `tools/build` keeps the function names, so the stack says where the trap is: innermost first. */
+/**
+ * Where a trap is, innermost first. `tools/build` keeps the function names, so the stack of the browser has them.
+ * `tools/pack` takes them away: then these are the numbers of the functions, and `tools/names` turns them into names.
+ */
+export function placesOf(stack) {
+  const names = [...stack.matchAll(/blood\$([\w.]+)\$[0-9a-f]{32}/g)].slice(0, 4).map((m) => m[1])
+  return names.length ? names : [...stack.matchAll(/wasm-function\[(\d+)\](?::(0x[0-9a-f]+))?/g)].slice(0, 8).map(([, n, at]) => `function ${n}${at ? ` at ${at}` : ''}`)
+}
+
 function trapError(e, error) {
   if (!(error instanceof WebAssembly.RuntimeError)) return error
   const [kind, expr] = new Uint32Array(e.memory.buffer, e.__blood_last_trap_ptr() >>> 0, 2)
-  const names = [...`${error.stack}`.matchAll(/blood\$([\w.]+)\$[0-9a-f]{32}/g)].slice(0, 4).map((m) => m[1])
-  return Object.assign(Error(`Blood trap: ${TRAPS[kind] ?? `kind ${kind}`}, expression ${expr}\n  in ${names.join('\n  from ')}`, { cause: error }), { trap: true })
+  return Object.assign(Error(`Blood trap: ${TRAPS[kind] ?? `kind ${kind}`}, expression ${expr}\n  in ${placesOf(`${error.stack}`).join('\n  from ')}`, { cause: error }), { trap: true })
 }
 
 /** FNV-1a over a JSON snapshot. Sort object keys and keep array order.

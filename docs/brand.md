@@ -35,18 +35,23 @@ One line of 45 degrees divides a picture of a game. **Upper left is what is writ
 
 ## The live pieces
 
-Three things on the gallery are real 3D scenes of the engine that answer a finger, and one is a 2D scene. `games/live` has all of them in one program, and `mount` in `games/drop/assets/mount.js` puts one on a page.
+Five things on the gallery are real 3D scenes of the engine that answer a finger, and one is a 2D scene. They are in two programs, and `mount` in `games/drop/assets/mount.js` puts one on a page.
 
 - **The drop** (`games/drop`) is the sign, at the start of the page. At the end of the page it comes back, full of gold.
 - **The head** (`games/head`) is the sleeping giant of Slumberfell, from the same distance field as in the game. The page makes its mesh when a
   visitor comes near. The cut goes through the finger, and gold holds the broken stone together.
 - **The jump** (`games/leap`) is in the label of the skills. One tap starts the same small jump two times: a plain box, and a drop with the patterns of `skills/second-nature`.
   It is a flat picture that shows a guide, so the rules below about the object and the words are not for it. Make its still with `tools/shot leap --built --shots 60 --size 840x460 --draw 40`: its springs need the frames before.
+- **The swarm** (`games/clot`) is in the section of Platelet: the null sign, a closed ring with the slash through it, made of platelets. A finger tears a gap, and they close it.
+- **The vial** (`games/vial`) is in the section of Tincture: one object that gets a new finish at each tap. The sections are wide and tall on purpose, so they do not look like two equal boxes.
+- **Two programs.** `games/live` has the drop, the head and the jump. It loads with the page, so nothing with `nullblood.r3d` goes in it: the drop must be ready in 0.9 s.
+  `games/systems` has the swarm and the vial, with the 3D scene, the particles and the effects. It loads only after the opening of the drop and when a visitor comes near, and never for a browser that saves data.
+- These two have an opaque picture with the color of their section at the border: night, and wine. The page hides the last difference with a mask.
 - A piece does at least three of these: it is a real object, it answers a finger, it tells the idea (nothing, the mesh, then the gold), it proves what the engine can do.
 - The cut stays on the object. One side is always a mesh, and one side is always the world.
 - It has no words, and it takes no tap or scroll from the page. It draws only while a part of it is on the screen, and it gives its memory back when it is far away.
 - Its still shows with less motion, with a browser that saves data (not the first drop), without WebGPU, and if the piece is not ready in 0.9 s. After a change of a piece, make the still again with `games/drop/still.mjs`.
-- Limits for each piece: 2 ms of GPU time on the Mac, no late frame while it starts, 150 KB more to download.
+- Limits for each piece: 2 ms of GPU time on the Mac, no late frame while it starts, 150 KB more to download. For `games/systems` the goal is 400 KB (gzip) for both pieces together, because the engine is in it a second time.
 
 ## The label of the skills
 
@@ -82,14 +87,14 @@ The address of the repository comes from there too. It has a black line around i
 | Name | Value | Use |
 | --- | --- | --- |
 | night | `#1E0509` | The ground of the pages and of the load screen |
-| wine | `#7A0F1E` | The light behind the live pieces. The focus line on white |
+| wine | `#7A0F1E` | The light behind the live pieces, and the flat ground of the section of Tincture. The focus line on white |
 | blood | `#C4122F` | The ground of the large labels, the type on a label, our bar in a chart |
 | gold | `#FFC24A` | What a person can press. The ground of the part about how AI builds the games |
 | skin | `#FFF1E8` | Text on dark |
 | print | `#0C0C0C` | Text and lines on white and on gold |
 | paper | `#FFFFFF` | Labels, lists and charts |
 
-- A page changes its ground from part to part: night, blood, white, gold. Do not put a border or a shadow around a part.
+- A page changes its ground from part to part: night, blood, wine, white, gold. Do not put a border or a shadow around a part.
 - For small text, use only these pairs: skin or gold on night and wine, white on blood, print on white and gold, blood or wine on white.
   Gold on blood has a contrast of 3.8, which is too low.
 - **Red is only the brand. In a game, gold is good and ember red `#E2503A` is danger.** So the pages can be red, but the host, the menus and the editor are not.
@@ -146,6 +151,7 @@ Two systems have a name of their own, because a visitor can remember them and a 
 
 - The first time on each page, say what it is: "Platelet, the particle system". A heading with the name alone says nothing to a new visitor.
 - The names are for people: the site, the README and the headings of the guide. The code keeps its plain words (`nullblood.fx`, `Puff`, `look`), and a search for "particles" or "shader" must find the guide.
+- In the gallery the name is heavy and its explanation is thin, as in the word mark.
 - No other part gets a name without a reason of the same weight. If each part has a name, no name helps.
 - The rules for words and pictures of this page apply: no blood that drips, and each number has a source and its machine.
 

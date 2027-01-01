@@ -1,0 +1,46 @@
+/// Four free values for each look, which can change in each frame.
+///
+///     let lava = s.look(mut gpu, LAVA)                                        // Its code reads `values[0]` to `values[3]`.
+///     s.set_values(lava, [math.Vec4.new(heat, 0.0, 0.0, 0.0), math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+///
+/// Two looks with the same code keep their own values. A scene that does not call `set_values` has none of this in its shaders.
+namespace nullblood.r3d
+
+/// The code of a look asks for its values with this.
+const VALUES: str = "values["
+const VALUE_FLOATS: u64 = 16
+
+/// Each function that selects the code of a look.
+const TAKERS: [str; 7] = [
+    "fn surface_of(look: u32, in: SurfaceIn, s: ptr<function, Surface>) {", "fn glow_of(look: u32, in: SurfaceIn) -> vec4f {", "fn bend_of(look: u32, in: BendIn) -> vec3f {"
+    "fn cut_of(look: u32, in: CutIn) -> f32 {", "fn open_of(look: u32, in: CutIn) -> f32 {", "fn through_of(look: u32) -> f32 {", "fn line_of(v: Varying) -> vec3f {\n    let i = instances[v.id];\n    let look = look_of(i);"
+]
+
+/// Changes the four values of a look: `values[0]` to `values[3]` in its WGSL, each a `vec4f`. They are 0 before that. Call it
+/// in `open` and then in any frame. It costs 64 bytes for each look in a frame with a change, and no shader compiles.
+pub fn Scene.set_values(mut s: Scene, look: Look, values: [math.Vec4; 4]) {
+    let at = look.index.to_u64() * VALUE_FLOATS
+    if at + VALUE_FLOATS > s.values.items.len() { s.more_values() }
+    for v in values {
+        for x in [v.x, v.y, v.z, v.w] {
+            if s.values.items[at] != x { s.values.items[at] = x; s.values.fresh = true }
+            at += 1
+        }
+    }
+}
+
+/// Gives each look of now a place for its values.
+priv fn Scene.more_values(mut s: Scene) {
+    if s.values.items.is_empty() {
+        for name in TAKERS { s.edit(name.clone(), "$name values = values_of(look);", HAS_VALUES) }
+    }
+    while s.values.items.len() < s.looks.len() * VALUE_FLOATS { s.values.items.push(0.0) }
+    // The text for the number of looks that was there is old.
+    s.edits.retain({ e => !e.to.contains("fn values_of(") })
+    s.edit("", "var<private> values: array<vec4f, 4>;\nfn values_of(look: u32) -> array<vec4f, 4> { if (look < ${s.looks.len()}u) { return extra_data.looks[look]; } return array<vec4f, 4>(); }\n", HAS_VALUES)
+    s.declare_extra()
+    s.values.fresh = true
+}
+
+/// True if the code needs `set_values`. It can also have an array of its own with this name.
+fn wants_values(code: str) -> bool { no_comments(code).contains(VALUES) && !code.contains("r values") && !code.contains("t values") }

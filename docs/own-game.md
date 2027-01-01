@@ -88,6 +88,8 @@ A few files are shared, and an update can change them too:
 
 After a conflict, run `git add` with the name of each file you sorted out. Once they're all done, `git commit --no-edit` finishes the update, and you can go on with `tools/setup` and the checks.
 
+Putting your game online? `tools/pack` takes the function names out of it, so keep the folder `.build/pack/names/` from that build. If a player sends you an error, [`tools/names`](publish.md#make-the-copy) needs it to tell you where the game stopped.
+
 Leave our games where they are, even if you never open them. The guides and the tests use them, so `tools/check` fails without them, and every update that changes one would give you a conflict. They take 23 MB, and `tools/test pulse` doesn't build them.
 
 ## Why you keep the whole copy

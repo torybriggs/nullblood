@@ -24,6 +24,10 @@ tools/gpu --share tools/pack-check
 NAME is `nullblood`, or the other name that you give to the project. `--url` sets the address of the preview picture for messages, the canonical address of each page, and the link on `404.html`. The result is the folder `.build/pack/nullblood/` and the file
 `.build/pack/nullblood.zip`. The limits of Cloudflare are 20,000 files for each version and 25 MiB for each file.
 
+The games in the copy have no function names, which makes them 5 to 10% smaller. So when a game stops with a trap, its report says `function 812 at 0x3f2a1`.
+`tools/pack` puts the names of this copy in `.build/pack/names/`. The next `tools/pack` replaces them, so keep a copy of that folder as long as the site is public.
+`tools/names slumberfell < report.txt` then gives the names, and `--from FOLDER` reads your copy. `tools/pack --names` leaves the names in the games.
+
 The copy sends no record and does not measure the GPU. The credits are in `LICENSE`, `THIRD-PARTY-NOTICES.md`,
 `games/*/assets/LICENSE.md` and at the foot of the gallery (`site/index.html`): keep them.
 

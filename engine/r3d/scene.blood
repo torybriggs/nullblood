@@ -94,6 +94,8 @@ pub struct Instance {
     pub tint: math.Vec3 = math.Vec3.ONE
     /// Free values for `surface` code. `x` multiplies `Material.glow`.
     pub data: math.Vec4 = math.Vec4 { x: 1.0, y: 0.0, z: 0.0, w: 0.0 }
+    /// Frost, a flash, a shield and more, from `Scene.guise`.
+    pub guise: GuiseId = GuiseId { index: 0 }
 }
 
 @derive(Copy, Eq)
@@ -115,6 +117,8 @@ pub const STANDARD: Look = Look { index: 0 }
 pub const INSTANCE_FLOATS: u32 = 20
 /// `fill` writes the look of the group here, and from `LOOK_BITS` the `back` of a skin.
 const LOOK_LANE: u64 = 14
+/// 24 bits: a number of its own for each instance. The others: its guise.
+const SEED_LANE: u32 = 15
 /// Also in `WGSL_WORLD`.
 const LOOK_BITS: u32 = 12
 const LIGHT_BYTES: u64 = 4096
@@ -148,6 +152,10 @@ struct Batch {
     line: Line = NO_LINE
     hidden: Line = NO_LINE
     cover: bool = false
+    /// The kind that draws its things now, because a guise makes holes in them, or 0.
+    holed: u32 = 0
+    /// `Scene.wear`: the guise of all its instances, or 0.
+    guise: u32 = 0
 }
 
 @derive(Copy)
@@ -238,6 +246,13 @@ pub struct Scene {
     /// An object changed since the last frame, so the voxels of `glow` are old.
     moved: bool = true
     looks: Vec<LookCode> = []
+    /// What the parts that only some games use change in the surface shaders.
+    edits: Vec<Edit> = []
+    values: Numbers = Numbers {}
+    extra: Extra = Extra {}
+    /// For looks that read the picture behind them.
+    behind: Option<Behind> = .None
+    guises: GuiseList = GuiseList {}
     /// Each look that comes after this gets its own shader. In Safari a pixel pays for the longest look in its
     /// shader, also if it does not run: with 14 looks the picture took half the time (measured). Each shader costs load
     /// time, so the looks of the first level also share joint shaders. They draw until the own shader of a look is compiled.
@@ -349,6 +364,7 @@ priv fn Scene.with(mut gpu: nullblood.gfx.Gpu, asked: Quality) -> Scene {
         // A dull look lights its vertices with the lamps.
         nullblood.gfx.Slot.buffer(4, stages, "read-only-storage"), nullblood.gfx.Slot.buffer(5, pixel, "read-only-storage")
         nullblood.gfx.Slot.buffer(6, nullblood.gfx.STAGE_VERTEX, "read-only-storage")
+        nullblood.gfx.Slot.buffer(7, stages, "uniform")
     ])
     let sky_layout = gpu.bind_layout("background", [
         nullblood.gfx.Slot.texture(2, pixel, "float", "cube"), nullblood.gfx.Slot.texture(3, pixel, "float", "cube"), nullblood.gfx.Slot.sampler(4, pixel, "filtering")
@@ -389,7 +405,7 @@ priv fn Scene.with(mut gpu: nullblood.gfx.Gpu, asked: Quality) -> Scene {
     s
 }
 
-priv fn light_layout(mut gpu: nullblood.gfx.Gpu, screen: bool, probes: bool) -> nullblood.gfx.BindLayout {
+fn light_layout(mut gpu: nullblood.gfx.Gpu, screen: bool, probes: bool) -> nullblood.gfx.BindLayout {
     let pixel = nullblood.gfx.STAGE_FRAGMENT
     // A look of a game can light its vertices.
     let both = nullblood.gfx.STAGE_VERTEX | pixel
@@ -412,7 +428,7 @@ priv fn light_layout(mut gpu: nullblood.gfx.Gpu, screen: bool, probes: bool) -> 
 }
 
 /// True if the level permits the screen passes and the scene uses one of them.
-priv fn Scene.needs_screen(s: Scene) -> bool {
+fn Scene.needs_screen(s: Scene) -> bool {
     let sun = s.sun.power > 0.0 && s.sun.shadow
     s.quality.screen && (s.smooth || s.soft || s.contact > 0.0 || s.reflections > 0.0 || (sun && (s.touch > 0.0 || s.shafts > 0.0)))
 }
@@ -429,7 +445,7 @@ priv fn Scene.fit_masks(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
 }
 
 /// Makes the prepass and the passes that read it. They stay when the scene does not need them later.
-priv fn Scene.open_screen(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+fn Scene.open_screen(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
     s.targets.close(mut gpu)
     s.targets = Targets.open(mut gpu, 1, true, targets_size(gpu, s.wanted_scale(gpu), s.part))
     s.fit_masks(mut gpu)
@@ -654,7 +670,7 @@ pub fn Scene.leaf_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, reac
     s.add_look(mut gpu, code, Form.of(code, two_sided), reach, glass, layout, group)
 }
 
-priv fn Scene.add_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, form: Form, reach: f32, glass: bool, layout: Option<nullblood.gfx.BindLayout>, group: Option<nullblood.gfx.BindGroup>) -> Look {
+fn Scene.add_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, form: Form, reach: f32, glass: bool, layout: Option<nullblood.gfx.BindLayout>, group: Option<nullblood.gfx.BindGroup>) -> Look {
     let lit = Lit.of(code)
     if glass && form.cut { gpu.stop("r3d: a glass look cannot have `fn cut` or `fn open`. Make its holes in `fn surface`: set `(*s).alpha` to 0 there.") }
     let kind: u64 = if s.split { s.kinds.len() } else { 0 }
@@ -684,7 +700,7 @@ fn Scene.softness(s: Scene) -> u32 { if s.sun.width > 0.0 { s.quality.softness }
 
 fn Scene.format(s: Scene) -> SceneFormat {
     let screen = s.screen is .Some(_)
-    SceneFormat { samples: s.quality.samples, equal_depth: screen, softness: s.softness(), mirror: screen, plain: s.quality.plain, fog_sky: s.fog_sky }
+    SceneFormat { samples: s.quality.samples, equal_depth: screen, softness: s.softness(), mirror: screen, plain: s.quality.plain, fog_sky: s.fog_sky, behind: if s.behind is .Some(b) { .Some(b.layout) } else { .None } }
 }
 
 /// Compiles the looks after a change.
@@ -692,6 +708,7 @@ priv fn Scene.compile(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scen
     s.stale = false
     s.lines.pipes.clear()
     s.lines.ready = false
+    if s.values.items.is_empty() && s.looks.any({ l => wants_values(l.code) }) { gpu.stop("r3d: a look reads `values`. Call `set_values` in `open`.") }
     let format = s.format()
     extra(mut s, mut gpu, .Arrange)
     if s.background is .None && s.backdrop { s.background = .Some(sky_pipeline(mut gpu, format, [s.world_layout, s.sky_layout])) }
@@ -702,9 +719,9 @@ priv fn Scene.compile(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scen
     for here in [true, false] { for k in 0..s.kinds.len() { if s.shows(k) == here { order.push(k) } } }
     for k in order {
         let members: Vec<u64> = []
-        for i in 0..s.looks.len() { if s.looks[i].kind.to_u64() == k { members.push(i) } }
+        for i in 0..s.looks.len() { if s.looks[i].draws_with(k) { members.push(i) } }
         let dense = if s.dense_parts.kind == k.to_u32() { s.dense_parts.code.clone() } else { "" }
-        let module = make_kind(mut gpu, format, around, s.looks, members, [s.world_layout, s.light_layout], mut s.kinds[k], dense, s.lamps.text)
+        let module = make_kind(mut gpu, format, around, s.looks, members, [s.world_layout, s.light_layout], mut s.kinds[k], dense, s.lamps.text, s.edits)
         make_shape(mut gpu, format, module, [s.world_layout, s.shadow_pass.layout, s.light_layout], mut s.kinds[k])
         extra(mut s, mut gpu, .Compile(module, k))
     }
@@ -729,10 +746,10 @@ priv fn Scene.join(mut s: Scene, mut gpu: nullblood.gfx.Gpu, format: SceneFormat
         }
         if kind.layout is .Some(own) { s.joints[j].layout = .Some(own) }
         s.kinds[k].joint = .Some(j)
-        for i in 0..s.looks.len() { if s.looks[i].kind.to_u64() == k { members[j].push(i) } }
+        for i in 0..s.looks.len() { if s.looks[i].draws_with(k) { members[j].push(i) } }
     }
     for j in 0..s.joints.len() {
-        let _ = make_kind(mut gpu, format, around, s.looks, members[j], [s.world_layout, s.light_layout], mut s.joints[j], "", s.lamps.text)
+        let _ = make_kind(mut gpu, format, around, s.looks, members[j], [s.world_layout, s.light_layout], mut s.joints[j], "", s.lamps.text, s.edits)
     }
 }
 
@@ -744,16 +761,21 @@ priv fn Scene.need_all(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
     s.prepares = false
     for b in s.batches {
         let look = s.looks[b.look.to_u64()]
-        let kind = s.kinds[look.kind.to_u64()]
-        if kind.joint is .None { gpu.need(if look.glass { kind.glass } else { kind.solid }) }
-        for own in [kind.shadow, kind.depth, kind.holes] { if own.id > 0 && !look.glass { gpu.need(own) } }
+        s.need_kind(mut gpu, look.kind, look.glass)
+        if look.holed > 0 { s.need_kind(mut gpu, look.holed, false) }
     }
     for p in s.lines.pipes { for own in [p.first, p.second, p.guard] { if own.id > 0 { gpu.need(own) } } }
 }
 
+priv fn Scene.need_kind(s: Scene, mut gpu: nullblood.gfx.Gpu, kind: u32, glass: bool) {
+    let kind = s.kinds[kind.to_u64()]
+    if kind.joint is .None { gpu.need(if glass { kind.glass } else { kind.solid }) }
+    for own in [kind.shadow, kind.depth, kind.holes] { if own.id > 0 && !glass { gpu.need(own) } }
+}
+
 /// True if a group has a look of this kind, also a group with no instance.
 priv fn Scene.shows(s: Scene, kind: u64) -> bool {
-    for b in s.batches { if s.looks[b.look.to_u64()].kind.to_u64() == kind { return true } }
+    for b in s.batches { if s.looks[b.look.to_u64()].draws_with(kind) { return true } }
     false
 }
 
@@ -874,7 +896,7 @@ priv fn Instance.pack(i: Instance, mut out: [f32], index: u32, look: f32) {
     out[k + 12] = std.f32.from_bits(i.material.index)
     out[k + 13] = std.f32.from_bits(unorm8(i.tint.x) | (unorm8(i.tint.y) << 8) | (unorm8(i.tint.z) << 16) | 0xff00_0000)
     out[k + 14] = look
-    out[k + 15] = std.f32.from_bits(scramble(index) & 0x00ff_ffff)
+    out[k + 15] = std.f32.from_bits((scramble(index) & 0x00ff_ffff) | (i.guise.index << GUISE_SHIFT))
     out[k + 16] = i.data.x
     out[k + 17] = i.data.y
     out[k + 18] = i.data.z
@@ -902,6 +924,7 @@ pub fn Scene.wipe(mut s: Scene) {
     s.materials.clear()
     s.repaint = true
     s.zones.wipe()
+    s.guises.clear()
     s.arranged = false
     s.moved = true
     s.cut = true
@@ -915,7 +938,7 @@ pub fn Scene.draw(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
     s.render(mut gpu, false, { mut _gpu => {} }, { mut _gpu, _i => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, no_part)
 }
 
-/// The same for a scene with dense meshes, skins or probes. `extra` names those parts: `extra.blood` explains it.
+/// The same for a scene with dense meshes, skins, guises, probes or glass that reads the picture. `extra` names those parts: `extra.blood` explains it.
 pub fn Scene.draw_extra(mut s: Scene, mut gpu: nullblood.gfx.Gpu, extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()) {
     s.render(mut gpu, false, { mut _gpu => {} }, { mut _gpu, _i => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, { mut _gpu => {} }, extra)
 }
@@ -1048,12 +1071,22 @@ pub fn Scene.spot(s: Scene, way: math.Vec3) -> (f32, f32) {
 /// Bloom and the tone map read this image from now on. `resize` sets the normal image again.
 pub fn Scene.show(mut s: Scene, mut gpu: nullblood.gfx.Gpu, image: nullblood.gfx.TextureView) { s.post.resize(mut gpu, image) }
 
+fn Scene.begin_scene(s: Scene, mut gpu: nullblood.gfx.Gpu, pass: nullblood.gfx.Pass, world: nullblood.gfx.BindGroup) {
+    gpu.begin(pass)
+    if s.drawn_width != s.targets.width || s.drawn_height != s.targets.height { gpu.viewport(0, 0, s.drawn_width, s.drawn_height) }
+    gpu.bind(0, world)
+    gpu.bind(1, s.light_group)
+}
+
 priv fn Scene.render(
     mut s: Scene, mut gpu: nullblood.gfx.Gpu, layered: bool
     prepare: (mut nullblood.gfx.Gpu) -> (), shadow: (mut nullblood.gfx.Gpu, u32) -> (), solid: (mut nullblood.gfx.Gpu) -> ()
     layers: (mut nullblood.gfx.Gpu) -> (), before: (mut nullblood.gfx.Gpu) -> (), after: (mut nullblood.gfx.Gpu) -> ()
     extra: (mut Scene, mut nullblood.gfx.Gpu, Moment) -> ()
 ) {
+    extra(mut s, mut gpu, .Begin)
+    if s.guises.room > 0 && !s.guises.named { gpu.stop(s.guises.lost) }
+    s.guises.named = false
     if s.screen is .None && s.needs_screen() { s.open_screen(mut gpu) }
     s.send_meshes(mut gpu)
     if !s.arranged {
@@ -1154,11 +1187,9 @@ priv fn Scene.render(
         }
     }
     if screen is .Some(p) { p.ao.draw(mut gpu) }
-    if s.soft || (s.contact > 0.0 && s.sun.power > 0.0 && s.sun.shadow) { s.copy_depth(mut gpu) }
-    gpu.begin(s.targets.scene)
-    if s.drawn_width != s.targets.width || s.drawn_height != s.targets.height { gpu.viewport(0, 0, s.drawn_width, s.drawn_height) }
-    gpu.bind(0, world)
-    gpu.bind(1, s.light_group)
+    let (pass, split) = if s.behind is .Some(b) && b.on { (b.parts[0], true) } else { (s.targets.scene, false) }
+    if s.soft || s.guises.shields || split || (s.contact > 0.0 && s.sun.power > 0.0 && s.sun.shadow) { s.copy_depth(mut gpu) }
+    s.begin_scene(mut gpu, pass, world)
     s.draw_view(mut gpu, .Solid, camera)
     extra(mut s, mut gpu, .Solid)
     solid(mut gpu)
@@ -1346,6 +1377,7 @@ priv fn Scene.draw_stage(mut s: Scene, mut gpu: nullblood.gfx.Gpu, stage: Stage,
                 used = wanted
                 if own > 0 && stage == .Depth { gpu.bind(1, s.light_group) }
             }
+            if light && s.behind is .Some(b) { gpu.bind(3, b.seen) }
             if (light || used != usual) && s.kinds[kind].group is .Some(own) { gpu.bind(2, own) }
         }
         let m = s.meshes[span.mesh.to_u64()]
@@ -1398,8 +1430,11 @@ priv fn Scene.arrange_blocks(mut s: Scene, holes: bool) {
     for at in 0..s.zones.row.len() {
         let b = s.batches[s.zones.row[at].to_u64()]
         let look = s.looks[b.look.to_u64()]
-        if s.kinds[look.kind.to_u64()].form.cut != holes || b.count == 0 || !s.shows_zone(b.zone) || s.meshes[b.mesh.to_u64()].count == 0 { continue }
-        let k = Block { mesh: b.mesh, kind: look.kind, glass: look.glass, shadow: b.shadow && !look.glass, reach: look.reach, first: b.first, count: b.count, views: b.views, line: s.lines.number(b.line, false), hidden: s.lines.number(b.hidden, true), cover: b.cover }
+        let kind = if b.holed > 0 { b.holed } else { look.kind }
+        // The line is around the whole shape, so it waits until the holes of a guise are gone.
+        let (line, hidden) = if kind != look.kind { (NO_LINE, NO_LINE) } else { (b.line, b.hidden) }
+        if s.kinds[kind.to_u64()].form.has_holes() != holes || b.count == 0 || !s.shows_zone(b.zone) || s.meshes[b.mesh.to_u64()].count == 0 { continue }
+        let k = Block { mesh: b.mesh, kind, glass: look.glass, shadow: b.shadow && !look.glass, reach: look.reach, first: b.first, count: b.count, views: b.views, line: s.lines.number(line, false), hidden: s.lines.number(hidden, true), cover: b.cover, behind: look.behind }
         let n = s.blocks.len()
         if n > 0 && s.blocks[n - 1].same(k) && s.blocks[n - 1].shadow == k.shadow && s.blocks[n - 1].first + s.blocks[n - 1].count == k.first {
             s.blocks[n - 1].count += k.count
@@ -1526,6 +1561,7 @@ priv fn Scene.flush(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
     }
     places.send(mut gpu, now, s.instances)
     starts.send(mut gpu, before, s.instances)
+    if s.send_extra(mut gpu) { s.unlink() }
     if s.worlds.is_empty() {
         s.worlds = s.world_groups(mut gpu, s.buffers.frame, s.buffers.masks, s.buffers.mask_bytes)
     }
@@ -1542,6 +1578,7 @@ fn Scene.world_groups(s: Scene, mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx
             nullblood.gfx.Bind.buffer(3, s.buffers.materials, 0, s.buffers.material_room * 4)
             nullblood.gfx.Bind.buffer(4, s.buffers.lights, 0, LIGHT_BYTES), nullblood.gfx.Bind.buffer(5, masks, 0, mask_bytes)
             nullblood.gfx.Bind.buffer(6, s.vertices.buffer, 0, s.vertices.room * 4)
+            s.extra.bind(frame)
         ]))
     }
     out
@@ -1564,7 +1601,7 @@ priv fn Run.send(r: Run, mut gpu: nullblood.gfx.Gpu, buffer: nullblood.gfx.Buffe
 }
 
 /// A buffer of the bind groups is new.
-priv fn Scene.unlink(mut s: Scene) {
+fn Scene.unlink(mut s: Scene) {
     s.worlds.clear()
     if !s.dense_parts.parts.is_empty() { s.dense_parts.parts[0].culls.clear() }
 }

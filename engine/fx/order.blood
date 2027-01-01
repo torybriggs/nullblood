@@ -4,6 +4,7 @@
 /// 1. `place`: each thing of a crowd becomes a quad, and each quad gets a word: 12 bits of nearness and 20 bits of its number.
 /// 2. Three turns of a radix sort with 4 bits: `count`, `sum`, `move`. It is stable, so quads of equal nearness keep the order of their numbers
 ///    and do not flicker. A bitonic sort needs about 150 steps for 100,000 things, and this one 9. No subgroups are necessary.
+///    A short list takes one step in their place, `rank`, which gives the same order.
 ///
 /// The processor knows the number of all things, so nothing waits for an answer of the GPU, and what has no room is counted here.
 namespace nullblood.fx
@@ -13,6 +14,8 @@ const MOST: u32 = 1048576
 priv const GROUP: u32 = 256
 priv const TURNS: u32 = 3
 priv const SUMS: u64 = 768
+/// The longest list for `rank`. It reads the whole list for each word: for 60 things it takes half the time of the turns, for 400 more than they do.
+const FEW: u32 = 256
 
 struct Order {
     /// The most quads in one frame.
@@ -23,6 +26,7 @@ struct Order {
     calls: nullblood.gfx.Buffer
     sizes: nullblood.gfx.Buffer
     pool: Pool
+    homes: Homes
     /// The steps of this frame.
     moves: Steps
     steps: nullblood.gfx.Buffer
@@ -39,6 +43,9 @@ struct Order {
     pass: nullblood.gfx.ComputePass
     place: nullblood.gfx.ComputePipeline
     sort: [nullblood.gfx.ComputePipeline; 3]
+    rank: nullblood.gfx.ComputePipeline
+    /// The proof sets 0 and compares the two ways to sort.
+    few: u32 = FEW
 }
 
 /// Records that the processor writes in each frame. The buffer grows to the largest frame.
@@ -56,19 +63,22 @@ priv fn Table.send(mut t: Table, mut gpu: nullblood.gfx.Gpu) -> bool {
     new
 }
 
-fn Order.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, room: u32, states: u32) -> Order {
-    let pool = Pool.open(mut gpu, states)
+fn Order.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, room: u32, states: u32, parts: Parts = Parts {}) -> Order {
+    let homes = Homes.open(mut gpu, parts.places)
+    let pool = Pool.open(mut gpu, states, homes, parts)
     let (compute, storage, write) = (nullblood.gfx.STAGE_COMPUTE, nullblood.gfx.BUFFER_STORAGE, nullblood.gfx.BUFFER_COPY_DST)
     let read = nullblood.gfx.BUFFER_COPY_SRC
     assert room > 0 && room <= MOST
     let n = room.to_u64()
     let count_words = (n + GROUP.to_u64() - 1) / GROUP.to_u64() * 16
-    let place_layout = gpu.bind_layout("effects place", [
+    let slots: Vec<nullblood.gfx.Slot> = [
         nullblood.gfx.Slot.buffer(0, compute, "uniform"), nullblood.gfx.Slot.buffer(1, compute, "uniform")
         nullblood.gfx.Slot.buffer(2, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(3, compute, "read-only-storage")
         nullblood.gfx.Slot.buffer(4, compute, "storage"), nullblood.gfx.Slot.buffer(5, compute, "storage"), nullblood.gfx.Slot.buffer(6, compute, "storage")
         nullblood.gfx.Slot.buffer(7, compute, "read-only-storage")
-    ])
+    ]
+    homes.slot(8, mut slots)
+    let place_layout = gpu.bind_layout("effects place", slots)
     let sort_layout = gpu.bind_layout("effects sort", [
         nullblood.gfx.Slot.buffer(0, compute, "uniform", true), nullblood.gfx.Slot.buffer(1, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(2, compute, "storage")
         nullblood.gfx.Slot.buffer(3, compute, "storage"), nullblood.gfx.Slot.buffer(4, compute, "storage")
@@ -83,19 +93,20 @@ fn Order.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, room: u32
         sort_group(mut gpu, sort_layout, [steps, list, sorted, counts, sums], n * 4, count_words * 4)
         sort_group(mut gpu, sort_layout, [steps, sorted, list, counts, sums], n * 4, count_words * 4)
     ]
-    let sort = gpu.shader("effects sort", SORT_CODE.clone())
-    let place = gpu.shader("effects place", "${nullblood.r3d.WGSL_FRAME}$SOME$MOTION_CODE$CROWD_AT$STATE_CODE$PLACE_CODE")
+    let code = gpu.shader("effects sort", SORT_CODE.clone())
+    let place = gpu.shader("effects place", parts.things("${nullblood.r3d.WGSL_FRAME}$SOME$MOTION_CODE$CROWD_AT$STATE_CODE$PLACE_CODE", 8, "sizes.places"))
     let around = gpu.pipeline_layout([sort_layout])
     let place = gpu.compute_pipeline("effects place", gpu.pipeline_layout([place_layout]), place, "place")
-    let sort = [gpu.compute_pipeline("effects count", around, sort, "count"), gpu.compute_pipeline("effects sum", around, sort, "sum"), gpu.compute_pipeline("effects move", around, sort, "move_all")]
+    let sort = [gpu.compute_pipeline("effects count", around, code, "count"), gpu.compute_pipeline("effects sum", around, code, "sum"), gpu.compute_pipeline("effects move", around, code, "move_all")]
     // The first picture waits for them, also when it has no effects. `need` wants the number of a pipeline of each kind.
-    for p in [place, sort[0], sort[1], sort[2]] { gpu.need(nullblood.gfx.RenderPipeline { id: p.id }) }
+    let rank = gpu.compute_pipeline("effects rank", around, code, "rank")
+    for p in [place, sort[0], sort[1], sort[2], rank] { gpu.need(nullblood.gfx.RenderPipeline { id: p.id }) }
     Order {
-        moves: pool.still(), pool: move pool, room, quads, sorted, list, steps, sums, counts, turns, frame, place_layout
+        moves: pool.still(), pool: move pool, homes, room, quads, sorted, list, steps, sums, counts, turns, frame, place_layout
         calls: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects calls", size: 16, usage: storage | write | read | nullblood.gfx.BUFFER_INDIRECT })
         sizes: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects sizes", size: 32, usage: nullblood.gfx.BUFFER_UNIFORM | write })
         kinds: Table { label: "effects kinds", size: KIND }, crowds: Table { label: "effects crowds", size: CROWD }
-        pass: gpu.compute_pass("effects"), place, sort
+        pass: gpu.compute_pass("effects"), place, sort, rank
     }
 }
 
@@ -103,7 +114,7 @@ fn Order.open(mut gpu: nullblood.gfx.Gpu, frame: nullblood.gfx.Buffer, room: u32
 fn Order.close(o: Order, mut gpu: nullblood.gfx.Gpu) {
     let p = o.pool
     for b in [o.quads, o.sorted, o.calls, o.sizes, o.steps, o.sums, o.counts, o.list, p.states[0], p.states[1], p.beats, p.world] { gpu.destroy_buffer(b) }
-    for (room, buffer) in [(o.kinds.room, o.kinds.buffer), (o.crowds.room, o.crowds.buffer)] { if room > 0 { gpu.destroy_buffer(buffer) } }
+    for (room, buffer) in [(o.homes.room.to_u64(), o.homes.buffer), (o.kinds.room, o.kinds.buffer), (o.crowds.room, o.crowds.buffer)] { if room > 0 { gpu.destroy_buffer(buffer) } }
 }
 
 priv fn sort_group(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.BindLayout, b: [nullblood.gfx.Buffer; 5], list: u64, counts: u64) -> nullblood.gfx.BindGroup {
@@ -119,17 +130,20 @@ fn Order.send(mut o: Order, mut gpu: nullblood.gfx.Gpu, words: [f32], mut calls:
     let first = std.num.min((words.len() / QUAD).to_u32(), o.room.saturating_sub(calls.living()))
     let total = calls.pack(first, mut o.kinds.words, mut o.crowds.words, o.room)
     let crowds = (o.crowds.words.len() / CROWD).to_u32()
+    if crowds == 0 { o.kinds.words.clear() }
     let plain = total - std.num.min(calls.living(), total)
     let (a, b) = (o.kinds.send(mut gpu), o.crowds.send(mut gpu))
     if a || b {
         let (kinds, crowds) = ((o.kinds.buffer, o.kinds.room * KIND * 4), (o.crowds.buffer, o.crowds.room * CROWD * 4))
         for i in 0u64..2 {
-            o.place_groups[i] = gpu.bind_group("effects place", o.place_layout, [
+            let binds: Vec<nullblood.gfx.Bind> = [
                 nullblood.gfx.Bind.buffer(0, o.frame, 0, nullblood.r3d.FRAME_BYTES), nullblood.gfx.Bind.buffer(1, o.sizes, 0, 32)
                 nullblood.gfx.Bind.buffer(2, kinds.0, 0, kinds.1), nullblood.gfx.Bind.buffer(3, crowds.0, 0, crowds.1)
                 nullblood.gfx.Bind.buffer(4, o.quads, 0, o.room.to_u64() * QUAD * 4), nullblood.gfx.Bind.buffer(5, o.list, 0, o.room.to_u64() * 4), nullblood.gfx.Bind.buffer(6, o.calls, 0, 16)
                 nullblood.gfx.Bind.buffer(7, o.pool.states[i], 0, o.pool.bytes())
-            ])
+            ]
+            o.homes.bind(8, mut binds)
+            o.place_groups[i] = gpu.bind_group("effects place", o.place_layout, binds)
         }
         o.pool.bind(mut gpu, kinds, crowds, tops)
     }
@@ -138,11 +152,14 @@ fn Order.send(mut o: Order, mut gpu: nullblood.gfx.Gpu, words: [f32], mut calls:
     if first > 0 { gpu.write_f32(o.quads, 0, words[..first.to_u64() * QUAD]) }
     // The picture is a part of a step after the newest state.
     let late = calls.now - calls.beat / BEAT
-    gpu.write_u32(o.sizes, 0, [first, total, crowds, std.num.max(o.pool.room, 1), std.f32.clamp(late.to_f32(), 0.0, 0.05).to_bits(), calls.clock & CLOCK, o.moves.count, 0])
+    gpu.write_u32(o.sizes, 0, [first, total, crowds, std.num.max(o.pool.room, 1), std.f32.clamp(late.to_f32(), 0.0, 0.05).to_bits(), calls.clock & CLOCK, o.moves.count, calls.places])
     gpu.write_u32(o.calls, 0, [6, 0, 0, 0])
-    for i in 0..TURNS { gpu.write_u32(o.steps, i * 256, [20 + i * 4, total, groups(total), i * 256]) }
-    let zero: [u32; 768] = [0; 768]
-    gpu.write_u32(o.sums, 0, zero)
+    let few = total <= o.few
+    for i in 0..if few { 1 } else { TURNS } { gpu.write_u32(o.steps, i * 256, [20 + i * 4, total, groups(total), i * 256]) }
+    if !few {
+        let zero: [u32; 768] = [0; 768]
+        gpu.write_u32(o.sums, 0, zero)
+    }
     total
 }
 
@@ -150,9 +167,9 @@ priv fn groups(total: u32) -> u32 { (total + GROUP - 1) / GROUP }
 
 /// The part of `Order` that a frame needs after `send`.
 @derive(Copy)
-struct Sorting { moves: Steps, sorted: nullblood.gfx.Buffer, calls: nullblood.gfx.Buffer, pass: nullblood.gfx.ComputePass, place: nullblood.gfx.ComputePipeline, sort: [nullblood.gfx.ComputePipeline; 3], place_group: nullblood.gfx.BindGroup, turns: [nullblood.gfx.BindGroup; 2] }
+struct Sorting { moves: Steps, sorted: nullblood.gfx.Buffer, calls: nullblood.gfx.Buffer, pass: nullblood.gfx.ComputePass, place: nullblood.gfx.ComputePipeline, sort: [nullblood.gfx.ComputePipeline; 3], rank: nullblood.gfx.ComputePipeline, few: u32, place_group: nullblood.gfx.BindGroup, turns: [nullblood.gfx.BindGroup; 2] }
 
-fn Order.sorting(o: Order, calls: Calls) -> Sorting { Sorting { moves: o.moves, sorted: o.sorted, calls: o.calls, pass: o.pass, place: o.place, sort: o.sort, place_group: o.place_groups[(calls.clock % 2).to_u64()], turns: o.turns } }
+fn Order.sorting(o: Order, calls: Calls) -> Sorting { Sorting { moves: o.moves, sorted: o.sorted, calls: o.calls, pass: o.pass, place: o.place, sort: o.sort, rank: o.rank, few: o.few, place_group: o.place_groups[(calls.clock % 2).to_u64()], turns: o.turns } }
 
 fn Sorting.run(s: Sorting, mut gpu: nullblood.gfx.Gpu, total: u32) {
     if total == 0 { return }
@@ -162,12 +179,18 @@ fn Sorting.run(s: Sorting, mut gpu: nullblood.gfx.Gpu, total: u32) {
     gpu.use_compute(s.place)
     gpu.bind(0, s.place_group)
     gpu.dispatch((total + 63) / 64)
-    for i in 0..TURNS {
-        let group = s.turns[(i % 2).to_u64()]
-        for k in 0u64..3 {
-            gpu.use_compute(s.sort[k])
-            gpu.bind_at(0, group, i * 256)
-            gpu.dispatch(if k == 1 { (n + 15) / 16 } else { n })
+    if total <= s.few {
+        gpu.use_compute(s.rank)
+        gpu.bind_at(0, s.turns[0], 0)
+        gpu.dispatch((total + 63) / 64)
+    } else {
+        for i in 0..TURNS {
+            let group = s.turns[(i % 2).to_u64()]
+            for k in 0u64..3 {
+                gpu.use_compute(s.sort[k])
+                gpu.bind_at(0, group, i * 256)
+                gpu.dispatch(if k == 1 { (n + 15) / 16 } else { n })
+            }
         }
     }
     gpu.end()
@@ -179,8 +202,9 @@ fn Sorting.draw(s: Sorting, mut gpu: nullblood.gfx.Gpu, total: u32) {
 }
 
 /// `sizes`: the quads of the processor, all quads, the crowds, and the room of the pool. A quad that is not there gets the word `NONE`, which is behind all others.
+/// With a trail, each thing has some numbers in a row: first its own, and then those of the parts.
 const PLACE_CODE: str = r"
-struct Sizes { first: u32, end: u32, crowds: u32, room: u32, late: f32, clock: u32, stepped: u32, free: u32 }
+struct Sizes { first: u32, end: u32, crowds: u32, room: u32, late: f32, clock: u32, stepped: u32, places: u32 }
 @group(0) @binding(1) var<uniform> sizes: Sizes;
 @group(0) @binding(2) var<storage, read> kinds: array<Kind>;
 @group(0) @binding(3) var<storage, read> crowds: array<Crowd>;
@@ -188,6 +212,8 @@ struct Sizes { first: u32, end: u32, crowds: u32, room: u32, late: f32, clock: u
 @group(0) @binding(5) var<storage, read_write> list: array<u32>;
 @group(0) @binding(6) var<storage, read_write> calls: array<atomic<u32>, 4>;
 @group(0) @binding(7) var<storage, read> states: array<State>;
+//HOME_CODE
+//PLATE_PLACE
 const NONE = 0xffffffffu;
 /// A thing with state, a part of a step after its newest place.
 fn state_of(k: Kind, c: Crowd, i: u32) -> Thing {
@@ -198,7 +224,8 @@ fn state_of(k: Kind, c: Crowd, i: u32) -> Thing {
         let after = f32(i) * c.gap;
         let age = c.age - after;
         if (c.state.w > 0 || age < 0 || age >= life_of(k, l)) { return no_thing(); }
-        let b = birth_of(k, c, l, after);
+        var b = birth_of(k, c, l, after);
+        //HOME_BORN
         return look_of(k, c, l, age, age, b.at + b.v * age, b.v);
     }
     if (s.age < 0 || s.age + sizes.late >= life_of(k, l)) { return no_thing(); }
@@ -211,13 +238,21 @@ fn state_of(k: Kind, c: Crowd, i: u32) -> Thing {
     if (slot >= sizes.first) {
         let c = crowds[crowd_at(slot, sizes.crowds)];
         let k = kinds[c.ids.x];
+        let parts = u32(k.parts);
+        let i = (slot - c.ids.z) / parts;
+        let part = (slot - c.ids.z) % parts;
         var thing: Thing;
-        if (c.state.x > 0) { thing = state_of(k, c, slot - c.ids.z); } else { thing = thing_of(k, c, slot - c.ids.z); }
+        if (c.state.x > 0) { thing = state_of(k, c, i); } else { thing = thing_of(k, c, i, 0); }
         if (thing.t < 0) {
             list[slot] = NONE;
             return;
         }
-        quads[slot] = quad_of(k, c, thing, frame.eye.xyz, frame.right.xyz, frame.up.xyz);
+        if (part > 0) { quads[slot] = trail_of(k, c, i, f32(part), thing, frame.eye.xyz); } else
+        //PLATE_QUAD
+        {
+            quads[slot] = quad_of(k, c, thing, frame.eye.xyz, frame.right.xyz, frame.up.xyz);
+            //HOME_LOOK
+        }
     }
     // Quads look at the picture and not at the eye, so their order is the depth: from 0.1 m, a quarter of 1 % for each step.
     let away = dot((quads[slot].a.xyz + quads[slot].b.xyz) * 0.5 - frame.eye.xyz, frame.ahead.xyz);
@@ -268,6 +303,18 @@ var<workgroup> masks: array<atomic<u32>, 128>;
         workgroupBarrier();
     }
     if (some) { counts[k] = atomicLoad(&before) + line[0][lane] - own; }
+}
+
+/// All turns in one, for a short list: the place of a word is the number of the words before it. Only words of things that are not there are equal.
+@compute @workgroup_size(64) fn rank(@builtin(global_invocation_id) id: vec3u) {
+    if (id.x >= step.y) { return; }
+    let word = list[id.x];
+    var place = 0u;
+    for (var i = 0u; i < step.y; i++) {
+        let other = list[i];
+        place += u32(other < word || (other == word && i < id.x));
+    }
+    sorted[place] = word;
 }
 
 /// A bit for each lane in the mask of its digit: the bits below its own are the words before it.

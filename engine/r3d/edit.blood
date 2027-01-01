@@ -1,0 +1,95 @@
+/// How a part that only some games use gets into the surface shaders. The base does not name its text: a game pays for the text of `open_guises`,
+/// `open_behind` or `set_values` only if it calls them. They give a list of edits, and each surface shader goes through the list.
+namespace nullblood.r3d
+
+/// `from` becomes `to`. An empty `from` adds `to` at the end, if the shader does not have it yet: WGSL has no order of declarations.
+/// `needs` and `not`: the `HAS` bits that the shader must and must not have.
+struct Edit { from: str, to: str, needs: u32, not: u32 }
+
+/// The scene has a prepass, and its shaders can read the depth.
+const HAS_DEPTH: u32 = 1
+/// The light comes from the vertices.
+const HAS_PLAIN: u32 = 2
+/// A `glow` look.
+const HAS_AIR: u32 = 4
+/// The second shader of a kind: `Form.fade`.
+const HAS_FADE: u32 = 8
+/// `Form.both`.
+const HAS_BOTH: u32 = 16
+/// One of its looks reads the picture behind it.
+const HAS_BEHIND: u32 = 32
+/// One of its looks reads `values`.
+const HAS_VALUES: u32 = 64
+
+/// A change for all surface shaders with these `HAS` bits.
+fn Scene.edit(mut s: Scene, from: str, to: str, needs: u32 = 0, not: u32 = 0) { s.edits.push(Edit { from: from.clone(), to: to.clone(), needs, not }) }
+
+/// `has`: the `HAS` bits of this shader.
+fn edited(move code: str, edits: Vec<Edit>, has: u32) -> str {
+    for e in edits {
+        if e.needs & has != e.needs || e.not & has != 0 { continue }
+        if !e.from.is_empty() { code = swapped(code, e.from, e.to) } else if !code.contains(e.to) { code.push(e.to) }
+    }
+    code
+}
+
+/// The same as `replace`. That one has fast code for each length of a pattern which is not constant, and it is large.
+priv fn swapped(code: str, from: str, to: str) -> str {
+    let text: [u8] = code
+    let word: [u8] = from
+    let out: str = ""
+    let (start, at): (u64, u64) = (0, 0)
+    while at + word.len() <= text.len() {
+        let same: u64 = 0
+        while same < word.len() && text[at + same] == word[same] { same += 1 }
+        if same < word.len() { at += 1; continue }
+        out.push(code[start..at])
+        out.push(to)
+        at += word.len()
+        start = at
+    }
+    out.push(code[start..text.len()])
+    out
+}
+
+/// Numbers for one of these parts.
+struct Numbers { items: Vec<f32> = [], fresh: bool = false }
+
+/// The guises and then the values of the looks, in one uniform buffer: a game has only 12 in a stage, and one look can use 10 of its own.
+/// `room`: its floats. All of them are in use.
+struct Extra { buffer: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }, room: u64 = 0 }
+
+/// What each device permits for one uniform buffer, in floats.
+const MOST_EXTRA: u64 = 16384
+
+/// Tells all shaders what the buffer has now.
+fn Scene.declare_extra(mut s: Scene) {
+    if (s.guises.room * GUISE_FLOATS).to_u64() + s.values.items.len() > MOST_EXTRA { s.zones.blame("r3d: the guises and the values of the looks need more than 64 KB, and a uniform buffer cannot be larger. Each look takes 64 bytes and each guise 208. Make fewer looks, or give `open_guises` a smaller number.") }
+    s.edits.retain({ e => !e.to.contains("struct ExtraData") })
+    let guises = if s.guises.room > 0 { "guises: array<Guise, ${s.guises.room}>, " } else { "" }
+    let looks = if s.values.items.is_empty() { "" } else { "looks: array<array<vec4f, 4>, ${s.values.items.len() / VALUE_FLOATS}>, " }
+    s.edit("", "struct ExtraData { ${guises}${looks}}\n@group(0) @binding(7) var<uniform> extra_data: ExtraData;\n")
+    s.stale = true
+}
+
+/// The answer is true if the buffer is new.
+fn Scene.send_extra(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> bool {
+    if !s.guises.data.fresh && !s.values.fresh { return false }
+    let start = (s.guises.room * GUISE_FLOATS).to_u64()
+    let words = start + s.values.items.len()
+    let new = words != s.extra.room
+    if new {
+        if s.extra.room > 0 { gpu.destroy_buffer(s.extra.buffer) }
+        s.extra = Extra { buffer: gpu.buffer(nullblood.gfx.BufferDesc { label: "extra", size: words * 4, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST }), room: words }
+    }
+    if s.guises.room > 0 && (new || s.guises.data.fresh) { gpu.write_f32(s.extra.buffer, 0, s.guises.data.items) }
+    if !s.values.items.is_empty() && (new || s.values.fresh) { gpu.write_f32(s.extra.buffer, start.to_u32() * 4, s.values.items) }
+    s.guises.data.fresh = false
+    s.values.fresh = false
+    new
+}
+
+/// A scene that does not use them has some other buffer here.
+fn Extra.bind(x: Extra, other: nullblood.gfx.Buffer) -> nullblood.gfx.Bind {
+    if x.room > 0 { nullblood.gfx.Bind.buffer(7, x.buffer, 0, x.room * 4) } else { nullblood.gfx.Bind.buffer(7, other, 0, FRAME_BYTES) }
+}

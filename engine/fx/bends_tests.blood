@@ -1,0 +1,115 @@
+/// The trails of `Puff.trail`. The proof on the GPU compares `trail_of` in the two languages.
+namespace nullblood.fx
+
+priv const COMET: Puff = Puff { life: 1.5, vary: 0.2, speed: 6.0, wide: 1.0, drag: 1.5, lift: -3.0, drift: 1.0, trail: 0.4 }
+
+/// The thing `i` of the crowd `c`, `back` seconds ago.
+priv fn old_place(e: Calls, c: u64, i: u32, back: f32) -> math.Vec3 { thing_of(e.kinds[e.crowds[c].kind.to_u64()], e.crowds[c], i, e.now, false, back).at }
+
+test "a trail goes through the old places of its thing in a steady wind" {
+    let (e, was): (Calls, Vec<math.Vec3>) = (Calls {}, [])
+    for i in 0..61 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.X.scale(2.0))
+        if i == 0 { e.burst(Puff { swirl: 0.2, ..COMET }, Source { at: math.Vec3.ZERO }, 5) }
+        for k in 0u32..5 { was.push(old_place(e, 0, k, 0.0)) }
+    }
+    for k in 0u32..5 {
+        for old in 0u64..61 { assert old_place(e, 0, k, old.to_f32() / 60.0).distance(was[(60 - old) * 5 + k.to_u64()]) < 0.005 }
+    }
+}
+
+test "a new wind bends a trail, and no part of it leaves the birth place or the thing" {
+    let e = Calls {}
+    for i in 0..50 {
+        let now = 1.0 + i.to_f32() / 60.0
+        let _ = e.begin(now, math.Vec3.X.scale(if i < 20 { -4.0 } else { 9.0 }))
+        if i == 0 { e.burst(Puff { speed: 0.0, lift: 0.0, ..COMET }, Source { at: math.Vec3.Y }, 1) }
+        assert old_place(e, 0, 0, 9.0).distance(math.Vec3.Y) < 0.0001
+        let last = old_place(e, 0, 0, 0.0)
+        for j in 1..41 {
+            let at = old_place(e, 0, 0, j.to_f32() * 0.01)
+            assert at.distance(last) < 0.15
+            last = at
+        }
+    }
+}
+
+test "in a flow that moves, pauses and starts again, each trail is as long as the way of its thing" {
+    let e = Calls {}
+    let puff = Puff { bounce: 0.4, ..COMET }
+    for i in 0..420 {
+        // It stands still for half of a second, and later the time goes back.
+        let tick = if i < 120 { i } else if i < 150 { 120 } else if i < 300 { i - 30 } else { i - 280 }
+        let now = 3.0 + tick.to_f32() / 60.0
+        let _ = e.begin(now, math.Vec3.X.scale((now * 3.0).sin()))
+        e.flow(puff, Source { at: math.Vec3.X.scale(now * 5.0), floor: -1.0 }, 90.0)
+        for c in 0..e.crowds.len() {
+            for k in 0..e.crowds[c].count {
+                if thing_of(e.kinds[e.crowds[c].kind.to_u64()], e.crowds[c], k, e.now, false).t < 0.0 { continue }
+                let last = old_place(e, c, k, 0.0)
+                for j in 1..9 {
+                    let at = old_place(e, c, k, j.to_f32() * 0.05)
+                    assert at.distance(last) < 0.7
+                    last = at
+                }
+            }
+        }
+    }
+}
+
+test "a part of a trail shares its edge with the next one, and its end is clear" {
+    let (e, eye) = (Calls {}, Eye { at: math.Vec3.Z.scale(-9.0) })
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(COMET, Source { at: math.Vec3.ZERO }, 6)
+    let _ = e.begin(1.6, math.Vec3.ZERO)
+    for i in 0u32..6 {
+        let (k, c) = (e.kinds[0], e.crowds[0])
+        let m = thing_of(k, c, i, e.now, false)
+        let old = trail_of(k, c, i, 1, 8, m, e.now, eye)
+        assert old.to.distance(m.at) < 0.0001 && old.end_color == m.color && (old.end_side.length() - m.size).abs() < 0.0001
+        for n in 2u32..9 {
+            let q = trail_of(k, c, i, n, 8, m, e.now, eye)
+            assert q.to.distance(old.from) < 0.0001 && q.end_side.distance(old.side) < 0.0001 && q.end_color == old.color
+            old = q
+        }
+        assert old.color.w == 0.0 && old.side.length() == 0.0
+    }
+}
+
+test "the list has a place for each part, half of them at quality 0 and 1, and none with no trail" {
+    let e = Calls {}
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(Puff { bends: 6, ..COMET }, Source { at: math.Vec3.ZERO }, 10)
+    e.burst(Puff {}, Source { at: math.Vec3.ZERO }, 3)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    assert e.things() == 73 && e.pack(5, mut kinds, mut crowds) == 78 && crowds[CROWD + 18].to_bits() == 75
+    assert kinds[47] == 0.4 && kinds[50] == 7.0 && kinds[KIND + 47] == 0.0 && kinds[KIND + 50] == 1.0
+    assert e.pack(0, mut kinds, mut crowds, 30) == 30
+    // Old things keep their bends, and new ones have half of them.
+    e.coarse = true
+    e.burst(Puff { bends: 6, ..COMET }, Source { at: math.Vec3.ZERO }, 10)
+    assert e.things() == 113 && e.pack(0, mut kinds, mut crowds) == 113 && kinds[2 * KIND + 50] == 4.0
+}
+
+test "a puff with a trail and a state stops the game, and a child with a trail too" {
+    for i in 0..3 {
+        let (gpu, e) = (nullblood.gfx.Gpu.new(64, 64, 1), Calls { pool: 100 })
+        let _ = e.begin(1.0, math.Vec3.ZERO)
+        e.burst(if i == 1 { Puff { hits: .Stay, ..COMET } } else { COMET }, Source { at: math.Vec3.ZERO }, 1)
+        if i == 2 { e.burst(Puff { child: Child { kind: e.child(COMET), count: 1 } }, Source { at: math.Vec3.ZERO }, 1) }
+        e.check(mut gpu)
+        assert stops(gpu) == if i == 0 { 0 } else { 1 }
+    }
+}
+
+test "a frame of `Effects` with a trail and a state stops with its message, and does not trap" {
+    for i in 0..4 {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let e = Effects.open(mut gpu, mut s, 0, 512, 500, if i < 2 { 0 } else { 300 })
+        e.begin(s, 1.0)
+        let child = e.child(COMET, 2)
+        e.burst(if i % 2 == 0 { Puff { hits: .Stay, ..COMET } } else { Puff { child } }, Source { at: math.Vec3.ZERO }, 40)
+        assert e.ready(mut gpu, mut s).count == 0 && stops(gpu) > 0
+    }
+}

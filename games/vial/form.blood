@@ -1,0 +1,103 @@
+/// The forms: a shield with a star and a bar, and the vial around them.
+namespace vial
+
+const TOP: f32 = 1.05
+/// The sides go straight down to here, and then two arcs meet in the tip.
+const BEND: f32 = 0.25
+const ARC: f32 = 1.6
+const TIP: f32 = -1.2332
+
+/// Half of the width at a height, and how much the side leans there.
+priv fn half(y: f32) -> (f32, f32) {
+    let d = std.f32.max(BEND - y, 0.0)
+    let side = std.f32.max(ARC * ARC - d * d, 0.01).sqrt()
+    (std.f32.max(side - ARC + 1.0, 0.0), 1.0 / (1.0 + d * d / (side * side)).sqrt())
+}
+
+/// The height of a round bar at the part `k` of its half width. Its sides are not steep, so a turned shield does not hide a part of itself.
+priv fn bar(k: f32) -> f32 { let a = std.f32.clamp(1.0 - k.abs(), 0.0, 1.0); a * a * (3.0 - 2.0 * a) }
+
+/// The front of the shield: a bent plate with a round border, a bar at 45 degrees, and a star with sharp sides. `carved` in `light.blood` is the same.
+pub fn shield_at(x: f32, y: f32) -> math.Vec3 {
+    let (wide, lean) = half(y)
+    let edge = std.f32.max(std.f32.min(TOP - y, (wide - x.abs()) * lean), 0.0)
+    let band = 0.06 * bar((y + 0.02 - x) * 0.7071 / 0.10) * std.f32.smoothstep(0.04, 0.10, edge)
+    // The bar ends in the border and at the star, and it does not go over them. One tenth of the star: the way to its side, above 0 in it.
+    let (u, v) = (x, y + 0.02)
+    let step = std.f32.TAU / 5.0
+    let turn = u.atan2(v) / step + 0.5
+    let a = ((turn - turn.floor()) - 0.5).abs() * step
+    let far = std.f32.hypot(u, v)
+    let inside = (0.66 - far * a.cos()) * 0.3633 - far * a.sin() * 0.9317
+    math.Vec3.new(x, y, 0.0 - 0.26 * x * x - 0.05 * y * y + std.f32.max(0.085 * bar((edge - 0.07) / 0.07), std.f32.max(band * std.f32.smoothstep(0.0, 0.03, -inside), 1.05 * std.f32.clamp(inside, 0.0, 1.0))))
+}
+
+pub fn shield_point(a: f32, b: f32) -> math.Vec3 {
+    let y = TOP + (TIP + 0.002 - TOP) * b
+    shield_at((a * 2.0 - 1.0) * half(y).0, y)
+}
+
+/// The same front as an even grid, which the shader cuts at the outline.
+pub fn grid_point(a: f32, b: f32) -> math.Vec3 { shield_at((a * 2.0 - 1.0) * 1.04, TOP + 0.04 + (TIP - TOP - 0.08) * b) }
+
+/// The surface `at(a, b)`, with `a` to the right and `b` down, both from 0 to 1.
+pub fn solid(columns: u32, rows: u32, at: (f32, f32) -> math.Vec3) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    for j in 0..=rows { for i in 0..=columns {
+        let (a, b) = (i.to_f32() / columns.to_f32(), j.to_f32() / rows.to_f32())
+        let (x0, x1, y0, y1) = (at(std.f32.max(a - 0.002, 0.0), b), at(std.f32.min(a + 0.002, 1.0), b), at(a, std.f32.max(b - 0.002, 0.0)), at(a, std.f32.min(b + 0.002, 1.0)))
+        let normal = y1.sub(y0).cross(x1.sub(x0)).normalize_or_zero()
+        let _ = s.vertex(at(a, b), if normal.length() < 0.5 { math.Vec3.Y.scale(if b < 0.5 { 1.0 } else { -1.0 }) } else { normal }, a, b)
+    } }
+    let wide = columns + 1
+    for j in 0..rows { for i in 0..columns {
+        let p = j * wide + i
+        s.quad(p + wide, p + wide + 1, p, p + 1)
+    } }
+    s
+}
+
+/// The same surface as a mesh that shows: each corner of a triangle knows its place in it, in the UV.
+pub fn net(columns: u32, rows: u32, at: (f32, f32) -> math.Vec3) -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let (x, y) = (1.0 / columns.to_f32(), 1.0 / rows.to_f32())
+    for j in 0..rows { for i in 0..columns {
+        let (left, up) = (i.to_f32() * x, j.to_f32() * y)
+        let (p, q, r, t) = (at(left, up + y), at(left + x, up + y), at(left, up), at(left + x, up))
+        for (a, b, c) in if (i + j) % 2 == 0 { [(p, q, r), (q, t, r)] } else { [(p, q, t), (p, t, r)] } {
+            let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+            let (one, two, three) = (s.vertex(a, n, 0.0, 0.0), s.vertex(b, n, 1.0, 0.0), s.vertex(c, n, 0.0, 1.0))
+            s.triangle(one, two, three)
+        }
+    } }
+    s
+}
+
+/// The vial, with its middle at the middle of the picture. `inner`: the gold on its floor, which a cut makes level.
+pub fn vial_shape(inner: bool) -> nullblood.r3d.Shape {
+    let wall: f32 = if inner { 0.12 } else { 0.0 }
+    let (low, wide, foot): (f32, f32, f32) = (-1.44 + 0.3 * wall, 1.14 - wall, 0.30 - 0.5 * wall)
+    let line: Vec<math.Vec2> = [math.Vec2.new(0.0, low + 0.05), math.Vec2.new((wide - foot) * 0.6, low + 0.02)]
+    for i in 0u32..=12 { let (s, c) = std.f32.sin_cos(i.to_f32() / 12.0 * std.f32.HALF_PI); line.push(math.Vec2.new(wide - foot + foot * s, low + foot - foot * c)) }
+    if inner { line.push(math.Vec2.new(wide, -0.4)) } else {
+        // The shoulder goes up into the neck in one soft line.
+        for i in 0u32..=24 { let a = i.to_f32() / 24.0; let e = a * a * (3.0 - 2.0 * a); line.push(math.Vec2.new(wide + (0.25 - wide) * e, 0.60 + 0.37 * std.f32.pow(a, 0.8))) }
+        line.push(math.Vec2.new(0.25, 1.10))
+    }
+    nullblood.r3d.lathe(line, 96)
+}
+
+/// The gold top on the vial.
+pub fn cap_shape() -> nullblood.r3d.Shape {
+    // A plug in the neck, a round collar, a groove, and the cap.
+    let line: Vec<math.Vec2> = [math.Vec2.new(0.0, 1.03), math.Vec2.new(0.20, 1.03), math.Vec2.new(0.21, 1.07)]
+    for i in 0u32..=10 { let (s, c) = std.f32.sin_cos(-1.5 + i.to_f32() / 10.0 * 3.0); line.push(math.Vec2.new(0.265 + 0.045 * c, 1.115 + 0.045 * s)) }
+    line.push(math.Vec2.new(0.262, 1.17))
+    line.push(math.Vec2.new(0.262, 1.185))
+    line.push(math.Vec2.new(0.305, 1.19))
+    line.push(math.Vec2.new(0.315, 1.20))
+    line.push(math.Vec2.new(0.315, 1.36))
+    for i in 0u32..=8 { let (s, c) = std.f32.sin_cos(i.to_f32() / 8.0 * std.f32.HALF_PI); line.push(math.Vec2.new(0.265 + 0.05 * c, 1.36 + 0.05 * s)) }
+    line.push(math.Vec2.new(0.0, 1.41))
+    nullblood.r3d.lathe(line, 72)
+}

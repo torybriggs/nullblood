@@ -109,15 +109,27 @@ $('#facts').append(...data.facts.map(({ label, value }) => {
 for (const link of document.querySelectorAll('a[href="engine/"]')) link.hidden = !data.engine
 $('#build').textContent = `Built on ${data.date} (${data.build}).`
 
-// The live pieces. All are in one program, and the piece is its seed. Without WebGPU, the pictures stay.
+// The live pieces. They are in two programs, and the piece is the seed. Without WebGPU, the pictures stay.
+const OPENING = 2000 // ms. The drop is at rest after 109 ticks.
 const FACE = 'polygon(20% 30%, 38% 12%, 62% 10%, 82% 30%, 88% 52%, 80% 95%, 38% 95%, 22% 72%)'
-import('../drop/assets/mount.js').then(({ mount }) => {
+import('../drop/assets/mount.js').then(async ({ mount }) => {
   const program = '../../live/game.wasm'
-  mount($('#drop'), { program })
+  const drop = mount($('#drop'), { program })
   if (navigator.connection?.saveData) return
   mount($('#leap'), { program, piece: 5, rest: 61, form: 'none', tap: `${$('#leap span:last-child').textContent}. ${$('#leap img').alt}`, below: true })
   mount($('#head'), { program, piece: $('#head').clientWidth < 250 ? 4 : 2, form: FACE, hover: true, below: true })
   mount($('#full'), { program, piece: 3, below: true })
+  // The pieces of the two systems have a large program of their own. It waits until the opening of the drop is over.
+  await drop.ready
+  await new Promise((done) => setTimeout(done, OPENING))
+  const systems = '../../systems/game.wasm', phone = innerWidth < 700
+  const swarm = mount($('#clot'), { program: systems, piece: phone ? 2 : 1, rest: 170, form: 'ellipse(34% 43% at 49% 49%)', hover: true, scale: Math.min(devicePixelRatio, phone ? 2 : 1.5), below: true })
+  mount($('#vial'), { program: systems, piece: 3, rest: 1, form: 'polygon(39% 9%, 61% 9%, 62% 22%, 87% 30%, 88% 82%, 78% 91%, 22% 91%, 12% 82%, 13% 30%, 38% 22%)', tap: 'Try the next finish', below: true })
+  const count = $('#count dd')
+  setInterval(() => {
+    const now = swarm.live?.draws() && JSON.parse(swarm.live.game.state()).count
+    if (now) count.textContent = now.toLocaleString('en')
+  }, 250)
 }, console.warn)
 
 // Without WebGPU, the clips stay, and no card opens.

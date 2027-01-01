@@ -38,8 +38,9 @@ pub struct Effects {
 
 /// `room` is the most pictures from files, and each one gets the size `side`. `most` is the most things in one frame, and what is over it
 /// does not draw: the debug menu shows how many. Each thing needs 120 bytes of the GPU.
-/// `pool` is the room for the things that keep a state: a `Puff` with `noise`, `whirl`, `pulled`, `hits` or `child`. Each one needs 64 bytes more.
-pub fn Effects.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, room: u32 = 0, side: u32 = 512, most: u32 = 32768, pool: u32 = 0) -> Effects {
+/// `pool` is the room for the things that keep a state: a `Puff` with `noise`, `whirl`, `pulled`, `home`, `hits` or `child`. Each one needs 64 bytes more.
+/// `parts` is `plates()` for plates, or `forms(600)` for plates and a form with 600 places: `Effects.form`.
+pub fn Effects.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, room: u32 = 0, side: u32 = 512, most: u32 = 32768, pool: u32 = 0, parts: Parts = Parts {}) -> Effects {
     let (corner, pixel) = (nullblood.gfx.STAGE_VERTEX, nullblood.gfx.STAGE_FRAGMENT)
     let layout = gpu.bind_layout("effects", [
         nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.sampler(1, pixel, "filtering")
@@ -59,18 +60,20 @@ pub fn Effects.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, room
     s.over = true
     let deep = s.depth_copy(mut gpu) is .Some(_)
     let code = air_code(deep)
-    let look = s.own_look(mut gpu, "effects", "$code$QUAD_CODE", [number_layout()], .Some(layout), "none", false, true)
+    let look = s.own_look(mut gpu, "effects", parts.pixels("$code$QUAD_CODE"), [number_layout()], .Some(layout), "none", false, true)
     let e = Effects {
         heap: Heap { room: most }
         layout, group: nullblood.gfx.BindGroup { id: 0 }, pipeline: look.solid
-        order: Order.open(mut gpu, s.frame_buffer(), most, pool)
+        order: Order.open(mut gpu, s.frame_buffer(), most, pool, parts)
         cells: paint_cells(mut gpu, solid_book(gpu.graphics.level)), sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "effects", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
         files, files_view: gpu.view(nullblood.gfx.ViewDesc { texture: files, dimension: "2d-array" }), mips: nullblood.gfx.Mips.open(mut gpu, "rgba8unorm-srgb")
         side, room, letters: gpu.view(nullblood.gfx.ViewDesc { texture: blank }), blank, weather: Weather.open(mut gpu)
     }
     e.bind(mut gpu)
     e.calls.share = share_of(gpu)
+    e.calls.coarse = coarse_of(gpu)
     e.calls.pool = pool
+    e.calls.plates = !parts.quad.is_empty()
     gpu.lens.uses |= nullblood.debug.EFFECTS
     e
 }
@@ -83,6 +86,8 @@ pub fn Effects.close(move e: Effects, mut gpu: nullblood.gfx.Gpu) {
     e.order.close(mut gpu)
 }
 
+/// Each trail has half of its bends.
+fn coarse_of(gpu: nullblood.gfx.Gpu) -> bool { gpu.graphics.level < 2 }
 /// The part of all things that this device and this player want.
 fn share_of(gpu: nullblood.gfx.Gpu) -> f32 { gpu.graphics.effects * gpu.graphics.live.effects * (0.4 + 0.6 * gpu.motion) }
 
@@ -211,8 +216,12 @@ pub struct Air { pipeline: nullblood.gfx.RenderPipeline, falling: nullblood.gfx.
 /// Ends the list of this frame and sends it. Call it one time before the scene draws, and draw the scene one time with it.
 pub fn Effects.ready(mut e: Effects, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene) -> Air {
     e.calls.share = share_of(gpu)
+    e.calls.coarse = coarse_of(gpu)
+    e.calls.check(mut gpu)
     for t in e.tails { t.draw(e.now, mut e.heap) }
-    if e.calls.lost > 0 && e.calls.pool == 0 { gpu.stop("fx: a `Puff` with `noise`, `whirl`, `pulled`, `hits` or `child` needs room. Give `Effects.open` a `pool`, for example 16384.") }
+    if e.calls.lost > 0 && e.calls.pool == 0 { gpu.stop("fx: a `Puff` with `noise`, `whirl`, `pulled`, `home`, `hits` or `child` needs room. Give `Effects.open` a `pool`, for example 16384.") }
+    if e.calls.homeless { gpu.stop("fx: a `Puff` with `home` has no place. Give `Effects.open` the `parts` of `forms(600)`, and call `Effects.form` before the first thing. A child has no `home`.") }
+    if e.calls.bare { gpu.stop("fx: a `PLATE` needs its code. Give `Effects.open` the `parts` of `plates()` or `forms(600)`.") }
     let asked = e.heap.asked.saturating_add(e.calls.things())
     let count = e.order.send(mut gpu, e.heap.words, mut e.calls, e.weather.tops_view, e.weather.corner)
     gpu.lens.particles = [count, e.order.room, (asked - count).saturating_add(e.calls.lost)]

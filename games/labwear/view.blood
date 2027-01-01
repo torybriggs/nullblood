@@ -1,0 +1,203 @@
+namespace labwear
+
+const SKY: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x161b2e)
+const WALL: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x2a3454)
+const GROUND: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x4a5276)
+const GOLD: nullblood.r2d.Color = nullblood.r2d.Color.hex(0xffc24a)
+/// Units of the view.
+const WIDE: f32 = 320.0
+const HIGH: f32 = 180.0
+/// Each effect starts again after so many seconds.
+const ROUND: f32 = 2.0
+const MANY: u64 = 10000
+
+/// A band of light that goes over a card or a coin. `values[0]` is its color, and `values[1].x` its place from 0 to 1.
+const SHEEN: str = r"
+fn sprite(in: SpriteIn) -> vec4f {
+    let far = (in.uv.x + in.uv.y * 0.5) / 1.5 - values[1].x * 1.5 + 0.2;
+    let band = exp(-far * far * 900) + 0.4 * exp(-(far - 0.07) * (far - 0.07) * 6000);
+    let gray = dot(in.color.rgb, vec3f(0.3, 0.6, 0.1));
+    return vec4f(in.color.rgb + values[0].rgb * band * gray * 1.5, in.color.a);
+}
+"
+
+/// Ice over a picture in the colors of ice: cracks, a hard shine, and frost that grows from the border and from above. `values[0].x` goes from 0 to 1.
+const ICE: str = r"
+fn ice_line(p: vec2f) -> f32 {
+    var first = 9.0;
+    var second = 9.0;
+    for (var i = 0; i < 9; i++) {
+        let cell = floor(p) + vec2f(f32(i % 3), f32(i / 3)) - 1;
+        let d = distance(p, cell + 0.15 + 0.7 * vec2f(chance(cell + 50), chance(cell + 90)));
+        second = min(second, max(first, d));
+        first = min(first, d);
+    }
+    return second - first;
+}
+fn sprite(in: SpriteIn) -> vec4f {
+    let cold = values[0].x;
+    let p = in.uv * in.size;
+    let one = 1.6 / in.size;
+    let crack = 1 - smoothstep(0.02, 0.09, ice_line(p * 0.11 + cloud(p * 0.3) * 0.3));
+    let slope = (p.x + p.y * 0.6) / in.size.x;
+    let shine = smoothstep(0.02, 0, abs(slope - 0.74) - 0.05) + smoothstep(0.01, 0, abs(slope - 0.86) - 0.012);
+    var inside = 0.0;
+    for (var i = 0; i < 8; i++) { let way = f32(i) * 0.785; inside += picture(in.uv + vec2f(cos(way), sin(way)) * one * (0.8 + f32(i % 2) * 0.9)).a * 0.125; }
+    let grain = clouds(p * 0.4);
+    let rime = smoothstep(0.4, 0.95, (1 - inside) * 1.1 + grain * 0.6 + (0.5 - in.uv.y) * 0.3 - 0.1) * smoothstep(0.3, 0.9, in.color.a);
+    var c = in.color.rgb * (1 + 0.5 * shine * cold) + vec3f(0.10, 0.20, 0.26) * shine * cold;
+    c = mix(c, vec3f(0.45, 0.85, 1.0), crack * 0.55 * cold);
+    c = mix(c, vec3f(0.85, 0.97, 1.05), rime * 0.9 * cold);
+    return vec4f(c, in.color.a);
+}
+"
+
+pub struct Picture {
+    c: nullblood.r2d.Canvas
+    art: Figures
+    sheen: nullblood.r2d.SpriteLook
+    ice: nullblood.r2d.SpriteLook
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(1024)
+        let art = Figures.paint(mut atlas)
+        let c = nullblood.r2d.Canvas.open(mut g, atlas)
+        c.post = nullblood.post.Settings { agx: false, bloom: 0.25 }
+        c.open_guises(mut g)
+        let (sheen, ice) = (c.look(mut g, SHEEN, "sheen"), c.look(mut g, ICE, "ice"))
+        Picture { c: move c, art: move art, sheen, ice }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.c.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        let time = ((w.tick - w.since).to_f32() + alpha) * nullblood.DT
+        p.c.begin(g, nullblood.r2d.Camera { see_w: WIDE, see_h: HIGH })
+        p.c.rect(0.0, 0.0, 3000.0, 2000.0, nullblood.r2d.Style { fill: WALL, to: SKY, gradient: .Vertical })
+        match w.scene {
+            1 => p.sheet(time)
+            2 => p.order(mut g, time)
+            3 => p.pixels(time)
+            _ => if w.scene >= 10 { p.field(w.scene - 10, 0.0, 0.0, 3.2, time) } else { p.load(w.scene, time) }
+        }
+        p.c.end(mut g)
+    }
+}
+
+/// The flash of a hit: white for three ticks, and gone after four more.
+fn hit(t: f32) -> f32 { std.num.clamp(1.75 - t * 15.0, 0.0, 1.0) }
+
+/// The guise of one place of the sheet at a time.
+fn Picture.worn(mut p: Picture, n: u32, time: f32) -> nullblood.r2d.Guise {
+    let t = (time / ROUND - (time / ROUND).floor()) * ROUND
+    let beat = 0.5 - 0.5 * (time * 3.1415927).cos()
+    match n {
+        0 => nullblood.r2d.Guise { flash: hit(t) }
+        1 => nullblood.r2d.Guise { silhouette: 1.0, silhouette_color: nullblood.r2d.Color.hex(0x7fb4ff, 0.3 + 0.25 * beat) }
+        2 => nullblood.r2d.Guise { outline: 1.0 + 0.5 * beat, outline_color: GOLD.times(2.2) }
+        3 => nullblood.r2d.Guise { dissolve: std.num.clamp(t / 1.5, 0.0, 1.0), time }
+        4 => nullblood.r2d.Guise { wave: 2.2, wave_size: 60.0, wave_root: 1.0, time }
+        5 => nullblood.r2d.Guise { pixels: std.f32.max(4.0 * (1.0 - t / 1.2), 0.0) }
+        6 => {
+            let red = p.c.recolor([nullblood.r2d.Color.hex(0x3f8fb8), nullblood.r2d.Color.hex(0x2f6f9c), nullblood.r2d.Color.hex(0xa4e4ea), nullblood.r2d.Color.hex(0x23478a), nullblood.r2d.Color.hex(0x7cc4dc), nullblood.r2d.Color.hex(0x1c3566)], [nullblood.r2d.Color.hex(0xc8402e), nullblood.r2d.Color.hex(0xa02a28), nullblood.r2d.Color.hex(0xffb08a), nullblood.r2d.Color.hex(0x6a1830), nullblood.r2d.Color.hex(0xe88060), nullblood.r2d.Color.hex(0x4a1028)])
+            nullblood.r2d.Guise { recolor: red }
+        }
+        7 => {
+            let ice = p.c.recolor([], [nullblood.r2d.Color.hex(0x06142e), nullblood.r2d.Color.hex(0x0f4478), nullblood.r2d.Color.hex(0x2b87b8), nullblood.r2d.Color.hex(0x6cc4de), nullblood.r2d.Color.hex(0xa6e4f0)])
+            let cold = std.num.clamp(t / 0.4, 0.0, 1.0)
+            nullblood.r2d.Guise { recolor: ice, recolor_amount: cold, look: p.ice, values: [math.Vec4.new(cold, 0.0, 0.0, 0.0), math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO] }
+        }
+        8 => nullblood.r2d.Guise { look: p.sheen, values: [math.Vec4.new(1.3, 1.2, 0.9, 0.0), math.Vec4.new(t / 1.2, 0.0, 0.0, 0.0), math.Vec4.ZERO, math.Vec4.ZERO] }
+        _ => nullblood.r2d.Guise { wave: 1.0, time, pixels: 1.0, outline: 1.0, outline_color: GOLD.times(2.0), dissolve: 0.6 * beat, flash: 0.35 }
+    }
+}
+
+/// The figure of one place with its middle at (x, y), `k` times as large.
+fn Picture.field(mut p: Picture, n: u32, x: f32, y: f32, k: f32, time: f32) {
+    let guise = p.worn(n, time)
+    let worn = p.c.guise(guise)
+    p.c.rect(x, y - 21.0 * k, 54.0 * k, 3.0 * k, nullblood.r2d.Style { fill: GROUND, to: WALL, gradient: .Vertical })
+    p.art.bird.show(mut p.c, x, y - 19.5 * k, time, 1.0, k, 0.0, nullblood.r2d.Style { guise: worn })
+}
+
+fn Picture.sheet(mut p: Picture, time: f32) {
+    for n in 0u32..10 { p.field(n, (n % 5).to_f32() * 62.0 - 124.0, if n < 5 { 42.0 } else { -42.0 }, 1.0, time) }
+}
+
+/// A figure between two others, one with a lamp on it, one that turns and stretches, and some in the HUD: in a clip, in a group that fades, and two of one figure.
+fn Picture.order(mut p: Picture, mut g: nullblood.gfx.Gpu, time: f32) {
+    let gold = p.c.guise(nullblood.r2d.Guise { outline: 1.0, outline_color: GOLD })
+    let ghost = p.c.guise(nullblood.r2d.Guise { silhouette: 1.0, silhouette_color: nullblood.r2d.Color.hex(0x9fc8ff, 0.5) })
+    let burn = p.c.guise(nullblood.r2d.Guise { dissolve: 0.45 })
+    let plain = nullblood.r2d.Style {}
+    p.c.ambient = nullblood.r2d.Color { r: 0.35, g: 0.38, b: 0.5 }
+    p.c.light(nullblood.r2d.Light { x: 20.0 + 30.0 * (time * 2.0).cos(), y: 20.0, radius: 70.0, color: GOLD.times(2.0) })
+    p.c.on(2)
+    p.art.bird.show(mut p.c, -130.0, 0.0, time, 1.0, 1.0, 0.0, plain)
+    p.art.bird.show(mut p.c, -118.0, 0.0, time, 1.0, 1.0, 0.0, nullblood.r2d.Style { guise: gold })
+    p.c.circle(-106.0, 12.0, 8.0, nullblood.r2d.Style.of(GROUND))
+    p.art.bird.show(mut p.c, -98.0, 0.0, time, 1.0, 1.0, 0.0, nullblood.r2d.Style { guise: ghost })
+    p.art.bird.show(mut p.c, -20.0, 0.0, time, 1.0, 1.0, 0.0, nullblood.r2d.Style { lit: true, bevel: 2.0 })
+    p.art.bird.show(mut p.c, 20.0, 0.0, time, 1.0, 1.0, 0.0, nullblood.r2d.Style { lit: true, bevel: 2.0, guise: gold })
+    p.c.push(100.0, 20.0, time, 1.4, 0.8)
+    p.art.bird.show(mut p.c, 0.0, -18.0, time, 1.0, 1.0, 0.0, nullblood.r2d.Style { guise: burn })
+    p.c.pop()
+    p.c.hud()
+    let (w, h) = p.c.hud_size()
+    let k = h / 180.0
+    p.c.clip(nullblood.r2d.Area { x: 20.0 * k, y: h - 60.0 * k, w: 60.0 * k, h: 34.0 * k })
+    p.art.bird.show(mut p.c, 50.0 * k, h - 50.0 * k, time, 1.0, k, 0.0, nullblood.r2d.Style { guise: gold })
+    p.c.unclip()
+    p.c.group(mut g, 0.5 + 0.5 * (time * 2.0).cos())
+    p.c.round_rect(w * 0.5, h - 40.0 * k, 90.0 * k, 50.0 * k, 6.0 * k, nullblood.r2d.Style.of(GROUND))
+    p.art.bird.show(mut p.c, w * 0.5, h - 54.0 * k, time, 1.0, k, 0.0, nullblood.r2d.Style { guise: gold })
+    p.c.ungroup()
+    p.art.bird.show(mut p.c, w - 50.0 * k, h - 54.0 * k, time, -1.0, k, 0.0, nullblood.r2d.Style { fill: nullblood.r2d.WHITE.alpha(0.6), guise: burn })
+}
+
+fn Picture.pixels(mut p: Picture, time: f32) {
+    p.c.rect(0.0, -42.0, WIDE, 4.0, nullblood.r2d.Style.of(GROUND))
+    let t = (time / ROUND - (time / ROUND).floor()) * ROUND
+    let green = p.c.recolor([CLOTH, SHADE], [nullblood.r2d.Color.hex(0x58b84a), nullblood.r2d.Color.hex(0x2c7448)])
+    let all = [
+        nullblood.r2d.Guise {}
+        nullblood.r2d.Guise { flash: hit(t) }
+        nullblood.r2d.Guise { outline: 1.0 }
+        nullblood.r2d.Guise { dissolve: std.num.clamp(t / 1.5, 0.0, 1.0) }
+        nullblood.r2d.Guise { recolor: green }
+        nullblood.r2d.Guise { wave: 1.0, wave_size: 8.0, time }
+    ]
+    for i in 0..all.len() {
+        // `pixels` is one pixel of the art, so its edges are sharp and the effects have the same grid.
+        let worn = p.c.guise(nullblood.r2d.Guise { pixels: 1.0, ..all[i] })
+        p.c.push(i.to_f32() * 50.0 - 125.0, -8.0, 0.0, 2.6, 2.6)
+        p.c.sprite(p.art.knight, 0.0, 0.0, 16.0, 16.0, nullblood.r2d.Style { guise: worn })
+        p.c.pop()
+    }
+    // An odd number of pixels, and three that are half clear: their line stays outside.
+    let (grid, line) = (p.c.guise(nullblood.r2d.Guise { pixels: 1.0 }), p.c.guise(nullblood.r2d.Guise { pixels: 1.0, outline: 1.0 }))
+    for (i, worn, alpha) in [(0u32, grid, 1.0f32), (1, line, 1.0), (2, grid, 0.35), (3, line, 0.35)] {
+        p.c.push(i.to_f32() * 50.0 - 125.0, 50.0, 0.0, 2.6, 2.6)
+        p.c.sprite(p.art.small, 0.0, 0.0, 15.0, 15.0, nullblood.r2d.Style { fill: nullblood.r2d.WHITE.alpha(alpha), guise: worn })
+        p.c.pop()
+    }
+    let ghost = p.c.guise(nullblood.r2d.Guise { outline: 1.0, outline_color: GOLD })
+    p.art.bird.show(mut p.c, 100.0, 32.0, time, 1.0, 1.0, 0.0, nullblood.r2d.Style { fill: nullblood.r2d.WHITE.alpha(0.35), guise: ghost })
+}
+
+fn Picture.load(mut p: Picture, scene: u32, time: f32) {
+    let one = p.c.guise(match scene {
+        5 => nullblood.r2d.Guise { flash: 0.5 }
+        7 => nullblood.r2d.Guise { outline: 0.4, outline_color: GOLD }
+        8 => nullblood.r2d.Guise { dissolve: 0.4, time }
+        9 => nullblood.r2d.Guise { dissolve: 0.4, time, outline: 0.4, outline_color: GOLD }
+        _ => nullblood.r2d.Guise {}
+    })
+    for i in 0..MANY {
+        let (a, k) = (i.to_f32() * 2.4 + time * 0.2, (i.to_f32() / MANY.to_f32()).sqrt())
+        let worn = match scene { 4 => nullblood.r2d.Worn {}, 6 => p.c.guise(nullblood.r2d.Guise { flash: 0.5, flash_color: GOLD.times(k) }), _ => one }
+        p.c.sprite(p.art.still, a.cos() * k * 150.0, a.sin() * k * 85.0, 5.0, 5.0, nullblood.r2d.Style { guise: worn })
+    }
+}

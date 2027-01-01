@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { root } from './files.mjs'
 
 /** The Blood files with this line of code, as `games/x/look.blood:12`. The engine joins the shaders, so the line of the compiler is not the line in the file. */
-function placesOf(line, folders) {
+export function placesOf(line, folders) {
   const files = folders.flatMap((dir) => readdirSync(join(root, dir), { recursive: true }).filter((f) => f.endsWith('.blood')).map((f) => join(dir, f)))
   return files.flatMap((f) => readFileSync(join(root, f), 'utf8').split('\n').flatMap((text, i) => text.trim() === line ? [`${f}:${i + 1}`] : []))
 }

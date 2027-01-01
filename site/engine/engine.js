@@ -100,7 +100,7 @@ fetch('facts.json').then((r) => r.json()).then(({ date, facts, page }) => {
     section('', time, el('div', { className: 'pairs' }, time.items.map((i) => figure(i)))),
     Object.assign(section('gold', agent, el('div', { className: 'runs' }, agent.items.map(run)), para(agent.after, 'after'), el('a', { className: 'open', href: '../#skills' }, agent.skills)), { id: 'agents' }),
     section('', effects, ...effects.key.map((text) => para(text, 'key')), figure(effects.all, true),
-      ...effects.groups.map((g) => el('div', { className: 'look' }, el('h3', {}, g.name), el('div', {}, g.items.map((i) => figure(i))))), para(effects.after, 'after')),
+      ...effects.groups.map((g) => el('div', { className: 'look' }, el('h3', {}, g.name), el('div', {}, g.items.map((i) => figure(i))))), ...effects.after.map((t) => para(t, 'after'))),
     section('paper', speed, ...speed.parts.map((s) => el('div', { className: 'part' }, el('h3', {}, s.name), para(s.text), el('div', { className: 'charts' }, s.charts.map(chart)), para(s.after, 'after')))),
     section('gold', missing, el('ul', { className: 'missing' }, missing.items.map((m) => el('li', {}, words(m))))),
   )

@@ -14,15 +14,17 @@ const CUT: str = "fn cut("
 const OPEN: str = "fn open("
 const THROUGH: str = "fn through("
 
-/// Looks with a different form do not share a shader.
+/// Looks with a different form do not share a shader. `fade`: a guise can make holes (`guise.blood`).
 @derive(Copy, Eq)
-struct Form { bend: bool = false, cut: bool = false, through: bool = false, two_sided: bool = false }
+/// `both`: with `fade`, the thing had two sides before. `solid`: a glass look that hides what is behind it, because it draws the picture again. The nearest one wins.
+struct Form { bend: bool = false, cut: bool = false, through: bool = false, two_sided: bool = false, fade: bool = false, solid: bool = false, both: bool = false }
 
 fn Form.of(code: str, two_sided: bool) -> Form { Form { bend: code.contains(BEND), cut: code.contains(CUT) || code.contains(OPEN), through: code.contains(THROUGH), two_sided } }
 
 /// True if the usual shadow pipeline does not have the shape.
-fn Form.own_shadow(f: Form) -> bool { f.bend || f.cut }
-fn Form.own_depth(f: Form) -> bool { f.bend || f.cut || f.two_sided }
+fn Form.own_shadow(f: Form) -> bool { f.bend || f.has_holes() }
+fn Form.own_depth(f: Form) -> bool { f.bend || f.has_holes() || f.two_sided }
+fn Form.has_holes(f: Form) -> bool { f.cut || f.fade }
 
 /// The names of the functions of look `i`.
 fn own_names(move code: str, i: u64) -> str {
@@ -71,9 +73,9 @@ fn shape_code(looks: Vec<LookCode>, members: Vec<u64>, f: Form, format: SceneFor
         if looks[i].code.contains(THROUGH) { leaves.push("if (look == ${i}u) { return through_${i}(); }\n") }
     }
     let out: str = ""
-    if f.bend || f.cut { out.push(WGSL_SEED) }
+    if f.bend || f.has_holes() { out.push(WGSL_SEED) }
     if f.bend { out.push("$WGSL_BEND_IN fn bend_of(look: u32, in: BendIn) -> vec3f {\n${bends}return in.world; }\n$WGSL_BENT") }
-    if f.cut { out.push("$WGSL_CUT_IN fn cut_of(look: u32, in: CutIn) -> f32 {\n${cuts}return 1; }\nfn open_of(look: u32, in: CutIn) -> f32 {\n${opens}return 0; }\n$WGSL_COVER") }
+    if f.has_holes() { out.push("$WGSL_CUT_IN fn cut_of(look: u32, in: CutIn) -> f32 {\n${cuts}return 1; }\nfn open_of(look: u32, in: CutIn) -> f32 {\n${opens}return 0; }\n$WGSL_COVER") }
     if f.two_sided { out.push("var<private> side: f32 = 1;\n") }
     if f.through { out.push("var<private> leaf: f32;\nfn through_of(look: u32) -> f32 {\n${leaves}return 0; }\n$WGSL_THIN") }
 
@@ -81,17 +83,17 @@ fn shape_code(looks: Vec<LookCode>, members: Vec<u64>, f: Form, format: SceneFor
     let start = if f.two_sided { "side = select(-1.0, 1.0, front); " } else { "" }
     out.push("@fragment fn fs(v: ${input}${front}) -> @location(0) vec4f { ${start}return lit(v); }\n")
     // With a prepass the depth has the holes already.
-    if f.cut && !format.equal_depth {
+    if f.has_holes() && !format.equal_depth {
         let hole = if format.samples > 1 { "c.y <= 0" } else if opens.is_empty() { "c.x < 0.5" } else { "c.y <= shape_dither(v.clip.xy)" }
         out.push("@fragment fn fs_holes(v: ${input}) -> @location(0) vec4f { let c = cover(instances[v.id], v.object, v.uv_edge); if (${hole}) { discard; } return vec4f(c.y); }\n")
     }
     if format.mirror { out.push("@fragment fn fs_mirror(v: ${input}${front}) -> ShadedOut { ${start}return lit_mirror(v); }\n") }
     if f.own_shadow() { out.push("$WGSL_CASCADE${shaped(OWN_SHADOW, f)}") }
-    if f.cut { out.push(CUT_SHADOW) }
+    if f.has_holes() { out.push(CUT_SHADOW) }
     if f.own_depth() && format.equal_depth {
         out.push(shaped(OWN_DEPTH, f))
         if f.bend { out = out.replace(OLD_PLACE, "bent(b, old, normal, uv, object, frame.texel.w)") }
-        let hole = if f.cut { "if (cover(instances[v.id], v.object, v.uv_edge).y <= shape_dither(v.clip.xy)) { discard; } " } else { "" }
+        let hole = if f.has_holes() { "if (cover(instances[v.id], v.object, v.uv_edge).y <= shape_dither(v.clip.xy)) { discard; } " } else { "" }
         let turned = if f.two_sided { "v.normal * select(-1.0, 1.0, front)" } else { "v.normal" }
         out.push("@fragment fn fs_depth(v: DepthVarying${front}) -> DepthOut { ${hole}return depth_out(${turned}, v.now, v.before); }\n")
     }
@@ -108,7 +110,7 @@ fn make_shape(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, module: nullblood
             label: "shadow"
             layout: gpu.pipeline_layout(move groups)
             vertex: nullblood.gfx.VertexState { module, entry_point: "vs_shadow", buffers: [vertex_layout(), number_layout()] }
-            fragment: if f.cut { .Some(nullblood.gfx.FragmentState { module, entry_point: "fs_shadow", targets: [] }) } else { .None }
+            fragment: if f.has_holes() { .Some(nullblood.gfx.FragmentState { module, entry_point: "fs_shadow", targets: [] }) } else { .None }
             depth_stencil: .Some(shadow_depth())
         })
     }

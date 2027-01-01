@@ -1,0 +1,109 @@
+namespace labguise
+
+const BALL: math.Vec3 = math.Vec3 { x: -1.75, y: 0.75, z: 0.0 }
+const PERSON: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+const FOX: math.Vec3 = math.Vec3 { x: 1.65, y: 0.0, z: 0.1 }
+/// Meters for each unit of the file.
+const FOX_SIZE: f32 = 0.013
+
+/// A painted look: three steps of light, and no light of the engine.
+const PAINTED: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let depth = dot(in.world - frame.eye.xyz, frame.ahead.xyz);
+    let sun = sun_shadow(in.world, in.normal, depth, in.pixel) * smoothstep(0.28, 0.32, dot(in.normal, frame.sun.xyz));
+    return vec4f(in.color * mix(vec3f(0.45, 0.55, 0.85), vec3f(2.2, 2.0, 1.7), sun), 1);
+}
+"
+const DULL: str = "fn matte(in: SurfaceIn, s: ptr<function, Surface>) {}"
+
+pub struct Picture {
+    s: nullblood.r3d.Scene
+    models: nullblood.asset.Models
+    fox: nullblood.asset.Body
+    hero: slumberfell.models.Hero
+    balls: [nullblood.r3d.Group; 3]
+    dome: nullblood.r3d.Group
+    copper: nullblood.r3d.MaterialId
+    /// Of the ball, the person, the fox and the dome.
+    guises: [nullblood.r3d.GuiseId; 4]
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = if w.plain { nullblood.r3d.Scene.open_plain(mut gpu) } else { nullblood.r3d.Scene.open(mut gpu) }
+        s.open_guises(mut gpu, 4)
+        s.can_dissolve()
+        s.sun = nullblood.r3d.Sun { to: math.Vec3.new(0.65, 0.50, 0.75), power: 3.6, reach: 24.0 }
+        s.sky = nullblood.r3d.Sky { clouds: 0.3, haze: 0.5, bright: 0.3, ambient: 0.55 }
+        s.fog = nullblood.r3d.Fog { density: 0.012, falloff: 0.2 }
+        s.exposure = 0.8
+        let ground = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x57534E), second: nullblood.r3d.rgb(0x3C3A38), mottle: 0.6, rough: 0.7, finish: .Tiles, size: 3.0, relief: 0.6 })
+        let _ = s.place(s.mesh(nullblood.r3d.plane(120.0, 120.0)), nullblood.r3d.Instance { material: ground })
+        let copper = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0xB4543A), second: nullblood.r3d.rgb(0x7A3324), mottle: 0.4, rough: 0.45, finish: .Stone, size: 0.8, relief: 0.4 })
+        let ball = s.mesh(nullblood.r3d.sphere(0.6, 64).lined())
+        let (painted, dull) = (s.look(mut gpu, PAINTED), s.look(mut gpu, DULL))
+        let cloth = s.look(mut gpu, slumberfell.models.CLOTH_LOOK)
+        for look in [painted, dull, cloth] { s.can_dissolve(look) }
+        let balls = [s.group(ball, []), s.group(ball, [], painted), s.group(ball, [], dull)]
+        let hero = slumberfell.models.Hero.open(mut s, .Traveller, cloth)
+        let models = nullblood.asset.Models.open(mut gpu, mut s, 1, 1)
+        models.can_dissolve(mut s)
+        let fox = models.body(mut gpu, "fox.glb")
+        let guises = [s.guise(nullblood.r3d.Guise {}), s.guise(nullblood.r3d.Guise {}), s.guise(nullblood.r3d.Guise {}), s.guise(nullblood.r3d.Guise {})]
+        let clear = s.clear_look(mut gpu)
+        let dome = s.group(s.mesh(nullblood.r3d.sphere(1.15, 64)), [], clear, false)
+        s.prepare()
+        Picture { s: move s, models: move models, fox, hero: move hero, balls, dome, copper, guises }
+    }
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.s.resize(mut gpu) }
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = w.seconds + alpha * nullblood.DT
+        let age = w.age + alpha * nullblood.DT
+        p.s.time = time
+        p.models.update(mut gpu, mut p.s)
+        let guise = guise_at(w.show, age)
+        // A hit each 1.4 s, at another place each time.
+        let dome = w.show == 11
+        if w.show == 7 || dome {
+            for k in 0u32..2 {
+                let since = age - 1.0 - k.to_f32() * 1.4
+                if since < 0.0 { continue }
+                let side = 0.5 - k.to_f32() * 0.9
+                for at in if dome { [PERSON.add(math.Vec3.new(side, 0.95, 0.95))] } else { [BALL.add(math.Vec3.new(side * 0.4, 0.15, 0.55))] } { guise.strike(at) }
+                guise.tick(std.f32.max(since, 0.0001))
+            }
+        }
+        // The ball burns from the place of a hit, and the others from the ground.
+        let worn = [nullblood.r3d.NO_GUISE; 4]
+        for i in 0u64..4 {
+            let own = guise
+            if guise.reach > 0.0 {
+                let (from, reach): (math.Vec3, f32) = match i { 0 => (BALL.add(math.Vec3.new(0.3, 0.2, 0.5)), 1.3), 1 => (PERSON, 1.9), _ => (FOX.add(math.Vec3.new(0.4, 0.5, 0.5)), 1.6) }
+                own.from = from
+                own.reach = reach
+            }
+            p.s.set_guise(p.guises[i], own)
+            if !dome || i == 3 { worn[i] = p.guises[i] }
+        }
+        for i in 0u64..3 {
+            let shown: Vec<nullblood.r3d.Instance> = []
+            if i == w.paint.to_u64() { shown.push(nullblood.r3d.Instance { at: BALL, material: p.copper, turn: math.Quat.from_rotation_y(time * 0.3), guise: worn[0] }) }
+            p.s.set(p.balls[i], shown)
+        }
+        p.models.wear(p.fox, worn[2])
+        p.hero.wear(mut p.s, worn[1])
+        let shell: Vec<nullblood.r3d.Instance> = []
+        if dome { shell.push(nullblood.r3d.Instance { at: PERSON.add(math.Vec3.Y.scale(0.95)), guise: worn[3] }) }
+        p.s.set(p.dome, shell)
+        p.hero.draw(mut p.s, slumberfell.models.stride(PERSON, 0.25, time * 0.55, 1.2), math.Vec3.new(1.2, 0.0, 0.5 * (time * 0.7).sin()), time)
+        p.models.show(mut p.s, p.fox, math.Mat4.from_scale_rotation_translation(math.Vec3.splat(FOX_SIZE), math.Quat.from_rotation_y(0.7), FOX), "Survey", time)
+
+        let tall = gpu.height > gpu.width
+        let (goal, far): (math.Vec3, f32) = match w.near {
+            1 => (BALL, 2.0), 2 => (math.Vec3.new(0.0, 1.25, 0.0), 1.9), 3 => (FOX.add(math.Vec3.new(0.0, 0.65, 0.1)), 2.2), _ => (math.Vec3.new(0.0, 0.85, 0.0), if tall { 9.0 } else { 4.9 })
+        }
+        let side = w.height.cos()
+        p.s.camera = nullblood.r3d.Camera { eye: goal.add(math.Vec3.new(w.turn.sin() * side, w.height.sin(), w.turn.cos() * side).scale(far)), target: goal, fov: 0.7 }
+        p.s.draw_extra(mut gpu, { mut s, mut gpu, m => { nullblood.r3d.skin_part(mut s, mut gpu, m); nullblood.r3d.guise_part(mut s, mut gpu, m) } })
+    }
+}

@@ -753,3 +753,389 @@ test "a frame that needs a call of the game says which one, and a correct frame 
     let _ = s.leaf_look(mut gpu, "fn cut(in: SurfaceIn) -> f32 { return 1; }", 0.0, true, true)
     assert stops(gpu).contains("fn cut")
 }
+
+test "two looks with one code keep their own values, and a look that reads none has no code for them" {
+    for split in [false, true] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+        let s = Scene.open(mut gpu)
+        s.split = split
+        let code = "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).color = values[0].rgb; }"
+        let (a, plain, b) = (s.look(mut gpu, code), s.look(mut gpu, "// values[0]\nfn surface(in: SurfaceIn, s: ptr<function, Surface>) { let values = 1; }"), s.look(mut gpu, code))
+        s.set_values(a, [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+        s.set_values(b, [math.Vec4.Y, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.W])
+        assert s.values.items[16] == 1.0 && s.values.items[49] == 1.0 && s.values.items[63] == 1.0
+        let none: Vec<u64> = [0]
+        assert !s.text_of(none, .Full).contains("extra_data.looks") && s.text_of([0, 3], .Full).contains("array<array<vec4f, 4>, 4>")
+        let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {}, plain)
+        s.draw(mut gpu)
+        assert s.extra.room == 64 && !s.values.fresh
+        // The same values again send nothing.
+        s.set_values(a, [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+        assert !s.values.fresh
+    }
+}
+
+priv fn Scene.seed_word(s: Scene, g: Group, i: u32) -> u32 { s.instances[((s.batches[g.index.to_u64()].first + i) * INSTANCE_FLOATS + SEED_LANE).to_u64()].to_bits() }
+
+test "a guise goes in the top bits of an instance, and a group that wears one keeps it" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.open_guises(mut gpu, 3)
+    let (a, b) = (s.guise(Guise { frost: 0.5 }), s.guise(Guise { snow: 1.0 }))
+    let g = s.group(s.mesh(plane(1.0, 1.0)), [Instance { guise: a }, Instance {}])
+    assert s.seed_word(g, 0) >> GUISE_SHIFT == a.index && s.seed_word(g, 1) >> GUISE_SHIFT == 0
+    let seed = s.seed_word(g, 1)
+    s.wear(g, b)
+    assert s.seed_word(g, 0) >> GUISE_SHIFT == b.index && s.seed_word(g, 1) == seed | (b.index << GUISE_SHIFT)
+    s.set(g, [Instance { guise: a }])
+    guise_part(mut s, mut gpu, .Begin)
+    assert s.seed_word(g, 0) >> GUISE_SHIFT == b.index
+    s.wear(g, NO_GUISE)
+    s.set(g, [Instance { guise: a }])
+    assert s.seed_word(g, 0) >> GUISE_SHIFT == a.index
+    // The third one fits, and the fourth one is a clear fault.
+    let _ = s.guise(Guise {})
+    assert s.guise(Guise {}) == NO_GUISE
+}
+
+test "a thing takes the shader with holes only while its guise has holes, and it has no line then" {
+    for quality in 0..4 {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, quality.to_u32())
+        let s = Scene.open(mut gpu)
+        s.open_guises(mut gpu)
+        let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).glow = vec3f(1); }")
+        s.can_dissolve()
+        s.can_dissolve(look)
+        let id = s.guise(Guise { frost: 1.0 })
+        let g = s.group(s.mesh(plane(1.0, 1.0).lined()), [Instance { guise: id }], look)
+        s.set_line(g, Line { width: 2.0 })
+        s.draw_extra(mut gpu, guise_part)
+        // Both looks share one kind, so they share the second one.
+        assert s.looks[0].holed == s.looks[1].holed && s.kinds.len() == 2
+        assert s.blocks.all({ b => b.kind == s.looks[1].kind }) && s.blocks.any({ b => b.line > 0 })
+        s.set_guise(id, Guise { dissolve: 0.5 })
+        s.draw_extra(mut gpu, guise_part)
+        assert s.blocks.len() > 0 && s.blocks.all({ b => b.kind == s.looks[1].holed && b.line == 0 })
+        s.set_guise(id, Guise { dissolve: 0.0 })
+        s.draw_extra(mut gpu, guise_part)
+        assert s.blocks.all({ b => b.kind == s.looks[1].kind }) && s.blocks.any({ b => b.line > 0 })
+    }
+}
+
+test "the shaders of a scene with no guises have no word of them, and a look with a group gives it to its second shader" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    assert s.edits.is_empty() && !s.text_of([0], .Full).contains("guise") && !s.text_of([0], .Full).contains("behind_map")
+    s.open_guises(mut gpu)
+    assert s.text_of([0], .Full).contains("guise_dress(extra_data.guises[") && s.text_of([0], .Glow).contains("air = dress_air(")
+    s.can_dissolve()
+    let layout = gpu.bind_layout("own", [])
+    let group = gpu.bind_group("own", layout, [])
+    let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { }", false, .Some(layout), .Some(group))
+    s.can_dissolve(look)
+    assert s.kinds[s.looks[look.index.to_u64()].holed.to_u64()].layout is .Some(_)
+    assert s.kinds[s.looks[look.index.to_u64()].holed.to_u64()].group is .Some(_)
+}
+
+test "a guise fills its place in the buffer, in the order of the shader" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.open_guises(mut gpu, 255)
+    let g = s.guise(Guise { stone: 0.3, dissolve: 0.5, ground: 2.0, from: math.Vec3.new(4.0, 5.0, 6.0), reach: 7.0, heat: 0.9 })
+    let at = (g.index * GUISE_FLOATS).to_u64()
+    assert s.guises.data.items.len() == at + GUISE_FLOATS.to_u64()
+    assert s.guises.data.items[at + 15] == 0.3 && s.guises.data.items[at + 27] == 0.5 && s.guises.data.items[at + 43] == 2.0 && s.guises.data.items[at + 44] == 4.0 && s.guises.data.items[at + 47] == 7.0 && s.guises.data.items[at + 48] == 0.9
+    // A uniform buffer has 65,536 bytes at most.
+    assert s.guises.room * GUISE_FLOATS * 4 <= 65536
+}
+
+test "a strike makes a ring that grows old and goes, and the three newest ones show" {
+    let e = Guise {}
+    for i in 0..4 { e.strike(math.Vec3.X.scale(i.to_f32())); e.tick(0.5) }
+    assert e.hits[0].x == 3.0 && e.hits[2].x == 1.0 && e.hits[2].w == 1.5
+    for _ in 0..5 { e.tick(0.5) }
+    assert e.hits[0].w < 0.0 && e.hits[2].w < 0.0
+}
+
+priv fn Scene.splits(s: Scene) -> bool { if s.behind is .Some(b) { b.on } else { false } }
+
+test "the scene pass has two parts only while the camera sees a look that reads the picture" {
+    // With samples, and with the passes of the screen.
+    for plain in [true, false] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+        let s = if plain { Scene.open_plain(mut gpu) } else { Scene.open(mut gpu) }
+        let _ = s.place(s.mesh(sphere(0.5)), Instance {})
+        s.draw_extra(mut gpu, behind_part)
+        assert s.behind is .None
+        let glass = s.glass_look(mut gpu)
+        let ball = s.group(s.mesh(sphere(0.5)), [], glass, false)
+        s.camera = Camera { eye: math.Vec3.new(0.0, 0.0, 5.0), target: math.Vec3.ZERO }
+        s.draw_extra(mut gpu, behind_part)
+        assert s.behind is .Some(_) && !s.splits()
+        // Behind the camera.
+        s.set(ball, [Instance { at: math.Vec3.new(0.0, 0.0, 50.0) }])
+        s.draw_extra(mut gpu, behind_part)
+        assert !s.splits()
+        s.set(ball, [Instance {}])
+        s.draw_extra(mut gpu, behind_part)
+        assert s.splits()
+    }
+}
+
+test "the top of a drink goes through its middle, also when it leans" {
+    let top = drink_top(math.Vec3.new(2.0, 1.0, -3.0), 0.5, 0.2)
+    assert (top.y + 2.0 * top.x - 3.0 * top.z - 1.0).abs() < 0.0001
+}
+
+priv fn Scene.text_of(s: Scene, members: Vec<u64>, lit: Lit, form: Form = Form {}) -> str {
+    let (_, text) = kind_text(s.format(), PROBES_OFF, s.looks, members, Kind { lit, form }, "", s.lamps.text, s.edits)
+    text
+}
+
+test "each edit finds its place in a shader of the base" {
+    let places: u64 = 0
+    for screen in [false, true] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+        let s = Scene.open(mut gpu, screen)
+        if screen { s.draw(mut gpu); assert s.format().mirror }
+        let code = "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { let a = values[0]; }\nfn cut(in: CutIn) -> f32 { return values[0].x; }"
+        let plain = s.text_of([0], .Full)
+        let texts = [plain.clone()].to_vec()
+        for lit in [Lit.Full, .Matte, .Glow] { for open in [false, true] { for cut in [false, true] { texts.push(s.text_of([0], lit, Form { two_sided: true, bend: true, through: true, cut: cut || open })) } } }
+        s.open_guises(mut gpu)
+        s.can_dissolve()
+        let _ = s.glass_look(mut gpu)
+        s.set_values(s.look(mut gpu, code), [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+        for e in s.edits {
+            // The line of a look and these two words are in text that comes later.
+            if e.from.is_empty() || e.from.starts_with("fn line_of(") || e.from.starts_with("GUISE_") { continue }
+            places += 1
+            let found = texts.any({ x => x.contains(e.from) })
+            // With a prepass, a hole is in the depth, and without one there is no depth shader.
+            let other = if screen { e.from.contains("let c = cover(") || e.from == "if (c.x < 0.5)" } else { e.from.contains("DepthOut") || e.from.contains("lit_mirror") }
+            if !found && !other { assert e.from == "" }
+        }
+        let all = s.text_of([0, 1, 2], .Full, Form { fade: true, two_sided: true })
+        assert !all.contains("GUISE_") && all.contains("own_cover") && all.contains("has_fog)") && all.contains("values = values_of(look);")
+    }
+    assert places > 30
+}
+
+/// Sorted, because WGSL has no order of declarations.
+priv fn Scene.lines_of(s: Scene, lit: Lit, form: Form) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.text_of([0, 1, 2], lit, form).split("\n") { out.push(line.clone()) }
+    out.sort()
+    out
+}
+
+test "the order of the calls in `open` changes no shader, also after a picture" {
+    let code = "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).color = values[0].rgb; }"
+    for lit in [Lit.Full, .Matte, .Glow] {
+        for fade in [false, true] {
+            let first: Vec<str> = []
+            for order in 0..5 {
+                let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+                let s = Scene.open(mut gpu)
+                if order == 1 { s.open_guises(mut gpu) }
+                if order == 2 { s.open_guises(mut gpu); s.can_dissolve() }
+                if order == 3 { s.open_behind(mut gpu) }
+                let look = s.look(mut gpu, code)
+                let _ = s.place(s.mesh(plane(1.0, 1.0)), Instance {})
+                if order == 1 { s.set_values(look, [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]) }
+                let glass = s.glass_look(mut gpu)
+                s.set_values(look, [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+                if order == 4 { s.draw_extra(mut gpu, behind_part); assert !s.stale }
+                s.open_guises(mut gpu)
+                s.can_dissolve()
+                s.can_dissolve(look)
+                assert s.stale && s.looks[look.index.to_u64()].holed > 0
+                s.draw_extra(mut gpu, { mut s, mut gpu, m => { behind_part(mut s, mut gpu, m); guise_part(mut s, mut gpu, m) } })
+                assert !s.stale && s.looks[glass.index.to_u64()].behind
+                let lines = s.lines_of(lit, Form { fade, two_sided: fade })
+                if order == 0 { first = move lines } else { assert lines == first }
+            }
+        }
+    }
+}
+
+test "a look that reads values and gets none says which call it needs, and an array of its own is no fault" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let _ = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { var values = array<f32, 2>(1, 2); (*s).rough = values[0]; }")
+    s.draw(mut gpu)
+    assert stops(gpu).is_empty()
+    let _ = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = values[0].x; }")
+    s.draw(mut gpu)
+    assert stops(gpu).contains("set_values")
+}
+
+test "a scene with guises and no part for them stops with the name of the part, and a look of `Models` gets its holes from the part" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.open_guises(mut gpu)
+    s.dissolve_later(STANDARD)
+    s.draw(mut gpu)
+    assert stops(gpu).contains("guise_part") && s.looks[0].holed == 0
+    // Also if the drawing names other parts only.
+    let other = nullblood.gfx.Gpu.new(64, 64, 2)
+    let glass = Scene.open(mut other)
+    glass.open_guises(mut other)
+    glass.draw_extra(mut other, behind_part)
+    assert stops(other).contains("guise_part")
+    s.draw_extra(mut gpu, guise_part)
+    assert s.looks[0].holed > 0 && !s.stale
+}
+
+test "a scene with guises and the part draws next to a scene with no guise and no part, and a guise can start in a later frame" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let (s, plain) = (Scene.open(mut gpu), Scene.open(mut gpu))
+    let g = s.place(s.mesh(box(1.0, 1.0, 1.0)), Instance {})
+    let _ = plain.place(plain.mesh(box(1.0, 1.0, 1.0)), Instance {})
+    for _ in 0..3 { s.draw_extra(mut gpu, guise_part); plain.draw(mut gpu) }
+    assert stops(gpu) == "" && s.extra.room == 0
+    s.open_guises(mut gpu)
+    s.can_dissolve()
+    let id = s.guise(Guise { frost: 1.0 })
+    s.draw_extra(mut gpu, guise_part)
+    assert s.blocks.all({ b => b.kind == s.looks[0].kind })
+    // A group that wears a guise with holes, then new instances, then a guise that is whole again.
+    s.set_guise(id, Guise { dissolve: 0.5 })
+    s.wear(g, id)
+    s.draw_extra(mut gpu, guise_part)
+    assert s.blocks.len() > 0 && s.blocks.all({ b => b.kind == s.looks[0].holed })
+    for _ in 0..3 { s.draw_extra(mut gpu, guise_part) }
+    s.set(g, [Instance {}, Instance {}])
+    s.draw_extra(mut gpu, guise_part)
+    assert s.seed_word(g, 1) >> GUISE_SHIFT == id.index && s.blocks.all({ b => b.kind == s.looks[0].holed })
+    s.wear(g, NO_GUISE)
+    s.draw_extra(mut gpu, guise_part)
+    plain.draw(mut gpu)
+    assert s.seed_word(g, 1) >> GUISE_SHIFT == 0 && s.blocks.all({ b => b.kind == s.looks[0].kind }) && stops(gpu) == ""
+}
+
+test "each draw of a scene with guises needs the part, also after a good one" {
+    for bad in [1u32, 2] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+        let s = Scene.open(mut gpu)
+        s.open_guises(mut gpu)
+        for i in 0u32..3 {
+            assert stops(gpu) == ""
+            if i == bad { s.draw(mut gpu) } else { s.draw_extra(mut gpu, guise_part) }
+            assert stops(gpu).contains("guise_part") == (i == bad)
+            if i == bad { break }
+        }
+    }
+}
+
+test "two views in one frame have the same guises and the same shader" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.open_guises(mut gpu)
+    s.can_dissolve()
+    let id = s.guise(Guise {})
+    let g = s.place(s.mesh(box(1.0, 1.0, 1.0)), Instance {})
+    s.wear(g, id)
+    for i in 0..6 {
+        let holes = i % 2 == 0
+        s.set_guise(id, Guise { dissolve: if holes { 0.5 } else { 0.0 } })
+        s.set(g, [Instance {}, Instance {}])
+        for _ in 0..2 {
+            s.draw_extra(mut gpu, guise_part)
+            let kind = if holes { s.looks[0].holed } else { s.looks[0].kind }
+            assert s.seed_word(g, 1) >> GUISE_SHIFT == id.index && s.blocks.len() > 0 && s.blocks.all({ b => b.kind == kind })
+        }
+        // The game changes the guise between the two views.
+        s.set_guise(id, Guise { dissolve: if holes { 0.0 } else { 0.5 } })
+        s.draw_extra(mut gpu, guise_part)
+        let other = if holes { s.looks[0].kind } else { s.looks[0].holed }
+        assert s.blocks.all({ b => b.kind == other })
+    }
+    assert stops(gpu) == ""
+}
+
+test "a player who asks for less motion during play gets it in the next frame, also if no guise changes" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.open_guises(mut gpu)
+    s.draw_extra(mut gpu, guise_part)
+    assert s.guises.data.items[GUISE_MOTION] == 1.0
+    gpu.motion = 0.25
+    s.draw_extra(mut gpu, guise_part)
+    assert s.guises.data.items[GUISE_MOTION] == 0.25 && !s.guises.data.fresh
+}
+
+test "a thing with holes has a joint shader in the first frames of WebKit" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    gpu.caps.sample_shading = true
+    let s = Scene.open(mut gpu)
+    s.split = true
+    s.open_guises(mut gpu)
+    let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = 0.5; }")
+    s.can_dissolve(look)
+    let _ = s.place(s.mesh(box(1.0, 1.0, 1.0)), Instance { guise: s.guise(Guise { fade: 0.5 }) }, look)
+    s.draw_extra(mut gpu, guise_part)
+    let joined: u64 = 0
+    for k in s.kinds { if k.joint is .Some(j) { joined += 1; assert s.joints[j].solid.id > 0 } }
+    assert joined == 2
+}
+
+test "`regroup` also reaches the shader for holes" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    s.open_guises(mut gpu)
+    let layout = gpu.bind_layout("own", [])
+    let (old, new) = (gpu.bind_group("old", layout, []), gpu.bind_group("new", layout, []))
+    let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = 0.5; }", false, .Some(layout), .Some(old))
+    s.can_dissolve(look)
+    s.regroup(look, new)
+    guise_part(mut s, mut gpu, .Begin)
+    let own = s.looks[look.index.to_u64()]
+    assert own.holed > 0
+    for k in [own.kind, own.holed] { assert s.kinds[k.to_u64()].group is .Some(g) && g.id == new.id }
+}
+
+/// The pipelines that the next picture waits for (`Gpu.need`, command 29).
+priv fn needed(gpu: nullblood.gfx.Gpu, pipeline: nullblood.gfx.RenderPipeline) -> bool {
+    let at: u64 = 0
+    while at < gpu.words.len() {
+        if (gpu.words[at] & 255) == 29 && gpu.words[at + 1] == pipeline.id { return true }
+        at += (gpu.words[at] >> 8).to_u64()
+    }
+    false
+}
+
+test "the first picture waits for the copy of the picture behind, so glass that comes later stops no frame" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    let _ = s.glass_look(mut gpu)
+    assert s.behind is .Some(b) && needed(gpu, b.copy) && needed(gpu, b.shrink)
+}
+
+test "more values than a uniform buffer can hold stop the game with a message" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+    let s = Scene.open(mut gpu)
+    for _ in 0..1023 { s.looks.push(LookCode { code: "", glass: false, kind: 0 }) }
+    let none = [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO]
+    s.set_values(Look { index: 1023 }, none)
+    let _ = s.send_extra(mut gpu)
+    assert s.zones.fault == "" && s.extra.room == 16384
+    s.looks.push(LookCode { code: "", glass: false, kind: 0 })
+    s.set_values(Look { index: 1024 }, none)
+    assert s.zones.fault.contains("64 KB")
+}
+
+test "guises and values share one uniform buffer, in each order of the calls" {
+    for first in [false, true] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 2)
+        let s = Scene.open(mut gpu)
+        let look = s.look(mut gpu, "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).rough = values[0].x; }")
+        if first { s.open_guises(mut gpu, 3) }
+        s.set_values(look, [math.Vec4.X, math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+        if !first { s.draw(mut gpu); assert s.extra.room == 2 * VALUE_FLOATS; s.open_guises(mut gpu, 3) }
+        s.draw_extra(mut gpu, guise_part)
+        assert s.extra.room == 4 * GUISE_FLOATS.to_u64() + 2 * VALUE_FLOATS && stops(gpu) == ""
+        let text = s.text_of([0, 1], .Full)
+        assert text.contains("struct ExtraData { guises: array<Guise, 4>, looks: array<array<vec4f, 4>, 2>, }") && text.replace("@binding(7) var<uniform>", "").len() + 24 == text.len()
+    }
+}

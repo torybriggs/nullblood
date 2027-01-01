@@ -1,10 +1,13 @@
 #!/usr/bin/env node
-// Make a folder and a zip that any static web server can give to visitors: tools/pack [--url https://name.example/path/] [--online]
+// Make a folder and a zip that any static web server can give to visitors: tools/pack [--url https://name.example/path/] [--online] [--names] [--games FOLDER]
 // Result: .build/pack/nullblood/ and .build/pack/nullblood.zip. It uses the builds in dist/, so run tools/publish first.
 // It has the gallery, the games that the gallery lists, the documentation and the page about the engine: no benchmark page, no scores, no session reports, no report button, no live page.
 // A game that opens with `?edit` has the level editor, which keeps the levels in the browser. The other games have no editor.
 // `--url` is the address of the gallery page, also in a folder of another site. It gives the preview picture, the canonical addresses and `404.html`: they need a full address.
 // The copy also works without a network after the first visit: tools/lib/offline.js. `--online` takes that away again.
+// The games have no function names, so a report of a fault has numbers. `.build/pack/names/` keeps the names of this copy: `tools/names` reads them.
+// Keep that folder as long as the copy is public, because the next `tools/pack` replaces it. `--names` leaves the names in the games.
+// `--games` takes the games and their host as they are in FOLDER, from an earlier copy, and only the pages and their live pieces are new.
 // The games share one copy of the host and of the synth, so a second game loads only its own code.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -13,9 +16,10 @@ import { basename, dirname, join, relative, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { args } from './lib/args.mjs'
 import { gamesOf, root } from './lib/files.mjs'
+import { functionNames } from './lib/names.mjs'
 import { ofLLVM } from './lib/os.mjs'
 
-const { values: { url, online } } = args(import.meta.url, { options: { url: { type: 'string' }, online: { type: 'boolean' } } })
+const { values: { url, online, names, games: kept } } = args(import.meta.url, { options: { url: { type: 'string' }, online: { type: 'boolean' }, names: { type: 'boolean' }, games: { type: 'string' } } })
 if (url && !/^https:\/\/.*\/$/.test(url)) { console.error('pack: --url must start with https:// and end with /'); process.exit(2) }
 
 const dist = join(root, 'dist'), top = join(root, '.build/pack'), out = join(top, 'nullblood')
@@ -32,6 +36,7 @@ const canonical = (page, path) => url ? change(page, '<title>', () => `<link rel
 if (!existsSync(join(dist, 'index.html'))) { console.error('pack: run tools/publish first'); process.exit(2) }
 rmSync(top, { recursive: true, force: true })
 mkdirSync(join(out, 'host'), { recursive: true })
+mkdirSync(join(top, 'names'))
 
 let gallery = change(readFileSync(join(dist, 'index.html'), 'utf8'), /<a href="(score|bench)\/">.*?<\/a>/g, '')
 if (url) {
@@ -63,10 +68,24 @@ for (const path of readdirSync(join(out, 'docs'), { recursive: true }).filter((f
 }
 
 /** The function names are only for a trap report. Without them the file is 6% smaller. */
-const program = (game) => execFileSync(strip, ['--strip-all', join(dist, game, 'game.wasm'), '-o', join(out, game, 'game.wasm')])
+function program(game) {
+  const from = join(dist, game, 'game.wasm'), to = join(out, game, 'game.wasm')
+  if (names) return cpSync(from, to)
+  execFileSync(strip, ['--strip-all', from, '-o', to])
+  writeFileSync(join(top, 'names', `${game}.json`), JSON.stringify(functionNames(readFileSync(from))))
+}
 const assets = (game) => { const from = join(dist, game, 'assets'); if (existsSync(from)) cpSync(from, join(out, game, 'assets'), { recursive: true }) }
 
-for (const game of games) {
+/** The games of an earlier copy, byte for byte. Nobody has the names of their functions here, and the list says so. */
+function keep(from) {
+  for (const part of [...games, 'host']) {
+    if (!existsSync(join(from, part))) throw Error(`pack: ${from} has no ${part}`)
+    cpSync(join(from, part), join(out, part), { recursive: true })
+  }
+  writeFileSync(join(top, 'names/kept.json'), JSON.stringify(games))
+}
+if (kept) keep(kept)
+else for (const game of games) {
   const edits = list.some(({ id, open }) => id === game && open === '?edit')
   const from = join(dist, game), to = join(out, game)
   mkdirSync(to)
@@ -85,13 +104,20 @@ for (const game of games) {
   }
 }
 
-// The live pieces of the gallery page. One program has all of them, and each piece has its still pictures.
-mkdirSync(join(out, 'live'))
-program('live')
+// The live pieces of the gallery page. Two programs have all of them, and each piece has its still pictures.
+for (const pieces of ['live', 'systems']) { mkdirSync(join(out, pieces)); program(pieces) }
 // Their own pictures only: `dist/` also has the files of the games that they need.
-for (const piece of ['drop', 'head', 'leap']) cpSync(join(root, 'games', piece, 'assets'), join(out, piece, 'assets'), { recursive: true })
-const mount = join(out, 'drop/assets/mount.js')
-writeFileSync(mount, change(readFileSync(mount, 'utf8'), /from '\.\.\/(gpu|wasm)\.js'/g, "from '../../host/$1.js'"))
+for (const piece of ['drop', 'head', 'leap', 'clot', 'vial']) cpSync(join(root, 'games', piece, 'assets'), join(out, piece, 'assets'), { recursive: true })
+// They need two files of the host. Beside games of an earlier copy, they get their own, because the host of those games stays as it is.
+const mount = join(out, 'drop/assets/mount.js'), part = kept ? 'live' : 'host'
+writeFileSync(mount, change(readFileSync(mount, 'utf8'), /from '\.\.\/(gpu|wasm)\.js'/g, `from '../../${part}/$1.js'`))
+if (kept) for (const list = ['gpu.js', 'wasm.js'], done = new Set(); list.length;) {
+  const file = list.pop(), text = readFileSync(join(root, 'host', file), 'utf8')
+  if (done.has(file)) continue
+  done.add(file)
+  writeFileSync(join(out, part, file), text)
+  list.push(...[...text.matchAll(/(?:from|import) ?\(?'\.\/([^']+)'/g)].map((m) => m[1]))
+}
 
 // A host gives this page for each wrong address, at any depth. So its link is a full address.
 if (url) writeFileSync(join(out, '404.html'), `<!doctype html>
@@ -141,5 +167,6 @@ const small = (f) => /\.(webp|mp4|png|jpg)$/.test(f) ? raw(f) : gzipSync(readFil
 const kb = (list) => `${Math.round(sum(list, raw) / 1000)} kB, ${Math.round(sum(list, small) / 1000)} kB with gzip`
 const inside = (dir) => files.filter((f) => f.startsWith(join(out, dir) + '/'))
 console.log(`${relative(root, out)}/: ${games.length} games, ${files.length} files, ${kb(files)}`)
+if (!names) console.log(`.build/pack/names/: the function names for tools/names. Keep them with this copy`)
 console.log(`nullblood.zip: ${Math.round(raw(join(top, 'nullblood.zip')) / 1000)} kB`)
 console.log(`first game (${games[0]} and the host): ${kb([...inside('host'), ...inside(games[0])])}`)

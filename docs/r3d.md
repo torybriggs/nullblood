@@ -24,7 +24,7 @@ s.sky = nullblood.r3d.Sky { clouds: 0.4 }
 s.fog = nullblood.r3d.Fog { density: 0.01 }
 s.lights.push(nullblood.r3d.Light { at, color, power: 9.0, range: 8.0 })                 // at most 64
 s.draw(mut gpu)                                                                      // `resize` on a new canvas size
-s.draw_extra(mut gpu, nullblood.r3d.skin_part)                                           // in its place with a skin. A dense mesh needs `dense_part`, and probes `probe_part`. For more than one: `engine/r3d/extra.blood`
+s.draw_extra(mut gpu, nullblood.r3d.skin_part)                                           // in its place with a skin. A dense mesh needs `dense_part`, probes `probe_part`, guises `guise_part`, and glass `behind_part`. For more than one: `engine/r3d/extra.blood`
 ```
 
 ## All fields
@@ -343,8 +343,8 @@ clusters for the camera and for each shadow map. The cost follows the pixels and
 
 ## Parts that a game names
 
-Dense meshes, skins and probes are not in the download of a game that does not name them. `Scene.draw` stops a scene
-that has one of them. Use `s.draw_extra(mut gpu, ..)` with `nullblood.r3d.dense_part`, `skin_part` or `probe_part`.
+Dense meshes, skins, guises, probes and glass that reads the picture are not in the download of a game that does not name them. `Scene.draw` stops a scene
+that has one of them. Use `s.draw_extra(mut gpu, ..)` with `nullblood.r3d.dense_part`, `skin_part`, `guise_part`, `probe_part` or `behind_part`.
 `draw_with`, `draw_own` and `draw_post` take the parts as their last argument: `nullblood.r3d.no_part` for none.
 `engine/r3d/extra.blood` shows how to name two parts and how to add one.
 

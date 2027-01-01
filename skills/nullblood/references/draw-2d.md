@@ -281,6 +281,7 @@ p.c.ungroup()
 - A character, a prop or a scene with light and shade from code: `draw-sprites.md`.
 - `atlas.paint(w, h) { x, y => color }` in `open` makes a sprite from code. x and y go from -1 to 1. `c.sprite(image, x, y, w, h, style)` draws it.
 - A sprite from a file, and a sheet that plays: `assets.md`, "Sprites and sheets in 2D".
+- A hit flash, an outline, a sprite that burns away, team colors or your own WGSL on a sprite: `sprite-guises.md`.
 - For hundreds of sprites use `c.crowd(...)`, and for a grid `c.tiles(map, style)`. For light from each pixel use `Radiance`
   (`games/smelt/picture.blood`). For a million particles use `nullblood.fx` (`engine/fx/README.md`).
 - Coins, flames, dust, sparks, smoke, rain and confetti are ready, one call each: `effects.md`, "In a 2D game".

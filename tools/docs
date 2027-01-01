@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Make the pages of the documentation, dist/docs/, from the Markdown of the repository: tools/docs [another folder]
 // docs/pages.json has the list: the groups, and for each page its address, title, one line and source. The source stays the only text.
-// `intro` is a text for a person above a guide that is for agents. `parts` takes only these `##` parts of the source. A group can have a `text` too.
+// `intro` is a text for a person above a guide that is for agents. `parts` takes only these `##` parts of the source. A source can have more than one page. A group can have a `text` too.
 // A link to a file with a page goes to the page, and each other file of the repository goes to GitHub, also a part that the page leaves out. A link to nothing is a fault.
 // The name of a guide in the text, such as `levels.md`, becomes a link with the title of its page. A name of nothing is a fault.
 // The pages have no framework and work without JavaScript. The search needs it: dist/docs/search.json has the titles, the parts and the words of each part.
@@ -28,6 +28,12 @@ function source({ file, parts }) {
   if (!parts) return text
   const all = text.split(/^(?=## )/m)
   return parts.map((name) => all.find((part) => part.startsWith(`## ${name}\n`)) ?? (() => { throw Error(`no part "${name}"`) })()).join('')
+}
+
+/** A document on more than one page must have each of its parts on a page, or a new part is on none. */
+for (const [file, list] of Map.groupBy(pages, (p) => p.file)) if (list.length > 1) {
+  const left = [...read(file).matchAll(/^## (.+)$/gm)].map(([, name]) => name).filter((name) => !list.some((p) => p.parts.includes(name)))
+  if (left.length) throw Error(`docs/pages.json: no page has the part "${left[0]}" of ${file}`)
 }
 
 /** If a document has the heading of this link. */
@@ -64,7 +70,8 @@ function make(page, i) {
   const link = (target) => {
     if (/^https?:/.test(target)) return target
     const [path, id] = target.split('#'), file = path ? relative(root, join(root, here, path)) : page.file
-    const other = path ? pages.find((p) => p.file === file) : page
+    // A source can have more than one page, each with its own parts. Then a link goes to the page that has the part, or to the first one.
+    const same = pages.filter((p) => p.file === file), other = (id && same.find((p) => partOf(source(p), id))) ?? (path ? same[0] : page)
     if (other && !(id && other.parts && partOf(read(file), id) && !partOf(source(other), id))) return (other === page ? '' : to(other)) + (id ? `#${id}` : '')
     if (!existsSync(join(root, file))) throw Error(`no file for the link ${target}`)
     return `${address}/${statSync(join(root, file)).isDirectory() ? 'tree' : 'blob'}/main/${file}${id ? `#${id}` : ''}`
@@ -111,11 +118,13 @@ function make(page, i) {
 }
 
 /** One row for each page and each of its parts: the address, the title, the name of the part, and each word of its text one time. `world.blood` is one word more. */
-function index({ id, title, html, heads }) {
+function index({ id, title, text, intro, group, html, heads }) {
   const words = (part) => [...new Set(part.replace(/<\/?(?:a|b|code|i|span|wbr)\b[^>]*>/g, '').replace(/<[^>]*>|&\w+;/g, ' ').toLowerCase().match(/[\w-]+(?:\.\w+)+|[a-z_]\w+/g)?.flatMap((word) => [word, ...word.includes('.') ? word.match(/[a-z_]\w+/g) ?? [] : []]) ?? [])]
   const [start, ...parts] = html.split(/<h[1-4] id=".*?<\/h[1-4]>/)
-  const row = (h, i) => h.level === 1 ? [id, title, '', words(parts[i])] : [`${id}#${h.id}`, title, h.text, words(parts[i])]
-  return [...heads[0]?.level === 1 ? [] : [[id, title, '', words(start)]], ...heads.map(row)]
+  // The names of the systems, such as Platelet, are in the group and the texts for a person: the search finds the page with them too.
+  const first = (html) => words(safe(`${group.group} ${group.text ?? ''} ${text} ${intro ?? ''} `.replace(/\]\([^)]*\)/g, ' ')) + html)
+  const row = (h, i) => h.level === 1 ? [id, title, '', first(parts[i])] : [`${id}#${h.id}`, title, h.text, words(parts[i])]
+  return [...heads[0]?.level === 1 ? [] : [[id, title, '', first(start)]], ...heads.map(row)]
 }
 
 // It empties the folder, so it takes only its own or an empty one.

@@ -1,0 +1,139 @@
+/// What the processor knows about a form. `form_proof.blood` tests on the GPU that the things come to their places.
+namespace nullblood.fx
+
+priv const HOLDS: Puff = Puff { life: 100.0, vary: 0.0, home: 5.0 }
+priv const HERE: Source = Source { at: math.Vec3.ZERO }
+
+/// The place of the first thing of a crowd, as `home_of` reads it.
+priv fn first_place(crowds: [f32], i: u64) -> f32 { crowds[i * CROWD + 35] }
+
+priv fn formed(places: u32) -> Calls {
+    let e = Calls { pool: 4096, places }
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e
+}
+
+test "a place turns Z to its normal and Y to its upper end, also when they are opposite or parallel" {
+    let axes = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z, math.Vec3.new(1.0, -2.0, 0.5)]
+    for a in axes {
+        for s in [1.0f32, -1.0] {
+            let n = a.scale(s)
+            for up in axes {
+                let q = Home { at: math.Vec3.ZERO, normal: n, up }.turn()
+                let unit = n.normalize_or_zero()
+                assert q.mul_vec3(math.Vec3.Z).distance(unit) < 0.001
+                let flat = up.sub(unit.scale(up.dot(unit)))
+                if flat.length() > 0.01 { assert q.mul_vec3(math.Vec3.Y).distance(flat.normalize_or_zero()) < 0.002 }
+            }
+        }
+    }
+    // A normal of 0 is no fault.
+    assert Home { at: math.Vec3.ZERO, normal: math.Vec3.ZERO }.turn().mul_vec3(math.Vec3.Z).distance(math.Vec3.Z) < 0.001
+}
+
+test "a place has 8 words, and too large values stay in their part" {
+    let words: Vec<u32> = []
+    Home { at: math.Vec3.new(1.0, 2.0, 3.0), size: 1.5, tint: math.Vec3.new(1.0, 0.0, 9.0), metal: 1.0, late: 30.0, under: 2.0 }.pack(mut words)
+    assert words.len() == HOME
+    assert words[0] == 1.0f32.to_bits() && words[2] == 3.0f32.to_bits() && words[3] == 1.5f32.to_bits()
+    // The turn that changes nothing: 0, 0, 0, 1.
+    assert words[4] == 0 && words[5] == 0x7fff0000
+    assert words[6] == 0xffff00ff && words[7] >> 16 == 0xffff && (words[7] & 0xffff).to_i32() - 32768 <= 1
+}
+
+test "a burst starts at the first place, and a flow goes on where it was and then starts again" {
+    let e = formed(10)
+    e.burst(HOLDS, HERE, 25)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    let _ = e.pack(0, mut kinds, mut crowds)
+    // More things than places: the shader counts on and starts again.
+    assert first_place(crowds, 0) == 1.0 && crowds[19].to_bits() == 25 && kinds[51] == 5.0
+
+    let e = formed(10)
+    let next: Option<f32> = .None
+    for i in 1..200 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO)
+        e.flow(HOLDS, HERE, 30.0)
+        let _ = e.pack(0, mut kinds, mut crowds)
+        for c in 0..crowds.len() / CROWD {
+            if c > 0 { assert first_place(crowds, c) == (next ?? 0.0) }
+            next = .Some(((first_place(crowds, c).to_u32() - 1 + crowds[c * CROWD + 19].to_bits()) % 10 + 1).to_f32())
+        }
+    }
+    assert crowds.len() > CROWD * 3
+}
+
+test "`lies` says that the things are already there" {
+    let e = formed(10)
+    e.burst(HOLDS, Source { lies: true, ..HERE }, 10)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    let _ = e.pack(0, mut kinds, mut crowds)
+    assert first_place(crowds, 0) == -1.0
+}
+
+test "quality and less motion make no holes in a form" {
+    let e = formed(10)
+    e.share = 0.4
+    e.burst(HOLDS, HERE, 10)
+    e.burst(Puff { home: 0.0, ..HOLDS }, HERE, 10)
+    assert e.crowds[0].count == 10 && e.crowds[1].count == 4
+    for i in 1..61 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO)
+        e.flow(HOLDS, HERE, 60.0)
+    }
+    assert e.things() >= 73
+}
+
+test "a thing with `home` and no form is a fault, and one with a form is not" {
+    let e = formed(0)
+    e.burst(Puff { noise: 1.0 }, HERE, 1)
+    assert !e.homeless
+    e.burst(HOLDS, HERE, 1)
+    assert e.homeless
+    let e = formed(1)
+    e.burst(HOLDS, HERE, 1)
+    assert !e.homeless && e.lost == 0
+    // With no pool it is lost, as each thing with a state, and `Effects.ready` stops the game.
+    let e = Calls { places: 1 }
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(HOLDS, HERE, 3)
+    assert e.lost == 3 && !e.homeless
+}
+
+test "a child has no place" {
+    let e = formed(5)
+    let child = Child { kind: e.child(HOLDS), count: 1 }
+    e.burst(Puff { child }, HERE, 1)
+    assert e.homeless
+}
+
+test "a plate without its code is a fault" {
+    let e = formed(5)
+    e.burst(Puff {}, HERE, 1)
+    assert !e.bare
+    for cell in [PLATE, METAL_PLATE] {
+        for plates in [false, true] {
+            let e = Calls { plates }
+            let _ = e.begin(1.0, math.Vec3.ZERO)
+            e.burst(Puff { cell }, HERE, 1)
+            assert e.bare == !plates
+        }
+    }
+}
+
+test "the shaders have the code of a form only with `forms`, and that of plates only with `plates` or `forms`" {
+    let code = "$PLACE_CODE$STEP_CODE$AIR_CODE"
+    for (parts, plate, form) in [(Parts {}, false, false), (plates(), true, false), (forms(5), true, true)] {
+        let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+        let h = Homes.open(mut gpu, parts.places)
+        let full = parts.pixels(parts.things(code, 7, "beat.places"))
+        assert full.contains("fn plate_of") == plate && full.contains("fn plate(") == plate
+        assert full.contains("fn home_of") == form && full.contains("@binding(7) var<storage, read> homes") == form
+        // Each mark has its place in the shaders, and none stays.
+        assert !full.contains("HOME_") && !full.contains("//PLATE_")
+        let (slots, binds): (Vec<nullblood.gfx.Slot>, Vec<nullblood.gfx.Bind>) = ([], [])
+        h.slot(7, mut slots)
+        h.bind(7, mut binds)
+        assert slots.len() == binds.len() && slots.is_empty() != form
+    }
+}

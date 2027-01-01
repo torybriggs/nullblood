@@ -1,0 +1,215 @@
+/// The shader of the guises. The look (`fn sprite(in: SpriteIn) -> vec4f`) stands before it, so an error has the line of the game's own text.
+/// The comments are in Blood, because a comment in WGSL goes into the download.
+namespace nullblood.r2d
+
+/// `Canvas.guise` writes the values into `points`, and word 8 of the sprite has their place.
+///
+/// - The quad is larger than the sprite: the outline, the wave and one large pixel need room. Outside the picture all is clear, because
+///   the atlas repeats the border texels there.
+/// - `picture(uv)` is the picture with its new colors. It changes each of the four texels before it mixes them, so a border between two
+///   colors gives no third one.
+/// - The wave goes up from the feet, so the head follows the body. It bends the picture: a row turns as its place on the curve does, and does
+///   not only slide. With large pixels the rows slide, because a pixel cannot turn.
+/// - The order: wave and pixels move the point. Then come the new colors, the look, the light, the silhouette, the flash, the fire and the outline.
+/// - A color between two old ones becomes a color between the two new ones, and its shade stays.
+/// - The fire goes from dark over a deep red and `edge_color` to a thin rim with more of its weak channels: yellow for orange, cyan for blue.
+///   Much more light than 1 would make the rim pink in the tone curve.
+/// - The outline is there where the picture is near, in 12 directions and two distances. A thin line needs fewer.
+///   With large pixels it is in 4, so its corners stay open. It counts the alpha of the picture and not that of `fill`: a ghost stays clear inside.
+///   While the sprite burns, the line goes around what is left.
+/// - `left` is above 0 where the fire was not yet. Its pattern stands still, because a hole does not close again. Only the color of the rim moves.
+/// - Large pixels begin at the corner of the sprite, so they lie on the texels of the art.
+const GUISE_CODE: str = r"
+struct SpriteIn { color: vec4f, uv: vec2f, size: vec2f, place: vec2f, time: f32 }
+struct Dressed {
+    @builtin(position) clip: vec4f,
+    @location(0) p: vec2f,
+    @location(1) @interpolate(flat) id: u32,
+    @location(2) @interpolate(flat) ext: vec2f,
+    @location(3) @interpolate(flat) px: f32,
+}
+var<private> values: array<vec4f, 4>;
+var<private> image_at: vec4f;
+var<private> image_lod: f32;
+var<private> new_colors: vec2f;
+var<private> rest: vec4f;
+
+fn chance(p: vec2f) -> f32 {
+    var h = bitcast<vec2u>(vec2i(floor(p))) * vec2u(1597334677u, 3812015801u);
+    var n = (h.x ^ h.y) * 1597334677u;
+    n = (n ^ (n >> 15u)) * 2246822519u;
+    return f32((n ^ (n >> 13u)) >> 8u) / 16777216.0;
+}
+fn cloud(p: vec2f) -> f32 {
+    let i = floor(p); let f = p - i; let u = f * f * (3 - 2 * f);
+    return mix(mix(chance(i), chance(i + vec2f(1, 0)), u.x), mix(chance(i + vec2f(0, 1)), chance(i + vec2f(1, 1)), u.x), u.y);
+}
+fn clouds(p: vec2f) -> f32 { return cloud(p) * 0.6 + cloud(p * 2.07 + 13.7) * 0.27 + cloud(p * 4.13 + 31.1) * 0.13; }
+
+fn four(at: u32) -> vec4f { return vec4f(points[at], points[at + 1]); }
+
+fn new_color(c: vec3f) -> vec3f {
+    let at = u32(new_colors.x);
+    let n = u32(abs(new_colors.y));
+    let see = sqrt(max(c, vec3f(0)));
+    if new_colors.y > 0 {
+        let t = clamp(sqrt(dot(c, vec3f(0.3, 0.6, 0.1))), 0, 1) * f32(n - 1);
+        let i = min(u32(t), n - 1);
+        return mix(four(at + i * 2).rgb, four(at + min(i + 1, n - 1) * 2).rgb, t - f32(i));
+    }
+    let near = points[at + 1].y;
+    var best = 1e9;
+    var sum = vec3f(0);
+    var all = vec2f(0);
+    for (var i = 0u; i < n; i++) {
+        let old = four(at + i * 4).rgb;
+        let far = max(distance(see, sqrt(old)), 1e-3);
+        let w = 1 / (far * far * far * far);
+        best = min(best, far);
+        sum += four(at + i * 4 + 2).rgb * w;
+        all += vec2f(dot(old, vec3f(1)) + 0.02, 1) * w;
+    }
+    return mix(sum * ((dot(c, vec3f(1)) + 0.02) / all.x), c, smoothstep(near * 0.7, near, best));
+}
+
+fn texel_of(uv: vec2f) -> vec2f {
+    let inner = 0.5 * exp2(ceil(min(image_lod, 3)));
+    return clamp(image_at.xy + uv * image_at.zw, image_at.xy + inner, image_at.xy + image_at.zw - inner);
+}
+fn old_picture(uv: vec2f) -> vec4f {
+    if any(uv < vec2f(0)) || any(uv > vec2f(1)) { return vec4f(0); }
+    return textureSampleLevel(atlas, smooth_sampler, texel_of(uv) / vec2f(textureDimensions(atlas)), image_lod);
+}
+fn picture(uv: vec2f) -> vec4f {
+    if new_colors.y == 0 { return old_picture(uv); }
+    if any(uv < vec2f(0)) || any(uv > vec2f(1)) { return vec4f(0); }
+    let t = texel_of(uv);
+    let level = u32(clamp(image_lod + 0.5, 0, 3));
+    let q = t / exp2(f32(level)) - 0.5;
+    let first = floor(q);
+    let f = q - first;
+    var sum = vec4f(0);
+    for (var i = 0u; i < 4; i++) {
+        let o = vec2f(f32(i & 1), f32(i >> 1));
+        let c = textureLoad(atlas, vec2u(max(first + o, vec2f(0))), level);
+        let w = abs(1 - o - f);
+        sum += vec4f(mix(c.rgb, new_color(c.rgb), rest.y), c.a) * (w.x * w.y);
+    }
+    return sum;
+}
+
+@vertex fn vs_guise(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Dressed {
+    let i = insts[id];
+    let ext = unpack2x16float(i.ext);
+    let ax = unpack2x16float(i.ax);
+    let by = unpack2x16float(i.by);
+    let px = layer.px * sqrt(abs(ax.x * by.y - ax.y * by.x));
+    let wave = points[(i.fade.x & 0xffffff) + 9];
+    let more = four((i.fade.x & 0xffffff) + 10);
+    let p = vec2f(f32((v & 1) * 2) - 1, f32((v >> 1) * 2) - 1) * (ext + 1 / px + abs(more.z) + more.y + abs(wave.x) * vec2f(1, (5 / wave.y + 1 / ext.y) * ext.x));
+    let w = i.pos + ax * p.x + by * p.y;
+    return Dressed(vec4f(layer.m.xy * w.x + layer.m.zw * w.y + layer.t, 0, 1), p, id, ext, px);
+}
+
+fn uv_of(p: vec2f, ext: vec2f) -> vec2f { return vec2f(p.x, -p.y * layer.up) / ext * 0.5 + 0.5; }
+
+fn left(at: vec2f, k: f32, gone: f32, wide: f32, px: f32) -> f32 {
+    if gone > 0.9999 { return -1e9; }
+    let q = at * k + 17 + rest.x * vec2f(7.3, 3.1);
+    var n = cloud(q) * 0.6 + cloud(q * 2.07 + 13.7) * 0.27 + 0.065;
+    if px > k * 6 { n += cloud(q * 4.13 + 31.1) * 0.13 - 0.065; }
+    return clamp((n - 0.2) * 1.67, 0, 1) - gone * (1 + wide) + wide;
+}
+
+@fragment fn fs_guise(v: Dressed) -> @location(0) vec4f {
+    let i = insts[v.id];
+    let g = i.fade.x & 0xffffff;
+    let flash = four(g);
+    let silhouette = four(g + 2);
+    let line = four(g + 4);
+    let burn = four(g + 6);
+    let edge = points[g + 8];
+    let wave = points[g + 9];
+    let more = four(g + 10);
+    new_colors = points[g + 12];
+    rest = four(g + 13);
+    if (i.fade.x >> 24) > 1 { for (var n = 0u; n < 4; n++) { values[n] = four(g + 15 + n * 2); } }
+
+    var p = v.p;
+    let block = more.y;
+    if block > 0 {
+        p = (floor((p + v.ext) / block) + 0.5) * block - v.ext;
+    }
+    let still = p;
+    if wave.x != 0 {
+        let turn = 6.2831853 / wave.y;
+        let a = more.x * 6.2831853 - p.y * layer.up * turn;
+        let high = 1 - uv_of(p, v.ext).y;
+        let most = mix(1, high * high, rest.z);
+        let b = a * 0.53 + more.x * 2.1;
+        let far = wave.x * most * (sin(a) * 0.75 + sin(b) * 0.25);
+        if block > 0 { p.x += round(far / block) * block; } else {
+            p.x += far;
+            let lean = wave.x * (most * turn * -(cos(a) * 0.75 + cos(b) * 0.1325) + rest.z * high / v.ext.y * (sin(a) * 0.75 + sin(b) * 0.25));
+            p.y -= p.x * lean * layer.up;
+        }
+    }
+    let size = vec2f(f32(i.p.y & 0xffff), f32(i.p.y >> 16));
+    image_at = vec4f(f32(i.p.x & 0xffff), f32(i.p.x >> 16), size);
+    image_lod = log2(max(size.x / (2 * v.ext.x) * max(1 / v.px, block), 1));
+
+    let uv = uv_of(p, v.ext);
+    var c = picture(uv);
+    if block == 0 { c.a *= border(p * v.px, v.ext * v.px); } else { c.a = step(0.5, c.a); }
+    let body = c.a;
+    c *= color(i.fill);
+    let axes = vec4f(unpack2x16float(i.ax), unpack2x16float(i.by));
+    c = sprite(SpriteIn(c, uv, 2 * v.ext, i.pos + axes.xy * still.x + axes.zw * still.y, more.x));
+    if (i.bits & 0x80) != 0 {
+        let texel = 1 / f32(textureDimensions(atlas).x);
+        var m: Image;
+        m.clip = v.clip;
+        m.axes = vec4f(axes.xy, axes.zw * layer.up) * unpack2x16float(i.line).x;
+        m.look = vec4f(image_lod, exp2(image_lod) * texel, 1, 0);
+        c = vec4f(c.rgb * light_on(m, (image_at.xy + clamp(uv, vec2f(0), vec2f(1)) * size) * texel), c.a);
+    }
+    c = vec4f(mix(c.rgb, silhouette.rgb, silhouette.a), c.a * mix(1, more.w, silhouette.a));
+    c = vec4f(mix(c.rgb, color(i.edge).rgb, unpack2x16float(i.bits).y), c.a);
+    c = vec4f(mix(c.rgb, flash.rgb, flash.a), c.a);
+
+    let k = edge.y * 2.5 / max(v.ext.x, v.ext.y);
+    let wide = 0.02 + 0.45 * edge.x;
+    let soft = select(v.px / k * 0.6, 1e6, block > 0);
+    var whole = 1.0;
+    if burn.a > 0 && c.a > 0 {
+        let far = left(still, k, burn.a, wide, v.px);
+        whole = clamp(far * soft + 0.5, 0, 1);
+        var hot = 1 - far / wide;
+        if hot > 0 && more.x != 0 { hot += (cloud(still * k * 3.5 - vec2f(0, layer.up * more.x * 5)) - 0.5) * 0.6 * smoothstep(0, 0.3, hot); }
+        hot = clamp(hot, 0, 1);
+        let top = max(max(burn.r, max(burn.g, burn.b)), 1e-3);
+        let hue = burn.rgb / top;
+        let bright = hue * (2 - hue);
+        let fire = top * mix(hue * mix(hue, vec3f(1), smoothstep(0.35, 0.6, hot)), bright * (2 - bright) * 1.15, smoothstep(0.55, 0.95, hot));
+        c = vec4f(mix(c.rgb * (1 - smoothstep(0, 0.4, hot)), fire, smoothstep(0.35, 0.6, hot)), c.a);
+    }
+    var out = vec4f(c.rgb, 1) * (c.a * whole);
+    if more.z > 0 && body * whole < 1 {
+        var near = 0.0;
+        let thick = more.z * v.px;
+        let ways = select(select(12, 8, thick < 3), 4, block > 0);
+        for (var n = 0; n < ways && near < 0.99; n++) {
+            let a = f32(n) * 6.2831853 / f32(ways);
+            let way = vec2f(cos(a), sin(a)) * more.z;
+            for (var half = 1.0; half > 0.4; half -= select(1.0, 0.5, thick > 4)) {
+                var a = old_picture(uv_of(p + way * half, v.ext)).a;
+                if burn.a > 0 && a > near { a *= clamp(left(still + way * half, k, burn.a, wide, v.px) * soft + 0.5, 0, 1); }
+                near = max(near, a);
+            }
+        }
+        if block > 0 { near = step(0.5, near); }
+        out += vec4f(line.rgb, 1) * (near * line.a * (1 - max(body, c.a) * whole) * color(i.fill).a);
+    }
+    return vec4f(out.rgb, out.a * (1 - f32((i.bits >> 6) & 1)));
+}
+"

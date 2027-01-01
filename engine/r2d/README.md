@@ -16,6 +16,7 @@ c.round_rect(x, y, w, h, r, nullblood.r2d.Style { fill: STONE, lit: true, bevel:
 c.circle(x, y, r, nullblood.r2d.Style.neon(GOLD.times(2.0), 20.0))        // more than 1 blooms
 c.push(x, y, turn, squash, stretch); c.polygon([..], style); c.pop()  // also ellipse ring arc line taper ngon star path
 c.sprite(coin, x, y, w, h, nullblood.r2d.Style { flash: 0.5, edge: WHITE })
+c.sprite(hero, x, y, w, h, nullblood.r2d.Style { guise: hurt })           // hurt = c.guise(Guise { flash: 1.0, outline: 1.0 }): flash, outline, fire, colors, own WGSL: `guise.blood`
 c.crowd(mut gpu, w.bullets, [nullblood.r2d.Look { image: coin, ink: GOLD.ink() }], .Add)   // very many sprites
 c.plate(far, x, y, w, h, nullblood.r2d.Style {}, past: 24.0)              // a painting from c.load_plate, behind the game. In the HUD: a card, `round: 16.0`
 c.light(nullblood.r2d.Light { x, y, radius: 250.0, size: 4.0, height: 32.0, color: GOLD.times(2.0) })

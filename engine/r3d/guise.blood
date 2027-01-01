@@ -1,0 +1,644 @@
+/// What a thing wears for a time: a flash, frost, water, snow, stone, a shield. A guise is an effect that one object wears
+/// for a time. It lies over each look, on own meshes, skins and models from files, and the look stays as it is below.
+///
+///     s.open_guises(mut gpu)                                                    // One time, in `open`.
+///     let cold = s.guise(nullblood.r3d.Guise { frost: 0.8 })
+///     let g = s.place(ball, nullblood.r3d.Instance { guise: cold })
+///     s.set_guise(cold, nullblood.r3d.Guise { frost: 0.8, flash: hurt })          // In any frame. No shader compiles.
+///     s.draw_extra(mut gpu, nullblood.r3d.guise_part)                           // In `draw`, in place of `s.draw(mut gpu)`.
+///
+/// Many things can have one guise. For `dissolve`, `fade` and a hologram with gaps, first call `s.can_dissolve(look)` for their look.
+/// A scene that does not open guises has none of this in its shaders.
+namespace nullblood.r3d
+
+/// All amounts go from 0 to 1, and all of them can be on at the same time. Colors are light, as `glow` of a material, so they can be above 1.
+@derive(Copy)
+pub struct Guise {
+    /// Multiplies the color, also above 1.
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// One flat color, for a hit.
+    pub flash: f32 = 0.0
+    pub flash_color: math.Vec3 = math.Vec3 { x: 7.0, y: 6.6, z: 6.0 }
+    /// Light at the outline, as from a lamp behind it.
+    pub rim: f32 = 0.0
+    pub rim_color: math.Vec3 = math.Vec3 { x: 0.5, y: 1.6, z: 4.0 }
+    /// Ice crystals that grow over it.
+    pub frost: f32 = 0.0
+    /// Dark and glossy, with drops that run down.
+    pub wet: f32 = 0.0
+    /// Snow on the parts that look up.
+    pub snow: f32 = 0.0
+    /// Fire in the cracks of a dark crust.
+    pub heat: f32 = 0.0
+    /// Turns to stone.
+    pub stone: f32 = 0.0
+    pub hologram: f32 = 0.0
+    pub hologram_color: math.Vec3 = math.Vec3 { x: 0.06, y: 1.5, z: 3.0 }
+    /// A net of light. `strike` makes a ring in it. For a dome around a thing, give a larger mesh the look `clear_look`.
+    pub shield: f32 = 0.0
+    pub shield_color: math.Vec3 = math.Vec3 { x: 0.14, y: 0.95, z: 4.0 }
+    /// The height of a flat floor below the shield, in the world: the shield is brighter there. At quality 2 and 3 it finds all things by itself.
+    pub ground: f32 = -1000000.0
+    /// It burns away: 0 is whole, 1 is gone.
+    pub dissolve: f32 = 0.0
+    /// Where the fire starts, in the world, and how far it goes until `dissolve` is 1: the feet and the height of a figure, or the place of a hit.
+    /// With `reach` 0 it starts in many places.
+    pub from: math.Vec3 = math.Vec3.ZERO
+    pub reach: f32 = 0.0
+    pub edge_color: math.Vec3 = math.Vec3 { x: 9.0, y: 2.0, z: 0.16 }
+    /// How wide the bright edge is, 0 to 1.
+    pub edge: f32 = 0.25
+    /// The camera looks through it, in a fine grid: 1 is not there.
+    pub fade: f32 = 0.0
+    /// How large the patterns are. 1 fits a person, 0.2 a cup and 5 a house.
+    pub size: f32 = 1.0
+    /// The place of a hit in the world and its age in seconds. Below 0: no hit.
+    hits: [math.Vec4; 3] = [NO_HIT; 3]
+}
+
+const NO_HIT: math.Vec4 = math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: -1.0 }
+/// A ring in the shield is gone after this time.
+const HIT_SECONDS: f32 = 2.5
+
+@derive(Copy, Eq)
+pub struct GuiseId { index: u32 }
+pub const NO_GUISE: GuiseId = GuiseId { index: 0 }
+
+/// `GuiseId.index` has 8 bits in an instance, above the 24 bits of `seed`.
+const MOST_GUISES: u32 = 255
+const GUISE_FLOATS: u32 = 52
+/// The place of `motion` in the empty guise.
+const GUISE_MOTION: u64 = 42
+const GUISE_SHIFT: u32 = 24
+
+struct GuiseList {
+    /// The number of guises in the shaders with the empty one. 0: the scene has no guises.
+    room: u32 = 0
+    data: Numbers = Numbers {}
+    /// The guise needs holes.
+    holes: Vec<bool> = []
+    /// Some guise has a shield, which reads the depth.
+    shields: bool = false
+    /// Looks that came after `Models.can_dissolve`. The part makes their shaders for holes, so `Models` does not load that code.
+    later: Vec<Look> = []
+    /// The part ran for this draw call. Each call needs it, and `lost` says so.
+    named: bool = false
+    lost: str = ""
+}
+
+/// Starts a ring in the shield at a place in the world. The three newest rings show.
+pub fn Guise.strike(mut e: Guise, at: math.Vec3) {
+    e.hits[2] = e.hits[1]
+    e.hits[1] = e.hits[0]
+    e.hits[0] = math.Vec4.new(at.x, at.y, at.z, 0.0)
+}
+
+/// Moves the rings of the shield by `dt` seconds.
+pub fn Guise.tick(mut e: Guise, dt: f32) {
+    for i in 0..3 { if e.hits[i].w >= 0.0 { e.hits[i].w = if e.hits[i].w + dt > HIT_SECONDS { -1.0 } else { e.hits[i].w + dt } } }
+}
+
+/// True if the solid thing has places with nothing.
+fn Guise.has_holes(e: Guise) -> bool { e.dissolve > 0.0 || e.fade > 0.0 || e.hologram > 0.0 }
+
+/// Lets the instances of this scene have guises. `most`: how many different ones at a time, 255 or less. Call it one time in `open`: it
+/// makes the shaders of all looks longer, so a scene without guises does not call it.
+pub fn Scene.open_guises(mut s: Scene, mut gpu: nullblood.gfx.Gpu, most: u32 = 32) {
+    if s.guises.room > 0 { return }
+    s.guises.room = std.num.clamp(most, 1, MOST_GUISES) + 1
+    s.guises.lost = missing("guises", "guise_part")
+    let _ = s.guises.add(Guise {})
+    // The thing wears its guise after the code of its look. The light of a pixel comes after that.
+    let wear = "$LOOK_CALL\n    if (guise_of(i) > 0) { guise_dress(extra_data.guises[guise_of(i)], i, in, 1, FLAT_LIGHT, &s); }"
+    s.edit("", "$WGSL_GUISE$WGSL_DRESS".replace("GUISE_ROOM", "${s.guises.room}"))
+    s.edit("", WGSL_LUMPS)
+    s.edit("GUISE_GLASS", "1", 0, HAS_FADE)
+    s.edit("GUISE_INSIDE", "false", 0, HAS_FADE)
+    s.edit(LOOK_CALL, wear.replace("FLAT_LIGHT", "false"), 0, HAS_PLAIN)
+    s.edit(LOOK_CALL, wear.replace("FLAT_LIGHT", "true"), HAS_PLAIN)
+    s.edit(AIR_CALL, "var air = glow_of(look_of(i), in);\n    if (guise_of(i) > 0) { air = dress_air(i, in, air); }")
+    s.edit("", DRESS_AIR, HAS_AIR)
+    s.edit("", DEPTH_MAP, HAS_DEPTH)
+    s.edit("", SHIELD_TOUCH, HAS_DEPTH)
+    s.edit("", NO_SHIELD_TOUCH, 0, HAS_DEPTH)
+    s.declare_extra()
+}
+
+/// Number 0 is the empty guise, and it stays.
+fn GuiseList.clear(mut l: GuiseList) {
+    l.data.items.truncate(GUISE_FLOATS.to_u64())
+    l.holes.truncate(1)
+    l.shields = false
+}
+
+fn GuiseList.add(mut l: GuiseList, e: Guise) -> u32 {
+    for _ in 0..GUISE_FLOATS { l.data.items.push(0.0) }
+    l.holes.push(false)
+    let index = l.holes.len().to_u32() - 1
+    let _ = l.put(index, e)
+    index
+}
+
+/// A new guise. Give it to instances: `Instance { guise: id }`.
+pub fn Scene.guise(mut s: Scene, e: Guise) -> GuiseId {
+    if s.guises.room == 0 { s.zones.blame("r3d: `guise` needs `s.open_guises(mut gpu)` one time in `open`."); return NO_GUISE }
+    if s.guises.holes.len() >= s.guises.room.to_u64() { s.zones.blame("r3d: `guise` got more guises than `open_guises` has room for. Give a larger number there, or change a guise that is free with `set_guise`."); return NO_GUISE }
+    GuiseId { index: s.guises.add(e) }
+}
+
+/// Changes a guise for all things that have it. It costs 208 bytes for each guise of the scene in a frame with a change.
+pub fn Scene.set_guise(mut s: Scene, id: GuiseId, e: Guise) {
+    if id.index == 0 || id.index.to_u64() >= s.guises.holes.len() { return }
+    if s.guises.put(id.index, e) { s.arranged = false }
+}
+
+/// The answer is true if its things now need the pipelines with holes, or need them no more.
+fn GuiseList.put(mut l: GuiseList, index: u32, e: Guise) -> bool {
+    let values = [
+        e.tint.x, e.tint.y, e.tint.z, 1.0 / std.f32.max(e.size, 0.0001), e.flash_color.x, e.flash_color.y, e.flash_color.z, e.flash
+        e.rim_color.x, e.rim_color.y, e.rim_color.z, e.rim, e.frost, e.wet, e.snow, e.stone
+        e.hologram_color.x, e.hologram_color.y, e.hologram_color.z, e.hologram, e.shield_color.x, e.shield_color.y, e.shield_color.z, e.shield
+        e.edge_color.x, e.edge_color.y, e.edge_color.z, e.dissolve
+        e.hits[0].x, e.hits[0].y, e.hits[0].z, e.hits[0].w, e.hits[1].x, e.hits[1].y, e.hits[1].z, e.hits[1].w, e.hits[2].x, e.hits[2].y, e.hits[2].z, e.hits[2].w
+        e.edge, e.fade, 1.0, e.ground, e.from.x, e.from.y, e.from.z, e.reach, e.heat, 0.0, 0.0, 0.0
+    ]
+    let at = (index * GUISE_FLOATS).to_u64()
+    for i in 0..values.len() { if l.data.items[at + i] != values[i] { l.data.items[at + i] = values[i]; l.data.fresh = true } }
+    if e.shield > 0.0 { l.shields = true }
+    let changed = l.holes[index.to_u64()] != e.has_holes()
+    l.holes[index.to_u64()] = e.has_holes()
+    changed
+}
+
+/// All things of a group wear this guise from now on, also after `set` and `fill`. It is for a figure of many groups. `NO_GUISE` takes it away, and
+/// then `Instance.guise` counts again.
+pub fn Scene.wear(mut s: Scene, g: Group, guise: GuiseId) {
+    let i = g.index.to_u64()
+    if !s.batches[i].live { s.zones.blame("r3d: `wear` got a group of a zone that `free_zone` gave back."); return }
+    if s.batches[i].guise == guise.index { return }
+    s.batches[i].guise = guise.index
+    s.batches[i].dirty = 2
+    s.dress(s.batches[i], guise.index)
+    s.arranged = false
+}
+
+/// Name this in the draw call of a scene with guises: `s.draw_extra(mut gpu, nullblood.r3d.guise_part)`.
+pub fn guise_part(mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment) {
+    if moment is .Begin && s.guises.room > 0 {
+        s.guises.named = true
+        // A person who wants less motion gets no flicker, and a weak flash: the shaders read this from the empty guise.
+        if s.guises.data.items[GUISE_MOTION] != gpu.motion { s.guises.data.items[GUISE_MOTION] = gpu.motion; s.guises.data.fresh = true }
+        for look in std.mem.take(mut s.guises.later) { s.can_dissolve(look) }
+        s.match_holed()
+        for i in 0..s.batches.len() { s.see_holes(i) }
+    }
+}
+
+/// If the instances of group `i` are new, they get the guise of their group. Then it selects the shader: the usual one, or the one for holes.
+priv fn Scene.see_holes(mut s: Scene, i: u64) {
+    let b = s.batches[i]
+    if b.dirty == 2 && b.guise > 0 { s.dress(b, b.guise) }
+    if b.dirty < 2 && s.arranged { return }
+    let holes = s.guise_holes(b)
+    let now = if holes { s.looks[b.look.to_u64()].holed } else { 0 }
+    if holes && now == 0 { s.zones.blame("r3d: a guise has `dissolve`, `fade` or `hologram`, and the look of its thing has no shader for holes. Call `s.can_dissolve(look)` one time in `open`.") }
+    if b.holed != now { s.batches[i].holed = now; s.arranged = false }
+}
+
+priv fn Scene.dress(mut s: Scene, b: Batch, guise: u32) {
+    for i in b.first..b.first + b.count {
+        let at = (i * INSTANCE_FLOATS + SEED_LANE).to_u64()
+        s.instances[at] = std.f32.from_bits((s.instances[at].to_bits() & 0x00ff_ffff) | (guise << GUISE_SHIFT))
+    }
+}
+
+/// Things with this look can dissolve, fade and be a hologram with gaps, also in their shadow. A second shader does it, and it draws a thing only
+/// while its guise needs holes. Call it after `open_guises` and before the first `draw`. Glass needs no call.
+pub fn Scene.can_dissolve(mut s: Scene, look: Look = STANDARD) {
+    let i = look.index.to_u64()
+    if s.looks[i].holed > 0 || s.looks[i].glass { return }
+    if s.guises.room == 0 { s.zones.blame("r3d: `can_dissolve` needs `s.open_guises(mut gpu)` first."); return }
+    if !s.edits.any({ e => e.to == GUISE_COVER }) {
+        let inside = "if (!front && extra_data.guises[guise_of(instances[v.id])].edge.w <= 0) { discard; } "
+        let front = ", @builtin(front_facing) front: bool"
+        let hole = ") -> @location(0) vec4f { let c = cover("
+        let depth = "$front) -> DepthOut { "
+        s.edit("GUISE_GLASS", "0", HAS_FADE)
+        s.edit("GUISE_INSIDE", "side < 0", HAS_FADE)
+        s.edit("fn cover(", "fn own_cover(", HAS_FADE)
+        // Only a thing that dissolves shows its inside.
+        s.edit(hole, "$front) -> @location(0) vec4f { ${inside}let c = cover(", HAS_FADE, HAS_BOTH)
+        s.edit(hole, "$front$hole", HAS_FADE | HAS_BOTH)
+        s.edit(depth, "$depth$inside", HAS_FADE, HAS_BOTH)
+        s.edit("if (c.x < 0.5)", "if (c.y <= shape_dither(v.clip.xy))", HAS_FADE)
+        s.edit("cover(instances[v.id], v.object, v.uv_edge).x < 0.5", "cover(instances[v.id], v.object, v.uv_edge).y * (1 - extra_data.guises[guise_of(instances[v.id])].hologram.w) <= shape_dither(v.clip.xy)", HAS_FADE)
+        s.edit("", GUISE_COVER, HAS_FADE)
+    }
+    let from = s.looks[i].kind
+    // The looks of one kind share the second shader too.
+    for j in 0..s.looks.len() { if s.looks[j].kind == from && s.looks[j].holed > 0 { s.looks[i].holed = s.looks[j].holed } }
+    if s.looks[i].holed == 0 {
+        let k = s.kinds[from.to_u64()]
+        s.kinds.push(Kind { lit: k.lit, form: Form { fade: true, two_sided: true, both: k.form.two_sided, ..k.form } })
+        s.looks[i].holed = s.kinds.len().to_u32() - 1
+    }
+    s.match_holed()
+    s.stale = true
+}
+
+/// The same for a look of `Models`. The part does it in the next frame.
+fn Scene.dissolve_later(mut s: Scene, look: Look) { s.guises.later.push(look) }
+
+/// The second shader of a kind has the bind group of the first one, also if a look brings it later.
+priv fn Scene.match_holed(mut s: Scene) {
+    for l in s.looks {
+        if l.holed == 0 { continue }
+        let (from, to) = (s.kinds[l.kind.to_u64()], l.holed.to_u64())
+        s.kinds[to] = Kind { layout: from.layout, group: from.group, lines: from.lines, ..s.kinds[to] }
+    }
+}
+
+/// A look that shows nothing but its guise, for a dome or a ghost: `s.place(s.mesh(nullblood.r3d.sphere(1.2)), Instance { guise: shield }, s.clear_look(mut gpu), false)`.
+pub fn Scene.clear_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu) -> Look { s.look(mut gpu, "fn glow(in: SurfaceIn) -> vec4f { return vec4f(0); }", true) }
+
+/// True if one of the instances has a guise with holes.
+priv fn Scene.guise_holes(s: Scene, b: Batch) -> bool {
+    if s.looks[b.look.to_u64()].glass { return false }
+    for i in b.first..b.first + b.count {
+        let e = (s.instances[(i * INSTANCE_FLOATS + SEED_LANE).to_u64()].to_bits() >> GUISE_SHIFT).to_u64()
+        if e > 0 && e < s.guises.holes.len() && s.guises.holes[e] { return true }
+    }
+    false
+}
+
+/// Noise in three dimensions with no texture, because the shadow pass has none. `guise_row` is `hash13` of "Hash without Sine" by David Hoskins (MIT) at
+/// four corners of a cell: THIRD-PARTY-NOTICES.md. `guise_lumps`: x is the value, 0 to 1, and yzw is its slope.
+const WGSL_LUMPS: str = r"
+fn guise_row(x: vec4f, y: vec4f, z: f32) -> vec4f {
+    let d = x * (z + 31.32) + y * (y + 31.32) + z * (x + 31.32);
+    return fract((x + y + 2 * d) * (z + d));
+}
+fn guise_lumps(p: vec3f) -> vec4f {
+    let i = vec3i(floor(p));
+    let f = fract(p);
+    let u = f * f * (3 - 2 * f);
+    let du = 6 * f * (1 - f);
+    let x = fract(vec4f(i.x + vec4i(0, 1, 0, 1)) * 0.1031);
+    let y = fract(vec4f(i.y + vec4i(0, 0, 1, 1)) * 0.1031);
+    let z = fract(vec2f(i.z + vec2i(0, 1)) * 0.1031);
+    let a = guise_row(x, y, z.x);
+    let b = guise_row(x, y, z.y);
+    let s = mix(a, b, u.z);
+    let t = b - a;
+    let row = mix(s.xz, s.yw, u.x);
+    let across = mix(s.y - s.x, s.w - s.z, u.y);
+    let deep = mix(mix(t.x, t.y, u.x), mix(t.z, t.w, u.x), u.y);
+    return vec4f(mix(row.x, row.y, u.y), vec3f(across, row.y - row.x, deep) * du);
+}
+/// The nearest seed of a crystal or a drop, one in each cube. xyz: the way from it. w: its own chance, 0 to 1.
+/// `guise_gap` is 0 at the border to the next one. The chance is `hash33` of
+/// Hash without Sine by David Hoskins (MIT).
+var<private> guise_gap: f32;
+fn guise_seed(p: vec3f) -> vec4f {
+    let base = floor(p - 0.5);
+    var best = vec4f(9);
+    var far = 99.0;
+    var next = 99.0;
+    for (var k = 0u; k < 8; k++) {
+        let c = base + vec3f(vec3u(k & 1, (k >> 1) & 1, k >> 2));
+        var q = fract(c * vec3f(0.1031, 0.1030, 0.0973));
+        q += dot(q, q.yxz + 33.33);
+        let h = fract((q.xxy + q.yxx) * q.zyx);
+        let way = p - c - 0.2 - 0.6 * h;
+        let d = dot(way, way);
+        if (d < far) { next = far; far = d; best = vec4f(way, h.x); } else { next = min(next, d); }
+    }
+    guise_gap = sqrt(next) - sqrt(far);
+    return best;
+}
+"
+const WGSL_GUISE: str = r"
+struct Guise {
+    tint: vec3f, scale: f32,
+    flash: vec4f, rim: vec4f,
+    frost: f32, wet: f32, snow: f32, stone: f32,
+    hologram: vec4f, shield: vec4f,
+    edge: vec4f,
+    hits: array<vec4f, 3>,
+    width: f32, fade: f32, motion: f32, ground: f32,
+    start: vec4f,
+    heat: f32, a: f32, b: f32, c: f32,
+}
+fn guise_of(i: Instance) -> u32 { return min(i.seed >> 24, GUISE_ROOMu - 1); }
+/// How far a place is from the hole: below 0 it is gone.
+fn guise_left(e: Guise, i: Instance, object: vec3f) -> f32 {
+    if (e.edge.w <= 0) { return 1; }
+    let p = object * e.scale;
+    let n = guise_lumps(p * 3.1).x * 0.55 + guise_lumps(p * 8.3 + 5.2).x * 0.28 + guise_lumps(p * 23.0 + 1.7).x * 0.17;
+    var order = smoothstep(0.18, 0.82, n);
+    if (e.start.w > 0) {
+        // The start in the space of the object, in meters, so the front stays on the skin.
+        let way = e.start.xyz - vec3f(i.rows[0].w, i.rows[1].w, i.rows[2].w);
+        let start = (i.rows[0].xyz * way.x + i.rows[1].xyz * way.y + i.rows[2].xyz * way.z) / max(object_scale(i), vec3f(1e-6));
+        order = min(distance(object, start) / e.start.w, 1.0) * 0.80 + order * 0.20;
+    }
+    return order - e.edge.w * 1.02;
+}
+"
+
+/// The part of the light shaders. `level` is how bright a painted look is at this place, and 1 for a look with light. `flat_light`: the light does
+/// not see the normal of a pixel, so the relief makes its own shade.
+const WGSL_DRESS: str = r"
+fn guise_hash(p: vec2f) -> f32 { return hash21(p); }
+fn guise_luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
+/// The normal of a surface with the slope `g` in the space of the object.
+fn guise_dent(i: Instance, n: vec3f, slope: vec3f) -> vec3f {
+    let g = slope / max(object_scale(i), vec3f(1e-6));
+    let w = vec3f(dot(i.rows[0].xyz, g), dot(i.rows[1].xyz, g), dot(i.rows[2].xyz, g));
+    return normalize(n - (w - n * dot(w, n)));
+}
+/// Drops: xyz is the slope of the water, w is how much of the place they cover.
+fn guise_drops(p: vec3f, n: vec3f) -> vec4f {
+    let d = guise_seed(p);
+    // The cut of the surface through a ball of water.
+    let way = d.xyz - n * dot(d.xyz, n);
+    let wide = 0.02 + 0.42 * d.w * d.w * d.w;
+    let out = dot(way, way) / (wide * wide);
+    let on = (1 - smoothstep(0.75, 1.0, out)) * step(abs(dot(d.xyz, n)), 0.45);
+    return vec4f(-way / wide * on, on);
+}
+/// x: the distance to the edge of a hexagon, 0 to 0.5. yz: its middle.
+fn guise_hexagon(p: vec2f) -> vec3f {
+    let r = vec2f(1, 1.7320508);
+    let a = p - r * floor(p / r) - r * 0.5;
+    let q = p - r * 0.5;
+    let b = q - r * floor(q / r) - r * 0.5;
+    let g = select(b, a, dot(a, a) < dot(b, b));
+    let d = abs(g);
+    return vec3f(0.5 - max(d.x * 0.5 + d.y * 0.8660254, d.x), p - g);
+}
+fn guise_net(p: vec2f, foot: f32, time: f32) -> vec2f {
+    let h = guise_hexagon(p);
+    let line = 1 - smoothstep(0.02, 0.05 + foot, h.x);
+    let beat = 0.5 + 0.5 * sin(time * 1.6 + guise_hash(round(h.yz * 2)) * 6.28);
+    return vec2f(line * saturate(1.4 - foot * 2), beat * beat);
+}
+fn guise_dress(e: Guise, i: Instance, in: SurfaceIn, level: f32, flat_light: bool, s: ptr<function, Surface>) {
+    let p = in.object * e.scale;
+    let foot = max(length(in.object_dx), length(in.object_dy)) * e.scale;
+    let start = (*s).normal;
+    let time = frame.time.x;
+    (*s).color *= e.tint;
+    (*s).glow *= e.tint;
+    if (e.wet > 0) {
+        let before = (*s).normal;
+        let side = smoothstep(0.3, 0.9, 1 - abs(in.normal.y));
+        let near = saturate(1.4 - foot * 45) * saturate(dot(in.normal, in.view) * 2.5);
+        // In the space of the object, so the drops run down it while it stands.
+        let bead = guise_drops(p * 27, in.object_normal) * near;
+        let run = guise_drops(vec3f(p.x * 15, p.y * 5 + time * 0.55 + sin(p.y * 9 + time) * 0.12, p.z * 15), in.object_normal) * near * side;
+        let film = guise_lumps(vec3f(p.x * 9, p.y * 2 + time * 0.25, p.z * 9));
+        // The way that a drop ran stays as a line of water.
+        let lane = guise_lumps(vec3f(p.x * 24 + film.y * 0.5, p.y * 1.1 + time * 0.30, p.z * 24));
+        let trail = smoothstep(0.60, 0.74, lane.x) * side * saturate(1.5 - foot * 30);
+        let water = max(max(bead.w, run.w), trail * 0.8);
+        (*s).color *= mix(1.0, 0.27 + 0.10 * film.x + 0.12 * water, e.wet);
+        (*s).rough = mix((*s).rough, mix(0.16 + 0.22 * film.x, 0.04, water), e.wet);
+        (*s).coat = max((*s).coat, e.wet);
+        (*s).normal = guise_dent(i, (*s).normal, (film.yzw * vec3f(1, 0.2, 1) * 0.10 * side - lane.yzw * vec3f(1, 0, 1) * trail * 0.5 + bead.xyz * 0.75 + run.xyz * vec3f(1, 0.35, 1) * 0.8) * e.wet);
+        // The far side of a drop near the outline looks away from the camera, and there it must not be black.
+        (*s).normal = normalize((*s).normal + in.view * max(0.25 - dot((*s).normal, in.view), 0.0) * e.wet);
+        // A drop is a lens: the light comes out on the side away from the sun.
+        (*s).color *= 1 + water * e.wet * clamp(-2.2 * dot((*s).normal - before, frame.sun.xyz), -0.35, 1.5);
+    }
+    if (e.stone > 0) {
+        let wide = guise_lumps(p * 4.2);
+        let mid = guise_lumps(p * 17 + wide.yzw * 0.6);
+        let fine = guise_lumps(p * 70);
+        let m = smoothstep(0.0, 0.22, e.stone * 1.25 - wide.x * 0.75 - mid.x * 0.25);
+        let _plate = guise_seed(p * 3.6 + wide.yzw * 0.10 + mid.yzw * 0.05);
+        let crack = (1 - smoothstep(0.004, 0.030 + foot * 4, guise_gap)) * smoothstep(0.38, 0.56, mid.x * 0.3 + wide.x * 0.7);
+        let gray = vec3f(0.36, 0.345, 0.32) * (0.55 + 0.45 * mid.x + 0.35 * fine.x) * (0.75 + 0.6 * saturate(guise_luma((*s).color / level)));
+        (*s).color = mix((*s).color, gray * (1 - 0.85 * crack) * level, m) * (1 - 2.4 * m * (1 - m));
+        (*s).metal *= 1 - m;
+        (*s).rough = mix((*s).rough, 0.92, m);
+        (*s).coat *= 1 - m;
+        (*s).glow *= 1 - m;
+        (*s).occlusion *= 1 - 0.5 * m * crack;
+        let near = saturate(1.3 - foot * 60);
+        (*s).normal = guise_dent(i, normalize(mix((*s).normal, in.normal, m * 0.7)), (mid.yzw * 0.28 + fine.yzw * 0.30 * near) * m);
+    }
+    if (e.frost > 0) {
+        let open = 1 - saturate(dot(in.normal, in.view));
+        let near = saturate(1.5 - foot * 45);
+        let wide = guise_lumps(p * 4.3);
+        let mid = guise_lumps(p * 15 + wide.yzw * 0.4);
+        // Needles of ice lie in bundles, and each bundle has its own way.
+        let seed = guise_seed(p * 11 + mid.yzw * 0.25);
+        let a = normalize(fract(seed.w * vec3f(7.1, 13.7, 23.3)) - 0.5);
+        let b = normalize(fract(seed.w * vec3f(17.9, 5.3, 11.7)) - 0.5);
+        let one = guise_lumps((p - a * dot(p, a) * 0.965) * 95);
+        let two = guise_lumps((p - b * dot(p, b) * 0.955) * 62 + 3.0);
+        let needle = mix(0.35, saturate(pow(1 - abs(2 * one.x - 1), 4) * 0.8 + pow(1 - abs(2 * two.x - 1), 4) * 0.7), near);
+        let grown = e.frost * 1.65 - wide.x * 0.70 - mid.x * 0.35 + (0.35 * open + 0.15 * in.normal.y) * e.frost;
+        let m = smoothstep(0.0, 0.30, grown + (needle - 0.5) * 0.45);
+        // Clear blue ice shows the thing below it. White rime lies on it, most at the border, and softly goes into the ice.
+        let rime = smoothstep(0.40, 1.0, wide.x * 0.55 + mid.x * 0.35 + 0.45 * open + 0.20 * in.normal.y + (1 - smoothstep(0.15, 0.6, grown)) * 0.35);
+        let white = saturate(rime * (0.25 + 0.75 * needle) + needle * 0.35 + open * open * 0.35);
+        let under = mix((*s).color * vec3f(0.25, 0.60, 1.0), vec3f(0.02, 0.24, 0.55) * level, 0.78);
+        (*s).color = mix((*s).color, mix(under, vec3f(0.76, 0.90, 1.0) * level, white), m * (0.72 + 0.24 * white));
+        (*s).metal *= 1 - m;
+        (*s).rough = mix((*s).rough, mix(0.12, 0.6, white), m);
+        (*s).coat = mix((*s).coat, 1 - white, m);
+        (*s).glow = (*s).glow * (1 - 0.8 * m) + vec3f(0.06, 0.22, 0.42) * (open * open * m * 0.6 * level);
+        (*s).normal = guise_dent(i, (*s).normal, ((one.yzw - a * dot(one.yzw, a)) * 0.16 * near + (two.yzw - b * dot(two.yzw, b)) * 0.12 * near + mid.yzw * 0.10) * m);
+        guise_sparkle(in, p, foot, m, level, s);
+    }
+    if (e.snow > 0) {
+        let wide = guise_lumps(p * 5.0);
+        let fine = guise_lumps(p * 34);
+        let up = in.normal.y + (wide.x - 0.5) * 0.45 + (fine.x - 0.5) * 0.12;
+        let line = mix(1.15, 0.54, e.snow);
+        let m = smoothstep(line, line + 0.20, up + (fine.x - 0.5) * 0.14);
+        // The lower border of the snow is thick, so it has shade.
+        let lip = m * (1 - smoothstep(line + 0.10, line + 0.32, up));
+        (*s).color = mix((*s).color, mix(vec3f(0.84, 0.90, 0.98), vec3f(0.36, 0.52, 0.80), lip * 0.7) * (0.82 + 0.25 * wide.x) * (0.92 + 0.08 * fine.x) * level, m);
+        (*s).metal *= 1 - m;
+        (*s).rough = mix((*s).rough, 0.8, m);
+        (*s).coat *= 1 - m;
+        (*s).glow *= 1 - m;
+        (*s).normal = normalize(mix((*s).normal, guise_dent(i, normalize(in.normal + vec3f(0, 0.5, 0)), wide.yzw * 0.30 + fine.yzw * 0.10 - vec3f(0, lip * 0.5, 0)), m));
+        guise_sparkle(in, p, foot, m, level, s);
+    }
+    if (flat_light) {
+        let shade = clamp(1 + dot((*s).normal - start, frame.sun.xyz) * 1.3, 0.35, 1.8);
+        let shine = pow(saturate(dot((*s).normal, normalize(frame.sun.xyz + in.view))), 70) * 0.5 + pow(1 - saturate(dot((*s).normal, in.view)), 4) * 0.25;
+        (*s).color *= shade;
+        (*s).glow += vec3f(shine * max(e.wet, e.frost * 0.5) * level);
+    }
+    let nv = saturate(dot((*s).normal, in.view));
+    let turned = 1 - nv;
+    if (e.heat > 0) {
+        // Dark plates with fire between them. It is hottest in the cracks, and the edges of the thing come next.
+        let wide = guise_lumps(p * 3.4);
+        let fine = guise_lumps(p * 26 + vec3f(0, -time * 0.15, 0));
+        let _plate = guise_seed(p * 8 + wide.yzw * 0.22 + guise_lumps(p * 21).yzw * 0.05);
+        let edge = pow(1 - saturate(dot(in.normal, in.view)), 2.0);
+        let here = smoothstep(0.0, 0.4, e.heat * 1.6 - wide.x * 0.9 + edge * 0.5 - 0.15);
+        // The cracks are thin here and wide there.
+        let wider = 0.35 + 1.9 * smoothstep(0.35, 0.75, wide.x) * (0.4 + 0.6 * fine.x);
+        let crack = exp(-guise_gap * mix(60.0, 26.0, e.heat) / wider);
+        let beat = 1 + 0.10 * extra_data.guises[0].motion * sin(time * 2.3 + wide.x * 14);
+        let warm = (crack * (0.55 + 0.45 * saturate(wider)) + 0.30 * edge + 0.34 * exp(-guise_gap * 9) * wide.x + 0.10 * fine.x) * e.heat * here * beat;
+        guise_dark(s, here * 0.88);
+        // Hot iron: dark red, orange, then yellow and white.
+        (*s).glow += vec3f(1.6, 0.05, 0.0) * smoothstep(0.08, 0.45, warm) + vec3f(3.0, 0.9, 0.03) * smoothstep(0.38, 0.75, warm) + vec3f(4.0, 3.2, 1.4) * smoothstep(0.70, 1.05, warm);
+        (*s).normal = guise_dent(i, (*s).normal, fine.yzw * 0.25 * here);
+    }
+    if (e.hologram.w > 0) {
+        let h = e.hologram.w;
+        let rows = 90 * e.scale;
+        let y = in.world.y * rows - time * 3;
+        let wide = max(abs(in.world_dx.y), abs(in.world_dy.y)) * rows;
+        let line = mix(0.5 + 0.5 * sin(y * 6.2832), 0.5, saturate(wide * 3 - 0.5));
+        // A band of light goes up. Both of its sides are soft, and 3.1 makes its brightest line 1.
+        let band = fract(-in.world.y * 0.45 * e.scale + time * 0.22);
+        let sweep = 3.1 * pow(band, 18.0) * (1 - smoothstep(0.93, 1.0, band));
+        let beat = 1 - 0.18 * extra_data.guises[0].motion * step(0.86, guise_hash(vec2f(floor(time * 17), 3)));
+        let light = e.hologram.rgb * ((0.13 + 0.50 * saturate(guise_luma((*s).color / level)) + 2.6 * pow(turned, 2.2)) * (0.30 + 0.95 * line) + 1.3 * sweep) * beat;
+        guise_dark(s, h);
+        (*s).glow = mix((*s).glow, light, h);
+        (*s).alpha = mix((*s).alpha, saturate(0.12 + 0.35 * line + 0.6 * turned), h);
+    }
+    if (e.shield.w > 0) {
+        // The net lies on the side of the thing that it looks at most.
+        let w = abs(in.object_normal);
+        let solid = step(0.99, (*s).alpha);
+        let q = p * mix(7.0, 12.0, solid);
+        let most = max(w.x, max(w.y, w.z));
+        var net = guise_net(select(select(q.xy + 7.7, q.zy, w.x == most), q.xz + 3.3, w.y == most), foot * 14, time);
+        // The lines end softly where two sides meet.
+        net *= smoothstep(0.0, 0.16, 2 * most - w.x - w.y - w.z + min(w.x, min(w.y, w.z)));
+        var wave = 0.0;
+        var core = 0.0;
+        for (var k = 0; k < 3; k++) {
+            let hit = e.hits[k];
+            if (hit.w < 0) { continue; }
+            let d = distance(in.world, hit.xyz) * e.scale;
+            let front = d - hit.w * 1.9;
+            wave += exp(-front * front * select(300.0, 90.0, front < 0)) * exp(-hit.w * 2.2);
+            core += exp(-d * d * 45) * exp(-hit.w * 7);
+        }
+        let open = pow(1 - saturate(dot(in.normal, in.view)), 3.0);
+        // A solid thing is in the depth itself.
+        let touch = max(guise_touch(in) * step((*s).alpha, 0.99), exp(-abs(in.world.y - e.ground) * 9));
+        // The net is weak, and it shows at the edge, at a hit and in a band that goes up.
+        let band = pow(0.5 + 0.5 * sin(in.world.y * 2.6 * e.scale - time * 2.1), 10.0);
+        let power = open * mix(0.75, 0.35, solid) + net.x * (mix(0.03, 0.07, solid) + mix(0.50, 0.15, solid) * open + 0.06 * net.y + mix(0.30, 1.1, solid) * band + 3.2 * wave) + 0.02 * net.y + wave * 0.12 + core * 0.9 + touch * (0.9 + net.x);
+        let light = e.shield.rgb * power + vec3f(core * 0.5 + wave * net.x * 1.2);
+        // Light on glass: a little of it covers, so it also shows before a bright sky.
+        let hides = max((*s).alpha, saturate(power * 0.35) * e.shield.w);
+        (*s).glow = ((*s).glow * (*s).alpha + light * e.shield.w) / max(hides, 0.02);
+        (*s).color *= (*s).alpha / max(hides, 0.02);
+        (*s).alpha = max(hides, 0.02);
+    }
+    if (e.rim.w > 0) {
+        // The outer side of a thing looks away from its middle. So the edges of small parts on its front stay dark.
+        let way = in.world - vec3f(i.rows[0].w, in.world.y - (in.world.y - i.rows[1].w) * 0.25, i.rows[2].w);
+        let flat_way = way - in.view * dot(way, in.view);
+        let outer = smoothstep(0.05, 0.75, dot(normalize(flat_way + in.normal * 1e-4), in.normal));
+        // A flat side that the camera sees at a low angle is not an edge, and must not fill with light.
+        let edge = saturate(dot(in.normal, in.view));
+        let bend = length(fwidth(in.normal)) / max(length(in.world_dx) + length(in.world_dy), 1e-6);
+        let round = smoothstep(0.05, 0.8, bend / e.scale);
+        let beat = 1 + 0.15 * extra_data.guises[0].motion * sin(time * 3.5 - in.world.y * 3 * e.scale);
+        (*s).glow += e.rim.rgb * (pow(1 - edge, 5.0) * mix(0.03, 3.2, round) * e.rim.w * (0.06 + 0.94 * outer) * beat);
+    }
+    if (e.flash.w > 0) {
+        let f = e.flash.w * (0.35 + 0.65 * extra_data.guises[0].motion);
+        guise_dark(s, f);
+        (*s).glow += e.flash.rgb * (f * f * (0.35 + 0.65 * nv));
+    }
+    if (e.edge.w > 0) {
+        let left = guise_left(e, i, in.object);
+        // Black char, then the color, then a thin white line at the hole. Noise of two sizes makes each of them wide here and thin there.
+        let wide = guise_lumps(p * 13).x;
+        let fine = guise_lumps(p * 74 + vec3f(0, -time * 1.2, 0)).x;
+        let width = (0.03 + 0.30 * e.width) * (0.45 + 1.1 * wide) * select(1.0, 0.45, e.start.w > 0);
+        let at = left + (fine - 0.5) * 0.10 * width;
+        let burnt = 1 - smoothstep(width * 0.7, width * 2.6, at + (fine - 0.5) * width * 0.8);
+        let burn = 1 - smoothstep(0.0, width, at);
+        let hot = 1 - smoothstep(width * 0.04, width * 0.22, at);
+        guise_dark(s, 0.96 * burnt);
+        let white = vec3f(max(e.edge.r, max(e.edge.g, e.edge.b)));
+        // Small embers stay in the char.
+        let ember = smoothstep(0.66, 0.88, fine) * burnt * burnt * (1 - burn) * 0.14;
+        (*s).glow += e.edge.rgb * (burn * burn * (0.35 + 0.9 * fine) + ember) + mix(e.edge.rgb, white, 0.75) * (hot * 1.6);
+        if (GUISE_INSIDE) {
+            // The other side of the wall: black, with the light of the fire near it.
+            guise_dark(s, 0.94);
+            (*s).glow += e.edge.rgb * (0.05 * wide * wide * fine + 0.14 * pow(1 - smoothstep(0.0, width * 2.5, left), 2.0));
+        }
+        (*s).alpha *= step(0.0, left);
+    }
+    // A lamp is much brighter than the scene, so a few of its pixels would still show as a lamp.
+    (*s).glow *= 1 - e.fade;
+    (*s).alpha *= 1 - e.fade * GUISE_GLASS;
+}
+/// Takes away a part of the light of the scene.
+fn guise_dark(s: ptr<function, Surface>, part: f32) {
+    let k = 1 - part;
+    (*s).color *= k;
+    (*s).glow *= k;
+    (*s).occlusion *= k;
+    (*s).coat *= k;
+    (*s).mirror *= k;
+    (*s).rough = mix((*s).rough, 1.0, part);
+}
+/// Small crystals that catch the light, near the camera only.
+fn guise_sparkle(in: SurfaceIn, p: vec3f, foot: f32, part: f32, level: f32, s: ptr<function, Surface>) {
+    let q = p * 210;
+    let near = saturate(1.6 - foot * 210);
+    if (near <= 0) { return; }
+    let c = floor(q);
+    let turn = floor(dot(in.view, vec3f(17.3, 11.9, 14.1)) * 1.5);
+    let lit = step(0.985, hash21(c.xy + c.z * 7.31 + turn)) * saturate(1 - 2.2 * length(fract(q) - 0.5));
+    (*s).glow += frame.sunlight.rgb * (lit * part * near * 1.2 * level);
+}
+"
+
+/// Where the shield meets other things. Only a scene with a prepass knows their depth.
+const SHIELD_TOUCH: str = r"
+fn guise_touch(in: SurfaceIn) -> f32 {
+    if (frame.tune.z <= 0) { return 0; }
+    let deep = dot(in.world - frame.eye.xyz, frame.ahead.xyz);
+    let gap = frame.eye.w / max(textureLoad(depth_map, vec2i(in.pixel), 0), 1e-7) - deep;
+    return exp(-max(gap, 0.0) * 9) * step(-0.02, gap);
+}
+"
+const NO_SHIELD_TOUCH: str = "fn guise_touch(in: SurfaceIn) -> f32 { return 0; }\n"
+const DEPTH_MAP: str = "@group(1) @binding(9) var depth_map: texture_depth_2d;\n"
+
+/// The calls of the looks in the light shaders.
+const LOOK_CALL: str = "surface_of(look_of(i), in, &s);"
+const AIR_CALL: str = "let air = glow_of(look_of(i), in);"
+/// A painted look has its light in its color. How bright it is here, over the color of its material, is the light for the patterns.
+const DRESS_AIR: str = r"
+fn dress_air(i: Instance, in: SurfaceIn, air: vec4f) -> vec4f {
+    let level = clamp(guise_luma(air.rgb) / max(guise_luma(in.color), 0.08), 0.12, 1.6);
+    var s = Surface(air.rgb, 0, in.normal, 0.5, vec3f(0), 1, 0, air.a, 1, vec4f(0));
+    guise_dress(extra_data.guises[guise_of(i)], i, in, level, true, &s);
+    return vec4f(s.color + s.glow, s.alpha);
+}
+"
+
+/// The holes of a guise, over those of the look.
+const GUISE_COVER: str = r"
+fn cover(i: Instance, object: vec3f, uv_edge: vec3f) -> vec2f {
+    let c = own_cover(i, object, uv_edge);
+    let e = extra_data.guises[guise_of(i)];
+    let left = guise_left(e, i, object);
+    let gap = max(e.fade, e.hologram.w * 0.42);
+    return vec2f(min(c.x, 0.5 + left), c.y * saturate(left / max(fwidth(left), 1e-4) + 0.5) * (1 - gap));
+}
+"

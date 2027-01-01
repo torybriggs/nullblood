@@ -1,0 +1,115 @@
+/// The picture: a small scene with no ground, and Platelet in it. The scene gives the lamps, the dark sky that the metal mirrors, and the last pass.
+namespace clot
+
+/// The camera looks from the left and from above, so the ring has a side.
+const EYE: math.Vec3 = math.Vec3 { x: -2.9, y: 1.35, z: 6.1 }
+/// The height of the form is this part of the picture, or of a picture with the shape `SHAPE` that is as wide.
+const TALL: f32 = 0.74
+const SHAPE: f32 = 1.06
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    fx: nullblood.fx.Effects
+    /// The places of the sign.
+    sign: Vec<nullblood.fx.Home>
+    /// The platelets start in a cloud, and the sign calls them after their first step.
+    loose: bool = false
+    seen: f32 = -100.0
+    born: f32 = 0.0
+}
+
+priv fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Seconds from one breath of the cut to the next.
+const BREATH: f32 = 7.0
+
+/// The studio: a large cold window at the upper left, a tall one at the right, and a warm one below. `sway` moves the first two, so their light runs
+/// over the scales.
+priv fn lamps(sway: f32) -> Vec<nullblood.r3d.Light> {
+    [
+        nullblood.r3d.Light { at: v(-4.5 + 2.6 * sway, 5.0 - 0.8 * sway, 4.5 + 1.2 * sway), radius: 3.9, power: 265.0, range: 40.0, color: v(1.0, 0.92, 0.74) }
+        nullblood.r3d.Light { at: v(5.5, 1.6 - 2.2 * sway, 2.2 + 1.5 * sway), radius: 2.0, power: 44.0, range: 40.0, color: v(1.0, 0.76, 0.40) }
+        nullblood.r3d.Light { at: v(1.5, -5.0, 2.5), radius: 2.6, power: 26.0, range: 40.0, color: v(1.0, 0.52, 0.20) }
+        nullblood.r3d.Light { at: v(3.0, -1.0, -6.0), radius: 2.8, power: 26.0, range: 40.0, color: v(1.0, 0.50, 0.18) }
+    ]
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open_plain(mut gpu, false)
+        // The darkest color is that of the page.
+        s.backdrop = false
+        s.sun.power = 0.0
+        s.sky = nullblood.r3d.Sky { gradient: true, top: v(0.30, 0.15, 0.07), horizon: v(0.05, 0.022, 0.02), ground: v(0.14, 0.05, 0.016) }
+        s.fog.density = 0.0
+        s.bloom = 0.05
+        s.grade = nullblood.post.Settings { agx: false, shadow: v(0.0130, 0.0015, 0.0027) }
+        let places = sign(w.step)
+        let room = places.len().to_u32()
+        let fx = nullblood.fx.Effects.open(mut gpu, mut s, 0, 512, room + FREE, room + FREE, nullblood.fx.forms(room))
+        Picture { scene: move s, fx: move fx, sign: move places }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let now = (w.tick.to_f32() + alpha) / 60.0
+        let shape = gpu.width.to_f32() / gpu.height.to_f32()
+        let zoom = TALL * EYE.length() / 1.24 * std.f32.min(1.0, shape / SHAPE)
+        p.scene.camera = nullblood.r3d.Camera { eye: EYE, target: math.Vec3.ZERO, fov: 2.0 * std.f32.atan2(1.0, zoom) }
+        p.scene.time = now
+        // After the opening, and from the rest pose on, so the first live frame is the still.
+        let idle = std.f32.max(now - REST.to_f32() / 60.0, 0.0)
+        p.scene.lights = lamps(std.f32.smoothstep(0.0, 4.0, idle) * std.f32.sin(idle * 0.5))
+        p.fx.begin(p.scene, now)
+        // All platelets are born together, and no more come. After a jump of the time Platelet has none, so they start again.
+        if now < p.seen - 0.05 || now > p.seen + 1.0 {
+            p.loose = w.tick < REST
+            p.fx.form(mut gpu, if p.loose { cloud(p.sign) } else { p.sign.clone() })
+            p.fill(w, gpu)
+            p.born = now
+        } else if p.loose && p.seen > p.born + 0.02 {
+            p.loose = false
+            p.fx.form(mut gpu, p.sign)
+        }
+        p.seen = now
+        p.touch(w, shape, zoom)
+        p.breathe(idle)
+        let air = p.fx.ready(mut gpu, mut p.scene)
+        p.scene.draw_extra(mut gpu, { mut _s, mut gpu, m => air.part(mut gpu, m) })
+    }
+}
+
+priv fn Picture.fill(mut p: Picture, w: World, gpu: nullblood.gfx.Gpu) {
+    let white = math.Vec4.ONE
+    let plate = nullblood.fx.Puff {
+        cell: nullblood.fx.PLATE, life: 1000000.0, vary: 0.0, size: [1.0, 1.0, 1.0], color: [white, white, white], lit: 1.0, soft: 0.01
+        back: .Some(v(0.16, 0.002, 0.005)), home: 6.6, pulled: 1.0, noise: 2.4, grain: 0.8, drag: 1.4, tumble: 3.0
+    }
+    p.fx.burst(plate, nullblood.fx.Source { at: math.Vec3.ZERO, lies: true }, w.lying)
+    // Quality takes a part of the free ones away, and the page shows their number: so ask for more.
+    let share = gpu.graphics.effects * gpu.graphics.live.effects * (0.4 + 0.6 * gpu.motion)
+    let tone = GOLD.extend(1.0)
+    let free = nullblood.fx.Puff { cell: nullblood.fx.METAL_PLATE, size: [0.019, 0.019, 0.019], vary: 0.85, color: [tone, tone, tone], back: .None, home: 0.0, noise: 0.10, grain: 0.9, whirl: 0.07, drag: 1.2, tumble: 1.3, ..plate }
+    p.fx.burst(free, nullblood.fx.Source { at: math.Vec3.ZERO, way: math.Vec3.Z, reach: v(1.7, 1.45, 0.9) }, (FREE.to_f32() / share).to_u32())
+}
+
+/// The sign opens a little along its cut and heals: a push runs from one end of the slash to the other.
+priv fn Picture.breathe(mut p: Picture, idle: f32) {
+    let t = (idle % BREATH) - BREATH * 0.5
+    if t.abs() > 1.0 { return }
+    for side in [-1.0f32, 1.0] { p.fx.pull(U.scale(t * LONG * 0.9).add(V.scale(side * 0.05)), -26.0 * (1.0 - t * t), 0.42) }
+}
+
+/// The finger pushes in the plane of the sign.
+priv fn Picture.touch(mut p: Picture, w: World, shape: f32, zoom: f32) {
+    if w.push < 0.02 { return }
+    let (right, up, ahead) = p.scene.axes()
+    for k in 0..3 {
+        let t = k.to_f32() * 0.5
+        let (x, y) = (std.f32.lerp(w.before.x, w.finger.x, t), std.f32.lerp(w.before.y, w.finger.y, t))
+        let ray = ahead.add(right.scale(x * shape / zoom)).add(up.scale(y / zoom))
+        let at = EYE.sub(ray.scale(EYE.z / ray.z))
+        p.fx.pull(at.sub(math.Vec3.Z.scale(0.12)), -210.0 * w.push, 0.62)
+    }
+}

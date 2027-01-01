@@ -55,14 +55,19 @@ const FLAT_CORNERS: str = r"
     o.clip = vec4f(2, 2, 0, 1);
     let k = kinds[crowds[low].ids.x];
     var crowd = crowds[low];
-    let number = n - crowd.ids.z;
+    let parts = u32(k.parts);
+    let bends = k.parts - 1;
+    let number = (n - crowd.ids.z) / parts;
+    let part = f32((n - crowd.ids.z) % parts);
     let wide = crowd.reach.x;
     crowd.reach.x = 0;
-    var m = thing_of(k, crowd, number);
+    var m = thing_of(k, crowd, number, 0);
     if (m.t < 0) { return o; }
     if (k.bounce > 0 && m.speed.y == 0) { m.flip = round(m.flip * 2 / TAU) * TAU / 2; }
     let up = layer.up;
-    let middle_up = m.at.xy + vec2f((some(crowd.ids.y + number + 7919u).x * 2 - 1) * wide, 0);
+    let start = vec2f((some(crowd.ids.y + number + 7919u).x * 2 - 1) * wide, 0);
+    let middle_up = m.at.xy + start;
+    let c = vec2f(f32((0x32u >> (v % 6)) & 1), f32((0x2cu >> (v % 6)) & 1)) * 2 - 1;
 
     let scale = layer.px * length(unpack2x16float(i.ax));
     let half = max(m.size, select(0.6 / scale, PIXEL * 0.5, PIXEL > 0));
@@ -81,9 +86,24 @@ const FLAT_CORNERS: str = r"
     }
     o.look = vec4f(k.cell.x + m.leaf, k.shine, k.lit * step(0, up), cos(m.flip));
 
-    if (k.cell.x >= 1000) {
+    if (part > 0) {
+        let pace = min(k.trail, crowd.age - f32(number) * crowd.gap) / bends;
+        var p: array<vec2f, 4>;
+        for (var j = 0; j < 4; j++) { p[j] = thing_of(k, crowd, number, clamp(part - 2 + f32(j), 0.0, bends) * pace).at.xy; }
+        place = (p[1] + p[2]) * 0.5 + start;
+        y = (p[1] - p[2]) * 0.5;
+        // At its birth and at rest a part has no length, and the grid of pixel art would divide by it.
+        if (dot(y, y) < 1e-12) { return o; }
+        o.rect = vec4f(1 - vec2f(part, part - 1) / bends, 0, 0);
+        // Pixel art has no slope at the ends: the squares of its grid hide them.
+        let near = select(c.y > 0, (part < 2), PIXEL > 0);
+        let dir = to_unit(vec3f(select(select(p[1] - p[3], p[0] - p[2], near), y, vec2<bool>(PIXEL > 0)), 0));
+        x = vec2f(dir.y, -dir.x) * half * max(select(o.rect.x, o.rect.y, near), 0.02);
+        o.look.x = 0;
+        o.look.w = 2;
+    } else if (k.cell.x >= 1000) {
         let all = vec2f(textureDimensions(atlas));
-        let image = bitcast<vec4u>(k.free);
+        let image = bitcast<vec2u>(k.image);
         let part = vec2f(vec2u(image.y & 0xffff, image.y >> 16)) / k.cell.zw;
         let corner = vec2f(vec2u(image.x & 0xffff, image.x >> 16));
         let one = floor(m.leaf);
@@ -94,7 +114,6 @@ const FLAT_CORNERS: str = r"
         x *= part.x / part.y;
     }
 
-    let c = vec2f(f32((0x32u >> (v % 6)) & 1), f32((0x2cu >> (v % 6)) & 1)) * 2 - 1;
     x.y *= up; y.y *= up; place.y *= up;
     o.axes = vec4f(x / dot(x, x), y / dot(y, y));
     let more = select(vec2f(0), PIXEL / vec2f(length(x), length(y)), PIXEL > 0);
@@ -122,13 +141,18 @@ const FLAT_PAINT: str = r"
         let d = (floor(v.p / PIXEL) + 0.5) * PIXEL - v.next;
         p = vec2f(dot(d, v.axes.xy), dot(d, v.axes.zw));
     }
+    var fade = 1.0;
+    if (v.look.w > 1) {
+        fade = mix(v.rect.x, v.rect.y, p.y * 0.5 + 0.5);
+        p.y = select(0.0, 2.0, PIXEL > 0 && abs(p.y) > 1);
+    }
     let uv = vec2f(p.x, -p.y) * 0.5 + 0.5;
     let gx = dpdx(uv);
     let gy = dpdy(uv);
     if (PIXEL > 0 && any(abs(p) >= vec2f(1))) { return vec4f(0); }
     let page = v.look.x;
     var rgb = v.color.rgb;
-    var a = v.color.a;
+    var a = v.color.a * fade;
     var slope = vec2f(0);
     if (page >= 1000) {
         let all = vec2f(textureDimensions(atlas));

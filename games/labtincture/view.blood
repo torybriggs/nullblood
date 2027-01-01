@@ -1,0 +1,175 @@
+namespace labtincture
+
+/// An effect of the game itself: rings that run over the things around a point, as a scan does. It is the example of the guide.
+/// `values[0]`: the point in the world and the reach of the ring, in meters. `values[1]`: its light, and how strong it is.
+const SCAN: str = r"
+fn effect(in: EffectIn) -> vec3f {
+    var far = length(in.place-values[0].xyz);
+    if (!HAS_DEPTH) { far = length((in.uv-vec2f(0.5,0.62))*in.size/in.size.y)*9; } // On a phone it is a flat ring.
+    let behind = values[0].w-far;
+    if (behind < 0 || far > 60) { return in.color; }
+    let cell = abs(fract(in.place*2+0.25)-0.5); // A net with half a meter between its lines, and a bright front.
+    let wide = 0.008+in.depth*0.0022; // Not less than a pixel, far away too.
+    let net = smoothstep(0.5-wide,0.5-wide*0.3,max(cell.x,max(cell.y,cell.z)))*exp(-in.depth*0.06)*1.5;
+    let light = 2.4*exp(-behind*20)+0.10*exp(-behind*1.2)+0.7*net*exp(-behind*0.9);
+    return in.color*(1-0.6*exp(-behind*0.4)*values[1].w)+values[1].rgb*light*values[1].w;
+}
+"
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    canvas: nullblood.r2d.Canvas
+    fx: nullblood.fx.Effects
+    models: nullblood.asset.Models
+    robot: nullblood.asset.Body
+    owl: nullblood.asset.Body
+    guise: nullblood.r3d.GuiseId
+    /// The round that made its last sparks.
+    sparked: u32 = 0
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu, true)
+        s.post.choose(mut gpu, [
+            nullblood.post.SHOCK, nullblood.post.HEAT, nullblood.post.WATER, nullblood.post.BLUR, nullblood.post.PIXELS, nullblood.post.COLORS, nullblood.post.HALFTONE
+            nullblood.post.CRT, nullblood.post.GLITCH, nullblood.post.DAMAGE, nullblood.post.FLASH, nullblood.post.own(SCAN)
+        ])
+        s.open_guises(mut gpu, 1)
+        build(mut s)
+        let models = nullblood.asset.Models.open(mut gpu, mut s, 2, 1)
+        models.can_dissolve(mut s)
+        let robot = models.body(mut gpu, "robot.glb")
+        let owl = models.body(mut gpu, "owl.glb")
+        let guise = s.guise(nullblood.r3d.Guise {})
+        for body in [robot, owl] { models.wear(body, guise) }
+        let fx = nullblood.fx.Effects.open(mut gpu, mut s)
+        Picture { canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(), true), scene: move s, fx: move fx, models: move models, robot, owl, guise }
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = (w.tick.to_f32() + alpha) * nullblood.DT
+        let at = (w.at().to_f32() + alpha) * nullblood.DT
+        let show = w.shown()
+        let tall = gpu.width < gpu.height
+        let on = w.tune.off < 0.5
+
+        // It sways a little, so a still place shows its depth.
+        let turn = w.turn + 0.10 * (time * 0.35).sin()
+        let away: f32 = if tall { 10.2 } else { 7.6 }
+        let target = v(0.15, if tall { 1.55 } else { 1.62 }, 0.0)
+        if show == .Heat { // The hot air needs a near eye.
+            away = if tall { 5.2 } else { 4.2 }
+            target = FIRE.add(v(if tall { 0.1 } else { 0.9 }, 0.75, 0.0))
+        }
+        if show == .Worn {
+            away = if tall { 7.0 } else { 4.6 }
+            target = v(0.45, 1.25, 0.2)
+        }
+        p.scene.set_guise(p.guise, w.guise(at))
+        p.scene.camera = nullblood.r3d.Camera { eye: target.add(v(turn.sin() * away, 0.42, turn.cos() * away)), target, fov: 0.72 }
+        p.scene.time = time
+
+        p.models.update(mut gpu, mut p.scene)
+        let blow = show == .Shock || show == .Hit
+        let (clip, clip_at): (str, f32) = if blow { ("Punch", at + PUNCH - BLOW.to_f32() * nullblood.DT) } else if show == .Speed { ("Running", time) } else if show == .Damage { ("Idle", time) } else { ("Dance", time) }
+        let one_time = if blow { std.f32.clamp(clip_at, 0.0, PUNCH_LONG) } else { clip_at }
+        p.models.show(mut p.scene, p.robot, math.Mat4.from_scale_rotation_translation(math.Vec3.splat(0.47), math.Quat.from_rotation_y(if blow { 0.55 } else { 0.15 }), v(0.0, 0.16, 0.0)), clip, one_time)
+        p.models.show(mut p.scene, p.owl, math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(-0.5), OWL), "Look", time)
+
+        p.canvas.begin(gpu, nullblood.r2d.Camera {})
+        p.fx.begin(p.scene, time, v(0.35, 0.0, 0.1))
+        p.scene.lights.clear()
+        for i in 0u32..9 { p.scene.lights.push(nullblood.r3d.Light { at: lamp_at(i), color: v(1.0, 0.56, 0.24), power: 3.2, range: 5.0, radius: 0.1 }) }
+        if show != .Water {
+            p.scene.lights.push(nullblood.r3d.Light { at: FIRE.add(v(0.03 * (time * 11.0).sin(), 0.4, 0.0)), color: v(1.0, 0.52, 0.18), power: 11.0 * p.fx.flicker(), range: 6.5, radius: 0.2 })
+            p.fx.fire(FIRE, 0.8, math.Vec3.ONE, if show == .Heat { 0.0 } else { 1.0 })
+        }
+        // The blow has its sparks.
+        let round = (w.tick - w.at()) + 1
+        if blow && w.at() >= BLOW && w.at() < BLOW + 8 && p.sparked != round {
+            p.sparked = round
+            p.fx.sparks(FIST, v(0.3, 0.5, 0.8), 1.3)
+            p.fx.dust(FIST, 0.5)
+        }
+        p.effect(mut gpu, show, at, time, tall, on)
+        let air = p.fx.ready(mut gpu, mut p.scene)
+        p.scene.draw_extra(mut gpu, { mut s, mut gpu, m => { nullblood.r3d.skin_part(mut s, mut gpu, m); nullblood.r3d.guise_part(mut s, mut gpu, m); air.part(mut gpu, m) } })
+        if w.tune.words > 0.5 { words(mut p.canvas, w) }
+        p.canvas.end_over(mut gpu)
+    }
+}
+
+/// Seconds from the start of the clip to the moment at which the fist is far out, and to the end of the clip.
+const PUNCH: f32 = 0.38
+const PUNCH_LONG: f32 = 0.9
+/// The place of the fist at that moment.
+const FIST: math.Vec3 = math.Vec3 { x: 0.55, y: 1.15, z: 0.85 }
+
+/// Sixteen colors for pixel art, and nine for a poster.
+const PIXEL_ART: [u32; 16] = [0x14101E, 0x2E2440, 0x4E4268, 0x7A6A8E, 0xA8988F, 0xE8D3B0, 0xFFF4DC, 0xF0A83C, 0xB8702A, 0x6A3E24, 0x7E1E1E, 0xD43A28, 0x163E6E, 0x2E74B4, 0x1E3A24, 0x5A5866]
+const POSTER: [u32; 11] = [0x14101E, 0x4A3E62, 0x8E8092, 0xC9AC98, 0xF2DFC0, 0xCF8E30, 0x74303A, 0x7A4A1E, 0xCC3A28, 0x2A68A6, 0x1A6870]
+
+priv fn hexes(all: [u32]) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for c in all { out.push(nullblood.r3d.rgb(c)) }
+    out
+}
+
+priv fn Picture.effect(mut p: Picture, mut gpu: nullblood.gfx.Gpu, show: Kind, at: f32, time: f32, tall: bool, on: bool) {
+    p.scene.grade = nullblood.post.Settings { contrast: 1.12, saturation: 1.05, vignette: 0.18, bloom: 0.10, phone_bloom: true }
+    p.scene.fog = nullblood.r3d.Fog { density: 0.0035, falloff: 0.02 }
+    let e = nullblood.post.Effects {}
+    let since = at - BLOW.to_f32() * nullblood.DT
+    if on {
+        match show {
+            .Shock => p.scene.shock(FIST, 5.0, since)
+            .Heat => p.scene.heat(FIRE, 2.2, 3.4)
+            .Water => {
+                e.water = 1.0
+                p.scene.fog = nullblood.r3d.Fog { density: 0.012, falloff: 0.0, from_sky: 0.0, color: v(0.012, 0.11, 0.15), glow: 0.0 }
+            }
+            .Speed => { e.blur = (0.22 + 0.04 * (time * 9.0).sin()) * swell(at); e.blur_y = 0.46 }
+            .Pixels => { e.pixels = if tall { 3.0 } else { 5.0 }; e.colors = 1.0; e.pattern = 0.5; p.scene.post.set_palette(hexes(PIXEL_ART)) }
+            .Colors => { e.colors = 1.0; e.pattern = 0.06; p.scene.post.set_palette(hexes(POSTER)) }
+            .Halftone => e.halftone = if tall { 3.2 } else { 6.5 }
+            .Tube => e.crt = 1.0
+            .Glitch => e.glitch = std.f32.smoothstep(0.1, 0.5, at) * std.f32.smoothstep(3.6, 2.4, at)
+            .Damage => {
+                // Two beats of a heart, and it goes away.
+                let beat = std.f32.exp(-5.0 * (at % 0.9))
+                e.damage = std.f32.smoothstep(0.1, 0.25, at) * std.f32.smoothstep(3.8, 2.6, at) * (0.35 + 0.65 * beat)
+            }
+            .Hit => {
+                e.flash = if since < 0.0 { 0.0 } else { std.f32.exp(-14.0 * since) }
+                if p.scene.seen(FIST) is .Some((x, y)) { e.flash_x = x; e.flash_y = y }
+            }
+            .Scan => {
+                let ring = math.Vec4 { x: 0.0, y: 0.2, z: 0.0, w: at * 4.0 }
+                let light = math.Vec4 { x: 0.10, y: 0.95, z: 0.75, w: std.f32.smoothstep(3.9, 2.8, at) }
+                p.scene.post.set_values([ring, light, math.Vec4.ZERO, math.Vec4.ZERO])
+            }
+            .Worn => {}
+        }
+    }
+    p.scene.screen_effects(mut gpu, e)
+}
+
+priv fn words(mut c: nullblood.r2d.Canvas, w: World) {
+    c.hud()
+    let (wide, high) = c.hud_size()
+    let pearl = nullblood.r2d.Color { r: 1.0, g: 0.94, b: 0.84 }
+    let night = nullblood.r2d.Color { r: 0.012, g: 0.010, b: 0.018 }
+    let y = high - c.safe[2] - 38.0
+    let name = NAMES[w.number()]
+    c.line(wide * 0.5 - 92.0, y - 5.0, wide * 0.5 + 92.0, y - 5.0, 44.0, nullblood.r2d.Style.of(night.alpha(0.72)))
+    let _ = c.text(name, wide * 0.5, y, nullblood.r2d.Type { size: 18.0, weight: 0.1, align: .Center, look: nullblood.r2d.Style.of(pearl) })
+    for side in [-1.0f32, 1.0f32] {
+        let x = wide * 0.5 + side * 94.0
+        let s = nullblood.r2d.Style.of(pearl.alpha(0.85))
+        c.line(x - 3.0 * side, y - 11.0, x + 3.0 * side, y - 5.0, 2.0, s)
+        c.line(x - 3.0 * side, y + 1.0, x + 3.0 * side, y - 5.0, 2.0, s)
+    }
+}

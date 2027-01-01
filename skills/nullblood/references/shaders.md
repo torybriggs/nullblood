@@ -1,8 +1,10 @@
-# Shaders and looks
+# Tincture, shaders and looks
 
 Contents: which kind of look, code that works, rules for WGSL, Safari, your own pipelines, the check after a change.
 
 A look is WGSL for the surfaces of one `Scene`. The engine adds light, shadow, fog and the tone map.
+For an effect on the whole picture (shock wave, heat, tube, flash, or your own), use `screen-effects.md`.
+For your WGSL on a 2D sprite, read `sprite-guises.md`.
 
 ## Which kind
 
@@ -42,6 +44,17 @@ let _ = s.group(s.mesh(nullblood.r3d.plane(1.0, 1.0)), [], puff, false)
 `in` has `world`, `normal`, `view`, `distance`, `object`, `uv`, `data` (`Instance.data`), `pixel` and the changes to the next pixel
 (`uv_dx`, `world_dx`). `surface` starts with the values of the material and changes them: `color`, `metal`, `rough`, `normal`, `glow`,
 `occlusion`, `coat`, `alpha`, `mirror`, `air` (your own air in place of the fog: its light, and the part that it hides). All types: `WGSL_SURFACE` in `engine/r3d/pass_scene.blood`. `Scene.time` is `frame.time.x`.
+
+A look has four values of its own, `values[0]` to `values[3]`. Call `set_values` one time in `open` for each look that reads them, and then in any frame. Two looks with the same code keep their own values, and share one shader:
+
+```blood open
+let pool = "fn surface(in: SurfaceIn, s: ptr<function, Surface>) { (*s).color = values[0].rgb; (*s).rough = values[1].x; }"
+let (lake, swamp) = (s.look(mut g, pool), s.look(mut g, pool))
+s.set_values(lake, [math.Vec4.new(0.02, 0.10, 0.16, 1.0), math.Vec4.splat(0.1), math.Vec4.ZERO, math.Vec4.ZERO])
+s.set_values(swamp, [math.Vec4.new(0.06, 0.08, 0.02, 1.0), math.Vec4.splat(0.5), math.Vec4.ZERO, math.Vec4.ZERO])
+```
+
+For a hit flash, frost, a shield or a dissolve, write no shader: [guises.md](guises.md).
 
 `surface` and `matte` can also read the shadow of the sun: 0 is shadow, 1 is light. Use it for a light of your own, for example in steps:
 
@@ -120,6 +133,8 @@ let _ = s.place(s.mesh(nullblood.r3d.plane(1.0, 1.0)), nullblood.r3d.Instance { 
 - A look with one of them gets its own shader. With `bend`, `cut` or `open` it also draws in its own shadow pipeline. Many looks with one set of functions share a shader.
 
 For herds, land or other geometry that is not in the scene, use `own_look` and `draw_own` (`tools/api own_look`, `games/aurochs/grass.blood`).
+
+A glass look can read the scene behind it, to bend or soften it: `glass.md`.
 
 ## Draw after glass
 

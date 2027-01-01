@@ -17,7 +17,7 @@ The links go to files in the [repository](https://github.com/torybriggs/nullbloo
 | `bench/box2d/trig.mjs` | Blood's sine, cosine and arctangent | MIT |
 | `engine/audio/band.m4a` | Instrument samples | CC0-1.0 |
 | `site/fonts`, `games/labrain/assets/cormorant.woff2` | Fonts | OFL-1.1 |
-| `games/labmodel/assets` | A fox and a robot | CC0-1.0, CC-BY-4.0 |
+| `games/labmodel/assets`, `games/labguise/assets`, `games/labtincture/assets` | A fox and a robot | CC0-1.0, CC-BY-4.0 |
 | `games/slumberfell/assets`, `games/heartstitch/assets`, `games/labrain/assets` | Sound recordings | CC0-1.0, public domain |
 | `games/slumberfell/assets`, `games/labland/assets` | A photographed rock texture | CC0-1.0 |
 | `native` builds | SDL, wgpu-native, the Blood runtime | Zlib, MIT |
@@ -59,7 +59,7 @@ We rewrote the function in WGSL and combined its first two matrices. Filament cr
 - License: MIT, [text below](#mit-license)
 - Source: https://www.shadertoy.com/view/4djSRW
 
-We translated it to WGSL. It is the function `hash21` in `engine/r3d/wgsl.blood`, and `hash` in `engine/fx/cells.blood`, `games/head/light.blood`, `games/labpost/lake.blood` and, with other numbers, `games/claim/metal.blood`.
+We translated it to WGSL. It is the function `hash21` in `engine/r3d/wgsl.blood`, `lumps` and `seed_near` in `engine/r3d/guise.blood`, and `hash` in `engine/fx/cells.blood`, `games/head/light.blood`, `games/labpost/lake.blood` and, with other numbers, `games/claim/metal.blood`.
 
 ### Blood's audio package, in `engine/audio`
 
@@ -92,10 +92,10 @@ All three are under the SIL Open Font License 1.1. The files contain only the le
 
 ## Models
 
-[games/labmodel/assets/LICENSE.md](games/labmodel/assets/LICENSE.md) has the links.
+[games/labmodel/assets/LICENSE.md](games/labmodel/assets/LICENSE.md) has the links. `games/labguise/assets` has the same fox.
 
 - `fox.glb`: model by PixelMannen (CC0-1.0), rigging and animation by tomkranis (CC-BY-4.0), glTF conversion by AsoboStudio and scurest (CC-BY-4.0). Unchanged.
-- `robot.glb`: model and animation by Tomás Laulhé (CC0-1.0), changes by Don McCurdy. Unchanged.
+- `robot.glb`, also in `games/labtincture/assets`: model and animation by Tomás Laulhé (CC0-1.0), changes by Don McCurdy. Unchanged.
 
 ## Sound
 

@@ -36,23 +36,26 @@ struct Pool {
     pass: nullblood.gfx.ComputePass
     /// Nothing with no room: then the game does not pay for the shader.
     pipeline: nullblood.gfx.ComputePipeline = nullblood.gfx.ComputePipeline { id: 0 }
+    homes: Homes
     pulls: Vec<Pull> = []
     solids: Vec<Solid> = []
     words: Vec<f32> = []
 }
 
-fn Pool.open(mut gpu: nullblood.gfx.Gpu, room: u32) -> Pool {
+fn Pool.open(mut gpu: nullblood.gfx.Gpu, room: u32, homes: Homes = Homes {}, parts: Parts = Parts {}) -> Pool {
     let (compute, storage, write) = (nullblood.gfx.STAGE_COMPUTE, nullblood.gfx.BUFFER_STORAGE, nullblood.gfx.BUFFER_COPY_DST)
     assert room <= MOST
     let size = std.num.max(room, 1).to_u64() * 32
-    let layout = gpu.bind_layout("effects step", [
+    let slots: Vec<nullblood.gfx.Slot> = [
         nullblood.gfx.Slot.buffer(0, compute, "uniform", true), nullblood.gfx.Slot.buffer(1, compute, "uniform")
         nullblood.gfx.Slot.buffer(2, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(3, compute, "read-only-storage")
         nullblood.gfx.Slot.buffer(4, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(5, compute, "storage")
         nullblood.gfx.Slot.texture(6, compute, "unfilterable-float")
-    ])
+    ]
+    homes.slot(7, mut slots)
+    let layout = gpu.bind_layout("effects step", slots)
     let p = Pool {
-        room, layout, pass: gpu.compute_pass("effects step")
+        room, layout, homes, pass: gpu.compute_pass("effects step")
         states: [
             gpu.buffer(nullblood.gfx.BufferDesc { label: "effects state", size, usage: storage | nullblood.gfx.BUFFER_COPY_SRC })
             gpu.buffer(nullblood.gfx.BufferDesc { label: "effects state", size, usage: storage | nullblood.gfx.BUFFER_COPY_SRC })
@@ -61,7 +64,7 @@ fn Pool.open(mut gpu: nullblood.gfx.Gpu, room: u32) -> Pool {
         world: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects world", size: WORLD * 4, usage: nullblood.gfx.BUFFER_UNIFORM | write })
     }
     if room > 0 {
-        p.pipeline = gpu.compute_pipeline("effects step", gpu.pipeline_layout([layout]), gpu.shader("effects step", "$SOME$MOTION_CODE$CROWD_AT$STATE_CODE$STEP_CODE"), "step_all")
+        p.pipeline = gpu.compute_pipeline("effects step", gpu.pipeline_layout([layout]), gpu.shader("effects step", parts.things("$SOME$MOTION_CODE$CROWD_AT$STATE_CODE$STEP_CODE", 7, "beat.places")), "step_all")
         gpu.need(nullblood.gfx.RenderPipeline { id: p.pipeline.id })
     }
     p
@@ -75,11 +78,13 @@ fn Pool.still(p: Pool) -> Steps { Steps { pass: p.pass, pipeline: p.pipeline, gr
 fn Pool.bind(mut p: Pool, mut gpu: nullblood.gfx.Gpu, kinds: (nullblood.gfx.Buffer, u64), crowds: (nullblood.gfx.Buffer, u64), tops: nullblood.gfx.TextureView) {
     let size = p.bytes()
     for i in 0u64..2 {
-        p.groups[i] = gpu.bind_group("effects step", p.layout, [
+        let binds: Vec<nullblood.gfx.Bind> = [
             nullblood.gfx.Bind.buffer(0, p.beats, 0, 64), nullblood.gfx.Bind.buffer(1, p.world, 0, WORLD * 4)
             nullblood.gfx.Bind.buffer(2, kinds.0, 0, kinds.1), nullblood.gfx.Bind.buffer(3, crowds.0, 0, crowds.1)
             nullblood.gfx.Bind.buffer(4, p.states[i], 0, size), nullblood.gfx.Bind.buffer(5, p.states[1 - i], 0, size), nullblood.gfx.Bind.view(6, tops)
-        ])
+        ]
+        p.homes.bind(7, mut binds)
+        p.groups[i] = gpu.bind_group("effects step", p.layout, binds)
     }
 }
 
@@ -96,18 +101,19 @@ fn Pool.send(mut p: Pool, mut gpu: nullblood.gfx.Gpu, mut calls: Calls, slots: [
     steps = Steps { first: calls.clock % 2, count: std.num.min(beats, STEPS.to_f64()).to_u32(), things: slots[1] - slots[0], ..steps }
     let long = beats / steps.count.to_f64() / BEAT
     let (a, b) = corner ?? (0, 0)
-    for i in 0..steps.count {
+    for i in 0..if steps.things > 0 { steps.count } else { 0 } {
         let end = calls.beat / BEAT + long * (i + 1).to_f64()
         gpu.write_u32(p.beats, i * 256, [
             long.to_f32().to_bits(), (end - calls.now).to_f32().to_bits(), (end % 4096.0).to_f32().to_bits(), (calls.clock + i) & CLOCK
             slots[0], slots[1], slots[2], p.room
             p.solids.len().to_u32(), p.pulls.len().to_u32(), if corner is .Some(_) { 1 } else { 0 }, i
-            a.to_f32().to_bits(), b.to_f32().to_bits(), 0, 0
+            a.to_f32().to_bits(), b.to_f32().to_bits(), calls.places, 0
         ])
     }
     calls.beat = beat
     calls.clock += steps.count
     for c in mut calls.crowds { c.seen = c.count }
+    if steps.things == 0 { return steps }
     p.words.clear()
     for x in p.pulls { for v in [x.at.x, x.at.y, x.at.z, x.reach, x.power, 0.0, 0.0, 0.0] { p.words.push(v) } }
     while p.words.len() < MOST_PULLS * 8 { p.words.push(0.0) }
@@ -169,7 +175,7 @@ struct Beat {
     long: f32, late: f32, time: f32, clock: u32,
     first: u32, end: u32, crowds: u32, room: u32,
     solids: u32, pulls: u32, map: u32, turn: u32,
-    corner: vec2f, free_b: vec2f,
+    corner: vec2f, places: u32, free: u32,
 }
 struct Pull { at: vec3f, reach: f32, power: f32, free: f32, free_b: vec2f }
 struct Solid { at: vec3f, round: f32, half: vec3f, free: f32, turn: vec4f }
@@ -181,6 +187,7 @@ struct World { pulls: array<Pull, 8>, solids: array<Solid, 16> }
 @group(0) @binding(4) var<storage, read> before: array<State>;
 @group(0) @binding(5) var<storage, read_write> after: array<State>;
 @group(0) @binding(6) var tops: texture_2d<f32>;
+//HOME_CODE
 
 /// Air that whirls and never meets in one point: each wave moves across its own direction.
 fn whirls(p: vec3f, time: f32) -> vec3f {
@@ -223,7 +230,8 @@ fn top_at(p: vec2f) -> f32 {
             let after = f32(i) * c.gap;
             let age = c.age + beat.late - after;
             if (age >= 0) {
-                let b = birth_of(k, c, l, after);
+                var b = birth_of(k, c, l, after);
+                //HOME_BORN
                 s = State(b.at, 0, b.v, 0);
                 dt = min(age, dt);
             }
@@ -254,6 +262,7 @@ fn top_at(p: vec2f) -> f32 {
                     force += to_unit(to) * (world.pulls[n].power * k.pulled * near * near);
                 }
             }
+            //HOME_PULL
             // The exact way in air that does not change, so a long step or a large drag is safe.
             let keep = exp(-k.drag * dt);
             let end = air + force / k.drag;
@@ -323,7 +332,7 @@ fn top_at(p: vec2f) -> f32 {
                     if (k.hits == 3) {
                         s.age = -1;
                         if (k.child == 1) { flags |= BORN; }
-                    } else if (k.hits == 2 || (n.y > 0.7 && length(s.way) < 0.25 * c.size)) {
+                    } else if (k.hits == 2 || (k.home == 0 && n.y > 0.7 && length(s.way) < 0.25 * c.size)) {
                         flags |= STILL;
                         s.way = vec3f(s.age, 0, 0);
                     }

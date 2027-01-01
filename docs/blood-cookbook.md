@@ -347,7 +347,7 @@ A failed property prints a small case and a token: `draws [3, 307, 567, 626] ...
 | `service_wiring` | Add `needs { S }`, or `provide` a layer in the test. |
 | `host effects require native execution` | Virtual time needs `std.tasks.SimClock` with `Tasks.Deterministic`. |
 | A test that sleeps stops with `timed out after 30000 ms` | Same fix, plus a tape parameter: `(seed: u64, mut t: std.Tape)`. |
-| JavaScript: `RuntimeError: unreachable` | The engine host gives the cause and the function names, innermost first, because `tools/build` keeps the names. In your own host, read 2 `u32` at `__blood_last_trap_ptr()`: kind and expression. Kind 4 is bounds, 5 is `requires`. Docs only: 1 is overflow, 9 is assert. |
+| JavaScript: `RuntimeError: unreachable` | The engine host gives the cause and the function names, innermost first, because `tools/build` keeps the names. A copy of `tools/pack` has numbers, and `tools/names` reads them. In your own host, read 2 `u32` at `__blood_last_trap_ptr()`: kind and expression. Kind 4 is bounds, 5 is `requires`. Docs only: 1 is overflow, 9 is assert. |
 
 ### Traps in the engine code
 

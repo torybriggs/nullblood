@@ -1,0 +1,101 @@
+/// The rules: each drop gives the shield its next finish. A tap drops one at the finger, and else a drop falls by itself.
+namespace vial
+
+/// The finishes, in the order of the drops. Each is very different from the one before it.
+pub const GOLD: u32 = 0
+pub const HOLOGRAM: u32 = 1
+pub const HOT: u32 = 2
+pub const ENAMEL: u32 = 3
+pub const MESH: u32 = 4
+const NAMES: [str; 5] = ["Gold", "Hologram", "Hot metal", "Enamel", "Mesh"]
+const FINISHES: u32 = 5
+
+/// Seconds: the way of the drop, and the way of the finish over the shield.
+pub const FLIGHT: f32 = 0.30
+pub const SPREAD: f32 = 0.70
+/// Seconds from one drop to the next with no finger, and after a tap.
+const PAUSE: f32 = 2.4
+const LOOK: f32 = 6.0
+/// A new tap makes the change that still runs this much faster.
+const HURRY: f32 = 3.0
+/// A finger that moves more than this part of the picture does not tap.
+const STILL: f32 = 0.05
+/// Where the drops land with no finger, on the shield.
+const PLACES: [math.Vec2; 5] = [math.Vec2 { x: 0.10, y: 0.72 }, math.Vec2 { x: -0.45, y: 0.55 }, math.Vec2 { x: 0.42, y: 0.45 }, math.Vec2 { x: -0.30, y: 0.10 }, math.Vec2 { x: -0.10, y: -0.25 }]
+
+/// The place and the size of the shield, and the camera. The picture is 4 wide and 5 high.
+pub const OBJECT: math.Vec3 = math.Vec3 { x: 0.0, y: -0.263, z: 0.0 }
+pub const SIZE: f32 = 0.76
+pub const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 0.315, z: 8.4 }
+pub const TARGET: math.Vec3 = math.Vec3 { x: 0.0, y: -0.06, z: 0.0 }
+pub const FOV: f32 = 0.45
+const WIDE: f32 = 0.8
+
+pub struct World {
+    pub seconds: f32 = 0.0
+    /// The finish before the drop and after it, where it lands on the shield, and the seconds since it fell.
+    pub old: u32 = GOLD
+    pub new: u32 = GOLD
+    pub place: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    pub age: f32 = 9.0
+    /// Seconds until the next drop falls by itself.
+    pub wait: f32 = 1.7
+    /// A tap that came while a finish still changed.
+    next: Option<math.Vec2> = .None
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.seconds += nullblood.DT
+        w.age += if w.next is .Some(_) { nullblood.DT * HURRY } else { nullblood.DT }
+        w.wait -= nullblood.DT
+        if !input.lost() {
+            for p in input.pointers {
+                if !p.held && std.f32.hypot(p.at.x - p.start.x, p.at.y - p.start.y) < STILL { w.next = .Some(w.under(p.at.x, p.at.y)) }
+            }
+        }
+        if w.age < FLIGHT + SPREAD { return }
+        if w.next is .Some(at) {
+            w.next = .None
+            w.drop(at, LOOK)
+        } else if w.wait <= 0.0 { w.drop(PLACES[w.new.to_u64()], PAUSE) }
+    }
+
+    fn state(w: World) -> str { "{\"finish\":\"${NAMES[w.new.to_u64()]}\",\"age\":${w.age}}" }
+}
+
+fn World.drop(mut w: World, at: math.Vec2, wait: f32) {
+    w.old = w.new
+    w.new = (w.new + 1) % FINISHES
+    w.place = at
+    w.age = 0.0
+    w.wait = wait
+}
+
+/// The shield turns slowly, and a drop pushes the side where it lands.
+pub fn World.turn(w: World, time: f32, age: f32) -> math.Quat {
+    let since = std.f32.max(age - FLIGHT, 0.0)
+    let push = 0.07 * std.f32.exp(-4.5 * since) * std.f32.sin(13.0 * since)
+    math.Quat.from_rotation_y(0.26 + 0.11 * std.f32.sin(time * 0.55) + push * w.place.x).mul(math.Quat.from_rotation_x(-0.05 - push * w.place.y))
+}
+
+/// The place on the shield under a place in the picture, and the nearest one if the finger is beside it.
+fn World.under(w: World, x: f32, y: f32) -> math.Vec2 {
+    let ahead = TARGET.sub(EYE).normalize_or_zero()
+    let right = ahead.cross(math.Vec3.Y).normalize_or_zero()
+    let half_high = std.f32.tan(FOV * 0.5)
+    let ray = ahead.add(right.scale((x * 2.0 - 1.0) * half_high * WIDE)).add(right.cross(ahead).scale((1.0 - y * 2.0) * half_high))
+    let back = w.turn(w.seconds, w.age).conjugate()
+    let (from, way) = (back.mul_vec3(EYE.sub(OBJECT)).scale(1.0 / SIZE), back.mul_vec3(ray))
+    let (u, v): (f32, f32) = (0.0, 0.0)
+    // The front is almost flat, so three steps find its height.
+    for _ in 0..3 {
+        let far = (shield_at(u, v).z - from.z) / way.z
+        v = std.f32.clamp(from.y + way.y * far, TIP + 0.15, TOP - 0.08)
+        let most = half(v).0 * 0.92
+        u = std.f32.clamp(from.x + way.x * far, 0.0 - most, most)
+    }
+    math.Vec2.new(u, v)
+}

@@ -1,0 +1,439 @@
+/// The picture behind a surface, for glass, ice, a drink and hot air. The engine copies the solid scene before the glass, and makes smaller, softer
+/// levels of it. One copy is for all of them, and a frame that shows no such look has no copy.
+///
+///     let glass = s.glass_look(mut gpu, nullblood.r3d.Glass { rough: 0.3 })      // In `open`.
+///     let pane = s.place(box, nullblood.r3d.Instance { at }, glass, false)
+///     s.draw_extra(mut gpu, nullblood.r3d.behind_part)                           // In `draw`, in place of `s.draw(mut gpu)`.
+///
+/// `behind_look` makes a look of your own, which reads the picture with `scene_behind(at, soft)`. `behind_at(in, normal, thick, bend)` gives a place for `at`.
+namespace nullblood.r3d
+
+/// The last level is 1/64 of the picture.
+const BEHIND_LEVELS: u32 = 7
+
+/// It has a bind group of its own, number 3, so the other looks and the pipelines of a game stay as they are.
+struct Behind {
+    /// Of group 3. The empty one is for looks with no group 2.
+    layout: nullblood.gfx.BindLayout
+    empty_layout: nullblood.gfx.BindLayout
+    empty: nullblood.gfx.BindGroup
+    sampler: nullblood.gfx.Sampler
+    /// From the scene to the first level, and from one level to the next.
+    copy: nullblood.gfx.RenderPipeline
+    shrink: nullblood.gfx.RenderPipeline
+    texture: Option<nullblood.gfx.Texture> = .None
+    /// The image of the scene that `steps` and `parts` are for.
+    from: nullblood.gfx.TextureView = nullblood.gfx.TextureView { id: 0 }
+    /// The picture for a look.
+    seen: nullblood.gfx.BindGroup
+    steps: Vec<(nullblood.gfx.Pass, nullblood.gfx.BindGroup)> = []
+    /// The scene pass in two parts, so that the glass can read the first one.
+    parts: [nullblood.gfx.Pass; 2]
+    /// The camera sees such a look in this frame.
+    on: bool = false
+    world: nullblood.gfx.BindGroup
+}
+
+/// A glass look of your own that reads the picture behind it: put `scene_behind(..)` in `glow` and keep `alpha` at 1. `fn glow` can have soft edges.
+/// It draws with `behind_part`. The other parameters are as in `Scene.look`.
+pub fn Scene.behind_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, code: str, two_sided: bool = false, layout: Option<nullblood.gfx.BindLayout> = .None, group: Option<nullblood.gfx.BindGroup> = .None) -> Look {
+    s.open_behind(mut gpu)
+    let look = Look { index: s.looks.len().to_u32() }
+    if s.behind is .Some(b) { look = s.add_look(mut gpu, code, Form { solid: !Lit.of(code).own(), ..Form.of(code, two_sided) }, 0.0, true, .Some(layout ?? b.empty_layout), .Some(group ?? b.empty)) }
+    s.looks[look.index.to_u64()].behind = true
+    look
+}
+
+fn Scene.open_behind(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    if s.behind is .Some(_) { return }
+    let slots: Vec<nullblood.gfx.Slot> = [nullblood.gfx.Slot.texture(0, nullblood.gfx.STAGE_FRAGMENT, "float"), nullblood.gfx.Slot.sampler(1, nullblood.gfx.STAGE_FRAGMENT, "filtering")]
+    let (layout, empty_layout) = (gpu.bind_layout("behind", slots), gpu.bind_layout("no group", []))
+    let module = gpu.shader("behind", "$WGSL_FRAME$BEHIND_SHADER")
+    let pipes = [nullblood.gfx.RenderPipeline { id: 0 }, nullblood.gfx.RenderPipeline { id: 0 }]
+    for i in 0..2 { pipes[i] = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
+        label: "behind", layout: gpu.pipeline_layout([s.world_layout, layout])
+        vertex: nullblood.gfx.VertexState { module }
+        fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: if i == 0 { "fs" } else { "fs_shrink" }, targets: [nullblood.gfx.Target { format: HDR_FORMAT }] })
+    }) }
+    // Glass can come later in the game, and then no frame must wait for them.
+    for p in pipes { gpu.need(p) }
+    let empty = gpu.bind_group("no group", empty_layout, [])
+    s.behind = .Some(Behind {
+        layout, empty_layout, empty, sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "behind", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+        copy: pipes[0], shrink: pipes[1], seen: empty, parts: [s.targets.scene, s.targets.scene], world: empty
+    })
+    s.edit("", WGSL_LUMPS, HAS_BEHIND)
+    s.edit("", WGSL_BEHIND, HAS_BEHIND)
+    s.edit("", DEPTH_MAP, HAS_BEHIND | HAS_DEPTH)
+    s.edit("", WGSL_IN_FRONT, HAS_BEHIND | HAS_DEPTH)
+    s.edit("", WGSL_NOT_IN_FRONT, HAS_BEHIND, HAS_DEPTH)
+    // The picture has its fog already.
+    s.edit(FOGGED, "vec4f(min(select(fogged(air.rgb, -in.view, in.distance), air.rgb, has_fog)", HAS_BEHIND)
+    s.edit(AIRED, "if (has_fog) { } else if (s.air.a > 0) {", HAS_BEHIND)
+    // A part with no alpha must not write its depth. The mirror of the thing behind must not lie on the glass.
+    s.edit("return lit(v);", "let c = lit(v); if (c.a <= 0) { discard; } return c;", HAS_BEHIND, HAS_AIR)
+    s.edit("return lit_mirror(v);", "let c = lit(v); if (c.a <= 0) { discard; } return ShadedOut(c, vec4f(0, 0, 0, 1));", HAS_BEHIND, HAS_AIR)
+}
+const FOGGED: str = "vec4f(min(fogged(air.rgb, -in.view, in.distance)"
+const AIRED: str = "if (s.air.a > 0) {"
+
+/// The images of the scene are new.
+priv fn Scene.renew_behind(mut s: Scene, mut gpu: nullblood.gfx.Gpu) {
+    let old = std.mem.take(mut s.behind)
+    if old is .Some(was) {
+        let b = move was
+        let t = s.targets
+        if b.texture is .Some(last) { gpu.destroy_texture(last) }
+        let levels = std.num.min(nullblood.gfx.mip_count(t.width, t.height), BEHIND_LEVELS)
+        let texture = gpu.texture(nullblood.gfx.TextureDesc {
+            label: "behind", size: nullblood.gfx.Extent { width: t.width, height: t.height }, format: HDR_FORMAT, mip_level_count: levels
+            usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
+        })
+        b.texture = .Some(texture)
+        b.from = t.hdr
+        b.steps.clear()
+        let from = t.hdr
+        // The last turn makes the view of all levels.
+        for level in 0..=levels {
+            let group = gpu.bind_group("behind", b.layout, [nullblood.gfx.Bind.view(0, from), nullblood.gfx.Bind.sampler(1, b.sampler)])
+            if level == levels { b.seen = group; break }
+            let to = gpu.view(nullblood.gfx.ViewDesc { texture, base_mip_level: level, mip_level_count: .Some(1) })
+            b.steps.push((gpu.pass(nullblood.gfx.PassDesc { label: "behind", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }), group))
+            from = if level + 1 == levels { gpu.view(nullblood.gfx.ViewDesc { texture }) } else { to }
+        }
+        b.parts = t.parts(mut gpu)
+        s.behind = .Some(move b)
+    }
+}
+
+/// Name this in the draw call of a scene with glass that reads the picture. A part that draws before it in `Between`, as water, is in the picture.
+pub fn behind_part(mut s: Scene, mut gpu: nullblood.gfx.Gpu, moment: Moment) {
+    match moment {
+        .Light(world) => {
+            let sees = s.sees_behind(s.views.len() - 1)
+            if s.behind is .Some(b) && b.from != s.targets.hdr { s.renew_behind(mut gpu) }
+            let now = std.mem.take(mut s.behind)
+            if now is .Some(was) { let b = move was; b.on = sees; b.world = world; s.behind = .Some(move b) }
+        }
+        .Between => if s.behind is .Some(b) && b.on {
+            gpu.end()
+            for i in 0..b.steps.len() {
+                let (pass, from) = b.steps[i]
+                gpu.begin(pass)
+                gpu.use_render(if i == 0 { b.copy } else { b.shrink })
+                gpu.bind(0, b.world)
+                gpu.bind(1, from)
+                gpu.draw(3)
+                gpu.end()
+            }
+            s.begin_scene(mut gpu, b.parts[1], b.world)
+        }
+        _ => {}
+    }
+}
+
+/// True if the camera sees a thing that reads the picture.
+fn Scene.sees_behind(s: Scene, view: u64) -> bool {
+    for k in s.first_span(view)..s.culled.ends[view] { if s.blocks[s.culled.spans[k].block.to_u64()].behind { return true } }
+    false
+}
+
+/// Glass that bends the picture behind it. The colors are parts of the light that goes through.
+@derive(Copy)
+pub struct Glass {
+    pub tint: math.Vec3 = math.Vec3 { x: 0.92, y: 0.97, z: 0.96 }
+    /// 0 is clear, 0.3 is frosted, 1 shows only soft light.
+    pub rough: f32 = 0.0
+    /// The way of the light in the thing, in meters: the width of a ball, or the thickness of a pane.
+    pub thick: f32 = 0.3
+    /// 1 does not bend, 1.33 is water and 1.5 is glass.
+    pub bend: f32 = 1.5
+    /// 1 is a ball, a drop or a figure: the picture in it is upside down. 0 is a flat pane.
+    pub round: f32 = 1.0
+    /// How far the colors part at the edge, 0 to 1.
+    pub rainbow: f32 = 0.12
+}
+
+pub fn Scene.glass_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, glass: Glass = Glass {}) -> Look {
+    let look = s.behind_look(mut gpu, GLASS_LOOK)
+    s.set_glass(look, glass)
+    look
+}
+
+/// Changes the glass of all things with this look. It compiles nothing.
+pub fn Scene.set_glass(mut s: Scene, look: Look, glass: Glass) {
+    s.set_values(look, [math.Vec4.new(glass.tint.x, glass.tint.y, glass.tint.z, glass.rough), math.Vec4.new(glass.thick, glass.bend, glass.rainbow, glass.round), math.Vec4.ZERO, math.Vec4.ZERO])
+}
+
+/// Ice with white cracks inside. `size` 1 fits a block of one meter.
+pub fn Scene.ice_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, size: f32 = 1.0, tint: math.Vec3 = math.Vec3 { x: 0.55, y: 0.82, z: 0.95 }) -> Look {
+    let look = s.behind_look(mut gpu, ICE_LOOK)
+    s.set_values(look, [math.Vec4.new(tint.x, tint.y, tint.z, 1.0 / std.f32.max(size, 0.0001)), math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+    look
+}
+
+/// A thin wall of glass: a bottle, a window, a lamp. It does not bend the picture, so it needs no copy and other glass shows through it.
+pub fn Scene.pane_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, tint: math.Vec3 = math.Vec3 { x: 0.75, y: 0.9, z: 0.85 }) -> Look {
+    let look = s.look(mut gpu, PANE_LOOK, true)
+    s.set_values(look, [math.Vec4.new(tint.x, tint.y, tint.z, 0.0), math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+    look
+}
+
+/// A drink. Its mesh fills the bottle, and the look takes away the part above the top that `drink_top` gives to `Instance.data`. `color` is what one way of `deep`
+/// meters leaves of white light. `glow` is light of its own, for a potion. Put a `pane_look` bottle around it, in a group that you make after it.
+pub fn Scene.drink_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, color: math.Vec3 = math.Vec3 { x: 0.75, y: 0.12, z: 0.06 }, deep: f32 = 0.1, glow: f32 = 0.0) -> Look {
+    let look = s.behind_look(mut gpu, DRINK_LOOK, true)
+    s.set_values(look, [math.Vec4.new(color.x, color.y, color.z, glow), math.Vec4.new(deep, 0.0, 0.0, 0.0), math.Vec4.ZERO, math.Vec4.ZERO])
+    look
+}
+
+/// `Instance.data` for a `drink_look`. `middle`: the middle of its top in the world. `lean_x`, `lean_z`: how much higher the top is one meter to that side.
+/// Move them like a spring when the bottle moves.
+pub fn drink_top(middle: math.Vec3, lean_x: f32 = 0.0, lean_z: f32 = 0.0) -> math.Vec4 { math.Vec4.new(lean_x, middle.y - middle.x * lean_x - middle.z * lean_z, lean_z, 0.0) }
+
+/// Hot air that shakes the picture behind it, above a fire or a road. Put it on a plane that looks at the camera: it is soft at the edges of the UV, which go
+/// from -0.5 to 0.5 for `plane(1, 1)`. `power`: how far it moves the picture, in meters.
+pub fn Scene.heat_look(mut s: Scene, mut gpu: nullblood.gfx.Gpu, power: f32 = 0.06) -> Look {
+    let look = s.behind_look(mut gpu, HEAT_LOOK)
+    s.set_values(look, [math.Vec4.new(power, 0.0, 0.0, 0.0), math.Vec4.ZERO, math.Vec4.ZERO, math.Vec4.ZERO])
+    look
+}
+
+/// The part of the picture that the frame used goes to the whole image.
+const BEHIND_SHADER: str = r"
+@group(1) @binding(0) var source: texture_2d<f32>;
+@group(1) @binding(1) var soft: sampler;
+struct Varying { @builtin(position) clip: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Varying {
+    let uv = vec2f(f32((i << 1) & 2), f32(i & 2));
+    return Varying(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}
+@fragment fn fs(v: Varying) -> @location(0) vec4f { return vec4f(textureSampleLevel(source, soft, v.uv * frame.size.xy / vec2f(textureDimensions(source)), 0).rgb, 1); }
+@fragment fn fs_shrink(v: Varying) -> @location(0) vec4f { return textureSampleLevel(source, soft, v.uv, 0); }
+"
+
+/// For looks. `at` is a place in the picture, 0 to 1. `soft` is 0 to 1.
+const WGSL_BEHIND: str = r"
+@group(3) @binding(0) var behind_map: texture_2d<f32>;
+@group(3) @binding(1) var behind_sampler: sampler;
+/// The picture has its fog already, so the look gets no more of it.
+var<private> has_fog: bool = false;
+fn scene_behind(at: vec2f, soft: f32) -> vec3f {
+    has_fog = true;
+    let level = sqrt(saturate(soft)) * f32(textureNumLevels(behind_map) - 1);
+    if (level < 0.5) { return textureSampleLevel(behind_map, behind_sampler, at, level).rgb; }
+    // Four reads, so a small level does not show its squares.
+    let texel = exp2(level) / vec2f(textureDimensions(behind_map));
+    var sum = vec3f(0);
+    for (var k = 0; k < 4; k++) { sum += textureSampleLevel(behind_map, behind_sampler, at + (vec2f(f32(k & 1), f32(k >> 1)) - 0.5) * texel, level).rgb; }
+    return sum * 0.25;
+}
+/// Where the camera sees the picture through `thick` meters of glass. `bend`: 1.33 is water, 1.5 is glass.
+fn behind_at(in: SurfaceIn, normal: vec3f, thick: f32, bend: f32) -> vec2f {
+    let way = refract(-in.view, normal, 1 / max(bend, 1.0));
+    let clip = frame.clip * vec4f(in.world + way * thick, 1);
+    let here = in.pixel * frame.size.zw;
+    if (clip.w <= 0) { return here; }
+    let at = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    return select(at, here, in_front(in, at));
+}
+"
+/// A thing before the glass must not be in the glass. Only the scene with a prepass knows it.
+const WGSL_IN_FRONT: str = r"
+fn in_front(in: SurfaceIn, at: vec2f) -> bool {
+    let size = vec2i(textureDimensions(depth_map));
+    let deep = frame.eye.w / max(textureLoad(depth_map, clamp(vec2i(at * vec2f(size)), vec2i(0), size - 1), 0), 1e-7);
+    return deep < dot(in.world - frame.eye.xyz, frame.ahead.xyz);
+}
+"
+const WGSL_NOT_IN_FRONT: str = "fn in_front(in: SurfaceIn, at: vec2f) -> bool { return false; }\n"
+
+const GLASS_LOOK: str = r"
+/// The light goes in at the front and out at the back. A ball turns the picture over, and a pane only moves it.
+fn glass_seen(in: SurfaceIn, n: vec3f, bend: f32) -> vec3f {
+    let thick = values[1].x;
+    let a = refract(-in.view, n, 1 / bend);
+    let c = max(-dot(a, n), 0.05);
+    let back = normalize(mix(-n, n + 2 * c * a, values[1].w));
+    let b = refract(a, -back, bend);
+    let way = select(reflect(a, -back), b, dot(b, b) > 0.5);
+    let clip = frame.clip * vec4f(in.world + a * thick * mix(1 / c, c, values[1].w) + way * thick * 2.5, 1);
+    let at = clip.xy / max(clip.w, 0.01) * vec2f(0.5, -0.5) + 0.5;
+    // Out of the picture there is only the sky.
+    let out = max(abs(at - 0.5) - 0.5, vec2f(0));
+    let rough = values[0].w;
+    let gone = saturate(max(max(out.x, out.y) * 5, 1 - clip.w * 10));
+    let here = in.pixel * frame.size.zw;
+    let seen = scene_behind(select(at, here, in_front(in, at)), rough);
+    return mix(seen, sky_mirror(way, max(rough, 0.25)), gone);
+}
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    // A material has relief, and glass is smooth.
+    let n = in.normal;
+    (*s).normal = n;
+    let open = 1 - saturate(dot(n, in.view));
+    let rough = values[0].w;
+    let part = values[1].z * 0.18 * (values[1].y - 1) / values[1].y;
+    var seen = glass_seen(in, n, values[1].y);
+    if (part > 0) {
+        seen.r = glass_seen(in, n, values[1].y * (1 - part)).r;
+        seen.b = glass_seen(in, n, values[1].y * (1 + part)).b;
+    }
+    let mirror = 0.04 + 0.96 * pow(open, 5.0);
+    (*s).glow = seen * pow(max(values[0].rgb, vec3f(0.001)), vec3f(1 + open * 2)) * (1 - mirror);
+    (*s).color = vec3f(0);
+    (*s).metal = 0;
+    (*s).rough = max(rough, 0.03);
+    (*s).coat = 0;
+    (*s).alpha = 1;
+}
+"
+
+const ICE_LOOK: str = r"
+// The cells of the noise must not lie along the sides of a block.
+const ICE_TURN = mat3x3f(0.36, 0.48, -0.80, -0.80, 0.60, 0.0, 0.48, 0.64, 0.60);
+/// A way in the world in the space of the object, and a slope in that space in the world. Both come from the change to the next pixel, with the true plane
+/// of the triangle: a smooth normal here shows each facet of a round edge.
+fn ice_in(in: SurfaceIn, way: vec3f) -> vec3f {
+    let up = cross(in.world_dx, in.world_dy);
+    let d = max(dot(up, up), 1e-30);
+    let object_up = cross(in.object_dx, in.object_dy);
+    return (in.object_dx * dot(way, cross(in.world_dy, up)) + in.object_dy * dot(way, cross(up, in.world_dx))) / d
+        + object_up * dot(way, up) / sqrt(d * max(dot(object_up, object_up), 1e-30));
+}
+fn ice_out(in: SurfaceIn, slope: vec3f) -> vec3f {
+    let up = cross(in.world_dx, in.world_dy);
+    let d = max(dot(up, up), 1e-30);
+    let object_up = cross(in.object_dx, in.object_dy);
+    let all = (cross(in.world_dy, up) * dot(slope, in.object_dx) + cross(up, in.world_dx) * dot(slope, in.object_dy)) / d
+        + up * dot(slope, object_up) / sqrt(d * max(dot(object_up, object_up), 1e-30));
+    return all - in.normal * dot(all, in.normal);
+}
+/// The cracks that a ray in the ice meets: flat sheets, one in a cube. `line`: the width of a pixel.
+fn ice_cracks(p: vec3f, way: vec3f, line: f32) -> f32 {
+    let middle = p + way * 0.5;
+    let base = floor(middle - 0.5);
+    var white = 0.0;
+    for (var k = 0u; k < 8; k++) {
+        let c = base + vec3f(vec3u(k & 1, (k >> 1) & 1, k >> 2));
+        var q = fract(c * vec3f(0.1031, 0.1030, 0.0973));
+        q += dot(q, q.yxz + 33.33);
+        let h = fract((q.xxy + q.yxx) * q.zyx);
+        if (h.z > 0.8) { continue; }
+        let up = normalize(h.zxy * vec3f(2.5, 2, 2) - 1 + 0.01);
+        let along = normalize(cross(up, h.yzx - 0.5 + vec3f(0.013, 0.007, 0.0)));
+        let across = cross(up, along);
+        let face = dot(way, up);
+        let start = c + 0.35 + 0.3 * h;
+        let t = dot(start - p, up) / select(face, 0.02, abs(face) < 0.02);
+        if (t < 0.0) { continue; }
+        let at = p + way * t;
+        let u = dot(at - start, along) + 0.45;
+        // A straight line with two corners. It starts at a point and gets thinner to its end.
+        let v = dot(at - start, across) - abs(u - 0.25 - 0.2 * h.x) * (0.5 * h.y - 0.1) - abs(u - 0.6) * 0.25;
+        let whole = smoothstep(0.0, 0.06, u) * (1 - smoothstep(0.5, 0.95, u));
+        let off = abs(at - middle);
+        let near = whole * (1 - smoothstep(0.35, 0.5, max(off.x, max(off.y, off.z))));
+        if (near <= 0) { continue; }
+        // A thin gap of air is a mirror at a flat angle and almost clear from the front. Its veil goes to one side of the line.
+        let flat_on = pow(1 - min(abs(face), 1.0), 2.0);
+        let torn = guise_lumps(vec3f(u * 5.0, v * 11.0, h.x * 50.0)).x * 0.6 + guise_lumps(vec3f(u * 17.0, v * 29.0, h.y * 50.0)).x * 0.4;
+        let veil = step(0.0, v) * exp(-v * 7.0) * smoothstep(0.30, 0.70, torn + 0.25 * exp(-v * 20.0)) * (0.16 + 0.7 * flat_on);
+        let hair = exp(-abs(v) / max(0.005, line * 0.7)) * (0.30 + 0.5 * flat_on);
+        white += (veil + hair) * near * exp(-t * 0.5);
+    }
+    return white;
+}
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let scale = values[0].w;
+    let p = in.object * scale;
+    let wide = guise_lumps(p * 3.0);
+    let fine = guise_lumps(p * 17.0);
+    let n = normalize(in.normal - ice_out(in, wide.yzw * 0.10 + fine.yzw * 0.035));
+    let open = 1 - saturate(dot(n, in.view));
+    let way = ice_in(in, refract(-in.view, n, 0.76));
+    let turned = ICE_TURN * p * 1.8 + 0.37;
+    let white = ice_cracks(turned, normalize(ICE_TURN * way), length(fwidth(turned)));
+    // A cloud of small bubbles in the middle.
+    let deep = ICE_TURN * (p + way * 0.25);
+    let more = ICE_TURN * deep;
+    let milky = guise_lumps(deep * 2.2 + guise_lumps(more * 6.0).yzw * 0.04).x * 0.45 + guise_lumps(more * 4.7).x * 0.35 + guise_lumps(ICE_TURN * more * 10.0).x * 0.2;
+    let cloud = smoothstep(0.45, 0.75, milky) * 0.45;
+    let frost = smoothstep(0.55, 0.85, fine.x * 0.4 + wide.x * 0.6) * 0.35 + 0.35 * open * open;
+    let seen = scene_behind(behind_at(in, n, 0.35 / scale, 1.31), 0.03 + 0.20 * frost + 0.10 * cloud);
+    let mirror = 0.04 + 0.96 * pow(open, 5.0);
+    let milk = saturate(white + cloud + frost * 0.6);
+    (*s).glow = seen * pow(values[0].rgb, vec3f(1.0 + 1.3 * (1 - open))) * (1 - milk) * (1 - mirror);
+    (*s).color = vec3f(0.80, 0.92, 1.0) * milk;
+    (*s).normal = n;
+    (*s).metal = 0;
+    (*s).rough = 0.08 + 0.45 * frost;
+    (*s).alpha = 1;
+}
+"
+
+const PANE_LOOK: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let n = in.normal;
+    let open = 1 - saturate(dot(n, in.view));
+    (*s).normal = n;
+    (*s).color = values[0].rgb * 0.1;
+    (*s).metal = 0;
+    (*s).rough = 0.03;
+    // The light goes a long way in the wall near the outline: a dark line, and then a bright one.
+    let dark = smoothstep(0.25, 0.5, open) * (1 - smoothstep(0.58, 0.74, open));
+    let bright = smoothstep(0.60, 0.85, open);
+    // A round wall shows the bright side of the sky as a streak from its neck to its foot.
+    let back = reflect(-in.view, n);
+    let level = back.xz / max(length(back.xz), 0.001);
+    let streak = pow(saturate(dot(level, frame.sun.xz / max(length(frame.sun.xz), 0.001))), 90.0) * smoothstep(1.0, 0.6, abs(back.y));
+    let sky = sky_mirror(normalize(back + vec3f(0, 0.6, 0)), 0.4);
+    (*s).glow = values[0].rgb * sky * (0.5 * (1 - dark) + 1.6 * bright + 2.5 * streak);
+    // The light of the sun on it is not weak only because the glass is clear.
+    let spark = pow(saturate(dot(n, normalize(in.view + frame.sun.xyz))), 400.0);
+    (*s).alpha = saturate(0.08 + 0.62 * dark + 0.80 * bright + 0.55 * streak + spark);
+}
+"
+
+const DRINK_LOOK: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let lean = in.data.xz;
+    let wave = sin(dot(in.world.xz, vec2f(60, 43)) + frame.time.x * 7) * 0.004 * min(length(lean), 1.0);
+    let under = in.data.y + dot(in.world.xz, lean) + wave - in.world.y;
+    let line = fwidth(under);
+    if (under < 0) { discard; }
+    let body = values[0].rgb;
+    (*s).metal = 0;
+    (*s).alpha = 1;
+    (*s).rough = 0.06;
+    if (side < 0) {
+        // The camera looks in from above and sees the inner side: that is the top of the drink.
+        (*s).normal = normalize(vec3f(-lean.x, 1, -lean.y));
+        (*s).color = body * 0.6 + 0.04;
+        (*s).glow = body * values[0].w * 1.5;
+        return;
+    }
+    let n = in.normal;
+    (*s).normal = n;
+    let nv = saturate(dot(n, in.view));
+    let deep = max(values[1].x, 0.0001);
+    // The way through a round thing is long in the middle and short at its edge.
+    let seen = scene_behind(behind_at(in, n, deep * 2 * nv, 1.33), 0.02);
+    let rim = 1 - smoothstep(0.0, 0.004 + line * 1.5, under);
+    (*s).glow = seen * pow(max(body, vec3f(0.002)), vec3f(0.3 + 1.0 * nv)) + body * (values[0].w * (0.4 + nv) + rim * 0.5);
+    (*s).color = body * 0.05;
+}
+"
+
+const HEAT_LOOK: str = r"
+fn glow(in: SurfaceIn) -> vec4f {
+    let edge = saturate(1 - length(in.uv) * 2);
+    let p = vec3f(in.world.x * 15, in.world.y * 8 - frame.time.x * 4.6, in.world.z * 15);
+    let a = guise_lumps(p);
+    let b = guise_lumps(p * 2.3 + vec3f(0, -frame.time.x * 2.7, 4));
+    let push = ((a.yzw + b.yzw * 0.6) * vec3f(1, 0.5, 1)) * values[0].x * smoothstep(0.0, 0.6, edge) * 0.22;
+    let clip = frame.clip * vec4f(in.world + push, 1);
+    let at = clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5;
+    return vec4f(scene_behind(select(at, in.pixel * frame.size.zw, in_front(in, at)), 0.0004), smoothstep(0.0, 0.25, edge));
+}
+"

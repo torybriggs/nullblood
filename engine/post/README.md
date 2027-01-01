@@ -12,6 +12,22 @@ Call resize only on a size or source change. The caller owns the input. The outp
 
 Build with `tools/build labpost`. Use seed 4 for the lake. N switches grain on. At tick 50, compare the soft shoulder (B, G and T), the grade (B) and the default bloom. Use `tools/gpu node games/labpost/measure.mjs 2` for 1440p or `tools/gpu node games/labpost/measure.mjs 1 KeyQ` for the quarter-size variant on Chrome. GPU intervals can overlap. Do not add raw pass durations.
 
+## Screen effects
+
+`post.choose(mut gpu, [nullblood.post.CRT, nullblood.post.own(CODE)])` makes a second pipeline for the last pass, with these effects and the one of the game. `post.show_effects(mut gpu, Effects { crt: 1.0 })` before `run` uses it for one frame. `effects.blood` has the calls and the values, and `effects_code.blood` has the WGSL. The guide is `skills/nullblood/references/screen-effects.md`. Rules for a change:
+
+- All effects are in the one last pass. An effect moves the place of a read or changes a color. It gets no image of its own.
+- Only `choose`, `show_effects` and the calls of an effect reach their code and their text. `prepare` and `draw` only look if this frame has effects. So a game without them pays 0.2 KB, packed.
+- An effect is a value, and its text has parts. A line `//~name` starts a part. `FRAME` in `effects_code.blood` is the last pass with a gap for each name, and the lines `//~` in `grade.blood` cut `FINISH` for it.
+- `choose` names no effect, so the linker leaves out those that the game does not give. Never match on all effects there.
+- Keep `std.text.split`, `contains` and `upper` out of `choose`: they brought about 23 KB of code into each game with an effect, before gzip. Only `own` uses `contains`.
+- `Calm` lets three flashes show in one second, and no more. An effect that makes the picture light or dark goes through it.
+- The bit of an effect gives its place in the order. Another effect is not there by itself: do not read its names.
+- A type of texture is bound only if the code reads it: Safari compiles each type again.
+- `tools/clear` changes the text `if (c.part.z > 0)` of the shader. Keep it.
+
+`node games/labtincture/sheets.mjs` draws one sheet for each effect, always at the same ticks.
+
 ## The edge filter
 
 `Settings.smooth` softens the edges of a picture with one sample. A line of one pixel has two edges and no side, so it has a rule of its own: near each of its steps it gives a part of its color to the next pixel, and that pixel takes the same part. The line keeps its strength. The filter mixes two pixels in the values of the screen. In the values of the light, half of a bright wall is still white, and a dark line before it disappears.

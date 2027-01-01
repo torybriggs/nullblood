@@ -18,6 +18,8 @@ struct Targets {
     /// Adds to the images of `prepass`.
     prepass_more: Option<nullblood.gfx.Pass>
     scene: nullblood.gfx.Pass
+    /// With one pass: its own color image, if it has more than one sample, and its depth.
+    own: (nullblood.gfx.TextureView, nullblood.gfx.TextureView)
     /// Layers draw here if `scene` has more than one color image.
     layers: Option<nullblood.gfx.Pass>
 }
@@ -61,18 +63,37 @@ fn Targets.open(mut gpu: nullblood.gfx.Gpu, samples: u32, screen: bool, size: (u
             label: "${name}layers", color_attachments: [nullblood.gfx.ColorAttachment { view: hdr, load_op: "load" }]
             depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment.load(depth))
         })
-        return Targets { width, height, textures: move made, hdr, depth, depth_images: .Some(depth_images), depth_copy, normal, motion, mirror, prepass: .Some(prepass), prepass_more: .Some(prepass_more), scene, layers: .Some(layers) }
+        return Targets { width, height, textures: move made, hdr, depth, depth_images: .Some(depth_images), depth_copy, normal, motion, mirror, own: (nothing, nothing), prepass: .Some(prepass), prepass_more: .Some(prepass_more), scene, layers: .Some(layers) }
     }
     // One pass. The tile memory of a phone holds the samples, and only `hdr` goes to memory.
     let depth = target(mut gpu, mut made, "depth samples", "depth32float", width, height, samples)
+    let many = if samples == 1 { nothing } else { target(mut gpu, mut made, "scene samples", HDR_FORMAT, width, height, samples) }
     let color = if samples == 1 { nullblood.gfx.ColorAttachment { view: hdr } } else {
-        nullblood.gfx.ColorAttachment { view: target(mut gpu, mut made, "scene samples", HDR_FORMAT, width, height, samples), resolve_target: .Some(hdr), store_op: "discard" }
+        nullblood.gfx.ColorAttachment { view: many, resolve_target: .Some(hdr), store_op: "discard" }
     }
     let scene = gpu.pass(nullblood.gfx.PassDesc {
         label: "${name}scene", color_attachments: [move color]
         depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view: depth, depth_store_op: "discard" })
     })
-    Targets { width, height, textures: move made, hdr, depth: nothing, depth_images: .None, depth_copy: nothing, normal: nothing, motion: nothing, mirror: nothing, prepass: .None, prepass_more: .None, scene, layers: .None }
+    Targets { width, height, textures: move made, hdr, depth: nothing, depth_images: .None, depth_copy: nothing, normal: nothing, motion: nothing, mirror: nothing, own: (many, depth), prepass: .None, prepass_more: .None, scene, layers: .None }
+}
+
+/// `scene` in two parts, so that the glass can read the first one. The first part keeps all its images.
+fn Targets.parts(t: Targets, mut gpu: nullblood.gfx.Gpu) -> [nullblood.gfx.Pass; 2] {
+    let parts = [t.scene, t.scene]
+    let screen = t.prepass is .Some(_)
+    let (many, own) = t.own
+    for i in if screen { 1 } else { 0u64 }..2 {
+        let load = if i == 0 { "clear" } else { "load" }
+        let color = nullblood.gfx.ColorAttachment { view: if many.id > 0 { many } else { t.hdr }, load_op: load.clone() }
+        if many.id > 0 { color.resolve_target = .Some(t.hdr); if i == 1 { color.store_op = "discard" } }
+        let colors = [move color].to_vec()
+        if screen { colors.push(nullblood.gfx.ColorAttachment { view: t.mirror, load_op: "load" }) }
+        let depth = nullblood.gfx.DepthAttachment { view: if screen { t.depth } else { own }, depth_load_op: load.clone() }
+        if !screen && i == 1 { depth.depth_store_op = "discard" }
+        parts[i] = gpu.pass(nullblood.gfx.PassDesc { label: "scene glass", color_attachments: move colors, depth_stencil_attachment: .Some(move depth) })
+    }
+    parts
 }
 
 priv fn target(mut gpu: nullblood.gfx.Gpu, mut made: Vec<nullblood.gfx.Texture>, label: str, format: str, width: u32, height: u32, samples: u32, more: u32 = 0) -> nullblood.gfx.TextureView {

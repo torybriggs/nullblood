@@ -40,7 +40,7 @@ p.s.draw_extra(mut g, { mut _s, mut g, m => air.part(mut g, m) })
 | `blast(at, size, floor, earth)` | one time | A flash, a ball of fire, black smoke with arms, and sparks. With a `floor` also dust along the ground and pieces of earth in the color `earth`. Draw the burnt ground yourself |
 | `leaves(at, size, color, way)` | one time | Leaves that jump up under a foot |
 
-**Which effects use a `pool`** (see "Things that hit" below): `sparks`, `hit` and `blast`. With a `pool`, chips and earth hit the solids and come to rest, and the
+**Which effects use a `pool`** (see [Things that hit](#things-that-hit-whirl-and-make-others)): `sparks`, `hit` and `blast`. With a `pool`, chips and earth hit the solids and come to rest, and the
 large sparks break into small ones at their first hit. Without one, the same pieces fly by a formula and jump on the `floor`. All other effects are the same with and without it.
 `fx.hot(puff)` makes such a spark for your own `burst`.
 
@@ -82,6 +82,25 @@ let _ = fx.ready(mut g, mut p.s)
 `trail` needs one call in each frame. `ribbon` goes through points for one frame: a beam, a rope of light, the arc of a jump. `face: math.Vec3.Y` puts it
 on the ground.
 
+**A trail behind each small thing** is a field of its `Puff`, for a firework, a fountain of sparks or a comet:
+
+```blood draw
+let fx = nullblood.fx.Effects.open(mut g, mut p.s)
+fx.begin(p.s, w.t.to_f32() * nullblood.DT)
+let star = nullblood.fx.Puff { cell: nullblood.fx.SOFT, life: 1.7, size: [0.1, 0.07, 0.03], lift: -5.0, trail: 0.4, ..nullblood.fx.spark() }
+if w.t == 40 { fx.burst(star, nullblood.fx.Source { at: math.Vec3.Y.scale(6.0), floor: 0.0 }, 200) }
+let _ = fx.ready(mut g, mut p.s)
+```
+
+- `trail` is the seconds of its way that stay visible. `bends` is the number of straight parts, 2 to 16: 8 is good for a curve, and 4 for a short trail.
+- The line starts as wide as the thing, in its color of now. It gets thin and clear to its end.
+- **Its cost:** each bend takes the place of one thing in the list. 200 stars with 8 bends are 1,800 things. Quality 0 and 1 have half of the bends.
+- The trail goes away with its thing. So let the thing get small or clear at the end of its life.
+- A formula gives the trail, so it is right in the first frame, in a flow and after a pause. When the wind changes, the line goes smoothly from the birth
+  to the thing, and it is not the exact old way.
+- A thing that keeps its place (the next parts) has no trail, and a child has none: the game stops with a message. Rain, snow and leaves have none too.
+- `streak` is cheaper, but it is straight. Use it for short sparks.
+
 ## Pictures from files, and flip-books
 
 `Effects.open(mut g, mut s, room: 4, side: 256)` keeps room for 4 pictures. In `View.open`, `let coin = fx.picture(mut g, "coin.png", 4, 2)` reads a
@@ -120,7 +139,7 @@ let _ = fx.ready(mut g, mut p.s)
 - `peak` is the part of the life where the middle size and color are: 0.1 for a flash or dust, which start fast. `blink` makes glitter. `still` keeps one
   picture of a flip-book by chance. `tumble` turns a thing around its long axis: coins, paper, leaves.
 - A thing keeps only its birth, and a formula gives its place. So a fire burns in the first frame, and a jump in time needs no care.
-  Such a thing hits only the `floor`, with `bounce`. For walls, see the next part.
+  Such a thing hits only the `floor`, with `bounce`. For walls, see [Things that hit](#things-that-hit-whirl-and-make-others).
 - **Colors of fire.** The film curve makes a bright orange pale and pink. Give blue a value below 0: `(6.0, 2.1, -1.2)` is a strong orange, and
   `(3.0, 0.35, -0.5)` is red. `FLAME` and `BALL` have their heat in the picture: the hot places take the full color, and the cool places get red and dark.
 - `streak` makes a line as long as the way in these seconds. Too long a `streak` makes a burst large at its birth, and then it gets smaller.
@@ -164,6 +183,65 @@ let _ = fx.ready(mut g, mut p.s)
 - **The room:** a thing, and each child that it can make, has a place for its whole life. 40 chips with 2 puffs of dust need 120. With too little room, the newest
   calls do not show, and the tab "Speed" of the debug menu counts them. Each place needs 64 bytes of the GPU. With no `pool` there is no cost.
 
+## Things that hold a form
+
+A sign that builds itself, a figure that turns to dust, a swarm that closes after a hit: each thing has a place of its own, and it always comes back to it.
+Give `Effects.open` room for the things (`pool`) and for the places (`forms`), send the places with `fx.form`, and give the `Puff` a `home`.
+
+```blood draw
+let fx = nullblood.fx.Effects.open(mut g, mut p.s, 0, 512, 32768, 2048, nullblood.fx.forms(600))     // 2,048 things that keep their place, and room for 600 places
+let ring: Vec<nullblood.fx.Home> = []
+for i in 0..600 {
+    let a = i.to_f32() * 0.0105
+    ring.push(nullblood.fx.Home { at: math.Vec3.new(a.cos(), 1.5 + a.sin(), 0.0), tint: math.Vec3.new(1.0, 0.7, 0.2), late: i.to_f32() / 600.0 })
+}
+fx.form(mut g, ring)                                                             // one time, or in each frame for a form that moves
+fx.begin(p.s, w.t.to_f32() * nullblood.DT)
+let scale = nullblood.fx.Puff { cell: nullblood.fx.METAL_PLATE, life: 600.0, vary: 0.0, size: [0.03, 0.03, 0.03], lit: 1.0, home: 6.0, noise: 1.5, pulled: 1.0, tumble: 3.0, ..nullblood.fx.Puff {} }
+if w.t == 40 { fx.burst(scale, nullblood.fx.Source { at: math.Vec3.Y, reach: math.Vec3.new(3.0, 1.0, 3.0) }, 600) }
+if w.t > 200 && w.t < 210 { fx.pull(math.Vec3.new(1.0, 1.5, 0.0), -60.0, 0.6) }   // a push tears the ring, and the ring heals
+let _ = fx.ready(mut g, mut p.s)
+```
+
+- **`home`** is how fast a thing goes to its place: 3 is slow, 6 takes about a second, 12 is a snap. `noise` and `whirl` move it only while it is away, and it has
+  its `lift` only until it starts to go there. A strong wind holds it a little off its place.
+- **A `Home`** has `at`, and if you want `size`, `tint` and `late`, the seconds that its thing waits after its birth: so a form grows from one end to the other.
+  For a plate it also has `normal` and `up` (how the plate lies), `metal`, and `under`: how dark its upper end is below the next one, as on a fish.
+- **The first thing gets the first place.** With more things than places, they share them from the first one on. With fewer, the last places stay empty.
+  With another number of places, most things change their places, so they all fly. To let a form go, push it. An empty list does not do it.
+- **A form that moves:** call `fx.form` in each frame. The things follow, and a quick move leaves a tail. That sends 32 bytes for each place to the GPU.
+- **A figure that turns to dust:** `Source { lies: true }` starts the things at their places. Then use the same things with a strong `fx.pull`, or put them in a
+  wind with a `burst` that has no `home`.
+- **After a jump in time or a rewind** the things are gone, as all things that keep their place. Call `burst` again, with `lies: true` if the form was ready.
+- **A form has no holes:** quality and less motion do not take things from it. For a small device, send fewer places.
+- **With `hits`:** `.Jump` bounces it from the ground and the solids, and then it goes home. With `.Stay` it stays where it lands.
+- With no `pool` or no places, the game stops and says what is missing. A `child` has no `home`, and 2D has no forms.
+
+### Plates: coins, scales, confetti, petals
+
+`PLATE` and `METAL_PLATE` are thin round plates. They need no form. Give `Effects.open` the `parts` of `plates()`, or of `forms(600)` if the game has a form too:
+
+```blood draw
+let fx = nullblood.fx.Effects.open(mut g, mut p.s, 0, 512, 32768, 0, nullblood.fx.plates())     // the last value
+fx.begin(p.s, w.t.to_f32() * nullblood.DT)
+let coin = nullblood.fx.Puff { cell: nullblood.fx.METAL_PLATE, size: [0.06, 0.06, 0.06], life: 3.0, speed: 3.0, lift: -9.8, bounce: 0.4, tumble: 9.0, lit: 1.0, ..nullblood.fx.Puff {} }
+if w.t == 40 { fx.burst(coin, nullblood.fx.Source { at: math.Vec3.Y, floor: 0.0, tint: math.Vec3.new(1.0, 0.7, 0.2) }, 60) }
+let _ = fx.ready(mut g, mut p.s)
+```
+
+- Use `lit: 1.0`. `tumble` turns them in the air, and `spin` does nothing. `back` is the color of the other side.
+- The metal mirrors the sky of the scene and its first 6 lamps, and a lamp with a large `radius` is a large window in it.
+
+### What happens without `forms` or `plates`
+
+A game that calls none of them does not download their code. If it uses the thing and forgets the call, it stops, and the message names the call:
+
+| The game uses | Without | The message says |
+| --- | --- | --- |
+| `fx.form` | room in `forms` | how many places the form has, how many have room, and to give more with `forms` |
+| a `Puff` with `home` | `forms`, or no `fx.form` before it | to give `forms(600)` and to call `Effects.form` first |
+| `PLATE` or `METAL_PLATE` | `plates` and `forms` | to give `plates()` or `forms(600)` |
+
 ## In a 2D game
 
 `nullblood.fx.Flat` draws coins, flames, dust, sparks, smoke, rain and confetti between the shapes of a `Canvas`. It has the same `Puff`, `Source`, `flow`
@@ -198,11 +276,12 @@ p.c.end(mut g)
   things of the set, also the old ones. A `push` around `air.sparks(..)` does nothing: give the place in the world. So sparks stay where they were born, and that is what you want.
 - **Your own pictures:** `let gem = air.picture(sprite)` in `open` takes a sprite of the atlas, and `air.picture(sheet, 4, 2)` a flip-book that plays one time in a life. Use it as `cell`.
 - **Pixel art:** `Flat.open(mut g, mut c, 2.0)` when one pixel of the art is 2 units. All edges are then hard and lie on that grid.
-- `BALL`, `SPRAY`, `STREAK`, `CHIP`, `SPLINTER` and `SHARD` are for 3D only. `spark()` uses `STREAK`, so a 2D game sets `cell: LINE`.
+- `BALL`, `SPRAY`, `STREAK`, `CHIP`, `SPLINTER`, `SHARD`, `PLATE` and `METAL_PLATE` are for 3D only. `spark()` uses `STREAK`, so a 2D game sets `cell: LINE`.
   `chips()` uses `CHIP`: set a cell of your own there, as `air.picture(stone)`.
+- `trail` and `bends` work as in 3D. In pixel art the line has the hard squares of the grid.
 - `COIN`, `PAPER` and `GLINT` are cells for 2D only. With `tumble` a thing turns as a coin does.
 - `lit: 1.0` takes the lamps and the sun of the canvas. The HUD has no lamps, so it does nothing there. `soft` does nothing in 2D.
-- A `Puff` with `noise`, `whirl`, `pulled`, `hits` or `child` stops a 2D game with a message: 2D has no things with state. Things do not hit walls or tiles: only the `floor`. For a spark that lands on a platform, keep your own list.
+- A `Puff` with `noise`, `whirl`, `pulled`, `home`, `hits` or `child` stops a 2D game with a message: 2D has no things with state. Things do not hit walls or tiles: only the `floor`. For a spark that lands on a platform, keep your own list.
 
 ## Rules
 
@@ -213,6 +292,7 @@ p.c.end(mut g)
   another room, up to 1,048,576, and each thing needs 120 bytes of the GPU. The tab "Speed" of the debug menu shows how many have no room. Rain, snow
   and falling leaves do not count.
 - **One scene for each `ready`.** Draw the scene one time with its answer. A second camera in the same scene (`Eye`) is no problem.
+  A frame with `ready` and no draw loses the things that keep a state: they start again at their source.
 - **Soft edges** come from the depth of the scene at quality 2 and 3. At quality 0 and 1 a thing has a soft edge only at the `floor` of its source.
   Give a large `Sprite` near the ground its `floor` too, or the ground cuts the glow with a straight line.
 - **A thing near the camera fades** in the last meter. That is too late for a large glow: the camera is then in it, and it covers the picture.

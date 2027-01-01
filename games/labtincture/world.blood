@@ -1,0 +1,121 @@
+/// Which effect shows, and where its moment is. The same ticks always give the same picture.
+namespace labtincture
+
+@derive(Copy, Eq)
+pub enum Kind { Shock, Heat, Water, Speed, Pixels, Colors, Halftone, Tube, Glitch, Damage, Hit, Scan, Worn }
+
+const SHOWS: [Kind; 12] = [.Shock, .Heat, .Water, .Speed, .Pixels, .Colors, .Halftone, .Tube, .Glitch, .Damage, .Hit, .Scan]
+/// First the effects of the screen, and then the guises that the two figures wear.
+pub const NAMES: [str; 22] = ["Shock wave", "Heat", "Under water", "Speed", "Pixels", "Few colors", "Halftone", "Old tube", "Glitch", "Damage", "Hit", "Your own",
+    "Struck", "Light at the edge", "Frost", "Wet", "Snow", "Stone", "Hologram", "Shield", "Burning away", "See through"]
+
+/// How many ticks its moment takes before it starts again.
+priv fn Kind.round(k: Kind) -> u32 { match k { .Shock => 150, .Hit => 90, _ => 240 } }
+
+/// The tick of the blow in the rounds of a shock wave and a hit.
+pub const BLOW: u32 = 24
+
+pub struct World {
+    tick: u32 = 0
+    index: u32 = 0
+    /// The tick at which this effect started.
+    since: u32 = 0
+    turn: f32 = 0.0
+    moved: f32 = 0.0
+    tune: Tune = Tune {}
+}
+
+/// `effect`: from 1 it holds one effect, and 0 lets the player select. `off` 1 shows the place with no effect. `words` 0 has no words.
+@derive(Copy)
+pub struct Tune { effect: f32 = 0.0, off: f32 = 0.0, words: f32 = 1.0 }
+
+pub fn World.number(w: World) -> u64 {
+    let i = w.tune.effect.round().to_u32()
+    if i > 0 { std.num.min(i.to_u64(), NAMES.len()) - 1 } else { w.index.to_u64() }
+}
+pub fn World.shown(w: World) -> Kind { if w.number() < SHOWS.len() { SHOWS[w.number()] } else { .Worn } }
+
+/// What the figures wear at this time, in seconds of the round.
+pub fn World.guise(w: World, at: f32) -> nullblood.r3d.Guise {
+    if w.shown() != .Worn || w.tune.off > 0.5 { return nullblood.r3d.Guise {} }
+    let k = swell(at)
+    match w.number() - SHOWS.len() {
+        0 => nullblood.r3d.Guise { flash: if at < BLOW.to_f32() * nullblood.DT { 0.0 } else { std.f32.exp(-9.0 * (at - BLOW.to_f32() * nullblood.DT)) } }
+        1 => nullblood.r3d.Guise { rim: k }
+        2 => nullblood.r3d.Guise { frost: k }
+        3 => nullblood.r3d.Guise { wet: k }
+        4 => nullblood.r3d.Guise { snow: k }
+        5 => nullblood.r3d.Guise { stone: k }
+        6 => nullblood.r3d.Guise { hologram: k }
+        7 => {
+            let g = nullblood.r3d.Guise { shield: k }
+            if at > 1.0 { g.strike(math.Vec3.new(0.3, 1.5, 0.4)); g.tick(at - 1.0) }
+            g
+        }
+        8 => nullblood.r3d.Guise { dissolve: std.f32.smoothstep(0.3, 3.2, at) }
+        _ => nullblood.r3d.Guise { fade: 0.8 * k }
+    }
+}
+
+/// 0 to 1 and back in one round of four seconds, with rest at both ends.
+pub fn swell(at: f32) -> f32 { std.f32.smoothstep(0.15, 0.9, at) * std.f32.smoothstep(3.9, 3.1, at) }
+
+/// Ticks since the start of this round.
+pub fn World.at(w: World) -> u32 { (w.tick - w.since) % w.shown().round() }
+
+fn World.select(mut w: World, index: u32) {
+    w.index = index
+    w.since = w.tick
+}
+
+impl nullblood.Sim for World {
+    fn open(_seed: u32) -> World { World {} }
+
+    fn tick(mut w: World, input: nullblood.Input) {
+        w.tick += 1
+        let count = NAMES.len().to_u32()
+        if input.pressed(.ArrowRight) { w.select((w.index + 1) % count) }
+        if input.pressed(.ArrowLeft) { w.select((w.index + count - 1) % count) }
+        if input.pressed(.Space) { w.since = w.tick }
+        let drag = input.drag(nullblood.Region {})
+        w.turn = std.f32.clamp(w.turn - drag.x * 0.003, -0.7, 0.7)
+        for p in input.pointers {
+            if p.pressed { w.moved = 0.0 }
+            w.moved += drag.length()
+            if p.held || w.moved > 10.0 || input.width <= 0.0 { continue }
+            // A tap at a side goes to the next one, and a tap in the middle starts this one again.
+            let x = p.at.px / input.width
+            if x < 0.3 { w.select((w.index + count - 1) % count) } else if x > 0.7 { w.select((w.index + 1) % count) } else { w.since = w.tick }
+        }
+    }
+
+    fn state(w: World) -> str { "{\"tick\":${w.tick},\"effect\":\"${NAMES[w.number()]}\",\"at\":${w.at()},\"turn\":${w.turn}}" }
+
+    fn knobs(mut w: World, mut k: nullblood.feel.Knobs) {
+        k.number("effect", mut w.tune.effect, 0.0, NAMES.len().to_f32())
+        k.number("off", mut w.tune.off, 0.0, 1.0)
+        k.number("words", mut w.tune.words, 0.0, 1.0)
+    }
+}
+
+test "the list goes around in both directions, and a round starts again" {
+    let w = World.open(1)
+    w.tick = 10
+    w.select(11)
+    assert w.shown() == .Scan && w.at() == 0
+    w.tick = 10 + 240 + 7
+    assert w.at() == 7
+    w.tune.effect = 1.0
+    assert w.shown() == .Shock
+}
+
+test "the guises follow the effects of the screen, and only then the figures wear one" {
+    let w = World.open(1)
+    assert w.guise(2.0).frost == 0.0
+    w.tune.effect = 15.0
+    assert w.shown() == .Worn && NAMES[w.number()] == "Frost" && w.guise(2.0).frost == 1.0
+    w.tune.off = 1.0
+    assert w.guise(2.0).frost == 0.0
+    w.tune = Tune { effect: 99.0 }
+    assert NAMES[w.number()] == "See through"
+}

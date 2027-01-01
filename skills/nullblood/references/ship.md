@@ -15,3 +15,4 @@
 10. **The report** to the person that you work for: how to open the game, two or three captures, a clip, how to play it, what is weak, and what you did not verify.
 
 A copy for a web server: `tools/publish`, then `tools/pack`, and `tools/gpu --share tools/pack-check` tests it in Chrome and Safari. The person that you work for decides if it goes on a server: `docs/publish.md`.
+The games in this copy have no function names, so a report of a fault says `function 812`. Keep `.build/pack/names/` with the copy: `tools/names <game> < report.txt` gives the names.

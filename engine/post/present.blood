@@ -89,6 +89,8 @@ pub struct Post {
     /// The canvas has a picture, and this one comes over it.
     over: bool = false
     first: Option<First> = .None
+    show: Show = Show {}
+    calm: Calm = Calm {}
 }
 
 /// The edge filter in a picture that is smaller than the canvas, before the enlargement. `on`: this frame uses it.
@@ -182,6 +184,7 @@ fn Filters.build(f: Filters, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.Textur
 /// Gives its GPU memory back. The source is not its own.
 pub fn Post.close(mut p: Post, mut g: nullblood.gfx.Gpu) {
     p.free_images(mut g)
+    p.free_show(mut g)
     g.destroy_buffer(p.filters.data)
     g.destroy_buffer(p.filters.mode)
 }
@@ -195,16 +198,23 @@ priv fn Post.free_images(mut p: Post, mut g: nullblood.gfx.Gpu) {
 pub fn Post.resize(mut p: Post, mut g: nullblood.gfx.Gpu, hdr: nullblood.gfx.TextureView) {
     p.free_images(mut g)
     p.chain = p.filters.build(mut g, hdr, p.idle, p.wide, p.part, p.over)
+    // The images of a scene are new too, so its effects wait for the next frame.
+    p.show.asked = false
 }
 
 priv fn flag(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
 
 fn Post.blooms(p: Post, s: Settings) -> bool { s.bloom > 0.0 && (!p.chain.compact || s.phone_bloom || p.wide) }
 
-pub fn Post.prepare(p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
+pub fn Post.prepare(mut p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
     requires !p.idle
 {
     let (width, height) = p.part.size(g)
+    if std.mem.take(mut p.show.later) is .Some(pipe) { p.show.pipe = g.render_pipeline(pipe) }
+    // A capture has no time.
+    p.calm.since += if g.frame_ms > 0.0 { g.frame_ms * 0.001 } else { 1.0 / 60.0 }
+    p.show.on = p.show.asked
+    p.show.asked = false
     let strength = if p.blooms(s) { s.bloom } else { 0.0 }
     g.write_f32(p.filters.data, 0, [
         s.exposure, strength, s.threshold, flag(s.agx)
@@ -235,21 +245,22 @@ pub fn Post.draw(p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
         g.draw(3)
         g.end()
     }
-    if p.part.whole() { out.draw(mut g); return }
+    if p.show.on { out.pipe = p.show.pipe }
     g.begin(out.pass)
     // The edges round, not the size, so two parts that touch have no gap. A view must be in the canvas.
     let (x, right) = edges(p.part.x, p.part.wide, g.width)
     let (y, bottom) = edges(p.part.y, p.part.high, g.height)
     if x < right && y < bottom {
-        g.viewport(x, y, right - x, bottom - y)
+        if !p.part.whole() { g.viewport(x, y, right - x, bottom - y) }
         g.use_render(out.pipe)
-        g.bind(0, out.group)
+        let groups = [out.group, p.show.group]
+        for i in 0u32..(if p.show.on { 2 } else { 1 }) { g.bind(i, groups[i.to_u64()]) }
         g.draw(3)
     }
     g.end()
 }
 
-pub fn Post.run(p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
+pub fn Post.run(mut p: Post, mut g: nullblood.gfx.Gpu, s: Settings = Settings {})
     requires !p.idle
 {
     p.prepare(mut g, s)

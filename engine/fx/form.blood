@@ -1,0 +1,146 @@
+/// A form that things hold: a sign that builds itself, a figure that turns to dust, a swarm that closes after a hit. Each thing with `Puff.home`
+/// has a place of its own, and it always comes back to it.
+///
+///     p.fx = nullblood.fx.Effects.open(mut gpu, mut s, 0, 512, 32768, 8192, forms(600))                // In `open`: the pool, and the room for 600 places.
+///     p.fx.form(mut gpu, places)                                                                   // In `open`, and again when the form moves.
+///     if first { p.fx.burst(Puff { home: 6.0, noise: 1.0, life: 600.0, ..grain }, source, places.len().to_u32()) }
+///     p.fx.pull(finger, -60.0, 0.5)                                                                // It tears the form, and the form heals.
+///
+/// The places are in one buffer of the GPU with 32 bytes for each. A game that does not call `forms` has no buffer and no code for it.
+namespace nullblood.fx
+
+/// A place of a form.
+@derive(Copy)
+pub struct Home {
+    pub at: math.Vec3
+    /// Where a `PLATE` or a `METAL_PLATE` that lies here looks, and the direction of its upper end.
+    pub normal: math.Vec3 = math.Vec3.Z
+    pub up: math.Vec3 = math.Vec3.Y
+    /// Multiplies the size and the color of its thing. The color is from 0 to 1.
+    pub size: f32 = 1.0
+    pub tint: math.Vec3 = math.Vec3.ONE
+    /// 1 makes a `PLATE` at this place a metal, as `METAL_PLATE`.
+    pub metal: f32 = 0.0
+    /// The thing starts to go to its place this many seconds after its birth, 60 at most. So a form can grow from one end to the other.
+    pub late: f32 = 0.0
+    /// How much the next one covers the upper end, from 0 to 1, as the scales of a fish. That end is dark while the thing lies here.
+    pub under: f32 = 0.0
+}
+
+const HOME: u64 = 8
+priv const LATEST: f32 = 60.0
+
+priv fn part_of(x: f32, most: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * most + 0.5).to_u32() }
+fn tint_word(c: math.Vec3, w: f32) -> u32 { part_of(c.x, 255.0) | (part_of(c.y, 255.0) << 8) | (part_of(c.z, 255.0) << 16) | (part_of(w, 255.0) << 24) }
+/// Two numbers from -1 to 1 in one word: `unpack2x16snorm`.
+priv fn signed(a: f32, b: f32) -> u32 {
+    half_word(a) | (half_word(b) << 16)
+}
+priv fn half_word(x: f32) -> u32 { ((std.f32.clamp(x, -1.0, 1.0) * 32767.0).round().to_i32() & 0xffff).to_u32() }
+
+/// The turn that takes Z to the normal and Y as near to `up` as it can.
+fn Home.turn(h: Home) -> math.Quat {
+    let z = h.normal.try_normalize() ?? math.Vec3.Z
+    let arc = math.Quat.from_rotation_arc(math.Vec3.Z, z)
+    let (x, y) = (arc.mul_vec3(math.Vec3.X), arc.mul_vec3(math.Vec3.Y))
+    let (a, b) = (0.0 - h.up.dot(x), h.up.dot(y))
+    if a * a + b * b < 0.000001 { return arc }
+    math.Quat.from_axis_angle(z, std.f32.atan2(a, b)).mul(arc).normalize_or_identity()
+}
+
+fn Home.pack(h: Home, mut out: Vec<u32>) {
+    let q = h.turn()
+    for x in [h.at.x.to_bits(), h.at.y.to_bits(), h.at.z.to_bits(), h.size.to_bits(), signed(q.x, q.y), signed(q.z, q.w), tint_word(h.tint, h.metal), part_of(h.late / LATEST, 65535.0) | (part_of(h.under, 65535.0) << 16)] { out.push(x) }
+}
+
+/// For a form with this many places, and for plates.
+pub fn forms(places: u32) -> Parts { Parts { places, homes: HOME_CODE.clone(), born: HOME_BORN.clone(), pull: HOME_PULL.clone(), turn: HOME_TURN.clone(), look: HOME_LOOK.clone(), ..plates() } }
+
+/// The places of the things with `Puff.home`. Call it one time for a form that stands still, and in each frame for a form that moves: the things follow.
+/// The first thing of a `burst` or of a `flow` gets the first place, and so on. With more things than places, they start again at the first place and
+/// share it. With fewer, the last places stay empty. Quality and "less motion" do not take things from a form, because it would have holes: give it
+/// fewer places on a small device.
+pub fn Effects.form(mut e: Effects, mut gpu: nullblood.gfx.Gpu, places: [Home]) {
+    let room = e.order.homes.room
+    if places.len() > room.to_u64() { gpu.stop("fx: the form has ${places.len()} places, and there is room for $room. Give `Effects.open` more with `forms`.") }
+    e.order.homes.send(mut gpu, places)
+    e.calls.places = places.len().to_u32()
+}
+
+/// The buffer of the places. With no `room` there is none.
+@derive(Copy)
+struct Homes { room: u32 = 0, buffer: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 } }
+
+fn Homes.open(mut gpu: nullblood.gfx.Gpu, room: u32) -> Homes {
+    if room == 0 { return Homes {} }
+    Homes { room, buffer: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects form", size: room.to_u64() * HOME * 4, usage: nullblood.gfx.BUFFER_STORAGE | nullblood.gfx.BUFFER_COPY_DST }) }
+}
+
+fn Homes.send(h: Homes, mut gpu: nullblood.gfx.Gpu, places: [Home]) {
+    let words: Vec<u32> = []
+    for p in places { p.pack(mut words) }
+    if !words.is_empty() { gpu.write_u32(h.buffer, 0, words) }
+}
+
+fn Homes.slot(h: Homes, binding: u32, mut slots: Vec<nullblood.gfx.Slot>) { if h.room > 0 { slots.push(nullblood.gfx.Slot.buffer(binding, nullblood.gfx.STAGE_COMPUTE, "read-only-storage")) } }
+fn Homes.bind(h: Homes, binding: u32, mut binds: Vec<nullblood.gfx.Bind>) { if h.room > 0 { binds.push(nullblood.gfx.Bind.buffer(binding, h.buffer, 0, h.room.to_u64() * HOME * 4)) } }
+
+/// `count` is the number of places in use. `Crowd.gust_end.w` is the place of the first thing of a crowd plus 1.
+priv const HOME_CODE: str = r"
+struct Home { at: vec3f, size: f32, turn: vec2u, tint: u32, more: u32 }
+@group(0) @binding(HOME_BINDING) var<storage, read> homes: array<Home>;
+fn home_of(c: Crowd, i: u32, count: u32) -> Home { return homes[(u32(abs(c.gust_end.w)) - 1 + i) % max(count, 1)]; }
+/// Below 0: the crowd starts at its places.
+fn lies(c: Crowd) -> bool { return c.gust_end.w < 0; }
+"
+
+priv const HOME_BORN: str = "if (lies(c)) { b.at = home_of(c, i, HOME_COUNT).at; }"
+
+/// An exact spring would need more code. This one takes the force at the end of the step, so a long step is safe.
+priv const HOME_PULL: str = r"
+            if (k.home > 0) {
+                let h = home_of(c, i, beat.places);
+                let to = h.at - s.at;
+                let far = length(to);
+                let called = s.age > unpack2x16unorm(h.more).x * 60;
+                // A thing on its way home has no weight, or it would hang below its place. A push takes some of them far and others less, so a
+                // form tears and does not bend.
+                let weight = vec3f(0, c.lift, 0);
+                force = (force - weight) * (0.25 + 1.5 * l.o.z * l.o.z) + weight * f32(!called);
+                // The air does not move a thing that lies at its place.
+                air *= far / max(far + k.sizes.y * c.size * 4, 1e-6);
+                if (called) {
+                    // Not all of them come at the same time.
+                    let w = k.home * (0.7 + 0.6 * l.o.y);
+                    s.way = (s.way + to * (w * w * dt)) / (1 + w * dt + w * w * dt * dt);
+                }
+            }"
+
+/// A thing that looks at the camera takes only the size and the color.
+priv const HOME_LOOK: str = r"
+            if (k.home > 0) {
+                let h = home_of(c, i, sizes.places);
+                let middle = (quads[slot].a.xyz + quads[slot].b.xyz) * 0.5;
+                quads[slot].a = vec4f(mix(middle, quads[slot].a.xyz, h.size), quads[slot].a.w);
+                quads[slot].b = vec4f(mix(middle, quads[slot].b.xyz, h.size), quads[slot].b.w);
+                quads[slot].side *= h.size;
+                quads[slot].end *= h.size;
+                let tint = vec4f(unpack4x8unorm(h.tint).rgb, 1);
+                quads[slot].color *= tint;
+                quads[slot].end_color *= tint;
+            }"
+
+/// It turns while it is away from its place, and the turn ends where it lies down.
+priv const HOME_TURN: str = r"
+            if (k.home > 0) {
+                let h = home_of(c, i, sizes.places);
+                let far = length(thing.at - h.at) / max(k.sizes.y * c.size * 4, 1e-6);
+                let away = far / (1 + far);
+                thing.size *= h.size;
+                let tint = unpack4x8unorm(h.tint);
+                thing.color *= vec4f(tint.rgb, 1);
+                metal = tint.a;
+                under = unpack2x16unorm(h.more).y * (1 - away);
+                turn = normalize(vec4f(unpack2x16snorm(h.turn.x), unpack2x16snorm(h.turn.y)));
+                angle = (far * 0.8 + 1.5 * sin(angle)) * away;
+            }"

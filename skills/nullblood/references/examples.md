@@ -23,10 +23,12 @@
 | Two players on two devices | `games/claim` |
 | A model with bones from a file | `games/labmodel` |
 | Bounced light in a room | `games/labglow` |
+| Twelve screen effects in one place, and a full-screen effect of your own | `games/labtincture/view.blood`; in 2D `games/knell` |
 | A river with foam and reflections, a map in the corner, a split screen | `games/labford` |
 | Lamps with shadows, a flooded hall | `games/labcistern/view.blood` |
 | Metal, stone, glass and sky at their best | `games/lab3d/view.blood` |
 | Millions of triangles | `games/labhall` |
+| A sprite that flashes, burns, changes its colors, or has its own WGSL | `games/labwear` |
 | GPU particles with forces | `games/labfx` |
 | Post effects: clouds and ocean without a `Scene`, fog and lens with one | `games/labpost/coast.blood`, `temple.blood`, `engine/post/README.md` |
 | Compute, storage textures, indirect draws, reads from the GPU | `games/labgfx` |

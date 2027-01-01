@@ -1,0 +1,368 @@
+/// Screen effects: they change the finished picture, in the last pass. A game chooses them when it opens, so the shader of a game
+/// has only what it asked for. Then it gives their values in each frame, before the picture draws. A frame without this call shows none.
+///
+///     s.post.choose(mut gpu, [nullblood.post.SHOCK, nullblood.post.CRT])  // in `open`; `s` is a `Scene`
+///     s.shock(at, 6.0, seconds_since_the_blow)                        // in `draw`
+///     s.screen_effects(mut gpu, nullblood.post.Effects { crt: 1.0 })  // after the camera and `shock`, before `s.draw`
+///
+/// All code of an effect is behind these calls: a game without them pays for a few numbers in `Post` only.
+/// The order is fixed: shock, heat and water bend the picture. Then come the blur and the pixels, the glow, the effect of the game, the
+/// colors, damage and flash, few colors or halftone, and last glitch, the tube and the grain. So the order in the list does not matter.
+namespace nullblood.post
+
+/// The values of one frame. 0 is off.
+@derive(Copy)
+pub struct Effects {
+    /// Seconds, for the effects that move. 0 takes the time of the scene, and for a canvas the time of the screen.
+    pub time: f32 = 0.0
+    /// 0 to 1: the camera is under water. `water_color` is the light of the far water.
+    pub water: f32 = 0.0
+    pub water_color: math.Vec3 = math.Vec3 { x: 0.01, y: 0.10, z: 0.14 }
+    /// Streaks away from the point `blur_x`, `blur_y` of the picture. 0.2 is a fast run, 1 goes all the way to the point.
+    pub blur: f32 = 0.0
+    pub blur_x: f32 = 0.5
+    pub blur_y: f32 = 0.5
+    /// The side of a square of one color, in points.
+    pub pixels: f32 = 0.0
+    /// How many steps the light has, from 2. `pattern`: 1 mixes two steps in a pattern of dots, 0 has hard bands. With `Post.set_palette`
+    /// the picture has only the colors of the list, and 1 turns it on.
+    pub colors: f32 = 0.0
+    pub pattern: f32 = 1.0
+    /// Printed ink: the distance of the dots, in points.
+    pub halftone: f32 = 0.0
+    /// 0 to 1: an old tube.
+    pub crt: f32 = 0.0
+    /// Its lines from top to bottom. 0 is 240, or fewer on a small screen, so that each line has two points at least.
+    pub crt_lines: f32 = 0.0
+    /// 0 to 1: a broken signal. It obeys `gpu.motion`, and it has six new patterns in a second at most.
+    pub glitch: f32 = 0.0
+    /// 0 to 1: a color that comes in from the edge. It counts as a flash each time it rises.
+    pub damage: f32 = 0.0
+    pub damage_color: math.Vec3 = math.Vec3 { x: 0.42, y: 0.012, z: 0.01 }
+    /// 0 to 1: the light of a hit. Give 1 at the hit and let it fall in 6 to 10 ticks. It obeys `gpu.motion`.
+    /// Three in one second show at most. The next one does not, so a hit needs a second sign too.
+    pub flash: f32 = 0.0
+    /// Where the blow is in the picture, from 0 to 1. The light is the strongest there: `Scene.seen` gives it.
+    pub flash_x: f32 = 0.5
+    pub flash_y: f32 = 0.5
+    pub flash_color: math.Vec3 = math.Vec3 { x: 1.0, y: 0.93, z: 0.80 }
+}
+
+/// By the bits of `Effect`.
+const EFFECT_NAMES: [str; 11] = ["SHOCK", "HEAT", "WATER", "BLUR", "PIXELS", "DAMAGE", "FLASH", "COLORS", "HALFTONE", "GLITCH", "CRT"]
+
+/// What the scene knows of each pixel, at quality 2 and 3. The images can be smaller than the picture.
+@derive(Copy)
+pub struct Sight {
+    pub depth: nullblood.gfx.TextureView
+    pub normal: nullblood.gfx.TextureView
+    pub motion: nullblood.gfx.TextureView
+}
+
+const NO_SIGHT: Sight = Sight { depth: nullblood.gfx.TextureView { id: 0 }, normal: nullblood.gfx.TextureView { id: 0 }, motion: nullblood.gfx.TextureView { id: 0 } }
+
+/// Where the camera is and what it sees. `near`: the distance is `near / depth`. `tall`: the tangent of half the view angle.
+@derive(Copy)
+pub struct Eye {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    pub right: math.Vec3 = math.Vec3.X
+    pub up: math.Vec3 = math.Vec3.Y
+    pub ahead: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    pub near: f32 = 0.1
+    pub tall: f32 = 1.0
+}
+
+/// Shock waves and heat in one frame. More than these do not show.
+const BENDS: u64 = 8
+/// The most colors of a palette.
+const INKS: u64 = 16
+/// The places in `Show.floats`, which is the uniform. The first 32 come from `Effects`.
+const EFFECT_BYTES: u64 = 768
+/// Color and amount of damage, and then of the flash.
+const AT_LIGHTS: u64 = 24
+const AT_VALUES: u64 = 32
+const AT_BENDS: u64 = 48
+const AT_EYE: u64 = 112
+const AT_INKS: u64 = 128
+const AT_BENT: u64 = 135
+const AT_END: u64 = 192
+
+/// The screen effects of a `Post`.
+struct Show {
+    /// `choose` is done. `empty`: with no effect at all. `asked`: this frame has effects. `on`: the last pass draws with them.
+    ready: bool = false
+    empty: bool = false
+    asked: bool = false
+    on: bool = false
+    parts: u32 = 0
+    data: nullblood.gfx.Buffer = nullblood.gfx.Buffer { id: 0 }
+    /// Group 1 of the last pass. Group 0 is the one of a game without effects.
+    layout: nullblood.gfx.BindLayout = nullblood.gfx.BindLayout { id: 0 }
+    /// The first `prepare` asks for this pipeline, after all pipelines of `open`. It compiles for 0.2 s, so it must not come before those that
+    /// the first picture needs.
+    later: Option<nullblood.gfx.RenderPipelineDesc> = .None
+    pipe: nullblood.gfx.RenderPipeline = nullblood.gfx.RenderPipeline { id: 0 }
+    group: nullblood.gfx.BindGroup = nullblood.gfx.BindGroup { id: 0 }
+    /// The bits of `Effect.reads`. Each one costs load time in Safari, so an effect has only what it needs.
+    reads: u32 = 0
+    /// Images of one pixel, for a frame in which the scene has none.
+    blind: Sight = NO_SIGHT
+    nothing: Vec<Image> = []
+    sight: Sight = NO_SIGHT
+    floats: Vec<f32> = []
+    /// The kinds of `shock` and `heat` in this frame.
+    bends: u32 = 0
+}
+
+/// The effects that this picture can show, and only their code goes into the game. Call it when the game opens: the host compiles the shader directly
+/// after the first picture, or before it if that picture has an effect. `nullblood.post.own(CODE)` is an effect of your own:
+/// `skills/nullblood/references/screen-effects.md`.
+pub fn Post.choose(mut p: Post, mut g: nullblood.gfx.Gpu, effects: [Effect]) {
+    p.free_show(mut g)
+    p.show.empty = effects.is_empty()
+    if p.show.empty { return }
+    let (bits, reads): (u32, u32) = (0, 0)
+    for e in effects {
+        if bits & e.bit & OWN != 0 { g.stop("post: `choose` takes one `nullblood.post.own(CODE)`. Put both ideas into one `fn effect`.") }
+        bits |= e.bit
+        reads |= e.reads
+    }
+
+    let slots: Vec<nullblood.gfx.Slot> = [nullblood.gfx.Slot.buffer(0, FRAG, "uniform")]
+    for i in 0u32..3 { if reads & (1u32 << i) != 0 { slots.push(nullblood.gfx.Slot.texture(1 + i, FRAG, if i == 0 { "depth" } else { "float" })) } }
+    let layout = g.bind_layout("effects", slots)
+    let module = g.shader("screen effects", code_of(effects, g.graphics.level >= 2))
+    let (flat, deep) = (image(mut g, "nothing", HDR, 1, 1), image(mut g, "nothing", "depth32float", 1, 1))
+    p.show = Show {
+        ready: true, parts: bits, layout, reads, data: uniform(mut g, "effects", EFFECT_BYTES)
+        later: .Some(nullblood.gfx.RenderPipelineDesc {
+            label: "screen effects", layout: g.pipeline_layout([p.filters.layout, layout])
+            vertex: nullblood.gfx.VertexState { module }
+            fragment: .Some(nullblood.gfx.FragmentState { module, entry_point: "show", targets: [nullblood.gfx.Target { format: nullblood.gfx.CANVAS_FORMAT }] })
+        })
+        blind: Sight { depth: deep.view, normal: flat.view, motion: flat.view }
+        nothing: [flat, deep]
+        floats: Vec.filled<f32>(AT_END, 0.0)
+    }
+    p.see(mut g, .None)
+}
+
+fn Post.free_show(mut p: Post, mut g: nullblood.gfx.Gpu) {
+    if p.show.ready { g.destroy_buffer(p.show.data) }
+    for img in p.show.nothing { g.destroy_texture(img.texture) }
+    p.show = Show {}
+}
+
+/// The shader of the last pass with these effects. `fine`: a phone takes fewer samples of a blur, of the beams in water and of a large pixel.
+fn code_of(effects: [Effect], fine: bool) -> str {
+    let chosen: u32 = 0
+    for e in effects { chosen |= e.bit }
+    let all: Vec<Piece> = []
+    cut(mut all, FINISH)
+    cut(mut all, if fine { "//~flags\nconst HAS_FINE = true;\n" } else { "//~flags\nconst HAS_FINE = false;\n" })
+    // Shock, heat and water bend the picture. Shock and water split its colors too.
+    cut(mut all, if chosen & 7 != 0 { "//~flags\nconst HAS_BENDS = true;\n" } else { "//~flags\nconst HAS_BENDS = false;\n" })
+    cut(mut all, if chosen & 5 != 0 { "//~flags\nconst HAS_SPLITS = true;\n" } else { "//~flags\nconst HAS_SPLITS = false;\n" })
+    let there = [false; 6]
+    for i in 0u32..12 {
+        // The same effect again changes nothing. An effect of the game can have a shared text that reads nothing, and it comes after the real ones.
+        for e in effects {
+            if e.bit != 1u32 << i { continue }
+            for k in 0u64..6 { if !there[k] && !e.shared[k].is_empty() { there[k] = true; cut(mut all, e.shared[k]) } }
+            cut(mut all, e.text)
+            if !e.mine.is_empty() { all.push(Piece { key: 99, code: e.mine.clone() }) }
+            break
+        }
+    }
+    let frame: Vec<Piece> = []
+    cut(mut frame, FRAME)
+    let code = "$TRIANGLE$AGX"
+    for gap in frame {
+        for piece in all { if piece.key == gap.key { code.push(piece.code) } }
+        code.push(gap.code)
+    }
+    code
+}
+
+/// A part of a text, from its line `//~name`. `key`: the first letter of the name. In a text without names it is the number of the part, from `0`.
+struct Piece { key: u8, code: str }
+
+/// Adds the parts of `code`, a text of the engine. `std.text.split` is much larger.
+priv fn cut(mut all: Vec<Piece>, code: str) {
+    let text: [u8] = code
+    let (key, number): (u8, u8) = (48, 48)
+    let (from, at): (u64, u64) = (0, 0)
+    while at + 3 < text.len() {
+        if text[at] != 47 || text[at + 1] != 47 || text[at + 2] != 126 { at += 1; continue }
+        all.push(Piece { key, code: code[from..at].clone() })
+        number += 1
+        key = if text[at + 3] == 10 { number } else { text[at + 3] }
+        while text[at] != 10 { at += 1 }
+        at += 1
+        from = at
+    }
+    all.push(Piece { key, code: code[from..text.len()].clone() })
+}
+
+/// `values[0]` to `values[3]` in the shader of your own effect, in any frame after `choose`.
+pub fn Post.set_values(mut p: Post, values: [math.Vec4; 4]) {
+    for i in 0u64..4 { p.put(AT_VALUES + i * 4, [values[i].x, values[i].y, values[i].z, values[i].w]) }
+}
+
+/// The colors of `COLORS`, up to 16, in linear light as `nullblood.r3d.rgb` gives them. Then the picture has these colors only, and
+/// `colors` above 0 turns it on. An empty list gives even steps again. Call it after `choose`. It can change in any frame.
+pub fn Post.set_palette(mut p: Post, colors: [math.Vec3]) {
+    let count = std.num.min(colors.len(), INKS)
+    for i in 0..count { p.put(AT_INKS + i * 4, [colors[i].x, colors[i].y, colors[i].z]) }
+    p.put(AT_INKS + 3, [count.to_f32()])
+}
+
+/// Without `choose` there is no list, and `show_effects` says so.
+priv fn Post.put(mut p: Post, at: u64, values: [f32]) { if p.show.ready { for i in 0..values.len() { p.show.floats[at + i] = values[i] } } }
+
+/// The group for these images.
+priv fn Post.see(mut p: Post, mut g: nullblood.gfx.Gpu, sight: Option<Sight>) {
+    let now = sight.unwrap_or(p.show.blind)
+    let last = p.show.sight
+    if now.depth == last.depth && now.normal == last.normal && now.motion == last.motion { return }
+    p.show.sight = now
+    let parts: Vec<nullblood.gfx.Bind> = [nullblood.gfx.Bind.buffer(0, p.show.data, 0, EFFECT_BYTES)]
+    let views = [now.depth, now.normal, now.motion]
+    for i in 0u64..3 { if p.show.reads & (1u32 << i.to_u32()) != 0 { parts.push(nullblood.gfx.Bind.view(1 + i.to_u32(), views[i])) } }
+    p.show.group = g.bind_group("effects", p.show.layout, parts)
+}
+
+/// A shock wave at the place `x`, `y` of the picture (0 to 1), for this frame: call it before `show_effects` in each frame. `size`: how far it goes,
+/// in heights of the picture. `age`: seconds since the blow. After `life` seconds it does not show. `far`: its distance, so that
+/// nearer things stand before it.
+pub fn Post.shock(mut p: Post, x: f32, y: f32, size: f32, age: f32, power: f32 = 1.0, life: f32 = 0.8, far: f32 = 0.0) {
+    if age < 0.0 || age >= life { return }
+    let t = age / life
+    let left = 1.0 - t
+    // Fast at first, then the air stops it.
+    let reach = size * (1.0 - left * left * left)
+    p.bend(1, [x, y, reach, size * (0.06 + 0.15 * t), far, power * left * left * size, 0.0, 0.0])
+}
+
+/// Hot air over a fire, for this frame. `x`, `y`: the middle of its foot in the picture. `wide` and `high` in heights of the picture.
+pub fn Post.heat(mut p: Post, x: f32, y: f32, wide: f32, high: f32, power: f32 = 1.0, far: f32 = 0.0) {
+    p.bend(2, [x, y, wide * 0.5, high, far, power, 1.0, 0.0])
+}
+
+/// `bit`: of `SHOCK` or `HEAT`.
+priv fn Post.bend(mut p: Post, bit: u32, b: [f32; 8]) {
+    p.show.bends |= bit
+    if !p.show.ready { return }
+    let bent = p.show.floats[AT_BENT].to_u64()
+    if bent >= BENDS { return }
+    p.put(AT_BENDS + bent * 8, b)
+    p.show.floats[AT_BENT] = (bent + 1).to_f32()
+}
+
+/// The effects that these values need, without `shock` and `heat`.
+fn Effects.needs(s: Effects) -> u32 {
+    let bits: u32 = 0
+    let all = [s.water, s.blur, s.pixels, s.damage, s.flash, s.colors, s.halftone, s.glitch, s.crt]
+    for i in 0u32..9 { if all[i.to_u64()] > 0.0 { bits |= 4u32 << i } }
+    bits
+}
+
+/// The lines of the tube for a picture that is `tall` points high.
+fn Effects.lines(s: Effects, tall: f32) -> f32 { if s.crt_lines > 0.0 { s.crt_lines } else { std.f32.clamp(tall * 0.5, 1.0, 240.0) } }
+
+/// The effects of this frame, before `prepare`: `Scene.screen_effects` and `Canvas.screen_effects` call it. A scene gives its images, if it has them.
+pub fn Post.show_effects(mut p: Post, mut g: nullblood.gfx.Gpu, s: Effects, sight: Option<Sight> = .None, eye: Eye = Eye {}) {
+    let missing = (s.needs() | p.show.bends) & (p.show.parts ^ 0xffffffff)
+    for i in 0u32..11 {
+        if missing & (1u32 << i) != 0 { g.stop("post: the game uses the screen effect ${EFFECT_NAMES[i.to_u64()]} and did not choose it. Name all its effects in `open`: `s.post.choose(mut gpu, [nullblood.post.${EFFECT_NAMES[i.to_u64()]}])`, or `c.choose_effects` for a canvas.") }
+    }
+    if p.show.empty { p.show.bends = 0; return }
+    if !p.show.ready { g.stop("post: `screen_effects` needs `s.post.choose` in `open`, or `c.choose_effects` for a canvas."); return }
+    p.see(mut g, sight)
+    let lights = p.pass_time([Light { k: s.damage, color: s.damage_color }, Light { k: s.flash * g.motion, color: s.flash_color }])
+    let (damage, flash) = (lights[0], lights[1])
+    let (width, height) = p.part.size(g)
+    let (w, d, f) = (s.water_color, damage.color, flash.color)
+    p.put(0, [
+        width.to_f32(), height.to_f32(), g.dpr, if s.time > 0.0 { s.time } else { p.calm.clock }
+        g.motion, 0.0, 0.0, 0.0
+        w.x, w.y, w.z, s.water
+        s.blur_x, s.blur_y, s.blur, s.flash_x
+        s.pixels * g.dpr, s.colors, s.pattern, s.halftone * g.dpr
+        s.crt, s.lines(height.to_f32() / g.dpr), s.glitch * g.motion, s.flash_y
+        d.x, d.y, d.z, damage.k
+        f.x, f.y, f.z, flash.k
+    ])
+    let sees = if p.show.sight.depth == p.show.blind.depth { 0.0 } else { 1.0 }
+    let (at, right, up, ahead) = (eye.at, eye.right, eye.up, eye.ahead)
+    p.put(AT_EYE, [at.x, at.y, at.z, sees, right.x, right.y, right.z, 0.0, up.x, up.y, up.z, eye.near, ahead.x, ahead.y, ahead.z, eye.tall])
+    g.write_f32(p.show.data, 0, p.show.floats)
+    p.show.floats[AT_BENT] = 0.0
+    p.show.bends = 0
+    p.show.asked = true
+}
+
+/// The lights of this picture, which may be less than the game asks for.
+fn Post.pass_time(mut p: Post, asked: [Light; 2]) -> [Light; 2] {
+    // The last picture had no effects, so it was dark.
+    if !p.show.on { let _ = p.calm.hold([Light {}; 2], 0.0) }
+    let dt = p.calm.since
+    p.calm.since = 0.0
+    p.calm.clock += dt
+    p.calm.hold(asked, dt)
+}
+
+/// A light that fills the screen: its amount and its color.
+@derive(Copy)
+struct Light {
+    k: f32 = 0.0
+    color: math.Vec3 = math.Vec3.ZERO
+    rises: bool = false
+}
+
+fn Light.differs(a: Light, b: Light) -> bool {
+    let d = a.color.sub(b.color)
+    a.k > 0.0 && b.k > 0.0 && std.f32.max(d.x.abs(), std.f32.max(d.y.abs(), d.z.abs())) > 0.1
+}
+
+/// The limit for such lights: three starts in one second and no more, because more can start a seizure (WCAG 2.3.1). A light that rises is a start, and
+/// so is a new color. Damage and flash have one limit together, but not one sum: in turns they flash too. It is beside `Show`, because a new
+/// `choose` must not forget the flashes of the last second.
+@derive(Copy)
+struct Calm {
+    /// The time of all pictures with effects.
+    clock: f32 = 0.0
+    /// Seconds since the last `show_effects`, and `prepare` adds each picture. It is the time of the person, not of the game: a flash that comes
+    /// too often is a danger also in slow motion.
+    since: f32 = 0.0
+    /// Seconds since the last three starts, the newest first.
+    a: f32 = 9.0
+    b: f32 = 9.0
+    c: f32 = 9.0
+    /// What the player sees now.
+    lights: [Light; 2] = [Light {}; 2]
+}
+
+/// The lights that may show, `dt` seconds after the last ones. Pictures with no light can come in one call, with the sum of their time.
+fn Calm.hold(mut c: Calm, asked: [Light; 2], dt: f32) -> [Light; 2] {
+    c.a += dt
+    c.b += dt
+    c.c += dt
+    let free = c.c >= 1.0
+    let starts = false
+    for i in 0u64..2 {
+        let (want, has) = (asked[i], c.lights[i])
+        let other = want.differs(has)
+        // It falls, or it goes on with its rise. A small rise waits until it is a clear one.
+        let same = !other && (want.k <= has.k || has.rises)
+        if same { c.lights[i].k = want.k; c.lights[i].rises = want.k > has.k }
+        else if free && (other || want.k >= has.k + 0.1) { c.lights[i] = Light { k: want.k, color: want.color, rises: true }; starts = true }
+        else { c.lights[i].k = std.f32.min(has.k, want.k); c.lights[i].rises = false }
+    }
+    if starts {
+        c.c = c.b
+        c.b = c.a
+        c.a = 0.0
+    }
+    c.lights
+}

@@ -2,6 +2,8 @@
 // The cost of the effects. The GPU must be alone. Build the game first.
 //   tools/gpu node games/labparticles/measure.mjs fight [--quality 2] [--size 2560x1440] [--dist DIR]
 //       GPU milliseconds of the act with all effects, with and without them in turns, over the same 200 ticks.
+//   tools/gpu node games/labparticles/measure.mjs trails [--quality 2] [--size 2560x1440] [--dist DIR]
+//       The same for 500 stars with a trail of 8 bends.
 //   tools/gpu node games/labparticles/measure.mjs cost [--quality 2] [--size 2560x1440] [--dist DIR]
 //       The same for `labshelter`: no effect, all effects in dry air, and with rain and with snow.
 //   tools/gpu node games/labparticles/measure.mjs first [--quality 2] [--dist DIR]
@@ -113,6 +115,7 @@ async function first() {
 }
 
 if (what === 'fight') await costs('labparticles', { no: { effect: 9, words: 0, fx: 0 }, yes: { effect: 9, words: 0, fx: 1 } })
+else if (what === 'trails') await costs('labparticles', { no: { effect: 10, words: 0, fx: 0 }, yes: { effect: 10, words: 0, fx: 1 } })
 else if (what === 'cost') await costs('labshelter', { no: { weather: 4, fx: 0 }, dry: { weather: 4, fx: 1 }, rain: { weather: 1, fx: 1 }, snow: { weather: 2, fx: 1 } })
 else if (what === 'first') await first()
-else { console.error('Usage: tools/gpu node games/labparticles/measure.mjs fight | cost | first'); process.exitCode = 2 }
+else { console.error('Usage: tools/gpu node games/labparticles/measure.mjs fight | trails | cost | first'); process.exitCode = 2 }

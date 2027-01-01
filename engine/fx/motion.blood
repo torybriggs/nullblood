@@ -58,15 +58,16 @@ fn hop(high: f32, v: f32, pull: f32, bounce: f32, t: f32) -> (f32, f32, f32) {
     (0.0, 0.0, t - left)
 }
 
-/// The thing `i` of a crowd at the time `now`.
-fn thing_of(k: Kind, c: Crowd, i: u32, now: f64, scaled: bool) -> Thing {
+/// The thing `i` of a crowd at the time `now`. With `back`, `at` is its place so many seconds ago, and not before its birth.
+fn thing_of(k: Kind, c: Crowd, i: u32, now: f64, scaled: bool, back: f32 = 0.0) -> Thing {
     let (p, s) = (k.puff, c.source)
     let n = c.seed().wrapping_add(i)
     let (r, q, o) = (some(n), some(n ^ 0x5bd1e995), some(n.wrapping_add(0x9e3779b9)))
     let after = i.to_f32() * c.gap().to_f32()
-    let age = (now - c.start).to_f32() - after
-    let t = age / (p.life * (1.0 + p.vary * both(r[0])))
-    if age < 0.0 || t >= 1.0 { return Thing {} }
+    let full = (now - c.start).to_f32() - after
+    let age = std.f32.max(full - back, 0.0)
+    let t = full / (p.life * (1.0 + p.vary * both(r[0])))
+    if full < 0.0 || t >= 1.0 { return Thing {} }
     let drag = p.pull()
     let (rise, around, turn) = (both(r[1]), r[2] * 6.2831853, q[2] * 6.2831853)
     let flat = (1.0 - rise * rise).sqrt()
@@ -82,7 +83,13 @@ fn thing_of(k: Kind, c: Crowd, i: u32, now: f64, scaled: bool) -> Thing {
     // The air takes it from its birth on, and at its birth it has no part of the speed of the air.
     let part = after / std.f32.max((c.end - c.start).to_f32(), 0.000001)
     let born = c.from.speed.lerp(c.to.speed, part)
-    let blown = k.air.way.sub(c.from.way).lerp(k.air.way.sub(c.to.way), part).sub(born.scale(long))
+    let blown = k.air.way.sub(c.from.way).lerp(k.air.way.sub(c.to.way), part)
+    if back > 0.0 {
+        // Nobody knows the old wind. This way starts with the birth, ends at its place of now, and has the wind of now there.
+        let u = age / std.f32.max(full, 0.000001)
+        blown = blown.add(blown.sub(k.air.speed.scale(full)).scale(1.0 - u)).scale(u)
+    }
+    blown = blown.sub(born.scale(long))
     let speed = to.add(v.sub(to).scale(slow)).add(k.air.speed.sub(born.scale(slow)))
     let place = at.add(to.scale(age)).add(v.sub(to).scale(long))
     // A thing at rest does not slide or turn.
@@ -113,6 +120,19 @@ fn thing_of(k: Kind, c: Crowd, i: u32, now: f64, scaled: bool) -> Thing {
     }
 }
 
+/// The part `n` of the trail of the thing `m`, from 1 at the thing to `bends` at the end. Each part knows the way of its neighbors, so they share their edges.
+fn trail_of(k: Kind, c: Crowd, i: u32, n: u32, bends: u32, m: Thing, now: f64, eye: Eye) -> Quad {
+    let (p, s, parts) = (k.puff, c.source, bends.to_f32())
+    let pace = std.f32.min(p.trail, (now - c.start).to_f32() - i.to_f32() * c.gap().to_f32()) / parts
+    let at: [math.Vec3; 4] = [math.Vec3.ZERO; 4]
+    for j in 0u64..4 { at[j] = thing_of(k, c, i, now, false, std.f32.clamp(n.to_f32() - 2.0 + j.to_f32(), 0.0, parts) * pace).at }
+    let (old, new) = (1.0 - n.to_f32() / parts, 1.0 - (n.to_f32() - 1.0) / parts)
+    let (side, end_side) = (unit(at[1].sub(at[3]).cross(eye.at.sub(at[2]))).scale(m.size * old), unit(at[0].sub(at[2]).cross(eye.at.sub(at[1]))).scale(m.size * new))
+    let (color, end_color) = (math.Vec4 { w: m.color.w * old, ..m.color }, math.Vec4 { w: m.color.w * new, ..m.color })
+    Quad { from: at[2], to: at[1], side, end_side, color, end_color, rect: [0.0, 0.5, 1.0, 0.5], page: 0.0, shine: p.shine, lit: p.lit, floor: s.floor, soft: std.f32.max(p.soft * s.size, 0.01) }
+}
+priv fn unit(v: math.Vec3) -> math.Vec3 { v.scale(1.0 / std.f32.max(v.length(), 0.000001)) }
+
 /// The picture of a thing. `MOTION_CODE` has the same with the camera as three vectors.
 fn quad_of(k: Kind, c: Crowd, m: Thing, eye: Eye) -> Quad {
     let (p, s) = (k.puff, c.source)
@@ -138,8 +158,8 @@ fn quad_of(k: Kind, c: Crowd, m: Thing, eye: Eye) -> Quad {
     quad
 }
 
-/// The records of `calls.blood`, and two pure functions with no binding: `thing_of(kind, crowd, i)` gives the thing `i` of a crowd, and
-/// `quad_of` its picture. `Crowd.ids` is the kind, the seed, the slot of its first thing and the count. `Crowd.state` is the
+/// The records of `calls.blood`, and pure functions with no binding: `thing_of(kind, crowd, i, back)` gives the thing `i` of a crowd,
+/// `quad_of` its picture, and `trail_of` a part of its trail. `Crowd.ids` is the kind, the seed, the slot of its first thing and the count. `Crowd.state` is the
 /// place of its first thing in the pool plus 1, that of its parents, the children for each parent and the level: all 0 with no state.
 /// 2D has pictures of its own, so it takes only `THING_CODE`.
 const MOTION_CODE: str = "$THING_CODE$LOOK_CODE"
@@ -155,8 +175,8 @@ struct Kind {
     gust: vec3f, tumble: f32,
     colors: array<vec4f, 3>,
     noise: f32, grain: f32, whirl: f32, pulled: f32,
-    hits: f32, grip: f32, child: f32, rest: f32,
-    free: vec4f,
+    hits: f32, grip: f32, child: f32, trail: f32,
+    image: vec2f, parts: f32, home: f32,
 }
 struct Crowd {
     at: vec3f, size: f32,
@@ -206,11 +226,12 @@ fn birth_of(k: Kind, c: Crowd, l: Luck, after: f32) -> Birth {
 /// A function, because Metal refuses a constant with this struct in the desktop host.
 fn no_thing() -> Thing { return Thing(vec3f(0), -1, vec3f(0), 0, vec4f(0), 0, 0, 0); }
 
-fn thing_of(k: Kind, c: Crowd, i: u32) -> Thing {
+fn thing_of(k: Kind, c: Crowd, i: u32, back: f32) -> Thing {
     let l = luck_of(c.ids.y + i);
     let after = f32(i) * c.gap;
-    let age = c.age - after;
-    if (age < 0 || age >= life_of(k, l)) { return no_thing(); }
+    let full = c.age - after;
+    if (full < 0 || full >= life_of(k, l)) { return no_thing(); }
+    let age = max(full - back, 0.0);
     let b = birth_of(k, c, l, after);
     let at = b.at;
     let v = b.v;
@@ -230,6 +251,11 @@ fn thing_of(k: Kind, c: Crowd, i: u32) -> Thing {
         speed.y = high.y;
     }
     place += mix(c.blown, c.blown_end, part) - born * long;
+    if (back > 0) {
+        let blown = mix(c.blown, c.blown_end, part);
+        let u = age / max(full, 1e-6);
+        place += (blown + (blown - k.gust * full) * (1 - u)) * u - blown;
+    }
     return look_of(k, c, l, age, awake, place, speed);
 }
 
@@ -300,5 +326,14 @@ fn quad_of(k: Kind, c: Crowd, m: Thing, eye: vec3f, right: vec3f, up: vec3f) -> 
     }
     return Quad(vec4f(to - long * 2, ground), vec4f(to, max(k.soft * c.size, 0.01)), side, pack2x16unorm(rect.xy), side, pack2x16unorm(rect.zw),
         m.color, m.color, pack2x16unorm(next), page, k.shine, k.lit);
+}
+fn trail_of(k: Kind, c: Crowd, i: u32, n: f32, m: Thing, eye: vec3f) -> Quad {
+    let bends = k.parts - 1;
+    let pace = min(k.trail, c.age - f32(i) * c.gap) / bends;
+    var p: array<vec3f, 4>;
+    for (var j = 0; j < 4; j++) { p[j] = thing_of(k, c, i, clamp(n - 2 + f32(j), 0.0, bends) * pace).at; }
+    let w = 1 - vec2f(n, n - 1) / bends;
+    return Quad(vec4f(p[2], c.floor), vec4f(p[1], max(k.soft * c.size, 0.01)), to_unit(cross(p[1] - p[3], eye - p[2])) * m.size * w.x, pack2x16unorm(vec2f(0, 0.5)),
+        to_unit(cross(p[0] - p[2], eye - p[1])) * m.size * w.y, pack2x16unorm(vec2f(1, 0.5)), m.color * vec4f(1, 1, 1, w.x), m.color * vec4f(1, 1, 1, w.y), 0, 0, k.shine, k.lit);
 }
 "

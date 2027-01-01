@@ -5,7 +5,11 @@ namespace nullblood.r3d
 /// Surface code of a game. All looks of a kind are in one shader, which selects the code for each
 /// pixel: Safari needs load time for each different shader, not for each line. `Scene.split` gives each look its own.
 /// `reach`: the most that its `bend` moves a vertex, in meters of the mesh.
-struct LookCode { code: str, glass: bool, kind: u32, reach: f32 = 0.0 }
+/// `holed`: the kind of its things while a guise makes holes in them (`Scene.can_dissolve`), or 0.
+struct LookCode { code: str, glass: bool, kind: u32, reach: f32 = 0.0, holed: u32 = 0, behind: bool = false }
+
+/// True if the shader of this kind has the look, also as the one for holes.
+fn LookCode.draws_with(l: LookCode, kind: u64) -> bool { l.kind.to_u64() == kind || l.holed.to_u64() == kind && kind > 0 }
 
 /// A look with this function in place of `surface` has no material: clouds, flames, sparks. It gives its light
 /// and its alpha. These looks have their own small shader, because the sun, the lamps and the sky do not light
@@ -57,14 +61,14 @@ fn Kind.pipeline(k: Kind, stage: Stage) -> nullblood.gfx.RenderPipeline { match 
 
 /// Everything that a surface pipeline needs to know about the frame.
 @derive(Copy)
-struct SceneFormat { samples: u32, equal_depth: bool, softness: u32, mirror: bool, plain: bool, fog_sky: bool }
+struct SceneFormat { samples: u32, equal_depth: bool, softness: u32, mirror: bool, plain: bool, fog_sky: bool, behind: Option<nullblood.gfx.BindLayout> = .None }
 
 /// `holes`: the first of the two draws of a thing with holes.
 priv fn look_pipeline(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, move layouts: Vec<nullblood.gfx.BindLayout>, module: nullblood.gfx.Shader, glass: bool, vertex: str, form: Form, holes: bool = false) -> nullblood.gfx.RenderPipeline {
-    let entry = if holes { "fs_holes" } else if format.mirror && !glass { "fs_mirror" } else { "fs" }
-    let known = format.equal_depth || (form.cut && !holes)
+    let entry = if holes { "fs_holes" } else if format.mirror && (!glass || form.solid) { "fs_mirror" } else { "fs" }
+    let known = format.equal_depth || (form.has_holes() && !holes)
     let blend: Option<nullblood.gfx.Blend> = if glass { .Some(nullblood.gfx.Blend.over()) } else { .None }
-    let targets = if holes { [nullblood.gfx.Target { format: HDR_FORMAT, write_mask: 0 }].to_vec() } else { targets_of(format, move blend, !glass) }
+    let targets = if holes { [nullblood.gfx.Target { format: HDR_FORMAT, write_mask: 0 }].to_vec() } else { targets_of(format, move blend, !glass || form.solid) }
     gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
         label: "scene"
         layout: gpu.pipeline_layout(move layouts)
@@ -73,15 +77,15 @@ priv fn look_pipeline(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, move layo
         primitive: nullblood.gfx.Primitive { cull_mode: if form.two_sided { "none" } else { "back" } }
         depth_stencil: .Some(nullblood.gfx.DepthState {
             depth_compare: if known && !glass { "equal" } else { "greater" }
-            depth_write_enabled: !known && !glass
+            depth_write_enabled: if glass { form.solid } else { !known }
         })
         multisample: nullblood.gfx.Multisample { count: format.samples, alpha_to_coverage_enabled: holes && format.samples > 1 }
     })
 }
 
 /// Makes the shader and the pipelines of the looks `members`.
-fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, base: [nullblood.gfx.BindLayout; 2], mut kind: Kind, dense: str, lamps: LampText) -> nullblood.gfx.Shader {
-    let module = kind_module(mut gpu, format, around, looks, members, kind, dense, lamps)
+fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, base: [nullblood.gfx.BindLayout; 2], mut kind: Kind, dense: str, lamps: LampText, edits: Vec<Edit>) -> nullblood.gfx.Shader {
+    let module = kind_module(mut gpu, format, around, looks, members, kind, dense, lamps, edits)
     kind.holes = nullblood.gfx.RenderPipeline { id: 0 }
     for glass in [false, true] {
         let used = false
@@ -89,8 +93,11 @@ fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks
         if !used { continue }
         let layouts: Vec<nullblood.gfx.BindLayout> = [base[0], base[1]]
         if kind.layout is .Some(own) { layouts.push(own) }
+        if format.behind is .Some(more) && members.any({ i => looks[i].behind }) {
+            layouts.push(more)
+        }
         let vertex = if (format.plain || kind.lit == .Matte) && !kind.lit.own() { "vs_plain" } else { "vs" }
-        if kind.form.cut && !glass && !format.equal_depth { kind.holes = look_pipeline(mut gpu, format, layouts.clone(), module, false, vertex, kind.form, true) }
+        if kind.form.has_holes() && !glass && !format.equal_depth { kind.holes = look_pipeline(mut gpu, format, layouts.clone(), module, false, vertex, kind.form, true) }
         let made = look_pipeline(mut gpu, format, move layouts, module, glass, vertex, kind.form)
         if glass { kind.glass = made } else { kind.solid = made }
     }
@@ -98,12 +105,20 @@ fn make_kind(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks
 }
 
 /// The shader of the looks `members`. `more` has other entry points. `around` has the WGSL function `light_around`: the light from the probes or the sky.
-fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, kind: Kind, dense: str, lamps: LampText, more: str = "") -> nullblood.gfx.Shader {
+fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, kind: Kind, dense: str, lamps: LampText, edits: Vec<Edit>, more: str = "") -> nullblood.gfx.Shader {
+    let (label, text) = kind_text(format, around, looks, members, kind, dense, lamps, edits, more)
+    gpu.shader(move label, text)
+}
+
+fn kind_text(format: SceneFormat, around: str, looks: Vec<LookCode>, members: Vec<u64>, kind: Kind, dense: str, lamps: LampText, edits: Vec<Edit>, more: str = "") -> (str, str) {
     let (air, form) = (kind.lit.own(), kind.form)
     let declared: Vec<Part> = []
+    let has = (if format.mirror { HAS_DEPTH } else { 0 }) | (if air { HAS_AIR } else if format.plain || kind.lit == .Matte { HAS_PLAIN } else { 0 }) | (if form.fade { HAS_FADE } else { 0 }) | (if form.both { HAS_BOTH } else { 0 })
     let cases: str = ""
     for i in members {
         if looks[i].code.is_empty() { continue }
+        if looks[i].behind { has |= HAS_BEHIND }
+        if looks[i].code.contains(VALUES) { has |= HAS_VALUES }
         add_code(mut declared, own_names(looks[i].code.clone(), i), i)
         let call = if air { "out = glow_${i}(in);" } else { "surface_${i}(in, s);" }
         // A chain of `if`: Metal made much slower code from a `switch` here (measured).
@@ -113,15 +128,14 @@ fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, loo
     let input = if plain && !air { "PlainVarying" } else { "Varying" }
     let shape = "${shape_code(looks, members, form, format, input)}${more}"
     let noise = if format.plain { FLAT_NOISE } else { SOFT_NOISE }
-    if air {
-        return gpu.shader("scene air", shader_text([
+    let (label, text) = if air {
+        ("scene air", shader_text([
             "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise, shade_code(kind.lit, format.plain, lamps)
             WGSL_SURFACE, all_code(declared)
             "fn glow_of(look: u32, in: SurfaceIn) -> vec4f { var out = vec4f(0);\n${cases}{}\nreturn out; }", shaped(VERTEX_SHADER, form), AIR_SHADER, shape, dense.clone()
         ]))
-    }
-    if plain {
-        return gpu.shader("scene plain", shader_text([
+    } else if plain {
+        ("scene plain", shader_text([
             "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
             if format.plain { "" } else { hard_sun() }
             if format.plain { "fn sun_here(world: vec3f, n: vec3f) -> f32 { return 1; }" } else { SUN_HERE }
@@ -129,8 +143,8 @@ fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, loo
             WGSL_SURFACE, all_code(declared)
             "fn surface_of(look: u32, in: SurfaceIn, s: ptr<function, Surface>) {\n${cases}{} }", shaped(VERTEX_SHADER, form), PATTERN, shaped(PLAIN_SHADER.replace(VERTEX_LAMP, if format.plain { "" } else { lamps.at_vertex }), form), shape
         ]))
-    }
-    gpu.shader("scene", shader_text([
+    } else {
+        ("scene", shader_text([
         // The look is equal in all pixels of a triangle, so derivatives in its code are correct.
         "diagnostic(off, derivative_uniformity);", WGSL_FRAME, WGSL_WORLD, WGSL_LIGHTS, WGSL_NOISE, sky_light(format.fog_sky), WGSL_LIGHT, noise
         WGSL_SUN, sun_filter(format.softness), lamps.soft.clone()
@@ -140,6 +154,8 @@ fn kind_module(mut gpu: nullblood.gfx.Gpu, format: SceneFormat, around: str, loo
         "fn surface_of(look: u32, in: SurfaceIn, s: ptr<function, Surface>) {\n${cases}{} }", shaped(VERTEX_SHADER, form), PATTERN, shaped(SCENE_SHADER.replace(PIXEL_LAMP, lamps.at_pixel), form), shape
         dense.clone()
     ]))
+    }
+    (label, edited(move text, edits, has))
 }
 
 /// `lamp_shadows` puts its code at these places.

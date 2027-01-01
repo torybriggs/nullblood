@@ -53,7 +53,7 @@ A skill is a set of guides that a coding agent reads before it starts a job. Thi
 
 | You want | Read |
 | --- | --- |
-| A game, from the first idea to a finished page | [nullblood](skills/nullblood/SKILL.md), the main skill. It has the steps and a list of what "ready" means. Its [27 guides](skills/nullblood/references) go into drawing, input, physics, saves and more |
+| A game, from the first idea to a finished page | [nullblood](skills/nullblood/SKILL.md), the main skill. It has the steps and a list of what "ready" means. Its [32 guides](skills/nullblood/references) go into drawing, input, physics, saves and more |
 | Rules that make people want another round | [Mechanics](skills/second-nature/mechanics.md): 20 ideas for the rules, how to choose, and which ones clash |
 | Upgrades, money and progress worth coming back to | [Loops](skills/second-nature/loops.md): what a player earns, spends and keeps, and how to spot an economy that doesn't work |
 | Jumps, hits and a camera that feel right | [Second Nature](skills/second-nature/guide.md), a guide by [Sunil Pai](https://secondnature.sunilpai.dev) (MIT) with 139 patterns. [engine/feel](engine/feel) has the engine parts that go with it |
@@ -98,7 +98,9 @@ To keep the game in a repository of your own, private or public, follow [Keep yo
 
 ## What you get
 
-- 2D and 3D drawing with lights, shadows, particles and post effects, plus physics, music and sound.
+- 2D and 3D drawing with lights and shadows, plus physics, music and sound.
+- Platelet, the particle system: [fire, smoke, sparks, rain and snow](skills/nullblood/references/effects.md) that are ready to use, up to 1,048,576 particles at once, and a 2D version for coins and confetti.
+- Tincture, the shaders and special effects: [frost, a hologram or a hit flash on one object](skills/nullblood/references/guises.md), [glass and ice](skills/nullblood/references/glass.md), [the same kind of thing for sprites](skills/nullblood/references/sprite-guises.md), and [shock waves, water and old TVs for the whole screen](skills/nullblood/references/screen-effects.md).
 - Touch, keyboard, mouse and gamepad input, saves, and settings such as reduced motion.
 - Runs that repeat exactly. The same seed and the same input always give the same game, so a test can play to the end, and you can rewind.
 

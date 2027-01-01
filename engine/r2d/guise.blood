@@ -1,0 +1,143 @@
+/// What a sprite wears for a time: a flash, an outline, fire that eats it, other colors, or a look of your own in WGSL.
+///
+///     c.open_guises(mut gpu)                                                    // One time, in `open`.
+///     let hurt = c.guise(nullblood.r2d.Guise { flash: 1.0, outline: 1.5 })      // In each frame, after `begin`.
+///     c.sprite(hero, x, y, 16.0, 16.0, nullblood.r2d.Style { guise: hurt })     // Many sprites can wear one guise.
+///
+/// Each value can change in each frame, and no shader compiles. The sprites stay in the order of the calls, and neighbors with a guise are
+/// one draw, also if each one wears its own. A game that does not call `open_guises` or `look` has none of this in its shaders.
+namespace nullblood.r2d
+
+/// Amounts go from 0 to 1, and all of them can be on at the same time. Colors are light: in the world they can be above 1, and then they glow.
+/// Lengths are in units of the canvas, and `push` scales them with the sprite.
+@derive(Copy)
+pub struct Guise {
+    /// One flat color, for a hit: 1 for three ticks, then 0 after four more. A player who wants less motion gets a weaker one.
+    pub flash: f32 = 0.0
+    pub flash_color: Color = WHITE
+    /// One flat color that stays, for a thing behind a wall or one that nobody found yet. The alpha of the color counts.
+    pub silhouette: f32 = 0.0
+    pub silhouette_color: Color = BLACK
+    /// The width of a line around it.
+    pub outline: f32 = 0.0
+    pub outline_color: Color = WHITE
+    /// It burns away: 0 is whole, 1 is gone.
+    pub dissolve: f32 = 0.0
+    pub edge_color: Color = Color { r: 1.3, g: 0.4, b: 0.03, a: 1.0 }
+    /// How wide the bright edge is, 0 to 1.
+    pub edge: f32 = 0.3
+    /// How large the pattern of `dissolve` is. 1 has about five spots across the sprite.
+    pub size: f32 = 1.0
+    /// Another number gives other holes: the number of the enemy.
+    pub seed: f32 = 0.0
+    /// How far its rows go to the side, as under water. `time` moves them. A player who wants less motion gets a smaller one, or none.
+    pub wave: f32 = 0.0
+    /// From one wave to the next.
+    pub wave_size: f32 = 16.0
+    /// 1 keeps its lowest row in its place: for a thing that stands on the ground.
+    pub wave_root: f32 = 0.0
+    /// The size of a large pixel. 0 is off.
+    pub pixels: f32 = 0.0
+    /// Seconds, for `wave`, for the rim of the fire, and for your own look. It goes slower for a player who wants less motion, or stands still.
+    pub time: f32 = 0.0
+    /// Other colors: `Canvas.recolor`.
+    pub recolor: Recolor = Recolor {}
+    /// How much of them: from 0 to 1 a thing freezes.
+    pub recolor_amount: f32 = 1.0
+    /// Your own look: `Canvas.look`, and what its code reads as `values[0]` to `values[3]`.
+    pub look: SpriteLook = SpriteLook {}
+    pub values: [math.Vec4; 4] = [math.Vec4.ZERO; 4]
+}
+
+/// A guise of this frame. 0: none. Else the number of its look in the high 8 bits, and the place of its values in `points`.
+@derive(Copy, Eq)
+pub struct Worn { id: u32 = 0 }
+
+/// Colors of this frame: the place in `points` and how many. `swap`: each new color comes after its old one.
+@derive(Copy)
+pub struct Recolor { at: u32 = 0, count: u32 = 0, swap: bool = false }
+
+/// 0 is the one of the engine.
+@derive(Copy)
+pub struct SpriteLook { index: u32 = 0 }
+
+/// One look and its pipelines. All looks share the layout, and a group 1 with nothing in it.
+@derive(Copy)
+struct Dress { own: Own, layout: nullblood.gfx.PipelineLayout, empty: nullblood.gfx.BindGroup }
+
+const GUISE_PLACE: u32 = 0x00ff_ffff
+
+/// Lets the sprites of this canvas have guises. Call it one time in `open`.
+pub fn Canvas.open_guises(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) { if c.gl.guises.len() == 0 { let _ = c.add_look(mut gpu, PLAIN_LOOK, "sprite guises") } }
+
+/// Compiles a look of your own. Call it in `open`. An error in it has `name` and the line of `code`.
+/// `code` has one function that gets a point of the sprite and gives its color:
+///
+///     fn sprite(in: SpriteIn) -> vec4f { return vec4f(in.color.rgb * values[0].rgb, in.color.a); }
+pub fn Canvas.look(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, code: str, name: str = "sprite look") -> SpriteLook {
+    c.open_guises(mut gpu)
+    c.add_look(mut gpu, code, name)
+}
+
+priv const PLAIN_LOOK: str = "fn sprite(in: SpriteIn) -> vec4f { return in.color; }"
+
+priv fn Canvas.add_look(mut c: Canvas, mut gpu: nullblood.gfx.Gpu, code: str, name: str) -> SpriteLook {
+    if c.gl.guises.len() == 255 { gpu.stop("r2d: a canvas has room for 254 looks. Use `values` for what changes in a look."); return SpriteLook {} }
+    let (layout, empty) = if c.gl.guises.len() > 0 { (c.gl.guises[0].layout, c.gl.guises[0].empty) } else {
+        let none = gpu.bind_layout("r2d guise", [])
+        (gpu.pipeline_layout([c.gl.layout, none]), gpu.bind_group("r2d guise", none, []))
+    }
+    let module = gpu.shader(name.clone(), "$code\n$SHAPES_WGSL$GUISE_CODE")
+    let hud = shape_pipeline(mut gpu, layout, module, nullblood.gfx.CANVAS_FORMAT, "vs_guise", "fs_guise")
+    let own = Own { hud, world: if c.gl.over { hud } else { shape_pipeline(mut gpu, layout, module, HDR, "vs_guise", "fs_guise") } }
+    own.need(mut gpu)
+    c.gl.guises.push(Dress { own, layout, empty })
+    SpriteLook { index: c.gl.guises.len().to_u32() - 1 }
+}
+
+/// A guise for the sprites of this frame: `Style { guise: .. }`. Call it after `begin`. One call for many sprites is best: each call
+/// sends 120 bytes, and 64 more with a look of your own.
+pub fn Canvas.guise(mut c: Canvas, g: Guise) -> Worn {
+    if c.gl.guises.len() == 0 { c.fault = "r2d: `guise` needs `c.open_guises(mut gpu)` one time in `open`."; return Worn {} }
+    let at = (c.points.len() / 2).to_u32()
+    let (f, s, o, e) = (g.flash_color, g.silhouette_color, g.outline_color, g.edge_color)
+    let calm = c.motion
+    for x in [
+        f.r, f.g, f.b, g.flash * (0.35 + 0.65 * calm), s.r, s.g, s.b, g.silhouette
+        o.r, o.g, o.b, o.a, e.r, e.g, e.b, g.dissolve
+        g.edge, 1.0 / std.f32.max(g.size, 0.01), g.wave * calm, std.f32.max(g.wave_size, 0.01), g.time * calm, g.pixels, g.outline, s.a
+        g.recolor.at.to_f32(), g.recolor.count.to_f32() * if g.recolor.swap { -1.0 } else { 1.0 }
+        g.seed, g.recolor_amount, g.wave_root, 0.0
+    ] { c.points.push(x) }
+    if g.look.index > 0 { for v in g.values { for x in [v.x, v.y, v.z, v.w] { c.points.push(x) } } }
+    Worn { id: ((g.look.index + 1) << 24) | at }
+}
+
+/// New colors for the sprites of this frame: `Guise { recolor: .. }`. With `old`, each color of the picture that is near `old[i]` becomes
+/// `new[i]`, with its shades: a team, or a second enemy from the same art. `near` is how near, from 0 to 1. With no `old`, `new` goes over the
+/// brightness, from the dark parts to the light ones: ice, gold, poison. 16 colors or less, because each pixel looks at all of them.
+pub fn Canvas.recolor(mut c: Canvas, old: [Color], new: [Color], near: f32 = 0.2) -> Recolor
+    requires new.len() > 0 && (old.len() == 0 || old.len() == new.len())
+{
+    if new.len() > 16 { c.fault = "r2d: `recolor` got more than 16 colors."; return Recolor {} }
+    let (at, swap) = ((c.points.len() / 2).to_u32(), old.len() > 0)
+    for i in 0..new.len() {
+        if swap { c.points.push(old[i].r); c.points.push(old[i].g); c.points.push(old[i].b); c.points.push(near) }
+        c.points.push(new[i].r); c.points.push(new[i].g); c.points.push(new[i].b); c.points.push(0.0)
+    }
+    Recolor { at, count: new.len().to_u32(), swap }
+}
+
+/// The next sprite of this layer goes to the pipeline of its guise. Neighbors with the same look share one run.
+@inline(never)
+fn Canvas.wear(mut c: Canvas, worn: Worn) {
+    let hud = c.base != 0
+    let look = c.gl.guises[((worn.id >> 24) - 1).to_u64()]
+    let own = if hud { look.own.hud } else { look.own.world }
+    let way = c.ways[c.layer]
+    if way >= WAY_PLATE && way != WAY_NEW {
+        let last = c.plates[(way - WAY_PLATE).to_u64()]
+        if last.own.id == own.id && last.clip == c.clipped { return }
+    }
+    c.put_own(Placed { picture: look.empty, layer: 0, hud, clip: c.clipped, corners: 4, own })
+}
