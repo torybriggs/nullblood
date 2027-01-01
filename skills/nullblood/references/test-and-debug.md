@@ -320,3 +320,5 @@ const title = await withSafari(async ({ open, run, size }) => {
 
 A picture that must not change: take it at the tick on `desktop`, look at it, and save it as `games/<game>/goldens/<play>-<tick>.png`.
 `tools/test` compares it. Use one or two for each game: each change of the art breaks them.
+For many states in one file, use a sheet: `<play>-<first>+<step>x<count>.png`. `each-82+240x12.png` has 12 small pictures, at tick 82 and then one each 240 ticks.
+To make a picture or a sheet: `node tools/harness/golden.mjs GAME games/GAME/plays/PLAY.play games/GAME/goldens/NAME.png TICK`. It puts the picture in `.build/games/GAME/goldens/`, also after a difference. Look at it, then copy it. Example: `games/labguise`.

@@ -34,7 +34,7 @@ export const oneAtATime = ({ vendor }, platform, wish) => wish ? wish === 'one' 
  * `helpers` (`apart.js`) compile the pipelines of the start in workers before the page does.
  * `past()` gives the time machine of `past.js`, if there is one: it wants each upload and each change of the objects.
  */
-export function createDecoder(device, context, fail, deliver, { timing = true, oneByOne = false, helpers, mark = () => {}, past = () => {} } = {}) {
+export function createDecoder(device, context, fail, deliver, { folder = 'assets', timing = true, oneByOne = false, helpers, mark = () => {}, past = () => {} } = {}) {
   const timer = createTimer(device, timing, mark)
   let objects = []
   // Only buffers and textures change. Two other objects with an equal descriptor are one object, so a resize
@@ -204,7 +204,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
     let entry = files.get(name)
     if (!entry) {
       entry = { content: null }
-      entry.done = fetch(`assets/${name}`).then(async (answer) => {
+      entry.done = fetch(`${folder}/${name}`).then(async (answer) => {
         if (!answer.ok) throw Error(`status ${answer.status}`)
         if (IMAGE.test(name)) entry.source = await answer.blob()
         else entry.content = padded(await answer.arrayBuffer())
@@ -248,7 +248,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
   /** Draws a letter or a word for the game. A capture waits for it. */
   function sendLetters(id, size, margin, what) {
     const started = epoch
-    const work = import('./letters.js').then(({ drawLetters }) => drawLetters(what, size, margin, fail))
+    const work = import('./letters.js').then(({ drawLetters }) => drawLetters(what, size, margin, fail, folder))
     track(work.then((letters) => { if (started === epoch) deliver(id, letters) }).catch((e) => fail(`letters: ${e.message}`)))
   }
 
@@ -278,7 +278,7 @@ export function createDecoder(device, context, fail, deliver, { timing = true, o
   let line = Promise.resolve() // One late picture after the other, so only one is in memory as texels.
 
   /** The bytes of a picture file, when its turn comes. Nothing if nobody needs it then. */
-  const downloaded = (name, live) => download().then(() => live() && fetch(`assets/${name}`)).then((answer) => {
+  const downloaded = (name, live) => download().then(() => live() && fetch(`${folder}/${name}`)).then((answer) => {
     if (answer && !answer.ok) throw Error(`status ${answer.status}`)
     return answer && answer.blob()
   })

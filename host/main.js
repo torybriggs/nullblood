@@ -20,6 +20,8 @@ const canvas = document.querySelector('canvas')
 bindBack()
 /** Where the session records go. `tools/pack` removes it: a public copy sends nothing and does not measure the GPU. */
 const telemetry = document.querySelector('meta[name=telemetry]')?.content
+/** `tools/pack` puts a hash in the names of the program and of the folder of the game files, and the page says them. So a page never gets a file of another version. */
+const [program = 'game.wasm', folder = 'assets'] = document.querySelector('meta[name=files]')?.content.split(' ') ?? []
 
 /** Optional features, in the order of the bits of `Caps.from_words` in `engine/gfx/gpu.blood`. */
 const FEATURES = ['indirect-first-instance', 'float32-filterable', 'rg11b10ufloat-renderable', 'shader-f16', 'subgroups']
@@ -112,6 +114,7 @@ async function start() {
 
   const clock = createClock()
   const decoder = createDecoder(device, context, fail, (id, buffer) => game.result(id, buffer), {
+    folder,
     oneByOne: oneAtATime(adapter.info, navigator.platform, query.get('compile')), helpers,
     timing: query.has('readback') ? query.get('readback') !== '0' : telemetry !== undefined, mark: clock.mark, past: () => past,
   })
@@ -123,10 +126,10 @@ async function start() {
   const poster = document.querySelector('#still img')
   const seen = (poster ? poster.decode().then(() => { load.still = performance.now() }).catch(() => {}) : Promise.resolve()).then(frame).then(frame)
   const shown = Promise.race([seen, new Promise((done) => setTimeout(done, 250))])
-  const audio = createAudio(fail, (id) => game.result(0, new Uint32Array([id]).buffer))
+  const audio = createAudio(fail, (id) => game.result(0, new Uint32Array([id]).buffer), folder)
   onLeave(audio.close)
   bindMute(audio.mute)
-  const file = fetch('game.wasm').then((r) => r.arrayBuffer())
+  const file = fetch(program).then((r) => r.arrayBuffer())
   // The first sound output of a page can hold it for 0.2 s. While the game downloads, nothing moves, so nobody sees that.
   if (!query.has('paused')) shown.then(audio.prepare).catch(() => {}) // Early only. The first touch tries again and reports a failure.
   let wasm = await here(file)

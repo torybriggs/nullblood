@@ -64,7 +64,7 @@ again. Do not change them in each frame.
 | `width` | 0.012 | More gives softer shadows |
 | `reach` | 80.0 | Shadows end here, in meters from the eye, not from the target. They fade over the last 12 %. Make it as small as the scene permits: shadows get sharper. A camera that is farther away than this has none: "A camera that is far away" in `skills/nullblood/references/draw-3d.md` |
 | `maps` | 3 | The most shadow maps. Each one draws the scene again. Quality 2 and 3 have 3, quality 1 has 2, quality 0 has 1 |
-| `shadow` | true | |
+| `shadow` | true | The first shadow makes the shadow map, and the scene keeps it. With `false` from the start, the map (4 to 50 MB at quality 0 to 2) is never made |
 
 | `Sky` | Default | |
 | --- | --- | --- |

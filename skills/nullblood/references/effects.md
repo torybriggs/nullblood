@@ -34,7 +34,7 @@ p.s.draw_extra(mut g, { mut _s, mut g, m => air.part(mut g, m) })
 | `magic(at, size, color)` | each frame | Stars that go around and up: a gift, a spell, a door |
 | `sparks(at, way, size, floor)` | one time | Hot sparks that jump on the floor |
 | `hit(at, way, size, color, floor)` | one time | A bullet or a blade hits stone: a flash, a jet of dust, chips and some sparks. `way` goes away from the surface. Draw the mark on the stone yourself |
-| `firework(at, size, color, other)` | one time | A rocket opens: stars with trails, a second ring in the color `other`, glitter, and white lights at the end. Size 1 is about 20 m wide |
+| `firework(at, size, color, other)` | one time | A rocket opens: stars with trails that bend down, lines in the color `other`, glitter, and white lights at the end. Size 1 is about 20 m wide |
 | `dust(at, size, color)` | one time | A step, a jump, a fall. Use the color of the ground |
 | `splash(at, size, color, ring)` | one time | A crown, a jet, drops, foam on the water and rings. From `size` 0.8 it also throws a low mist. `at` is on the water. `ring` false: no rings. Use it on the lake of a `Vale`, where `vale.ripples.add(at, 1.0, seconds)` makes rings that bend the mirror |
 | `blast(at, size, floor, earth)` | one time | A flash, a ball of fire, black smoke with arms, and sparks. With a `floor` also dust along the ground and pieces of earth in the color `earth`. Draw the burnt ground yourself |

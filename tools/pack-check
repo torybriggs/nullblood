@@ -199,9 +199,10 @@ const safari = () => withSafari(async ({ open, run }) => {
 /**
  * A server for the copy that can go away and come back, and that can have other files. The copy is in a folder, and `/` is the page of another person.
  * As Cloudflare with its Web Analytics, it adds a script to a page that a visitor opens, and not to a file that a program asks for. The copy must stay clean.
+ * The browser may keep each style, script and program for an hour without a question. That is worse than a true host, and a page must still never get an old one.
  */
 async function network() {
-  const site = join(top, 'nullblood'), changed = new Map()
+  const site = join(top, 'nullblood'), changed = new Map(), broken = new Set()
   const read = (path) => changed.get(path) ?? readFileSync(join(site, path))
   const server = createSite((request, response) => {
     let path = request.url.split('?')[0].slice(1)
@@ -209,14 +210,15 @@ async function network() {
     check(path.startsWith('nullblood/') && request.method === 'GET', `offline: ${request.method} /${path} is not in the folder of the copy`)
     path = path.slice('nullblood/'.length)
     if (!path || path.endsWith('/')) path += 'index.html'
+    if (broken.has(path)) return request.socket.destroy()
     if (!changed.has(path) && !existsSync(join(site, path))) return response.writeHead(404).end()
     const added = path.endsWith('.html') && request.headers.accept?.includes('text/html') ? '<script>window.added = true</script>' : ''
-    response.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'cache-control': 'public, max-age=0, must-revalidate' }).end(Buffer.concat([Buffer.from(read(path)), Buffer.from(added)]))
+    response.writeHead(200, { 'content-type': TYPES[extname(path)] ?? 'application/octet-stream', 'cache-control': /\.(css|js|wasm)$/.test(path) && path !== 'sw.js' ? 'max-age=3600' : 'public, max-age=0, must-revalidate' }).end(Buffer.concat([Buffer.from(read(path)), Buffer.from(added)]))
   })
   const { port } = await new Promise((done) => server.listen(0, '127.0.0.1', () => done(server.address())))
   const on = () => new Promise((done) => server.listen(port, '127.0.0.1', done))
   const off = () => new Promise((done) => { server.close(done); server.closeAllConnections() })
-  return { on, off, read, changed, site, home: `http://127.0.0.1:${port}/nullblood/` }
+  return { on, off, read, changed, broken, site, home: `http://127.0.0.1:${port}/nullblood/` }
 }
 
 /** Runs in the gallery: waits until the worker has nothing more to do. */
@@ -231,21 +233,32 @@ const settled = async () => {
  * and the removal. The test window of Safari cannot save files, so the WebKit of Playwright takes its place. It has no WebGPU.
  */
 const offline = () => Promise.all([
-  copy('Chrome', chromium, { ...CHROME, args: CHROME_FLAGS }), copy('WebKit', webkit, {}),
+  copy('Chrome', chromium, { ...CHROME, args: CHROME_FLAGS }), copy('WebKit', webkit, {}), full(),
 ])
 
 async function copy(name, engine, options) {
   const good = (ok, text) => check(ok, `${name}, ${text}`)
   const gpu = engine === chromium
-  const { on, off, read, changed, site, home } = await network()
+  const { on, off, read, changed, broken, site, home } = await network()
   const files = JSON.parse(`${read('sw.js')}`.match(/const FILES = (.*)/)[1])
-  /** A new version: another title of the first game. `whole` is false if the server does not have the new file yet. */
-  const release = (title, whole) => {
-    const page = `${games[0]}/index.html`, next = `${readFileSync(join(site, page))}`.replace(/<title>.*?<\/title>/, `<title>${title}</title>`)
-    const hash = createHash('sha256').update(next).digest('hex')
-    changed.set('sw.js', readFileSync(join(site, 'sw.js'), 'utf8').replace(`"${games[0]}/":"${files[`${games[0]}/`]}"`, `"${games[0]}/":"${hash}"`).replace(/VERSION = '.*'/, `VERSION = '${title}'`))
-    if (whole) changed.set(page, next)
+  const first = `${games[0]}/`, style = Object.keys(files).find((f) => /^site\/style\.\w+\.css$/.test(f)), nextStyle = 'site/style.second.css'
+  const things = Object.keys(files).find((f) => f.startsWith(`${first}assets.`)).split('/')[1], late = Object.keys(files).find((f) => f.startsWith(`${first}${things}/`) && f.endsWith('.webp'))
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
+  /** A new version: the first game has another title and another folder of files, and the gallery page has another style file. */
+  const release = (title) => {
+    const list = { ...files }, put = (path, bytes) => { changed.set(path, bytes); list[path.replace(/(^|\/)index\.html$/, '$1')] = sha(bytes) }
+    const original = (path) => readFileSync(join(site, path))
+    put(`${first}index.html`, `${original(`${first}index.html`)}`.replace(/<title>.*?<\/title>/, `<title>${title}</title>`).replace(things, `assets.${title}`))
+    for (const path of Object.keys(files).filter((f) => f.startsWith(`${first}${things}/`))) { put(path.replace(things, `assets.${title}`), original(path)); delete list[path] }
+    const css = `${original(style)}\nhtml { --style: ${title} }`, name = `site/style.${title}.css`
+    put(name, css)
+    put('index.html', `${original('index.html')}`.replaceAll(style, name))
+    changed.set(style, css) // The old name has the new style too, to see that the browser keeps the old one.
+    delete list[style]
+    changed.set('sw.js', `${original('sw.js')}`.replace(/const FILES = .*/, () => `const FILES = ${JSON.stringify(list)}`).replace(/VERSION = '.*'/, `VERSION = '${title}'`))
   }
+  // A browser can keep an old file under its name for any time. So the name of each style, script and program has the hash of its content, and the host has it in the name of its folder.
+  for (const [path, hash] of Object.entries(files)) if (/\.(css|js|wasm)$/.test(path) && !path.startsWith('host.')) good(path.includes(`.${hash.slice(0, 10)}.`), `${path} does not have its hash in its name`)
   const browser = await engine.launch(options)
   try {
     const page = await (await browser.newContext()).newPage()
@@ -266,7 +279,7 @@ async function copy(name, engine, options) {
       return paths.filter((_, i) => !all[i])
     }, Object.keys(files))
     good(!missing.length, `offline: no ${missing.join(', ')}`)
-    const first = await title()
+    const before = await title()
     if (gpu) {
       await page.waitForFunction(() => document.body.dataset.state === 'play' && nullblood.perf().ticks > 30, null, { timeout: 15_000 }).catch(() => good(false, 'offline: the first game does not play'))
       good(await page.evaluate(() => nullblood.errors.length === 0), 'offline: the first game has an error')
@@ -283,15 +296,63 @@ async function copy(name, engine, options) {
     await holder.evaluate(async (all) => {
       window.held = await Promise.all(all.map(async ([key, url]) => { const cache = await caches.open(key); await cache.put(url, new Response('a copy')); return cache }))
     }, [['ichor-0', home], ...others.map((key) => [key, home + 'other/'])])
-    release('second', true)
+    release('second')
+    broken.add('sw.js') // The new worker waits until the test wants it.
     await on()
-    good(await title() === 'second', 'a new version does not come at once with a network')
+    // A person plays the first game while the new version comes.
+    const open = await page.context().newPage()
+    changed.delete(`${first}index.html`)
+    await open.goto(`${home}${first}`)
+    const old = await open.title()
+    release('second')
+    good(old === before && await title() === 'second', 'a new version does not come at once with a network')
+    // The new page comes, and the request for its style file fails. The worker still has the old copy, and it must not give the old style.
+    // Its own file does not come, so the old worker stays in control for all these visits.
+    broken.add(nextStyle).add('sw.js')
+    await page.goto(home)
+    const mixed = await page.evaluate(async () => {
+      for (const image of document.images) image.loading = 'eager'
+      await Promise.all([...document.images].map((image) => image.decode().catch(() => {})))
+      const { scrollWidth, clientWidth } = document.documentElement
+      return { link: document.querySelector('link[rel=stylesheet]').getAttribute('href'), styled: getComputedStyle(document.querySelector('.system')).overflow === 'hidden', old: getComputedStyle(document.body).margin === '0px', wide: scrollWidth - clientWidth }
+    })
+    good(mixed.link === nextStyle && !mixed.styled && !mixed.old && mixed.wide <= 0, `a new page without its style file: ${JSON.stringify(mixed)}`)
+    broken.delete(nextStyle)
+    for (let load = 1; load < 5; load++) {
+      await page.goto(home)
+      const now = await page.evaluate(async (style) => ({
+        style: getComputedStyle(document.documentElement).getPropertyValue('--style'), worker: !!navigator.serviceWorker.controller,
+        copies: (await caches.keys()).filter((key) => key.includes('second')).length, kept: !(await (await fetch(style)).text()).includes('--style: second'),
+      }), style)
+      good(now.style === 'second', `load ${load} of the new page with the old worker has an old style`)
+      // The WebKit of Playwright asks the server again for a file that it may keep, so only Chrome has an old file here.
+      good(now.worker && !now.copies && (now.kept || !gpu), `load ${load} does not test an old worker with an old file: ${JSON.stringify(now)}`)
+    }
+    const asked = []
+    page.on('request', (r) => asked.push(r.url()))
+    for (let load = 1; load < 5; load++) {
+      good(await title() === 'second', `load ${load} of the first game with the old worker is the old page`)
+      if (gpu) await page.waitForFunction(() => document.body.dataset.state === 'play' && nullblood.errors.length === 0, null, { timeout: 15_000 }).catch(() => good(false, `load ${load} of the new game with the old worker does not play`))
+    }
+    good(!asked.some((url) => url.includes(things)) && (!gpu || asked.some((url) => url.includes('assets.second/'))), 'the new game asks for a file of the old one')
+    broken.clear()
+    await holder.close()
     await visit()
+    // The person still plays. The network goes away, and the old game needs a file that it did not have.
     await off()
-    good(await title() === 'second', `offline after a new version: ${await page.title()}, and ${first} before it`)
+    const has = (page, path) => page.evaluate((url) => fetch(url, { cache: 'no-store' }).then((r) => r.ok, () => false), home + path)
+    good(await has(open, late) && await has(open, `${first}assets.second/${late.split('/').pop()}`), 'an open old game does not find its files without a network')
+    await page.goto(home)
+    good((await keys()).length === 2, `a page of the old version is open, and the copies are ${await keys()}`)
+    await open.close()
+    await title()
+    await page.waitForFunction(async (others) => (await caches.keys()).filter((key) => !others.includes(key)).length === 1, others, { timeout: 5000 }).catch(() => good(false, 'the copy before stays after its last page'))
+    good(!await has(page, late), 'the old files stay after their last page')
+    good(await title() === 'second', `offline after a new version: ${await page.title()}, and ${before} before it`)
     good((await keys()).join() === 'nullblood-/nullblood/-second', `old copies stay: ${await keys()}`)
 
-    release('third', false)
+    release('third')
+    changed.delete(`${first}index.html`)
     await on()
     await visit()
     await off()
@@ -304,6 +365,38 @@ async function copy(name, engine, options) {
       .catch(() => good(false, 'the worker of `--online` does not remove the copy'))
     good(await page.evaluate(() => localStorage['the-page'] === 'mine' && sessionStorage['the-page'] === 'mine' && Object.keys(localStorage).every((key) => /^(nullblood[/.]|the-page$)/.test(key))), 'the storage of another page is not as before, or a key of ours has no name of ours')
   } finally { off(); await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 5000))]) }
+}
+
+/** A phone with no room for a second copy: the worker looks at the room first, or the room ends in the middle. The site works, and the copy before stays complete. */
+async function full() {
+  const browser = await openChrome()
+  try {
+    for (const [name, all] of [['no room', undefined], ['the room ends', (text) => text.replace(/const SIZE = \d+/, 'const SIZE = 0')]]) {
+      const { on, off, changed, site, home } = await network(), page = await (await browser.newContext()).newPage()
+      const visit = async () => { await page.goto(home); await page.evaluate(settled) }
+      await visit()
+      const copies = () => page.evaluate(async () => Promise.all((await caches.keys()).map(async (key) => [key, (await (await caches.open(key)).keys()).length])))
+      const [[key, count], ...more] = await copies()
+      check(!more.length && count > 100, `${name}: the first copy is not complete`)
+      const text = readFileSync(join(site, 'sw.js'), 'utf8'), files = JSON.parse(/const FILES = (.*)/.exec(text)[1])
+      const next = `${readFileSync(join(site, `${games[0]}/index.html`))}`.replace(/<title>.*?<\/title>/, '<title>second</title>')
+      files[`${games[0]}/`] = createHash('sha256').update(next).digest('hex')
+      changed.set(`${games[0]}/index.html`, next)
+      const worker = text.replace(/const FILES = .*/, () => `const FILES = ${JSON.stringify(files)}`).replace(/VERSION = '.*'/, "VERSION = 'second'")
+      changed.set('sw.js', all ? all(worker) : worker)
+      const { usage } = await page.evaluate(() => navigator.storage.estimate())
+      await (await page.context().newCDPSession(page)).send('Storage.overrideQuotaForOrigin', { origin: new URL(home).origin, quotaSize: usage + 3e6 })
+      await visit()
+      check(JSON.stringify(await copies()) === JSON.stringify([[key, count]]), `${name}: the copies are ${JSON.stringify(await copies())}, not only the first one`)
+      await page.goto(`${home}${games[0]}/`)
+      check(await page.title() === 'second', `${name}: the new game does not come with a network`)
+      await off()
+      await page.goto(`${home}${games[0]}/`)
+      check(await page.title() !== 'second', `${name}: the page without a network is not from the old copy`)
+      await page.waitForFunction(() => document.body.dataset.state === 'play' && nullblood.errors.length === 0, null, { timeout: 15_000 }).catch(() => check(false, `${name}: the old copy does not play`))
+      await page.context().close()
+    }
+  } finally { await Promise.race([browser.close(), new Promise((r) => setTimeout(r, 5000))]) }
 }
 
 async function editor() {

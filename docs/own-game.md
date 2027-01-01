@@ -90,6 +90,8 @@ After a conflict, run `git add` with the name of each file you sorted out. Once 
 
 Putting your game online? `tools/pack` takes the function names out of it, so keep the folder `.build/pack/names/` from that build. If a player sends you an error, [`tools/names`](publish.md#make-the-copy) needs it to tell you where the game stopped.
 
+Your own files keep their names. Only the copy from `tools/pack` is different: there the program, the scripts and the folder `assets/` have a code in their names, so that a browser never mixes two versions of your game. Your code doesn't change for that, and the address of the game and the progress of your players stay the same. When you upload a newer version, [`--before`](publish.md#the-next-version) also keeps the files that a game someone is playing may still need.
+
 Leave our games where they are, even if you never open them. The guides and the tests use them, so `tools/check` fails without them, and every update that changes one would give you a conflict. They take 23 MB, and `tools/test pulse` doesn't build them.
 
 ## Why you keep the whole copy

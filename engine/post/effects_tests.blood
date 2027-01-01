@@ -99,6 +99,7 @@ priv fn changes(ask: fn(u32) -> Option<Effects>, effects: [Effect] = [DAMAGE, FL
     let rose = [false; 2]
     for i in 0u32..600 {
         g.clear()
+        g.flashes.tick(1.0 / 60.0)
         if ask(i) is .Some(e) { p.show_effects(mut g, e) }
         p.run(mut g)
         // What the last pass draws: color and amount of both. Without effects it draws none.
@@ -130,10 +131,14 @@ test "three flashes in one second show and no more" {
     assert changes({ i => .Some(Effects { flash: (-0.23 * (i % 13).to_f32()).exp() }) }) == 3
     assert changes({ i => .Some(Effects { flash: (i % 3).to_f32() * 0.5 }) }) == 3
     // A red edge that stays gets its place later, and a slow rise is one start.
-    let c = Calm { a: 0.1, b: 0.2, c: 0.3 }
-    assert c.hold([Light { k: 0.6 }, Light {}], 0.1)[0].k == 0.0
-    assert c.hold([Light { k: 0.6 }, Light {}], 0.7)[0].k == 0.6
-    assert c.hold([Light { k: 0.65 }, Light {}], 0.1)[0].k == 0.65
+    let f = Flashes { now: 1.4, a: 1.2, b: 1.1, c: 1.0 }
+    let dark = hold([Light {}; 2], [Light { k: 0.6 }, Light {}], mut f)
+    assert dark[0].k == 0.0
+    f.tick(0.7)
+    let red = hold(dark, [Light { k: 0.6 }, Light {}], mut f)
+    assert red[0].k == 0.6 && f.a == f.now
+    f.tick(0.1)
+    assert hold(red, [Light { k: 0.65 }, Light {}], mut f)[0].k == 0.65 && f.a < f.now
 }
 
 test "a frame without the call ends a flash, so the next one counts" {
@@ -178,12 +183,51 @@ test "a new list does not forget the flashes of the last second" {
     // A hit each 10 pictures, and a new list before each one. Every second list is empty for 5 pictures.
     for i in 0u32..60 {
         g.clear()
+        g.flashes.tick(1.0 / 60.0)
         if i % 20 == 5 { p.choose(mut g, []) } else if i % 10 == 0 { p.choose(mut g, [FLASH]) }
         if i % 10 == 0 { p.show_effects(mut g, Effects { flash: 1.0 }) }
         p.run(mut g)
         let now = if p.show.on { p.show.floats[AT_LIGHTS + 7] } else { 0.0 }
         if now > was { shown += 1 }
         was = now
+    }
+    assert shown == 3
+}
+
+/// What a flash in this frame shows, and the picture after it is dark.
+priv fn hit(mut p: Post, mut g: nullblood.gfx.Gpu) -> bool {
+    g.flashes.tick(0.05)
+    p.show_effects(mut g, Effects { flash: 1.0 })
+    p.run(mut g)
+    let seen = p.show.floats[AT_LIGHTS + 7] > 0.0
+    g.flashes.tick(0.05)
+    p.run(mut g)
+    seen
+}
+
+test "a new scene in the same second does not start a new count" {
+    let g = nullblood.gfx.Gpu.new(1200, 800, 2)
+    let source = view(mut g)
+    let shown: u32 = 0
+    for _ in 0..3 {
+        let p = Post.create(mut g, source)
+        p.choose(mut g, [FLASH])
+        for _ in 0..3 { if hit(mut p, mut g) { shown += 1 } }
+        p.close(mut g)
+    }
+    assert shown == 3
+}
+
+test "a scene and a canvas with effects at the same time share one count" {
+    let g = nullblood.gfx.Gpu.new(1200, 800, 2)
+    let source = view(mut g)
+    let (scene, canvas) = (Post.create(mut g, source), Post.create(mut g, source))
+    scene.choose(mut g, [FLASH])
+    canvas.choose(mut g, [FLASH])
+    let shown: u32 = 0
+    for _ in 0..4 {
+        if hit(mut scene, mut g) { shown += 1 }
+        if hit(mut canvas, mut g) { shown += 1 }
     }
     assert shown == 3
 }

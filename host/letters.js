@@ -18,11 +18,11 @@ const FAR = 1e20
 /** The font files of the game, by name. */
 const faces = new Map()
 
-/** Loads `assets/<file>` as a font, one time. A bad file gives the fonts of the device. */
-function face(file, fail) {
+/** Loads a file of the game as a font, one time. A bad file gives the fonts of the device. */
+function face(file, fail, folder) {
   if (!faces.has(file)) {
     const name = `nullblood-${faces.size}`
-    const font = new FontFace(name, `url("assets/${file}")`)
+    const font = new FontFace(name, `url("${folder}/${file}")`)
     faces.set(file, font.load().then(() => { document.fonts.add(font); return `"${name}", ` }, (e) => { fail(`assets/${file}: ${e.message}`); return '' }))
   }
   return faces.get(file)
@@ -37,11 +37,11 @@ let queue = Promise.resolve(), from = 0
  * the left and the top of the box from the pen (up is positive), then the distance to the edge for each texel, negative in the ink.
  * A text with no ink has the size 0. The letters come one after the other, with pauses, so a full page does not stop the game.
  */
-export async function drawLetters(what, size, margin, fail) {
+export async function drawLetters(what, size, margin, fail, folder = 'assets') {
   const [language, file, capitals, text] = what.split('\t')
   const content = capitals ? text.toLocaleUpperCase(language) : text
   // A slow font file does not stop the letters of the device.
-  const names = `${file ? await face(file, fail) : ''}${FONTS[language] ? FONTS[language] + ', ' : ''}${ROUND}`
+  const names = `${file ? await face(file, fail, folder) : ''}${FONTS[language] ? FONTS[language] + ', ' : ''}${ROUND}`
   const work = queue.then(async () => {
     if (performance.now() - from > TURN) { await pause(); from = performance.now() }
     return measured(content, language, names, size, margin)

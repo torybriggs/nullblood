@@ -95,13 +95,31 @@ If the address changes, make the copy again with the new `--url`.
 None are necessary. By default Cloudflare sends `max-age=0, must-revalidate`, so a new version comes at once. `no-store` did not
 lower the memory of Safari in our test. A `_headers` file goes in `.build/pack/nullblood/`, but `tools/pack` makes that folder again.
 
+## The next version
+
+Keep the folder of the copy that is on the host now, and give it to the next one. Here it is `last-copy/`:
+
+```sh
+cp -R .build/pack/nullblood last-copy
+tools/publish
+tools/pack --url https://NAME.ACCOUNT.workers.dev/ --before last-copy
+```
+
+- Each style, script and program has the hash of its content in its name, and so have the folder of the host (`host.<hash>/`) and the
+  folder with the files of a game (`assets.<hash>/`). So a new page never runs with an old file that a browser kept.
+- A person can have a page or a game open during the upload. It still asks for the old names. `--before` keeps these files for one more version.
+  Without it, such a game can miss a late picture or sound until the person loads the page again.
+- The address of each page and game stays the same, and so does the progress of a player.
+- Do not link to a file in `host.<hash>/` or `assets.<hash>/` from another site: its name changes.
+
 ## Without a network
 
 After a visit to the gallery, the phone gets a full copy of the games, about 8 MB with compression, without the clips. Then the
 gallery and all games work without a network. The file `sw.js` does this. It is only in this copy, not in the pages that `tools/serve` gives.
 
 - With a network, each file comes from the server, so a new version shows at once. The phone uses its copy only when the
-  network fails. A new copy replaces the old one only when each file has the correct hash.
+  network fails. A new copy counts only when each file has the correct hash. The one before goes away when no page of it is open, so there are never more than two.
+- A phone with no room for the second copy keeps the first one in full, and the site works as before with a network.
 - For the home screen: open the gallery in Safari, then **Share**, **Add to Home Screen**. Open it from the home screen once
   with a network: an iPhone can give it a storage of its own.
 - Tested in Chrome and in the WebKit of Playwright. **Not tested on an iPhone**: the test window of Safari cannot save files.

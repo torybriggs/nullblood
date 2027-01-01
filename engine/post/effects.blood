@@ -279,12 +279,14 @@ pub fn Post.show_effects(mut p: Post, mut g: nullblood.gfx.Gpu, s: Effects, sigh
     if p.show.empty { p.show.bends = 0; return }
     if !p.show.ready { g.stop("post: `screen_effects` needs `s.post.choose` in `open`, or `c.choose_effects` for a canvas."); return }
     p.see(mut g, sight)
-    let lights = p.pass_time([Light { k: s.damage, color: s.damage_color }, Light { k: s.flash * g.motion, color: s.flash_color }])
-    let (damage, flash) = (lights[0], lights[1])
+    // The last picture had no effects, so it was dark.
+    if !p.show.on { p.lights = [Light {}; 2] }
+    p.lights = hold(p.lights, [Light { k: s.damage, color: s.damage_color }, Light { k: s.flash * g.motion, color: s.flash_color }], mut g.flashes)
+    let (damage, flash) = (p.lights[0], p.lights[1])
     let (width, height) = p.part.size(g)
     let (w, d, f) = (s.water_color, damage.color, flash.color)
     p.put(0, [
-        width.to_f32(), height.to_f32(), g.dpr, if s.time > 0.0 { s.time } else { p.calm.clock }
+        width.to_f32(), height.to_f32(), g.dpr, if s.time > 0.0 { s.time } else { g.flashes.now.to_f32() }
         g.motion, 0.0, 0.0, 0.0
         w.x, w.y, w.z, s.water
         s.blur_x, s.blur_y, s.blur, s.flash_x
@@ -302,16 +304,6 @@ pub fn Post.show_effects(mut p: Post, mut g: nullblood.gfx.Gpu, s: Effects, sigh
     p.show.asked = true
 }
 
-/// The lights of this picture, which may be less than the game asks for.
-fn Post.pass_time(mut p: Post, asked: [Light; 2]) -> [Light; 2] {
-    // The last picture had no effects, so it was dark.
-    if !p.show.on { let _ = p.calm.hold([Light {}; 2], 0.0) }
-    let dt = p.calm.since
-    p.calm.since = 0.0
-    p.calm.clock += dt
-    p.calm.hold(asked, dt)
-}
-
 /// A light that fills the screen: its amount and its color.
 @derive(Copy)
 struct Light {
@@ -325,44 +317,21 @@ fn Light.differs(a: Light, b: Light) -> bool {
     a.k > 0.0 && b.k > 0.0 && std.f32.max(d.x.abs(), std.f32.max(d.y.abs(), d.z.abs())) > 0.1
 }
 
-/// The limit for such lights: three starts in one second and no more, because more can start a seizure (WCAG 2.3.1). A light that rises is a start, and
-/// so is a new color. Damage and flash have one limit together, but not one sum: in turns they flash too. It is beside `Show`, because a new
-/// `choose` must not forget the flashes of the last second.
-@derive(Copy)
-struct Calm {
-    /// The time of all pictures with effects.
-    clock: f32 = 0.0
-    /// Seconds since the last `show_effects`, and `prepare` adds each picture. It is the time of the person, not of the game: a flash that comes
-    /// too often is a danger also in slow motion.
-    since: f32 = 0.0
-    /// Seconds since the last three starts, the newest first.
-    a: f32 = 9.0
-    b: f32 = 9.0
-    c: f32 = 9.0
-    /// What the player sees now.
-    lights: [Light; 2] = [Light {}; 2]
-}
-
-/// The lights that may show, `dt` seconds after the last ones. Pictures with no light can come in one call, with the sum of their time.
-fn Calm.hold(mut c: Calm, asked: [Light; 2], dt: f32) -> [Light; 2] {
-    c.a += dt
-    c.b += dt
-    c.c += dt
-    let free = c.c >= 1.0
+/// The lights that may show in this picture. A light that rises is a start, and so is a new color. Damage and flash have one limit together, but
+/// not one sum: in turns they flash too.
+fn hold(lights: [Light; 2], asked: [Light; 2], mut f: Flashes) -> [Light; 2] {
+    let free = f.free()
     let starts = false
+    let out = lights
     for i in 0u64..2 {
-        let (want, has) = (asked[i], c.lights[i])
+        let (want, has) = (asked[i], lights[i])
         let other = want.differs(has)
         // It falls, or it goes on with its rise. A small rise waits until it is a clear one.
         let same = !other && (want.k <= has.k || has.rises)
-        if same { c.lights[i].k = want.k; c.lights[i].rises = want.k > has.k }
-        else if free && (other || want.k >= has.k + 0.1) { c.lights[i] = Light { k: want.k, color: want.color, rises: true }; starts = true }
-        else { c.lights[i].k = std.f32.min(has.k, want.k); c.lights[i].rises = false }
+        if same { out[i].k = want.k; out[i].rises = want.k > has.k }
+        else if free && (other || want.k >= has.k + 0.1) { out[i] = Light { k: want.k, color: want.color, rises: true }; starts = true }
+        else { out[i].k = std.f32.min(has.k, want.k); out[i].rises = false }
     }
-    if starts {
-        c.c = c.b
-        c.b = c.a
-        c.a = 0.0
-    }
-    c.lights
+    if starts { f.start() }
+    out
 }

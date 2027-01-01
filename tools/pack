@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Make a folder and a zip that any static web server can give to visitors: tools/pack [--url https://name.example/path/] [--online] [--names] [--games FOLDER]
+// Make a folder and a zip that any static web server can give to visitors: tools/pack [--url https://name.example/path/] [--online] [--names] [--games FOLDER] [--before FOLDER]
 // Result: .build/pack/nullblood/ and .build/pack/nullblood.zip. It uses the builds in dist/, so run tools/publish first.
 // It has the gallery, the games that the gallery lists, the documentation and the page about the engine: no benchmark page, no scores, no session reports, no report button, no live page.
 // A game that opens with `?edit` has the level editor, which keeps the levels in the browser. The other games have no editor.
@@ -8,10 +8,12 @@
 // The games have no function names, so a report of a fault has numbers. `.build/pack/names/` keeps the names of this copy: `tools/names` reads them.
 // Keep that folder as long as the copy is public, because the next `tools/pack` replaces it. `--names` leaves the names in the games.
 // `--games` takes the games and their host as they are in FOLDER, from an earlier copy, and only the pages and their live pieces are new.
+// Each style, script and program has the hash of its content in its name, and so have the folder of the host and the folder with the files of a game. So a page never runs with a file of another version, also if the browser has an old one.
+// `--before` keeps these files of the copy before, in FOLDER, for a page or a game that is still open during the change.
 // The games share one copy of the host and of the synth, so a second game loads only its own code.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { args } from './lib/args.mjs'
@@ -19,7 +21,7 @@ import { gamesOf, root } from './lib/files.mjs'
 import { functionNames } from './lib/names.mjs'
 import { ofLLVM } from './lib/os.mjs'
 
-const { values: { url, online, names, games: kept } } = args(import.meta.url, { options: { url: { type: 'string' }, online: { type: 'boolean' }, names: { type: 'boolean' }, games: { type: 'string' } } })
+const { values: { url, online, names, games: kept, before } } = args(import.meta.url, { options: { url: { type: 'string' }, online: { type: 'boolean' }, names: { type: 'boolean' }, games: { type: 'string' }, before: { type: 'string' } } })
 if (url && !/^https:\/\/.*\/$/.test(url)) { console.error('pack: --url must start with https:// and end with /'); process.exit(2) }
 
 const dist = join(root, 'dist'), top = join(root, '.build/pack'), out = join(top, 'nullblood')
@@ -36,6 +38,14 @@ const canonical = (page, path) => url ? change(page, '<title>', () => `<link rel
 if (!existsSync(join(dist, 'index.html'))) { console.error('pack: run tools/publish first'); process.exit(2) }
 rmSync(top, { recursive: true, force: true })
 mkdirSync(join(out, 'host'), { recursive: true })
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const within = (folder) => readdirSync(folder, { recursive: true }).filter((f) => statSync(join(folder, f)).isFile()).sort()
+/** Puts the hash of all its content in the name of a folder, and gives the new name. */
+function seal(folder) {
+  const to = `${folder}.${sha(within(folder).map((f) => `${f} ${sha(readFileSync(join(folder, f)))}`).join('\n')).slice(0, 10)}`
+  renameSync(folder, to)
+  return basename(to)
+}
 mkdirSync(join(top, 'names'))
 
 let gallery = change(readFileSync(join(dist, 'index.html'), 'utf8'), /<a href="(score|bench)\/">.*?<\/a>/g, '')
@@ -74,50 +84,51 @@ function program(game) {
   execFileSync(strip, ['--strip-all', from, '-o', to])
   writeFileSync(join(top, 'names', `${game}.json`), JSON.stringify(functionNames(readFileSync(from))))
 }
-const assets = (game) => { const from = join(dist, game, 'assets'); if (existsSync(from)) cpSync(from, join(out, game, 'assets'), { recursive: true }) }
 
-/** The games of an earlier copy, byte for byte. Nobody has the names of their functions here, and the list says so. */
+/** All games and the live pieces share the host of `dist/`. */
+function share(from) {
+  for (const file of readdirSync(from).filter((f) => (f.endsWith('.js') && !['report.js', 'live.js', 'visit.js'].includes(f)) || f === 'synth.wasm')) {
+    const shared = join(out, 'host', file), bytes = readFileSync(join(from, file))
+    if (!existsSync(shared)) writeFileSync(shared, bytes)
+    else if (!readFileSync(shared).equals(bytes)) throw Error(`pack: ${from} has a different ${file}. Run tools/publish for all games.`)
+  }
+}
+const editable = (game) => list.some(({ id, open }) => id === game && open === '?edit')
+for (const from of ['live', 'systems', ...kept ? [] : games]) share(join(dist, from))
+if (!kept) for (const game of games.filter(editable)) cpSync(join(dist, game, 'editor'), join(out, 'host/editor'), { recursive: true })
+const host = seal(join(out, 'host'))
+
+/** The games of an earlier copy, byte for byte, with their own host. Nobody has the names of their functions here, and the list says so. */
 function keep(from) {
-  for (const part of [...games, 'host']) {
-    if (!existsSync(join(from, part))) throw Error(`pack: ${from} has no ${part}`)
+  const hosts = readdirSync(from).filter((f) => /^host(\.|$)/.test(f))
+  for (const part of [...games, ...hosts]) {
+    if (!hosts.length || !existsSync(join(from, part))) throw Error(`pack: ${from} has no ${part}`)
     cpSync(join(from, part), join(out, part), { recursive: true })
   }
   writeFileSync(join(top, 'names/kept.json'), JSON.stringify(games))
 }
 if (kept) keep(kept)
 else for (const game of games) {
-  const edits = list.some(({ id, open }) => id === game && open === '?edit')
-  const from = join(dist, game), to = join(out, game)
+  const from = join(dist, game), to = join(out, game), edits = editable(game)
   mkdirSync(to)
+  program(game)
+  const code = `game.${sha(readFileSync(join(to, 'game.wasm'))).slice(0, 10)}.wasm`, assets = existsSync(join(from, 'assets'))
+  renameSync(join(to, 'game.wasm'), join(to, code))
+  if (assets) cpSync(join(from, 'assets'), join(to, 'assets'), { recursive: true })
   let page = readFileSync(join(from, 'index.html'), 'utf8')
   page = change(page, /<meta name="telemetry".*\n/, edits ? '<meta name="editor" content="local">\n' : '')
-  page = change(page, 'src="main.js"', 'src="../host/main.js"')
+  page = change(page, '<title>', () => `<meta name="files" content="${code}${assets ? ` ${seal(join(to, 'assets'))}` : ''}">\n<title>`)
+  page = change(page, 'src="main.js"', `src="../${host}/main.js"`)
   writeFileSync(join(to, 'index.html'), canonical(page, `${game}/`))
-  program(game)
   for (const still of readdirSync(from).filter((f) => f.startsWith('still-'))) cpSync(join(from, still), join(to, still))
-  if (edits) cpSync(join(from, 'editor'), join(out, 'host/editor'), { recursive: true })
-  assets(game)
-  for (const file of readdirSync(from).filter((f) => (f.endsWith('.js') && !['report.js', 'live.js', 'visit.js'].includes(f)) || f === 'synth.wasm')) {
-    const shared = join(out, 'host', file), bytes = readFileSync(join(from, file))
-    if (!existsSync(shared)) writeFileSync(shared, bytes)
-    else if (!readFileSync(shared).equals(bytes)) throw Error(`pack: ${game} has a different ${file}. Run tools/publish for all games.`)
-  }
 }
 
 // The live pieces of the gallery page. Two programs have all of them, and each piece has its still pictures.
 for (const pieces of ['live', 'systems']) { mkdirSync(join(out, pieces)); program(pieces) }
 // Their own pictures only: `dist/` also has the files of the games that they need.
 for (const piece of ['drop', 'head', 'leap', 'clot', 'vial']) cpSync(join(root, 'games', piece, 'assets'), join(out, piece, 'assets'), { recursive: true })
-// They need two files of the host. Beside games of an earlier copy, they get their own, because the host of those games stays as it is.
-const mount = join(out, 'drop/assets/mount.js'), part = kept ? 'live' : 'host'
-writeFileSync(mount, change(readFileSync(mount, 'utf8'), /from '\.\.\/(gpu|wasm)\.js'/g, `from '../../${part}/$1.js'`))
-if (kept) for (const list = ['gpu.js', 'wasm.js'], done = new Set(); list.length;) {
-  const file = list.pop(), text = readFileSync(join(root, 'host', file), 'utf8')
-  if (done.has(file)) continue
-  done.add(file)
-  writeFileSync(join(out, part, file), text)
-  list.push(...[...text.matchAll(/(?:from|import) ?\(?'\.\/([^']+)'/g)].map((m) => m[1]))
-}
+const mount = join(out, 'drop/assets/mount.js')
+writeFileSync(mount, change(readFileSync(mount, 'utf8'), /from '\.\.\/(gpu|wasm)\.js'/g, `from '../../${host}/$1.js'`))
 
 // A host gives this page for each wrong address, at any depth. So its link is a full address.
 if (url) writeFileSync(join(out, '404.html'), `<!doctype html>
@@ -131,13 +142,58 @@ if (url) writeFileSync(join(out, '404.html'), `<!doctype html>
 <p><a href="${url}">See the games</a></p>
 `)
 
+const PARTS = ['site', 'docs', 'engine', 'drop', 'live', 'systems']
+/** The files of `folder` that decide how a page looks and works. */
+const working = (folder) => PARTS.filter((part) => existsSync(join(folder, part)))
+  .flatMap((part) => readdirSync(join(folder, part), { recursive: true }).map((f) => join(part, f))).filter((f) => /\.(css|js|json|wasm)$/.test(f) && basename(f) !== 'manifest.json')
+/** Puts the hash of each such file in its name and in each link to it. A file gets its name after the files that it names, because their names are a part of its content. */
+function stamp() {
+  const plain = new Set(working(out)), made = new Map()
+  const linked = (from, text) => text.replace(/(['"`}])([\w./-]+\.(?:css|js|json|wasm))(?=['"`])/g, (all, quote, link) => {
+    // The address of a program is relative to `mount.js`, and not to the file that has the text.
+    const path = [join(dirname(from), link), join('drop/assets', link)].find((path) => plain.has(path))
+    return path ? `${quote}${link.slice(0, -basename(link).length)}${basename(named(path))}` : all
+  })
+  function named(path) {
+    if (made.has(path)) { if (!made.get(path)) throw Error(`pack: ${path} names itself through other files`); return made.get(path) }
+    made.set(path, '')
+    const from = join(out, path), bytes = path.endsWith('.wasm') ? readFileSync(from) : Buffer.from(linked(path, readFileSync(from, 'utf8')))
+    const to = path.replace(/(?=\.\w+$)/, `.${sha(bytes).slice(0, 10)}`)
+    writeFileSync(join(out, to), bytes)
+    rmSync(from)
+    made.set(path, to)
+    return to
+  }
+  for (const path of plain) named(path)
+  for (const page of readdirSync(out, { recursive: true }).filter((f) => basename(f) === 'index.html' && !games.includes(f.split('/')[0])))
+    writeFileSync(join(out, page), linked(page, readFileSync(join(out, page), 'utf8')))
+}
+stamp()
+const past = new Set()
+if (before) {
+  // A full copy also has files of the one before it. Its `sw.js` names only its own.
+  const worker = join(before, 'sw.js'), own = existsSync(worker) && /const FILES = (\{.+\})/.exec(readFileSync(worker, 'utf8'))?.[1], named = own && JSON.parse(own)
+  const held = [...working(before), ...within(before).filter((f) => /^host(\.\w+)?\/|^\w+\/(assets(\.\w+)?\/|game\.(\w+\.)?wasm$)/.test(f))]
+  for (const path of held.filter((f) => !named || f in named)) {
+    const to = join(out, path)
+    if (existsSync(to)) continue
+    mkdirSync(dirname(to), { recursive: true })
+    cpSync(join(before, path), to)
+    past.add(to)
+  }
+}
+
 const files = readdirSync(out, { recursive: true }).map((f) => join(out, f)).filter((f) => statSync(f).isFile())
+/** `main.js` loads these only with a server of `tools/`, or for a game with levels. */
+const AWAY = /^\.\/(report|live|visit|editor\/\w+)\.js$/
 // Each local link must have its file, and no file may name this computer.
 for (const file of files.filter((f) => /\.(html|css|js|json)$/.test(f))) {
   const text = readFileSync(file, 'utf8')
   const manual = file.startsWith(join(out, 'docs')) // It shows code, and it tells a reader to open their own `localhost`.
   if ((manual ? /\/Users\/|\.ts\.net/ : /\/Users\/|\.ts\.net|localhost|127\.0\.0\.1/).test(text)) throw Error(`pack: ${relative(out, file)} names this computer`)
-  if (!manual) for (const [, path] of text.matchAll(/from '(\.[^']+)'/g)) if (!existsSync(resolve(dirname(file), path))) throw Error(`pack: ${relative(out, file)} imports ${path}, which is not there`)
+  // A program with an address of its own, such as a worker, is missing only when it starts, and then the page goes on without it. So look here.
+  if (!manual && !past.has(file)) for (const [, a, b] of text.matchAll(/(?:from |import\()'(\.[^']+)'|new URL\('([^']+)', import\.meta\.url\)/g))
+    if (!existsSync(resolve(dirname(file), a ?? b)) && !AWAY.test(a ?? b)) throw Error(`pack: ${relative(out, file)} needs ${a ?? b}, which is not there`)
   if (!file.endsWith('.html')) continue
   for (const [, link] of text.matchAll(/(?:href|src)="([^"]+)"/g)) {
     if (/^(https?|data):/.test(link)) continue
@@ -148,13 +204,13 @@ for (const file of files.filter((f) => /\.(html|css|js|json)$/.test(f))) {
   }
 }
 
-// The gallery clips and the page about the engine stay out: they are a large part of the copy, and no game needs them.
-const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
-const hashes = Object.fromEntries(files.filter((f) => !f.endsWith('.mp4') && f !== join(out, '404.html') && !f.startsWith(join(out, 'engine'))).sort()
-  .map((f) => [relative(out, f).replace(/(^|\/)index\.html$/, '$1'), sha(readFileSync(f))]))
+// The gallery clips and the page about the engine stay out: they are a large part of the copy, and no game needs them. The files of the copy before stay out too.
+const saved = files.filter((f) => !f.endsWith('.mp4') && f !== join(out, '404.html') && !past.has(f) && !f.startsWith(join(out, 'engine'))).sort()
+const hashes = Object.fromEntries(saved.map((f) => [relative(out, f).replace(/(^|\/)index\.html$/, '$1'), sha(readFileSync(f))]))
 let worker = readFileSync(join(root, `tools/lib/${online ? 'online' : 'offline'}.js`), 'utf8')
 if (!online) {
   worker = change(worker, 'const FILES = {}', `const FILES = ${JSON.stringify(hashes)}`)
+  worker = change(worker, 'const SIZE = 0', `const SIZE = ${saved.reduce((n, f) => n + statSync(f).size, 0)}`)
   worker = change(worker, "const VERSION = ''", `const VERSION = '${sha(worker).slice(0, 12)}'`)
 }
 writeFileSync(join(out, 'sw.js'), worker)
@@ -169,4 +225,4 @@ const inside = (dir) => files.filter((f) => f.startsWith(join(out, dir) + '/'))
 console.log(`${relative(root, out)}/: ${games.length} games, ${files.length} files, ${kb(files)}`)
 if (!names) console.log(`.build/pack/names/: the function names for tools/names. Keep them with this copy`)
 console.log(`nullblood.zip: ${Math.round(raw(join(top, 'nullblood.zip')) / 1000)} kB`)
-console.log(`first game (${games[0]} and the host): ${kb([...inside('host'), ...inside(games[0])])}`)
+console.log(`first game (${games[0]} and the host): ${kb([...inside(kept ? 'host' : host), ...inside(games[0])].filter((f) => !past.has(f)))}`)

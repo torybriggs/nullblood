@@ -6,11 +6,13 @@ const MAX_CASCADES: u32 = 3
 
 struct ShadowPass {
     size: u32
+    /// How many layers the sun gets. `layers` is empty until `grow`.
+    cascades: u32
     view: nullblood.gfx.TextureView
     sampler: nullblood.gfx.Sampler
     texture: nullblood.gfx.Texture
+    /// One pass for each layer: first the sun, then the lamps.
     layers: Vec<nullblood.gfx.Pass>
-    lamps: Vec<nullblood.gfx.Pass> = []
     pipeline: nullblood.gfx.RenderPipeline
     group: nullblood.gfx.BindGroup
     /// Bind group 1 of a shadow pipeline: which view it is, 256 bytes for each. The first ones are the cascades.
@@ -19,18 +21,18 @@ struct ShadowPass {
 }
 
 fn ShadowPass.open(mut gpu: nullblood.gfx.Gpu, world: nullblood.gfx.BindLayout, size: u32, cascades: u32) -> ShadowPass {
-    let texture = shadow_texture(mut gpu, size, MAX_CASCADES)
+    // One pixel, because a shader needs some texture. A scene with no shadow keeps it.
+    let texture = shadow_texture(mut gpu, 1, 1)
     let which = gpu.buffer(nullblood.gfx.BufferDesc { label: "shadow views", size: ((MAX_CASCADES + MAX_CELLS) * 256).to_u64(), usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
     for i in 0..MAX_CASCADES { gpu.write_u32(which, i * 256, [i, 0, 0, 0]) }
     let layout = gpu.bind_layout("cascade", [nullblood.gfx.Slot.buffer(10, nullblood.gfx.STAGE_VERTEX, "uniform", true)])
     let module = gpu.shader("shadow", shader_text([WGSL_FRAME, WGSL_WORLD, WGSL_CASCADE, SHADOW_SHADER]))
     ShadowPass {
-        size, layout, which, texture
+        size, cascades, layout, which, texture, layers: []
         view: gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" })
         sampler: gpu.sampler(nullblood.gfx.SamplerDesc {
             label: "sun shadow", compare: "less-equal", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge"
         })
-        layers: shadow_layers(mut gpu, texture, 0, cascades)
         group: gpu.bind_group("cascade", layout, [nullblood.gfx.Bind.buffer(10, which, 0, 80)])
         pipeline: gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
             label: "shadow"
@@ -42,14 +44,27 @@ fn ShadowPass.open(mut gpu: nullblood.gfx.Gpu, world: nullblood.gfx.BindLayout, 
     }
 }
 
-/// Makes the texture again with layers for the lamps. The pipelines stay.
-fn ShadowPass.add_lamps(mut p: ShadowPass, mut gpu: nullblood.gfx.Gpu, cells: u32) {
-    let cascades = p.layers.len().to_u32()
+/// Makes the texture in its full size, with this many layers for the lamps behind those of the sun. The pipelines stay.
+priv fn ShadowPass.grow(mut p: ShadowPass, mut gpu: nullblood.gfx.Gpu, lamps: u32) {
     gpu.destroy_texture(p.texture)
-    p.texture = shadow_texture(mut gpu, p.size, cascades + cells / LAYER_CELLS)
+    p.texture = shadow_texture(mut gpu, p.size, p.cascades + lamps)
     p.view = gpu.view(nullblood.gfx.ViewDesc { texture: p.texture, dimension: "2d-array" })
-    p.layers = shadow_layers(mut gpu, p.texture, 0, cascades)
-    p.lamps = shadow_layers(mut gpu, p.texture, cascades, cells / LAYER_CELLS)
+    p.layers.clear()
+    for i in 0..p.cascades + lamps {
+        let view = gpu.view(nullblood.gfx.ViewDesc { texture: p.texture, dimension: "2d", base_array_layer: i, array_layer_count: .Some(1) })
+        p.layers.push(gpu.pass(nullblood.gfx.PassDesc {
+            label: "shadow", color_attachments: []
+            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view, depth_clear_value: 1.0 })
+        }))
+    }
+}
+
+/// The first shadow of the sun or of a lamp needs this. What keeps `shadow_pass.view` in `open` calls it before that.
+fn Scene.open_shadows(mut s: Scene, mut gpu: nullblood.gfx.Gpu, lamps: u32 = 0) {
+    if !s.shadow_pass.layers.is_empty() && lamps == 0 { return }
+    s.shadow_pass.grow(mut gpu, lamps)
+    // The passes of the screen read the texture too.
+    if s.screen is .Some(_) { s.resize(mut gpu) } else { s.link(mut gpu) }
 }
 
 priv fn shadow_texture(mut gpu: nullblood.gfx.Gpu, size: u32, layers: u32) -> nullblood.gfx.Texture {
@@ -57,18 +72,6 @@ priv fn shadow_texture(mut gpu: nullblood.gfx.Gpu, size: u32, layers: u32) -> nu
         label: "shadows", size: nullblood.gfx.Extent { width: size, height: size, depth_or_array_layers: layers }
         format: "depth32float", usage: nullblood.gfx.TEXTURE_TARGET | nullblood.gfx.TEXTURE_BINDING
     })
-}
-
-priv fn shadow_layers(mut gpu: nullblood.gfx.Gpu, texture: nullblood.gfx.Texture, first: u32, count: u32) -> Vec<nullblood.gfx.Pass> {
-    let out: Vec<nullblood.gfx.Pass> = []
-    for i in first..(first + count) {
-        let view = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d", base_array_layer: i, array_layer_count: .Some(1) })
-        out.push(gpu.pass(nullblood.gfx.PassDesc {
-            label: "shadow", color_attachments: []
-            depth_stencil_attachment: .Some(nullblood.gfx.DepthAttachment { view, depth_clear_value: 1.0 })
-        }))
-    }
-    out
 }
 
 priv fn shadow_depth() -> nullblood.gfx.DepthState { nullblood.gfx.DepthState { depth_compare: "less", depth_bias: 2, depth_bias_slope_scale: 1.6 } }

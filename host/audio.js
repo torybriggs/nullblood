@@ -15,9 +15,9 @@ export function samples(sides, at) {
 
 /**
  * `send(state, cues)` is the `sound` callback of `loadGame`. Audio starts at the first touch, click or key.
- * `came(id)` gets the number of each sound file that is here in full.
+ * `came(id)` gets the number of each sound file that is here in full. `folder` has the files of the game.
  */
-export function createAudio(fail, came = () => {}) {
+export function createAudio(fail, came = () => {}, folder = 'assets') {
   let wasm // The promise of the synth module.
   // A failed load is not kept, so the next touch tries again.
   const load = () => (wasm ??= fetch(new URL('synth.wasm', import.meta.url)).then((r) => { if (!r.ok) throw Error(`synth.wasm: status ${r.status}`); return r.arrayBuffer() }).catch((e) => { wasm = undefined; throw e }))
@@ -101,7 +101,7 @@ export function createAudio(fail, came = () => {}) {
 
   /** Gets a sound file, and sends its samples to the synth in small parts: a full song in one message stops the sound for a moment. */
   async function give(name) {
-    const answer = await fetch(`assets/${name}`)
+    const answer = await fetch(`${folder}/${name}`)
     if (!answer.ok) throw Error(`status ${answer.status}`)
     const sound = await context.decodeAudioData(await answer.arrayBuffer())
     const rate = sound.sampleRate, frames = sound.length, sides = Array.from({ length: Math.min(sound.numberOfChannels, 2) }, (_, i) => sound.getChannelData(i))

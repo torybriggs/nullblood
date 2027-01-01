@@ -4,7 +4,7 @@ Contents: the effects, code for a scene, code for a canvas, an effect of your ow
 
 A screen effect changes the finished picture: a shock wave, hot air, an old tube, a flash. All of them run inside the last pass, so they need no
 new pass and no new image. A game chooses its effects when it opens, and its download and its shader have only these. Then it gives their values in
-each frame, with one call. A game without them pays nothing in its shaders, and about 0.2 KB in its program. The shock wave alone adds about 8 KB to the download (gzip). `games/labtincture` shows each one:
+each frame, with one call. A game without them pays nothing in its shaders, and about 0.2 KB in its program. The shock wave alone adds 7.3 KB to the download. `games/labtincture` shows each one:
 `tools/play labtincture --tune effect=1`, from 1 to 12.
 
 | Choose, from `nullblood.post` | Field of `nullblood.post.Effects`, 0 is off | Other fields |
@@ -44,8 +44,7 @@ p.s.screen_effects(mut g, e)                                         // the last
 - **Three flashes in one second, and no more.** More can start a seizure. The engine counts each rise and each new color of `flash` and `damage`, in the time of the person,
   and the next one does not show. So a fast weapon needs another sign for each hit: sparks, a sound, a guise.
   The limit counts these two only, and not an effect of your own: there, keep to the rule yourself.
-  Each scene and each canvas has its own count. A new one starts from zero, and two with effects at the same time count apart. So do not flash from both, and do
-  not flash again directly after you open a new one.
+  The whole game has one count: a new scene, or a canvas and a scene at the same time, do not get more.
 - `glitch` has six new patterns in a second, but one place of the picture gets three at most. So it is no flash by itself, also in a bright scene or one with hard stripes.
 - The shader of the effects compiles after all shaders of the first picture, for about 0.2 s. An effect in the first part of a second can wait for it, and the picture stops
   that long. `gpu.compile_rest(false)` stops this work too: call it only when the shader is ready, or the first effect in play waits.

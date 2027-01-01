@@ -9,6 +9,7 @@ import { setTimeout as pause } from 'node:timers/promises'
 import { openChrome } from './lib/browser.mjs'
 import { DEVICES, root } from './lib/files.mjs'
 import { withSafari } from './lib/safari.mjs'
+import { past, WIDTHS } from './lib/widths.mjs'
 
 const args = process.argv.slice(2)
 const out = args.find((a) => !a.startsWith('--')) ?? join(root, '.build/gallery')
@@ -91,13 +92,48 @@ const safari = () => withSafari(async ({ open, run, size, mouse }) => {
   }
 })
 
+/** Nothing goes past the right side at each width, before and after the live pieces of the two systems start. `run` gives the value of a script in the page. */
+async function widths(name, { open, run, size }) {
+  const look = async (when) => {
+    for (const [width, height] of WIDTHS) {
+      await size(width, height)
+      const faults = await run(`await new Promise((r) => setTimeout(r, 30)); return (${past})()`)
+      check(!faults.length, `${name} ${width}, ${when}: ${faults.slice(0, 4).join('; ')}`)
+    }
+  }
+  const live = (id) => run(`return !!document.querySelector('#${id} canvas')`)
+  await size(...WIDTHS[0])
+  await open(base)
+  await run(`await document.fonts.ready; for (const n of document.images) n.loading = 'eager'`)
+  await look('with the stills')
+  check(!await live('clot') && !await live('vial'), `${name}: a piece was live before the widths with the stills were complete`)
+  for (const id of ['clot', 'vial']) {
+    await run(`document.querySelector('#${id}').scrollIntoView({ block: 'center' })`)
+    let on = false
+    for (let i = 0; i < 100 && !on; i++, await pause(100)) on = await live(id)
+    check(on, `${name}: #${id} is not live`)
+  }
+  await look('with the live pieces')
+  // The test must find the fault of 2026-12-31: a page without the rules for its pictures. And the page alone must then keep them inside.
+  await size(382, 580)
+  const wide = await run(`document.querySelector('link[rel=stylesheet]').disabled = true; await new Promise((r) => setTimeout(r, 100)); return document.documentElement.scrollWidth - document.documentElement.clientWidth`)
+  check(wide <= 0, `${name}: without the style file, the page is ${wide} px too wide`)
+  check((await run(`document.querySelector('head style').remove(); await new Promise((r) => setTimeout(r, 100)); return (${past})()`)).length > 0, `${name}: this test does not find pictures that are too wide`)
+}
+
+async function phones() {
+  const context = await browser.newContext({ viewport: { width: 320, height: 568 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true }), page = await context.newPage()
+  await widths('Chrome', { open: (url) => page.goto(url), run: (script) => page.evaluate(`(async () => { ${script} })()`), size: (width, height) => page.setViewportSize({ width, height }) })
+  await context.close()
+}
+
 try {
   const range = await fetch(`${base}site/media/myriad.mp4`, { headers: { range: 'bytes=0-1' } })
   check(range.status === 206 && (await range.arrayBuffer()).byteLength === 2, 'a range request gives 2 bytes')
 
   for (const page of ['score/', 'bench/']) check((await fetch(base + page)).ok, `the link ${page} gives no page`)
 
-  await Promise.all([refused(), safari(), ...['phone', 'phone-land', 'phone-large', 'phone-large-land', 'desktop', 'small'].map(async (device) => {
+  await Promise.all([refused(), safari(), phones(), withSafari((page) => widths('Safari', page)), ...['phone', 'phone-land', 'phone-large', 'phone-large-land', 'desktop', 'small'].map(async (device) => {
     const [width, height, scale] = DEVICES[device] ?? [320, 568, 2] // The smallest iPhone.
     const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: scale, hasTouch: scale > 1, isMobile: scale > 1 })
     const page = await context.newPage()
