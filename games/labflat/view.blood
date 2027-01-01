@@ -1,0 +1,172 @@
+namespace labflat
+
+const SKY: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x161b2e)
+const WALL: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x222a44)
+const GROUND: nullblood.r2d.Color = nullblood.r2d.Color.hex(0x4a5276)
+/// Each burst starts again after so many seconds.
+const ROUND: f32 = 2.0
+/// Units of the view.
+const WIDE: f32 = 480.0
+const HIGH: f32 = 270.0
+
+pub struct Picture {
+    c: nullblood.r2d.Canvas
+    air: nullblood.fx.Flat
+    /// The same with hard edges.
+    art: nullblood.fx.Flat
+    gem: nullblood.r2d.Sprite
+    gems: nullblood.fx.Cell
+    round: f32 = -1.0
+    scene: u32 = 0
+    last: f32 = 0.0
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(_w: World, mut g: nullblood.gfx.Gpu) -> Picture {
+        let atlas = nullblood.r2d.Atlas.new(64)
+        let gem = atlas.paint(16, 16) { x, y =>
+            let d = x.abs() * 1.25 + y.abs()
+            nullblood.r2d.Color { r: 0.2, g: 0.75 + 0.25 * y, b: 0.7 - 0.3 * x, a: if d < 0.95 { 1.0 } else { 0.0 } }
+        }
+        let c = nullblood.r2d.Canvas.open(mut g, atlas)
+        c.post = nullblood.post.Settings { agx: false, bloom: 0.25 }
+        let air = nullblood.fx.Flat.open(mut g, mut c)
+        let art = nullblood.fx.Flat.open(mut g, mut c, 1.0)
+        let gems = air.picture(gem)
+        let _ = art.picture(gem)
+        Picture { c: move c, air: move air, art: move art, gem, gems }
+    }
+
+    fn resize(mut p: Picture, mut g: nullblood.gfx.Gpu) { p.c.resize(mut g) }
+
+    fn draw(mut p: Picture, w: World, mut g: nullblood.gfx.Gpu, alpha: f32) {
+        // Each scene has its own time, so the effects start again.
+        let time = ((w.tick - w.since).to_f32() + alpha) * nullblood.DT + w.scene.to_f32() * 200.0
+        // The bursts of all scenes start again together.
+        let round = (time / ROUND).floor()
+        let go = round != p.round || w.scene != p.scene
+        p.round = round
+        p.scene = w.scene
+        p.c.begin(g, nullblood.r2d.Camera { see_w: WIDE, see_h: HIGH })
+        p.c.rect(0.0, 0.0, 3000.0, 2000.0, nullblood.r2d.Style { fill: WALL, to: SKY, gradient: .Vertical })
+        match w.scene {
+            1 => p.sheet(mut g, time, go)
+            2 => p.order(mut g, time, go)
+            3 => p.pixels(mut g, time, go)
+            _ => if w.scene >= 10 { p.alone(mut g, time, go, w.scene - 10) } else if w.scene < 6 { p.load(mut g, time, if w.scene == 4 { 0.3 } else { 0.0 }) }
+        }
+        p.c.end(mut g)
+    }
+}
+
+/// The middle of a field of the sheet: 4 in a row, 2 rows. Its ground is 50 units below.
+fn field(n: u32) -> (f32, f32) { ((n % 4).to_f32() * 120.0 - 180.0, if n < 4 { 75.0 } else { -60.0 }) }
+
+fn Picture.sheet(mut p: Picture, mut g: nullblood.gfx.Gpu, time: f32, go: bool) {
+    p.air.begin(time)
+    for n in 0u32..8 {
+        let (x, y) = field(n)
+        p.c.rect(x, y - 54.0, 112.0, 8.0, nullblood.r2d.Style { fill: GROUND, to: WALL, gradient: .Vertical })
+    }
+    for n in 0u32..8 {
+        let (x, y) = field(n)
+        p.effect(n, x, y, 1.0, go)
+    }
+    let (x, y) = field(1)
+    p.c.round_rect(x, y + 35.0, 22.0, 24.0, 6.0, nullblood.r2d.Style.of(GROUND))
+    p.air.draw(mut p.c, mut g)
+}
+
+fn Picture.alone(mut p: Picture, mut g: nullblood.gfx.Gpu, time: f32, go: bool, n: u32) {
+    p.air.begin(time)
+    p.c.rect(0.0, -108.0, WIDE, 16.0, nullblood.r2d.Style { fill: GROUND, to: WALL, gradient: .Vertical })
+    if n == 1 { p.c.round_rect(0.0, 70.0, 44.0, 48.0, 12.0, nullblood.r2d.Style.of(GROUND)) }
+    p.effect(n, 0.0, 0.0, 2.0, go)
+    p.air.draw(mut p.c, mut g)
+}
+
+/// The effect `n` in a field with its middle at (x, y) and its ground 50 units below, times `k`.
+fn Picture.effect(mut p: Picture, n: u32, x: f32, y: f32, k: f32, go: bool) {
+    let ground = y - 50.0 * k
+    match n {
+        1 => p.air.engine(x, y + 24.0 * k, nullblood.phys.xy(0.0, -1.0), 50.0 * k)
+        4 => p.air.smoke(x, ground, 90.0 * k)
+        5 => p.air.rain(x, y, 104.0 * k, 100.0 * k, 10.0 * k, 1.0, ground)
+        7 => p.air.fire(x, ground, 45.0 * k)
+        _ => {}
+    }
+    if !go { return }
+    match n {
+        0 => p.air.coins(x, ground + 8.0 * k, 70.0 * k, ground)
+        2 => p.air.dust(x, ground, 40.0 * k)
+        3 => p.air.sparks(x, y - 10.0 * k, 50.0 * k, nullblood.phys.xy(-0.5, 0.8), ground)
+        6 => p.air.confetti(x, ground + 5.0 * k, 70.0 * k, nullblood.phys.xy(0.0, 1.0), ground)
+        _ => {}
+    }
+}
+
+/// Things behind a ball and in front of it, in a frame that turns, in the HUD, in a clip and in a group that fades.
+fn Picture.order(mut p: Picture, mut g: nullblood.gfx.Gpu, time: f32, go: bool) {
+    p.air.begin(time, nullblood.phys.xy(20.0, 0.0))
+    let ball = nullblood.r2d.Style.of(nullblood.r2d.Color.hex(0x6a78b8))
+    let x = (time * 2.0).sin() * 60.0
+    p.air.on(1)
+    p.air.smoke(-150.0, -20.0, 90.0)
+    p.air.on(2)
+    p.air.flow(nullblood.fx.embers(), nullblood.fx.Source { at: nullblood.phys.xy(x, 60.0), size: 40.0 }, 200.0)
+    p.air.fire(-150.0, -70.0, 40.0)
+    p.air.on(3)
+    p.air.engine(0.0, 0.0, nullblood.phys.xy(1.0, 0.0), 40.0)
+    p.air.hud()
+    if go { p.air.coins(90.0, 80.0, 80.0, 120.0) }
+    p.air.on(1)
+    p.air.fire(60.0, 90.0, 50.0)
+    p.air.flow(nullblood.fx.Puff { cell: p.gems, size: [0.05, 0.05, 0.05], life: 2.0, speed: 2.0, wide: 0.4, lift: -3.0 }, nullblood.fx.Source { at: nullblood.phys.xy(160.0, 90.0), size: 40.0 }, 20.0)
+
+    p.air.draw(mut p.c, mut g, 1)
+    p.c.circle(-150.0, 0.0, 22.0, ball)
+    p.air.draw(mut p.c, mut g, 2)
+    p.c.circle(x, 60.0, 6.0, ball)
+    p.c.push(60.0, -60.0, time)
+    p.c.rect(-10.0, 0.0, 20.0, 12.0, ball)
+    p.air.draw(mut p.c, mut g, 3)
+    p.c.pop()
+    p.c.hud()
+    let (w, h) = p.c.hud_size()
+    p.c.round_rect(90.0, 90.0, 140.0, 100.0, 10.0, nullblood.r2d.Style.of(GROUND.alpha(0.6)))
+    p.air.draw(mut p.c, mut g)
+    p.c.push(w - 260.0, h - 160.0)
+    p.c.group(mut g, 0.5 + 0.5 * (time * 2.0).cos())
+    p.c.round_rect(110.0, 60.0, 240.0, 130.0, 10.0, nullblood.r2d.Style.of(GROUND))
+    p.air.draw(mut p.c, mut g, 1)
+    p.c.ungroup()
+    p.c.pop()
+}
+
+fn Picture.pixels(mut p: Picture, mut g: nullblood.gfx.Gpu, time: f32, go: bool) {
+    p.art.begin(time)
+    let gem = nullblood.fx.Puff { cell: p.gems, size: [0.2, 0.2, 0.2], life: 1.4, speed: 3.5, wide: 0.4, lift: -6.0, lean: 0.0 }
+    if go {
+        p.art.coins(-160.0, -40.0, 70.0, -60.0)
+        p.art.dust(-60.0, -60.0, 40.0)
+        p.art.sparks(-60.0, 30.0, 50.0)
+        p.art.confetti(140.0, -40.0, 70.0, nullblood.phys.xy(0.0, 1.0), -60.0)
+        p.art.burst(gem, nullblood.fx.Source { at: nullblood.phys.xy(140.0, 50.0), size: 40.0 }, 10)
+    }
+    p.art.fire(40.0, -60.0, 45.0)
+    p.art.smoke(-160.0, 20.0, 80.0)
+    p.art.engine(40.0, 100.0, nullblood.phys.xy(0.0, -1.0), 40.0)
+    p.c.rect(0.0, -64.0, WIDE, 8.0, nullblood.r2d.Style.of(GROUND))
+    p.art.draw(mut p.c, mut g)
+}
+
+/// 50,000 things from 200 sources.
+fn Picture.load(mut p: Picture, mut g: nullblood.gfx.Gpu, time: f32, speed: f32) {
+    p.air.begin(time)
+    for i in 0u32..200 {
+        let (a, k) = (i.to_f32() * 2.4 + time * speed, (i.to_f32() / 200.0).sqrt())
+        let puff = nullblood.fx.Puff { cell: nullblood.fx.SOFT, life: 1.0, size: [0.03, 0.04, 0.01], shine: 0.6, speed: 1.0, wide: 0.6, swirl: 0.1, color: [nullblood.fx.spark().color[1], nullblood.fx.embers().color[1], nullblood.fx.spark().color[2]] }
+        p.air.flow(puff, nullblood.fx.Source { at: nullblood.phys.xy(a.cos() * k * 220.0, a.sin() * k * 120.0), size: 25.0 }, 250.0)
+    }
+    p.air.draw(mut p.c, mut g)
+}

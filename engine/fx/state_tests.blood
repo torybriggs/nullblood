@@ -1,0 +1,149 @@
+/// What the processor knows about things with state. `proof.blood` tests their steps on the GPU.
+namespace nullblood.fx
+
+priv fn pooled(pool: u32) -> Calls { Calls { pool } }
+priv const LIVES: Puff = Puff { life: 1.0, vary: 0.0, hits: .Jump }
+
+/// Each block that lives, in its places of the ring.
+priv fn apart(e: Calls) -> bool {
+    let used: Vec<bool> = Vec.filled<bool>(e.pool.to_u64(), false)
+    for c in e.crowds {
+        for i in 0..(c.room * c.family()).to_u64() {
+            let at = (c.pool + i) % e.pool.to_u64()
+            if used[at] { return false }
+            used[at] = true
+        }
+    }
+    true
+}
+
+test "the crowds of a pool never share a place, and the ring goes round" {
+    let e = pooled(1000)
+    for i in 0..1200 {
+        let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.X.scale((i.to_f32() * 0.1).sin()))
+        e.flow(LIVES, Source { at: math.Vec3.ZERO }, 200.0)
+        e.flow(Puff { life: 0.4, ..LIVES }, Source { at: math.Vec3.X }, 100.0)
+        if i % 90 == 0 { e.burst(LIVES, Source { at: math.Vec3.Y }, 60) }
+        assert apart(e) && e.lost == 0
+    }
+    assert e.next > 3000
+}
+
+test "a full pool makes no thing in the place of an old one, and counts it" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 70)
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 70)
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 70)
+    assert e.things() == 100 && e.lost == 110 && apart(e)
+    for i in 1..90 { let _ = e.begin(1.0 + i.to_f32() / 60.0, math.Vec3.ZERO) }
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 70)
+    assert e.things() == 70 && e.lost == 0
+}
+
+priv fn word(crowds: [f32], c: u64, i: u64) -> u32 { crowds[c * CROWD + i].to_bits() }
+
+test "a thing has room for its children and for theirs, and no more levels" {
+    let e = pooled(1000)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    let third = Child { kind: e.child(Puff {}), count: 7 }
+    let second = Child { kind: e.child(Puff { life: 2.0, child: third }), count: 3 }
+    let first = Child { kind: e.child(Puff { life: 3.0, child: second }), count: 2, speed: 0.5 }
+    assert e.child(Puff {}) == third.kind
+    e.burst(Puff { child: first }, Source { at: math.Vec3.ZERO }, 10)
+    assert e.things() == 10 * (1 + 2 + 6)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    assert e.pack(5, mut kinds, mut crowds) == 95 && crowds.len() == 3 * CROWD
+    // Its first thing in the list, in the pool, that of its parents, the children of each, the level.
+    assert word(crowds, 1, 18) == 15 && word(crowds, 1, 40) == 12 && word(crowds, 1, 41) == 1 && word(crowds, 1, 42) == 2 && word(crowds, 1, 43) == 1
+    assert word(crowds, 2, 18) == 35 && word(crowds, 2, 40) == 32 && word(crowds, 2, 41) == 11 && word(crowds, 2, 42) == 3 && word(crowds, 2, 43) == 2
+}
+
+test "the things with no state come first in the list" {
+    let e = pooled(1000)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 10)
+    e.burst(Puff {}, Source { at: math.Vec3.ZERO }, 4)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    assert e.pack(0, mut kinds, mut crowds) == 14 && e.living() == 10
+    assert crowds[19].to_bits() == 4 && crowds[CROWD + 19].to_bits() == 10
+}
+
+test "the steps follow the time and not the frames, and a pause has none" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let pool = Pool.open(mut gpu, 100)
+    for rate in [30.0f32, 60.0, 144.0] {
+        let e = pooled(100)
+        let n: u32 = 0
+        for i in 0..rate.to_u32() * 2 + 1 {
+            let _ = e.begin(5.0 + i.to_f32() / rate, math.Vec3.ZERO)
+            n += pool.send(mut gpu, mut e, [0, 1, 1], .None).count
+        }
+        assert n == 120
+        let _ = e.begin(7.0, math.Vec3.ZERO)
+        assert pool.send(mut gpu, mut e, [0, 1, 1], .None).count == 0
+        // A slow frame has longer steps, and not more of them.
+        let _ = e.begin(7.5, math.Vec3.ZERO)
+        assert pool.send(mut gpu, mut e, [0, 1, 1], .None).count == STEPS && e.beat == 450.0
+    }
+}
+
+test "after a jump the pool is empty, and the number of the steps goes on" {
+    let e = pooled(100)
+    let _ = e.begin(9.0, math.Vec3.ZERO)
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 50)
+    let clock = e.clock
+    let _ = e.begin(2.0, math.Vec3.ZERO)
+    assert e.crowds.is_empty() && e.next == 1 && e.clock > clock
+    // A flow has no past.
+    e.flow(LIVES, Source { at: math.Vec3.ZERO }, 100.0)
+    assert e.things() <= 1
+}
+
+test "the GPU knows which things of a crowd had a step: the places of the others have old state" {
+    let gpu = nullblood.gfx.Gpu.new(64, 64, 1)
+    let pool = Pool.open(mut gpu, 100)
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    let child = Child { kind: e.child(Puff {}), count: 2 }
+    e.burst(Puff { child, ..LIVES }, Source { at: math.Vec3.ZERO }, 5)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    let _ = e.pack(0, mut kinds, mut crowds)
+    assert crowds[39] == 0.0 && crowds[CROWD + 39] == 0.0
+    let _ = e.begin(1.02, math.Vec3.ZERO)
+    let _ = pool.send(mut gpu, mut e, [0, 15, 2], .None)
+    let _ = e.pack(0, mut kinds, mut crowds)
+    assert crowds[39] == 5.0 && crowds[CROWD + 39] == 10.0
+}
+
+test "a full list leaves room for the things with state, because one that misses a step is lost" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(Puff {}, Source { at: math.Vec3.ZERO }, 50)
+    e.burst(LIVES, Source { at: math.Vec3.ZERO }, 30)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    assert e.pack(5, mut kinds, mut crowds, 40) == 40
+    assert crowds[18].to_bits() == 5 && crowds[CROWD + 18].to_bits() == 10 && crowds[CROWD + 19].to_bits() == 30
+}
+
+test "after a slow frame, parents that are already old are there: their children can live" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    let child = Child { kind: e.child(Puff { life: 2.0 }), count: 1 }
+    let puff = Puff { life: 0.05, vary: 0.0, child }
+    e.flow(puff, Source { at: math.Vec3.ZERO }, 10.0)
+    let _ = e.begin(1.02, math.Vec3.ZERO)
+    e.flow(puff, Source { at: math.Vec3.ZERO }, 10.0)
+    let _ = e.begin(1.5, math.Vec3.ZERO)
+    e.flow(puff, Source { at: math.Vec3.ZERO }, 10.0)
+    assert e.things() >= 8
+}
+
+test "absurd numbers of children are only lost" {
+    let e = pooled(100)
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    let second = Child { kind: e.child(Puff {}), count: 65535 }
+    let first = Child { kind: e.child(Puff { child: second }), count: 65535 }
+    e.burst(Puff { child: first }, Source { at: math.Vec3.ZERO }, 65536)
+    assert e.things() == 0 && e.lost == 0xffffffff
+}

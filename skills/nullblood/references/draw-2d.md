@@ -283,6 +283,9 @@ p.c.ungroup()
 - A sprite from a file, and a sheet that plays: `assets.md`, "Sprites and sheets in 2D".
 - For hundreds of sprites use `c.crowd(...)`, and for a grid `c.tiles(map, style)`. For light from each pixel use `Radiance`
   (`games/smelt/picture.blood`). For a million particles use `nullblood.fx` (`engine/fx/README.md`).
+- Coins, flames, dust, sparks, smoke, rain and confetti are ready, one call each: `effects.md`, "In a 2D game".
+- A canvas that you do not need any more, for example that of the last region, keeps its GPU memory until you call `c.close(mut g)`. It takes the
+  canvas, so nobody can draw with it after that. Free your own plates and meshes with `free`.
 - A picture of your own pixels (a pixel buffer, a simulation) is a texture that you write with `g.write_texture`, with your own pipeline:
   `games/smelt/picture.blood`.
 

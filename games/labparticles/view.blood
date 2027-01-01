@@ -1,0 +1,300 @@
+/// The yard: the wall, the hearth, the store, the pool, the light of each act and the camera. The effects are in `acts.blood`.
+namespace labparticles
+
+pub struct Picture {
+    scene: nullblood.r3d.Scene
+    water: nullblood.r3d.Water
+    canvas: nullblood.r2d.Canvas
+    green: nullblood.plant.Plants
+    cast: nullblood.act.Cast
+    fx: nullblood.fx.Effects
+    /// Holes in the stone and burnt ground, the newest at the end.
+    marks: Vec<nullblood.r3d.Instance> = []
+    /// The stone that falls into the pool.
+    falls: nullblood.r3d.Group
+    rock: nullblood.r3d.MaterialId
+    marked: u64 = 0
+    decals: nullblood.r3d.Group
+    /// The last shot that the picture showed.
+    seen: u32 = 0
+    hour: Option<Hour> = .None
+    act: Act = .Fight
+}
+
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+priv fn ry(a: f32) -> math.Quat { math.Quat.from_rotation_y(a) }
+priv fn rz(a: f32) -> math.Quat { math.Quat.from_rotation_z(a) }
+
+/// The light of an act.
+@derive(Copy, Eq)
+enum Hour { Low, Side, Dusk, Night }
+
+priv fn hour_of(a: Act) -> Hour {
+    match a { .Smoke => .Low, .Bullets => .Side, .Splash => .Low, .Fireworks => .Night, .Sparks => .Dusk, .Fire => .Dusk, .Swarm => .Dusk, .Blast => .Low, .Fight => .Dusk }
+}
+
+/// The same form as `land` at the pool.
+const BED: str = r"
+fn water_bed(p: vec2f) -> f32 { return -1.0 * smoothstep(1.1, 0.55, length(p - vec2f(-9.0, 1.0)) / 2.8); }
+"
+
+/// A mark on a flat thing. `data.y` 0 is a hole with a light rim, and 1 is burnt ground. `data.z` makes each one different.
+const MARK: str = r"
+fn surface(in: SurfaceIn, s: ptr<function, Surface>) {
+    let p = in.uv * 2.0;
+    let turn = atan2(p.y, p.x);
+    let far = length(p) * (1.0 + 0.3 * (value_noise(normalize(p + 1e-4) * 1.3 + in.data.z) - 0.5) + 0.35 * (value_noise(p * 5.0 + in.data.z) - 0.5));
+    if (in.data.y > 0.5) {
+        let burnt = smoothstep(0.95, 0.15, far) * (0.7 + 0.5 * value_noise(p * 9.0 + in.data.z));
+        (*s).color = vec3f(0.018, 0.015, 0.013);
+        (*s).rough = 1.0;
+        (*s).alpha = saturate(burnt * 1.2);
+        return;
+    }
+    (*s).rough = 1.0;
+    // Flat breaks go from a broken edge down to a deep hole, as stone breaks. Each break has its own side and its own light.
+    var edge = -1.0;
+    var face = vec2f(0);
+    for (var i = 0; i < 7; i++) {
+        let a = f32(i) * 0.898 + 0.55 * value_noise(vec2f(f32(i) * 3.1, in.data.z));
+        let d = vec2f(cos(a), sin(a));
+        let here = dot(p, d) / (0.38 + 0.5 * value_noise(vec2f(in.data.z * 1.7, f32(i) * 5.3)));
+        if (here > edge) { edge = here; face = d; }
+    }
+    let grit = value_noise(p * 16.0 + in.data.z) - 0.5;
+    edge += 0.22 * grit + 0.25 * (value_noise(p * 5.0 + in.data.z) - 0.5);
+    let hole = smoothstep(0.40, 0.24, length(p) * (1.0 + 0.5 * grit));
+    let crack = smoothstep(0.03, 0.0, abs(value_noise(vec2f(turn * 1.6, in.data.z)) - 0.5) * length(p)) * smoothstep(1.0, 0.45, length(p));
+    // The picture lies along x and y of the place: the two edges of it give its directions.
+    let flip = sign(in.uv_dx.x * in.uv_dy.y - in.uv_dy.x * in.uv_dx.y);
+    let ax = normalize(in.world_dx * in.uv_dy.y - in.world_dy * in.uv_dx.y) * flip;
+    let ay = normalize(in.world_dy * in.uv_dx.x - in.world_dx * in.uv_dy.x) * flip;
+    (*s).normal = normalize(in.normal - (ax * face.x + ay * face.y) * 0.75 * (1.0 - hole) + (ax * grit + ay * (value_noise(p * 16.0 + 9.0) - 0.5)) * 0.5);
+    (*s).color = mix(vec3f(0.30, 0.25, 0.185) * (0.8 + 0.5 * value_noise(p * 14.0 + in.data.z)) * (0.55 + 0.45 * smoothstep(0.25, 0.9, edge)), vec3f(0.01, 0.009, 0.008), max(hole, crack * 0.85));
+    (*s).alpha = saturate(max(max(hole, smoothstep(1.0, 0.94, edge)), crack * 0.8));
+}
+"
+
+/// Rows of stones, with a broken top. The front is at z = 0.
+priv fn wall() -> nullblood.r3d.Shape {
+    let s = nullblood.r3d.Shape.new()
+    let r = nullblood.feel.Rand.stream(11, 3)
+    for row in 0u32..9 {
+        let y = 0.13 + row.to_f32() * 0.262
+        let x = 0.0 - WALL_WIDE - r.range(0.0, 0.3)
+        while x < WALL_WIDE {
+            let wide = r.range(0.38, 0.72)
+            let middle = x + wide * 0.5
+            let top = 1.75 + 0.5 * (middle * 0.9 + 0.6).sin() + 0.25 * (middle * 2.3).sin() - std.f32.smoothstep(2.2, 3.6, middle) * 1.5
+            if y < top || row < 2 {
+                s.add(nullblood.r3d.box(wide - 0.018, 0.25, r.range(0.44, 0.5), 0.028, 2), v(middle, y, -0.25 + r.range(-0.015, 0.015)), rz(r.range(-0.012, 0.012)))
+            }
+            x += wide
+        }
+    }
+    s
+}
+
+priv fn stage(mut s: nullblood.r3d.Scene, mut gpu: nullblood.gfx.Gpu, mut green: nullblood.plant.Plants) {
+    let earth = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x5A4E3E), second: nullblood.r3d.rgb(0x6E6448), mottle: 0.8, rough: 0.95, finish: .Soil, size: 1.6, relief: 0.8 })
+    let stone = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x8A8274), second: nullblood.r3d.rgb(0x5C5850), mottle: 0.7, rough: 0.9, finish: .Stone, size: 0.9 })
+    let dark = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x55524C), second: nullblood.r3d.rgb(0x3C3A36), mottle: 0.6, rough: 0.85, finish: .Stone, size: 0.7 })
+    let wood = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x7A5838), second: nullblood.r3d.rgb(0x4A3220), mottle: 0.6, rough: 0.8, finish: .Wood, size: 0.8 })
+    let burnt = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x241A14), second: nullblood.r3d.rgb(0x0C0908), mottle: 0.9, rough: 1.0, finish: .Wood, size: 0.5 })
+    let iron = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x2A2A2C), metal: 0.6, rough: 0.5, finish: .Metal, size: 0.4 })
+    let _ = s.place(s.mesh(nullblood.r3d.heightfield(140.0, 140.0, 200, 200, land)), nullblood.r3d.Instance { material: earth }, nullblood.r3d.STANDARD, false)
+    let _ = s.place(s.mesh(wall()), nullblood.r3d.Instance { at: v(0.0, 0.0, WALL), material: stone })
+    // The cut cable: a pipe on the wall and an end that hangs from it.
+    let _ = s.place(s.mesh(nullblood.r3d.box(0.34, 0.42, 0.16, 0.02, 2)), nullblood.r3d.Instance { at: v(CABLE.x - 0.55, 1.45, WALL + 0.08), material: iron })
+    let _ = s.place(s.mesh(nullblood.r3d.sweep([
+        nullblood.r3d.Knot { at: v(CABLE.x - 0.5, 1.6, WALL + 0.12), radius: 0.022 }, nullblood.r3d.Knot { at: v(CABLE.x - 0.4, 1.86, WALL + 0.15), radius: 0.022 }, nullblood.r3d.Knot { at: v(CABLE.x - 0.15, 1.88, WALL + 0.22), radius: 0.022 }, nullblood.r3d.Knot { at: CABLE, radius: 0.02 }
+    ], 10, 6)), nullblood.r3d.Instance { material: iron })
+
+    let r = nullblood.feel.Rand.stream(5, 2)
+    let stones: Vec<nullblood.r3d.Instance> = []
+    // Paving before the wall, the ring of the hearth, the border of the pool, and loose stones.
+    for i in 0u32..70 {
+        let (x, z) = (-3.3 + (i % 10).to_f32() * 0.74 + r.spread() * 0.09, -1.62 + (i / 10).to_f32() * 0.72 + r.spread() * 0.07)
+        if (x * x + z * z).sqrt() < 0.75 || r.unit() < 0.1 { continue }
+        stones.push(nullblood.r3d.Instance { at: v(x, -0.035 + r.spread() * 0.012, z), turn: ry(r.range(0.0, 6.0)), scale: v(0.4, 0.07, 0.36).scale(r.range(0.9, 1.1)), material: dark })
+    }
+    for i in 0u32..10 {
+        let a = i.to_f32() * 0.628
+        stones.push(nullblood.r3d.Instance { at: v(a.cos() * 0.56, 0.05, a.sin() * 0.56), turn: ry(r.range(0.0, 6.0)), scale: v(0.17, 0.13, 0.14).scale(r.range(0.85, 1.25)), material: stone })
+    }
+    for i in 0u32..34 {
+        let a = i.to_f32() * 0.1848 + r.spread() * 0.05
+        let far = POOL_WIDE * 1.05 + r.spread() * 0.14
+        stones.push(nullblood.r3d.Instance { at: v(POOL.x + a.cos() * far, -0.05, POOL.z + a.sin() * far), turn: ry(r.range(0.0, 6.0)), scale: v(0.33, 0.18, 0.26).scale(r.range(0.7, 1.35)), material: if i % 3 == 0 { dark } else { stone } })
+    }
+    for _ in 0u32..60 {
+        let (x, z, k) = (r.range(-14.0, 15.0), r.range(-4.0, 5.0), r.range(0.03, 0.12))
+        if v(x - POOL.x, 0.0, z - POOL.z).length() < POOL_WIDE * 1.1 || v(x, 0.0, z).length() < 0.8 { continue }
+        stones.push(nullblood.r3d.Instance { at: v(x, k * 0.3, z), turn: ry(r.range(0.0, 6.0)), scale: v(1.2, 0.7, 1.0).scale(k), material: stone })
+    }
+    let lump = nullblood.r3d.sphere(1.0, 14)
+    lump.displace { p => 0.12 * nullblood.r3d.bumps(p.scale(2.2)) }
+    let _ = s.group(s.mesh(lump), stones)
+    for i in 0u32..5 {
+        let a = i.to_f32() * 1.2566
+        let _ = s.place(s.mesh(nullblood.r3d.cylinder(0.05, 0.62, 0.05, 0.01, 10)), nullblood.r3d.Instance { at: v(a.cos() * 0.15, 0.16, a.sin() * 0.15), turn: ry(0.0 - a).mul(rz(1.0)), material: burnt })
+    }
+    // The store: crates and barrels around an empty place.
+    let crate = nullblood.r3d.Shape.new()
+    crate.add(nullblood.r3d.box(0.86, 0.86, 0.86, 0.01, 1), math.Vec3.ZERO)
+    for k in [-0.4f32, 0.4f32] {
+        for z in [-0.44f32, 0.44f32] {
+            crate.add(nullblood.r3d.box(0.92, 0.1, 0.05, 0.01, 1), v(0.0, k, z))
+            crate.add(nullblood.r3d.box(0.1, 0.92, 0.05, 0.01, 1), v(k, 0.0, z))
+        }
+        for x in [-0.44f32, 0.44f32] { crate.add(nullblood.r3d.box(0.05, 0.1, 0.92, 0.01, 1), v(x, k, 0.0)) }
+    }
+    let boxes: Vec<nullblood.r3d.Instance> = []
+    for (x, y, z, a) in [(-3.0f32, 0.46f32, -1.6f32, 0.3f32), (-3.1, 1.38, -1.5, 0.5), (-4.1, 0.46, -1.2, -0.2), (3.2, 0.46, -1.9, 0.9), (4.2, 0.46, -1.2, 0.1), (2.6, 0.46, 2.4, 0.4)] {
+        boxes.push(nullblood.r3d.Instance { at: STORE.add(v(x, y, z)), turn: ry(a), material: wood })
+    }
+    let _ = s.group(s.mesh(crate), boxes)
+    let barrel = nullblood.r3d.lathe([math.Vec2.new(0.0, 0.0), math.Vec2.new(0.27, 0.0), math.Vec2.new(0.34, 0.25), math.Vec2.new(0.36, 0.45), math.Vec2.new(0.34, 0.65), math.Vec2.new(0.27, 0.9), math.Vec2.new(0.25, 0.87), math.Vec2.new(0.0, 0.87)], 28)
+    let barrels: Vec<nullblood.r3d.Instance> = []
+    for (x, z) in [(3.4f32, -0.8f32), (4.4, -0.2), (-3.7, -0.3)] { barrels.push(nullblood.r3d.Instance { at: STORE.add(v(x, 0.0, z)), material: wood }) }
+    let _ = s.group(s.mesh(barrel), barrels)
+
+    let pine = green.tree(mut s, nullblood.plant.Tree { kind: .Pine, seed: 4 })
+    let spots: Vec<nullblood.plant.Spot> = []
+    for i in 0u32..150 {
+        let (a, far) = (i.to_f32() * 2.39996, 21.0 + 28.0 * (i.to_f32() / 150.0).sqrt())
+        let (x, z) = (a.cos() * far + r.spread(), a.sin() * far + r.spread())
+        if z > 6.0 { continue }
+        spots.push(nullblood.plant.Spot { at: v(x, land(x, z) - 0.08, z), turn: r.range(0.0, 6.28), size: r.range(0.7, 1.2) })
+    }
+    let _ = green.put(mut s, pine, spots)
+    let _ = green.meadow(mut s, nullblood.plant.Meadow { wide: 46.0, deep: 36.0, tall: 0.26, color: nullblood.r3d.rgb(0x3E4822), other: nullblood.r3d.rgb(0x857A3A), flowers: 0.008 }) { x, z =>
+        let yard = std.f32.max(x.abs() - 3.6, z.abs() - 3.4)
+        let pool = v(x - POOL.x, 0.0, z - POOL.z).length() - POOL_WIDE
+        let store = v(x - STORE.x, 0.0, (z - STORE.z) * 1.3).length() - 4.6
+        nullblood.plant.Ground { y: land(x, z), grass: std.f32.smoothstep(0.1, 1.4, std.f32.min(yard, store)) * std.f32.smoothstep(0.35, 0.8, pool) }
+    }
+}
+
+/// Sets the sun and the sky of an hour. It makes the light of the sky again, so call it only at a change.
+priv fn Picture.light(mut p: Picture, h: Hour) {
+    // As the large games do it: the film curve alone makes fire pale.
+    p.scene.grade.phone_bloom = true
+    p.scene.grade.saturation = if h == .Night { 1.05 } else { 1.18 }
+    match h {
+        .Low => {
+            p.scene.sun = nullblood.r3d.Sun { to: v(-0.75, 0.26, -0.5), color: v(1.0, 0.84, 0.7), power: 6.0, reach: 42.0 }
+            p.scene.sky = nullblood.r3d.Sky { clouds: 0.35, haze: 0.5, ground: nullblood.r3d.rgb(0x5A5648) }
+            p.scene.fog = nullblood.r3d.Fog { density: 0.006, falloff: 0.1 }
+            p.scene.exposure = 1.7
+        }
+        // The sun is on the front of the wall, low from the side, so that each hole and each chip has a shadow.
+        .Side => {
+            p.scene.sun = nullblood.r3d.Sun { to: v(-0.8, 0.42, 0.4), color: v(1.0, 0.88, 0.74), power: 4.0, reach: 42.0 }
+            p.scene.sky = nullblood.r3d.Sky { clouds: 0.35, haze: 0.3, ground: nullblood.r3d.rgb(0x5A5648) }
+            p.scene.fog = nullblood.r3d.Fog { density: 0.005, falloff: 0.1 }
+            p.scene.exposure = 0.9
+        }
+        .Dusk => {
+            p.scene.sun = nullblood.r3d.Sun { to: v(-0.55, 0.32, -0.6), color: v(0.55, 0.66, 1.0), power: 0.5, reach: 42.0 }
+            p.scene.sky = nullblood.r3d.Sky { gradient: true, top: nullblood.r3d.rgb(0x16203E), horizon: nullblood.r3d.rgb(0x6A5A6C), ground: nullblood.r3d.rgb(0x24242A), clouds: 0.5, ambient: 0.85 }
+            p.scene.fog = nullblood.r3d.Fog { density: 0.009, falloff: 0.1, color: nullblood.r3d.rgb(0x55607E), glow: 0.3 }
+            p.scene.exposure = 1.0
+        }
+        .Night => {
+            p.scene.sun = nullblood.r3d.Sun { to: v(-0.4, 0.5, 0.6), color: v(0.55, 0.68, 1.0), power: 0.28, reach: 42.0 }
+            p.scene.sky = nullblood.r3d.Sky { gradient: true, top: nullblood.r3d.rgb(0x060A18), horizon: nullblood.r3d.rgb(0x20263C), ground: nullblood.r3d.rgb(0x101218), clouds: 0.25, stars: 0.25, ambient: 0.8 }
+            p.scene.fog = nullblood.r3d.Fog { density: 0.005, falloff: 0.1, color: nullblood.r3d.rgb(0x2A3350), glow: 0.3 }
+            p.scene.exposure = 1.0
+        }
+    }
+    p.scene.bloom = 0.1
+}
+
+impl nullblood.View<World> for Picture {
+    fn open(w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
+        let s = nullblood.r3d.Scene.open(mut gpu)
+        let green = nullblood.plant.Plants.open(mut gpu, mut s)
+        stage(mut s, mut gpu, mut green)
+        let cast = nullblood.act.Cast.open(mut s, 4)
+        let water = nullblood.r3d.Water.open(mut gpu, mut s, BED, nullblood.r3d.WaterLook {
+            level: POOL.y, clear: 1.4, deep: v(0.01, 0.035, 0.035), waves: 0.006, length: 1.4, ripple: 0.25, flow: math.Vec2 { x: 0.04, y: 0.05 }, foam: 0.0, caustics: 0.4
+            from: math.Vec2 { x: POOL.x - 3.2, y: POOL.z - 3.2 }, to: math.Vec2 { x: POOL.x + 3.2, y: POOL.z + 3.2 }
+        })
+        let fx = nullblood.fx.Effects.open(mut gpu, mut s, 0, 512, 32768, 16384)
+        let decals = s.group(s.mesh(nullblood.r3d.plane(1.0, 1.0)), [], s.look(mut gpu, MARK, true), false)
+        let rock = s.material(nullblood.r3d.Material { color: nullblood.r3d.rgb(0x6A645A), second: nullblood.r3d.rgb(0x45423C), mottle: 0.7, rough: 0.9, finish: .Stone, size: 0.5 })
+        let falls = s.group(s.mesh(nullblood.r3d.sphere(1.0, 14)), [], nullblood.r3d.STANDARD, true)
+        let p = Picture { falls, rock, decals, canvas: nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64), true), scene: move s, water: move water, green: move green, cast: move cast, fx: move fx }
+        p.light(hour_of(w.now()))
+        p
+    }
+
+    fn resize(mut p: Picture, mut gpu: nullblood.gfx.Gpu) { p.scene.resize(mut gpu) }
+
+    fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
+        let time = (w.tick.to_f32() + alpha) * nullblood.DT
+        let (act, tall) = (w.now(), gpu.width < gpu.height)
+        let hour = hour_of(act)
+        if p.hour != .Some(hour) { p.light(hour); p.hour = .Some(hour) }
+        p.scene.cut = act != p.act
+        if act != p.act || w.count < p.seen {
+            p.marks.clear()
+            p.marked = 0
+        }
+        p.act = act
+        let s = w.stand(tall)
+        // A tall screen sees less at the sides, so it stands farther away.
+        let back = if tall { 1.0 + 0.55 * (1.0 - w.tune.near) } else { 1.0 }
+        // The height stays the same below a high target, or the eye goes into the ground.
+        let eye = s.target.add(s.eye.sub(s.target).scale(back))
+        p.scene.camera = nullblood.r3d.Camera { eye: v(eye.x, eye.y.max(s.eye.y), eye.z), target: s.target, fov: s.fov }
+        p.scene.time = time
+        p.cast.begin()
+        for (at, facing) in [(v(-1.5, 0.0, 0.55), 1.9f32), (STORE.add(v(-4.6, 0.0, 1.9)), 1.8), (POOL.add(v(-2.9, 0.14, -1.7)), 0.9)] {
+            let a = nullblood.act.Actor.new(3, at, facing, nullblood.act.Build {}.sized(1.12))
+            let _ = p.cast.add(a, a.at(0.0), nullblood.act.Costume { coat: nullblood.r3d.rgb(0x7A3A2A), cap: .Mushroom }, time)
+        }
+        p.cast.end(mut p.scene)
+        p.canvas.begin(gpu, nullblood.r2d.Camera {})
+        p.scene.lights.clear()
+        p.fx.begin(p.scene, time, wind(act, time))
+        if w.tune.fx > 0.5 { p.perform(w, act, time) }
+        p.seen = w.count
+        p.scene.set(p.decals, p.marks)
+        // It comes into the picture some ticks before the water jumps.
+        let left = 10.0 - ((w.tick - w.since) % 220).to_f32() - alpha
+        let stone: Vec<nullblood.r3d.Instance> = if act == .Splash && left > 0.0 { [nullblood.r3d.Instance { at: POOL.add(v(0.0, left * 0.1, 0.0)), turn: ry(left * 0.1), scale: v(0.2, 0.16, 0.18), material: p.rock }] } else { [] }
+        p.scene.set(p.falls, stone)
+        let air = p.fx.ready(mut gpu, mut p.scene)
+        let water = p.water
+        p.scene.draw_extra(mut gpu, { mut s, mut gpu, m =>
+            water.part(mut s, mut gpu, m)
+            air.part(mut gpu, m)
+        })
+        p.water = water
+        if w.tune.words > 0.5 { p.words(gpu, act) }
+        p.canvas.end_over(mut gpu)
+    }
+}
+
+/// Leaves a mark. With 40 marks, the new one takes the place of the oldest.
+fn Picture.mark(mut p: Picture, at: math.Vec3, turn: math.Quat, size: f32, kind: f32) {
+    let seed = p.marked.to_f32() * 7.0 + at.x
+    let mark = nullblood.r3d.Instance { at, turn, scale: math.Vec3.splat(size), data: math.Vec4 { x: 1.0, y: kind, z: seed, w: 0.0 } }
+    if p.marks.len() < 40 { p.marks.push(mark) } else { p.marks[p.marked % 40] = mark }
+    p.marked += 1
+}
+
+/// The name of the act between two arrows. The rules know the places: `BAR` in `world.blood`.
+priv fn Picture.words(mut p: Picture, gpu: nullblood.gfx.Gpu, act: Act) {
+    p.canvas.hud()
+    let (wide, high) = p.canvas.hud_size()
+    let u = p.canvas.unit()
+    let y = high * (1.0 + BAR) * 0.5 - p.canvas.safe[2] * 0.5
+    let look = nullblood.r2d.Type { size: 19.0 * u, weight: 0.1, align: .Center, look: nullblood.r2d.Style.of(nullblood.r2d.Color.hex(0xffefd8)) }
+    p.canvas.ink_band(wide * 0.5, y - 5.0 * u, 280.0 * u, 48.0 * u)
+    let _ = p.canvas.text(act.name(), wide * 0.5, y, look)
+    let _ = p.canvas.text("<", wide * 0.5 - 105.0 * u, y, look)
+    let _ = p.canvas.text(">", wide * 0.5 + 105.0 * u, y, look)
+}

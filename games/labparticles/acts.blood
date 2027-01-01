@@ -1,0 +1,160 @@
+/// What each act puts in the air, and the light that it gives to the yard.
+namespace labparticles
+
+fn wind(a: Act, time: f32) -> math.Vec3 {
+    let gust = 0.75 + 0.35 * (time * 0.5).sin()
+    match a {
+        .Smoke => v(0.95, 0.0, 0.1).scale(gust)
+        .Blast => v(0.6, 0.0, 0.0).scale(gust)
+        _ => v(0.3, 0.0, 0.08).scale(gust)
+    }
+}
+
+priv fn rgba(x: f32, y: f32, z: f32, w: f32) -> math.Vec4 { math.Vec4 { x, y, z, w } }
+
+fn Picture.perform(mut p: Picture, w: World, act: Act, time: f32) {
+    let all = act == .Fight
+    p.fx.solid(nullblood.fx.Solid { at: v(0.0, 0.8, WALL - 0.3), half: v(WALL_WIDE, 0.8, 0.3) })
+    // The order of the calls is always the same: it selects the random numbers.
+    if act == .Smoke { p.column(HEARTH.add(v(0.0, 0.2, 0.0))) }
+    if act == .Fire || all { p.camp(time) }
+    if act != .Fire && !all { p.scene.lights.push(nullblood.r3d.Light { at: HEARTH.add(v(0.0, 0.3, 0.0)), color: v(1.0, 0.4, 0.12), power: 0.5, range: 3.0 }) }
+    if act == .Swarm { p.swarm(w, time) }
+    for s in w.shots {
+        let age = time - s.tick.to_f32() * nullblood.DT
+        let new = s.number > p.seen
+        match s.kind {
+            .Blast => p.blast(s, age, new)
+            .Sparks => p.sparks(s, age, new)
+            .Rocket => p.rocket(s, age, new)
+            .Shell => p.shell(s, age, new)
+            .Bullet => p.bullet(s, age, new)
+            .Splash => if new { p.fx.splash(s.at, 2.2) }
+        }
+    }
+}
+
+/// Thick smoke from a wet fire.
+priv fn Picture.column(mut p: Picture, at: math.Vec3) {
+    p.fx.smoke(at, 1.2, v(0.36, 0.35, 0.34), 2.8, p.scene.sun.to)
+    p.fx.flow(nullblood.fx.Puff { size: [0.12, 0.24, 0.12], ..nullblood.fx.flames() }, nullblood.fx.Source { at, reach: v(0.16, 0.03, 0.16) }, 14.0)
+}
+
+priv fn Picture.camp(mut p: Picture, _time: f32) {
+    p.fx.fire(HEARTH.add(v(0.0, 0.06, 0.0)))
+    p.scene.lights.push(nullblood.r3d.Light { at: HEARTH.add(v(0.0, 0.95, 0.15)), color: v(1.0, 0.46, 0.13), power: 9.0 * p.fx.flicker(), range: 12.0, radius: 0.25 })
+}
+
+priv fn Picture.blast(mut p: Picture, s: Shot, age: f32, new: bool) {
+    let at = s.at.add(v(0.0, 0.8, 0.0))
+    if new {
+        p.fx.blast(at, 1.6, 0.0, v(0.34, 0.28, 0.2))
+        p.mark(s.at.add(v(0.0, 0.02, 0.0)), math.Quat.IDENTITY, 5.4, 1.0)
+    }
+    // White for two pictures, then the light of the ball, that gets weak and red.
+    let power = 420.0 * (0.0 - age * 26.0).exp() + 900.0 * (0.0 - age * 2.4).exp()
+    let red = std.f32.smoothstep(0.0, 0.9, age)
+    if power > 0.5 { p.scene.lights.push(nullblood.r3d.Light { at: at.add(v(0.0, 0.6 + age * 1.5, 0.5)), color: v(1.0, 0.44 - 0.24 * red, 0.1 - 0.09 * red), power, range: 24.0, radius: 0.8 }) }
+}
+
+priv fn Picture.sparks(mut p: Picture, s: Shot, age: f32, new: bool) {
+    let way = v(0.35, 0.1, 0.8)
+    let hot = p.fx.hot()
+    if new {
+        p.fx.sparks(s.at, way, 1.0, 0.0)
+        p.fx.burst(nullblood.fx.Puff { life: 1.7, speed: 3.6, wide: 0.6, bounce: 0.5, ..hot }, nullblood.fx.Source { at: s.at, way, floor: 0.0 }, 120)
+    }
+    // The end of the cable spits for some more time, and each time the arc lights the wall.
+    let arc = age < 1.5 && (age * 9.0).sin() + 0.7 * (age * 31.0).sin() > 0.35
+    let on = if arc { 1.0f32 } else { 0.0f32 }
+    let from = nullblood.fx.Source { at: s.at, way: v(0.2, -0.3, 0.6), floor: 0.0 }
+    p.fx.flow(nullblood.fx.Puff { life: 1.2, speed: 2.8, wide: 0.7, ..hot }, from, 150.0 * on)
+    if arc { p.fx.sprite(nullblood.fx.Sprite { cell: nullblood.fx.STAR, at: s.at, size: 0.34 + 0.12 * (age * 90.0).sin(), turn: age * 40.0, color: rgba(9.0, 11.0, 16.0, 0.9), shine: 1.0 }) }
+    if age < 2.0 { p.fx.flow(nullblood.fx.Puff { life: 2.2, size: [0.02, 0.09, 0.2], color: [rgba(0.4, 0.4, 0.42, 0.0), rgba(0.4, 0.4, 0.42, 0.16), rgba(0.4, 0.4, 0.42, 0.0)], speed: 0.25, lift: 0.4, ..nullblood.fx.fumes() }, nullblood.fx.Source { at: s.at }, 7.0) }
+    let power = 5.0 * (0.0 - age * 12.0).exp() + 1.5 * on * (0.6 + 0.4 * (age * 70.0).sin())
+    if power > 0.1 { p.scene.lights.push(nullblood.r3d.Light { at: s.at.add(v(0.0, 0.0, 0.3)), color: v(0.4, 0.6, 1.0), power, range: 3.0 }) }
+    // The light of the sparks goes down with them.
+    let low = (0.8 + 0.3 * (age * 41.0).sin() * (age * 23.0).sin()) * 1.6 * std.f32.smoothstep(0.05, 0.35, age) * (0.0 - age * 1.5).exp()
+    if low > 0.05 { p.scene.lights.push(nullblood.r3d.Light { at: v(s.at.x + 0.4, std.f32.max(s.at.y - age * 2.4, 0.22), s.at.z + 0.55), color: v(1.0, 0.45, 0.12), power: low * 1.4, range: 1.35, radius: 0.3 }) }
+}
+
+/// A rocket on its way up: a trail of light and embers that fall from it.
+priv fn Picture.rocket(mut p: Picture, s: Shot, age: f32, _new: bool) {
+    let long = RISE.to_f32() * nullblood.DT
+    let up = std.f32.clamp(age / long, 0.0, 1.0)
+    let from = v(s.at.x * 0.55, 0.0, s.at.z)
+    let at = from.lerp(s.at, 1.0 - (1.0 - up) * (1.0 - up))
+    let on = if age < long { 1.0f32 } else { 0.0f32 }
+    p.fx.flow(nullblood.fx.Puff { size: [0.05, 0.04, 0.01], life: 0.8, speed: 0.6, wide: 1.0, lift: -3.0, streak: 0.05, ..nullblood.fx.embers() }, nullblood.fx.Source { at }, 90.0 * on)
+    if on > 0.0 { p.fx.trail(100 + s.number % 8, at, nullblood.fx.Ribbon { wide: 0.16, color: rgba(9.0, 6.0, 2.6, 1.0), end: rgba(3.0, 0.8, 0.1, 0.0), life: 0.35, shine: 1.0 }) }
+}
+
+priv const DYES: [math.Vec3; 4] = [
+    math.Vec3 { x: 0.01, y: 0.12, z: 1.0 }, math.Vec3 { x: 1.0, y: -0.05, z: -0.04 }, math.Vec3 { x: 0.02, y: 1.0, z: 0.08 }, math.Vec3 { x: 0.7, y: 0.02, z: 1.0 }
+]
+
+/// The second color of each one.
+priv const MATES: [math.Vec3; 4] = [
+    math.Vec3 { x: 1.0, y: 0.8, z: 0.6 }, math.Vec3 { x: 1.0, y: 0.45, z: -0.03 }, math.Vec3 { x: 0.5, y: 0.1, z: 1.0 }, math.Vec3 { x: 1.0, y: 0.45, z: -0.03 }
+]
+
+priv fn Picture.shell(mut p: Picture, s: Shot, age: f32, new: bool) {
+    let i = (s.number / 2) % 4
+    let dye = DYES[i.to_u64()]
+    if new { p.fx.firework(s.at, if i == 2 { 1.1 } else { 1.45 }, dye, MATES[i.to_u64()]) }
+    let power = 420.0 * (0.0 - age * 10.0).exp() + 420.0 * std.f32.smoothstep(0.0, 0.2, age) * (0.0 - age * 1.5).exp()
+    if power > 4.0 { p.scene.lights.push(nullblood.r3d.Light { at: s.at.add(v(0.0, 0.0, 8.0)), color: dye.lerp(math.Vec3.ONE, 0.25), power, range: 60.0, radius: 2.0 }) }
+}
+
+/// A bullet hits the stone: a flash, sparks, chips that fall, and dust that comes out of the wall.
+priv fn Picture.bullet(mut p: Picture, s: Shot, age: f32, new: bool) {
+    if new {
+        p.fx.hit(s.at, v(0.12, 0.2, 1.0), 1.0, v(0.9, 0.79, 0.63), 0.0)
+        p.mark(s.at.add(v(0.0, 0.0, 0.012)), math.Quat.from_rotation_x(1.5707963), 0.26, 0.0)
+    }
+    let power = 0.7 * (0.0 - age * 60.0).exp()
+    if power > 0.05 { p.scene.lights.push(nullblood.r3d.Light { at: s.at.add(v(0.0, 0.0, 0.22)), color: v(1.0, 0.75, 0.45), power: power * 1.5, range: 1.0 }) }
+}
+
+/// The engine has no thing that pulls. So each mote has its own way around the place where the lure was some ticks before, from a formula.
+priv const MOTES: u32 = 2200
+priv fn mote(w: World, i: u32, time: f32) -> (math.Vec3, f32) {
+    let r = nullblood.feel.Rand.stream(i, 91)
+    let far = r.unit()
+    let lag = 2.0 + 80.0 * far * far
+    let whole = lag.floor()
+    let base = w.path[(w.tick + PATH - whole.to_u64()) % PATH].lerp(w.path[(w.tick + PATH - whole.to_u64() - 1) % PATH], lag - whole)
+    let (a, b, k) = (r.range(0.0, 6.28), r.range(0.0, 6.28), r.range(3.2, 7.0) / (0.6 + far))
+    let wide = 0.07 + (0.12 + 0.6 * far) * r.unit()
+    let t = time * k
+    // All go around on almost the same plane, and it rocks slowly: so the eye sees a whirl.
+    let lean = 1.0 + 0.4 * b.sin() + 0.3 * (time * 0.5).sin()
+    let (x, y) = ((t + a).cos() * wide, (t + a).sin() * wide)
+    (base.add(v(x, y * lean.sin(), y * lean.cos())).add(v((time * 0.9 + b).sin(), (time * 1.3 + a).cos(), (time * 1.1 + b).cos()).scale(0.10 * far)), far)
+}
+priv fn Picture.swarm(mut p: Picture, w: World, time: f32) {
+    for i in 0u32..MOTES {
+        let (at, far) = mote(w, i, time)
+        // Its way of some moments ago, so the line bends as the mote does.
+        let (near, _) = mote(w, i, time - 0.03)
+        let (old, _) = mote(w, i, time - 0.06)
+        let (last, _) = mote(w, i, time - 0.09)
+        let r = nullblood.feel.Rand.stream(i, 17)
+        let large = r.unit()
+        let size = 0.004 + 0.014 * large * large * large
+        let blink = 0.55 + 0.45 * (time * r.range(5.0, 13.0) + r.range(0.0, 6.28)).sin()
+        let k = blink * (0.9 + 1.6 * large)
+        // Hot near the lure, and cold and blue where they are late.
+        let color = if large > 0.985 { rgba(9.0 * blink, 7.0 * blink, 6.0 * blink, 1.0) } else {
+            let cold = std.f32.smoothstep(0.1, 0.75, far)
+            rgba((4.2 - 4.15 * cold) * k, (1.0 - 0.65 * cold) * k, (0.05 + 3.0 * cold) * k, 1.0)
+        }
+        p.fx.ribbon([last, old, near, at], nullblood.fx.Ribbon { wide: size, color, end: rgba(color.x * 0.4, color.y * 0.3, color.z * 0.4, 0.0), shine: 1.0, thin: 0.8 })
+        // A soft point of light at its head.
+        p.fx.sprite(nullblood.fx.Sprite { at, size: size * 1.9, color: rgba(color.x, color.y, color.z, 0.8), shine: 1.0 })
+    }
+    p.fx.sprite(nullblood.fx.Sprite { at: w.lure, size: 0.2, color: rgba(14.0, 9.0, 4.0, 1.0), shine: 1.0 })
+    p.fx.sprite(nullblood.fx.Sprite { at: w.lure, size: 0.8, color: rgba(0.5, 0.17, 0.03, 0.2), shine: 1.0 })
+    p.scene.lights.push(nullblood.r3d.Light { at: w.lure, color: v(1.0, 0.45, 0.12), power: 6.0, range: 5.0, radius: 0.3 })
+    p.scene.lights.push(nullblood.r3d.Light { at: w.path[(w.tick + PATH - 40) % PATH], color: v(0.12, 0.3, 1.0), power: 5.0, range: 4.5, radius: 0.3 })
+}

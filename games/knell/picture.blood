@@ -8,7 +8,9 @@ pub struct Picture {
     canvas: nullblood.r2d.Canvas
     time: nullblood.feel.ViewTime = nullblood.feel.ViewTime {}
     events: nullblood.feel.Reader = nullblood.feel.Reader {}
-    sparks: Sparks
+    sparks: nullblood.fx.Flat
+    /// The time of the effects: it goes slower in slow motion.
+    flown: f32 = 0.0
     waves: [Wave; 4] = [Wave {}; 4]
     wave: u64 = 0
     contacts: [Contact; 4] = [Contact {}; 4]
@@ -64,7 +66,9 @@ pub struct Word { pub age: f32 = 9.0, pub x: f32 = 0.0, pub y: f32 = 0.0, pub ki
 impl nullblood.View<World> for Picture {
     fn open(_w: World, mut gpu: nullblood.gfx.Gpu) -> Picture {
         let atlas = nullblood.r2d.Atlas.new(64)
-        Picture { canvas: nullblood.r2d.Canvas.open(mut gpu, atlas), shape: outline(), sparks: Sparks.new(), sky: Sky.new() }
+        let canvas = nullblood.r2d.Canvas.open(mut gpu, atlas)
+        let sparks = nullblood.fx.Flat.open(mut gpu, mut canvas)
+        Picture { canvas: move canvas, shape: outline(), sparks: move sparks, sky: Sky.new() }
     }
 
     fn hear(mut p: Picture, w: World, mut audio: nullblood.audio.Audio) { p.voice.hear(w, mut audio) }
@@ -74,6 +78,7 @@ impl nullblood.View<World> for Picture {
     fn draw(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alpha: f32) {
         let clock = (w.ticks.to_f64() + alpha.to_f64()) / 60.0
         let dt = p.time.advance(clock)
+        p.sparks.begin(p.flown)
         while w.events.next(mut p.events) is .Some(e) { p.react(w, e) }
         let slow = p.advance(w, dt)
         p.paint(w, mut gpu, alpha, clock.to_f32(), slow)
@@ -82,11 +87,10 @@ impl nullblood.View<World> for Picture {
 
 /// The start of each effect, on the tick of its event.
 priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
-    let luck = nullblood.feel.Rand.at(w.seed, e.tick, e.index.to_u32())
     match e.what {
         .Begin => {
             p.strike(0.0, 2)
-            p.struck(mut luck, 0.0, 1.0, LINE, true)
+            p.struck(0.0, 1.0, LINE, true)
             p.shake.add(0.35)
             p.sky.clear()
         }
@@ -104,7 +108,7 @@ priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
         .Hit { note, perfect, last } => {
             let (dx, dy) = p.where_is(w, note)
             p.strike(dx, if perfect { 2 } else { 1 })
-            p.struck(mut luck, dx, dy, LINE, perfect)
+            p.struck(dx, dy, LINE, perfect)
             p.shake.add(if last { 0.5 } else if perfect { 0.35 } else { 0.2 })
             p.hold = if last { 9.0 } else if perfect { 5.0 } else { 3.0 }
             p.touch(dx * LINE, dy * LINE, perfect)
@@ -114,7 +118,7 @@ priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
         .Bounce(note) => {
             let (dx, dy) = p.where_is(w, note)
             p.strike(dx, 1)
-            p.struck(mut luck, dx, dy, LINE, false)
+            p.struck(dx, dy, LINE, false)
             p.touch(dx * LINE, dy * LINE, false)
             p.shake.add(0.3)
         }
@@ -123,7 +127,7 @@ priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
                 let n = w.notes[note]
                 let (dx, dy) = aim(n.spoke)
                 let r = n.radius(w)
-                p.sparks.burst(mut luck, 16, dx * r, dy * r, dx, dy, 3.1, 170.0, 0.5, 3.4, PALE, 60.0)
+                p.spray(16, dx * r, dy * r, dx, dy, 1.0, 170.0, 0.5, 3.4, PALE, 60.0)
                 p.shake.add(if last { 0.4 } else { 0.12 })
                 if last { p.slow = 0.5 }
             }
@@ -147,7 +151,7 @@ priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
         .Lost(_) => {}
         .Crack { note, cracks: _ } => {
             let (dx, dy) = p.where_is(w, note)
-            p.sparks.burst(mut luck, 18, dx * 44.0, dy * 44.0, dx, dy, 1.3, 190.0, 0.45, 3.0, EMBER, 160.0)
+            p.spray(18, dx * 44.0, dy * 44.0, dx, dy, 0.5, 190.0, 0.45, 3.0, EMBER, 160.0)
             p.shake.add(0.5)
             p.heat = 1.0
             p.turn.v -= dx * 5.0
@@ -156,7 +160,7 @@ priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
         }
         .Mend(_) => {
             p.glow = 1.0
-            p.sparks.burst(mut luck, 20, 0.0, 0.0, 0.0, 1.0, 3.1, 120.0, 0.6, 2.6, GOLD, 0.0)
+            p.spray(20, 0.0, 0.0, 0.0, 1.0, 1.0, 120.0, 0.6, 2.6, GOLD, 0.0)
         }
         // The light waits until the ring of the last strike is gone.
         .VerseDone(clean) => {
@@ -167,8 +171,8 @@ priv fn Picture.react(mut p: Picture, w: World, e: nullblood.feel.Event<What>) {
             p.shake.add(0.9)
             p.broken = 0.0
             p.slow = 0.6
-            p.sparks.burst(mut luck, 46, 0.0, 0.0, 0.0, 1.0, 3.1, 260.0, 0.9, 4.5, STONE.times(2.4), 420.0)
-            p.sparks.burst(mut luck, 24, 0.0, 0.0, 0.0, 1.0, 3.1, 210.0, 0.8, 3.0, EMBER, 200.0)
+            p.spray(46, 0.0, 0.0, 0.0, 1.0, 1.0, 260.0, 0.9, 4.5, STONE.times(2.4), 420.0)
+            p.spray(24, 0.0, 0.0, 0.0, 1.0, 1.0, 210.0, 0.8, 3.0, EMBER, 200.0)
         }
         .Won => {
             p.glow = 1.0
@@ -213,11 +217,21 @@ priv fn Picture.strike(mut p: Picture, dx: f32, kind: u32) {
     p.glow = if kind == 2 { 1.0 } else { 0.6 }
 }
 
+/// `count` sparks from (x, y) in the direction (dx, dy). With `wide` 1 they go to all sides.
+priv fn Picture.spray(mut p: Picture, count: u32, x: f32, y: f32, dx: f32, dy: f32, wide: f32, speed: f32, life: f32, size: f32, hue: nullblood.r2d.Color, fall: f32) {
+    let white = math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    let spark = nullblood.fx.Puff {
+        cell: nullblood.fx.LINE, life, vary: 0.4, size: [size * 0.6, size * 0.5, 0.2], color: [white, white, white.scale(0.5)], shine: 1.0
+        speed, wide, drag: 4.5, lift: 0.0 - fall, streak: 0.035
+    }
+    p.sparks.burst(spark, nullblood.fx.Source { at: math.Vec3.new(x, y, 0.0), way: math.Vec3.new(dx, dy, 0.0), tint: math.Vec3.new(hue.r, hue.g, hue.b).scale(4.0) }, count)
+}
+
 /// Sparks go up the spoke of the star.
-priv fn Picture.struck(mut p: Picture, mut luck: nullblood.feel.Rand, dx: f32, dy: f32, r: f32, perfect: bool) {
+priv fn Picture.struck(mut p: Picture, dx: f32, dy: f32, r: f32, perfect: bool) {
     let count: u32 = if perfect { 22 } else { 12 }
-    p.sparks.burst(mut luck, count, dx * r, dy * r, dx, dy, 0.85, if perfect { 430.0 } else { 300.0 }, 0.42, 4.2, PALE, 0.0)
-    p.sparks.burst(mut luck, count / 2, dx * r, dy * r, dx, dy, 1.6, 170.0, 0.5, 2.8, GOLD, 120.0)
+    p.spray(count, dx * r, dy * r, dx, dy, 0.35, if perfect { 430.0 } else { 300.0 }, 0.42, 4.2, PALE, 0.0)
+    p.spray(count / 2, dx * r, dy * r, dx, dy, 0.6, 170.0, 0.5, 2.8, GOLD, 120.0)
 }
 
 /// Moves each effect. The answer is the speed of the slow layer, 0.3 to 1.
@@ -225,7 +239,7 @@ priv fn Picture.advance(mut p: Picture, w: World, dt: f32) -> f32 {
     p.slow = std.f32.max(p.slow - dt, 0.0)
     let speed = if p.slow > 0.2 { 0.3 } else { 1.0 - 0.7 * p.slow / 0.2 }
     let fx = dt * speed
-    p.sparks.step(fx)
+    p.flown += fx
     for v in mut p.waves { v.age += fx }
     for v in mut p.words { v.age += dt }
     for v in mut p.contacts { v.age += dt }
@@ -307,7 +321,7 @@ priv fn Picture.paint(mut p: Picture, w: World, mut gpu: nullblood.gfx.Gpu, alph
     waves(mut p.canvas, p.waves)
     contacts(mut p.canvas, p.contacts)
     p.canvas.on(9)
-    p.sparks.draw(mut p.canvas)
+    p.sparks.draw(mut p.canvas, mut gpu)
     words(mut p.canvas, p.words)
     p.canvas.hud()
     hud(mut p.canvas, w, p.score.value(), time, p.end, if p.early > p.late { 1 } else if p.late > p.early { 2 } else { 0 })

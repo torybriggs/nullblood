@@ -6,8 +6,15 @@
 | --- | --- |
 | `effects.blood` | The frame, sprites, words, the draw part |
 | `ready.blood` | One call for each ready effect, and the recipes |
-| `puff.blood` | How a small thing moves and looks |
+| `puff.blood` | How a small thing looks and where it starts |
+| `calls.blood` | The calls of `flow` and `burst`, with no scene and no GPU. 2D uses it too |
+| `motion.blood` | The formula of a thing, in Blood and in WGSL |
+| `order.blood` | The list on the GPU: the place of each thing, and the sort |
+| `state.blood` | The things that keep their place from step to step: noise, whirl, pulls, hits and children |
+| `proof.blood` | `labgfx` asks: does the GPU give what the formula in Blood gives, in the correct order? Do two equal runs of things with state give equal bits? |
 | `trail.blood`, `fall.blood` | Ribbons. Rain, snow and leaves |
+| `flat.blood`, `flat_ready.blood`, `flat_shader.blood` | The same things in a 2D `Canvas` |
+| `chips.blood` | Solid chips of stone, wood and glass: a ray against a few planes in the pixel shader |
 | `quads.blood`, `cells.blood` | The list of quads with its shader, and the baked pictures |
 
 # Particle layers

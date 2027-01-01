@@ -1,0 +1,72 @@
+namespace nullblood.r2d
+
+priv struct Flies { n: u64 }
+impl Crowd for Flies {
+    fn count(f: Flies) -> u64 { f.n }
+    fn quad(_f: Flies, looks: [Look], i: u64) -> Quad { Quad { look: looks[0], x: i.to_f32(), y: 0.0, size: 8.0 } }
+}
+
+/// The ids of the buffers and textures that this frame made and did not destroy one time exactly.
+fn left(gpu: nullblood.gfx.Gpu) -> Vec<u32> {
+    let (made, gone): (Vec<u32>, Vec<u32>) = ([], [])
+    let at: u64 = 0
+    while at < gpu.words.len() {
+        let (op, len) = (gpu.words[at] & 255, (gpu.words[at] >> 8).to_u64())
+        if op == nullblood.gfx.OP_CREATE && gpu.words[at + 2] <= nullblood.gfx.NEW_TEXTURE { made.push(gpu.words[at + 1]) }
+        if op == nullblood.gfx.OP_DESTROY { gone.push(gpu.words[at + 1]) }
+        at += len
+    }
+    let wrong: Vec<u32> = []
+    for id in made { if gone.filter({ g => g == id }).len() != 1 { wrong.push(id) } }
+    for id in gone { if !made.any({ m => m == id }) { wrong.push(id) } }
+    wrong
+}
+
+test "`close` destroys each buffer and texture of the canvas one time, and nothing of the game" {
+    for over in [false, true] {
+        let gpu = nullblood.gfx.Gpu.new(640, 360, 2)
+        let atlas = Atlas.new(64)
+        let dot = atlas.paint(8, 8) { _, _ => WHITE }
+        let c = Canvas.open(mut gpu, atlas, over)
+        let own = texture(mut gpu, "of the game", 64, 64, "rgba8unorm", 1)
+        let view = gpu.view(nullblood.gfx.ViewDesc { texture: own })
+        let mine = c.plate_of(mut gpu, view)
+        let far = c.load_plate(mut gpu, "far.webp", 128, 72)
+        for n in 0u64..4 {
+            // A new size, and more shapes, points, sprites and letters than there is room for.
+            if n == 2 { gpu.set_screen([800.0, 600.0, 2.0, 0.0, 0.0, 0.0, 0.0]) }
+            c.begin(gpu, Camera {})
+            if !over {
+                c.light(Light { x: 0.0, y: 0.0, radius: 50.0, color: WHITE })
+                c.crowd(mut gpu, Flies { n: 10 + n * 1000 }, [Look { image: dot, ink: WHITE.ink() }])
+                c.crowd(mut gpu, Flies { n: 5 }, [Look { image: dot, ink: WHITE.ink() }])
+            }
+            c.plate(far, 0.0, 0.0, 32.0, 18.0, Style {})
+            c.hud()
+            for _ in 0..n * 3000 { c.circle(0.0, 0.0, 1.0, Style {}) }
+            for _ in 0..n * 500 { c.path([0.0, 0.0, 1.0, 9.0, 9.0, 1.0, 9.0, 0.0, 1.0], 1.0, Style {}) }
+            c.group(mut gpu, 0.5)
+            c.plate(mine, 0.0, 0.0, 32.0, 18.0, Style {})
+            c.text("Привет", 0.0, 0.0, Type { size: 12.0 })
+            c.ungroup()
+            if over { c.end_over(mut gpu) } else { c.end(mut gpu) }
+        }
+        assert left(gpu).len() > 8
+        c.close(mut gpu)
+        // What stays is the texture and the plate of the game.
+        let stays = left(gpu)
+        assert stays.len() == 2 && stays[0] == own.id && stays[1] == far.texture.id
+        far.free(mut gpu)
+        gpu.destroy_texture(own)
+        assert left(gpu).is_empty()
+    }
+}
+
+test "`close` can come while the files of the atlas load" {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let atlas = Atlas.new(256)
+    let _ = atlas.sheet("hero.webp", 4, 1, 16, 16)
+    let c = Canvas.open(mut gpu, atlas)
+    c.close(mut gpu)
+    assert left(gpu).is_empty()
+}

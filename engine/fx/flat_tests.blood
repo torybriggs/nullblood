@@ -1,0 +1,121 @@
+namespace nullblood.fx
+
+priv fn sky(pixel: f32 = 0.0) -> (nullblood.gfx.Gpu, nullblood.r2d.Canvas, Flat) {
+    let gpu = nullblood.gfx.Gpu.new(640, 360, 1)
+    let c = nullblood.r2d.Canvas.open(mut gpu, nullblood.r2d.Atlas.new(64))
+    let f = Flat.open(mut gpu, mut c, pixel)
+    (move gpu, move c, move f)
+}
+
+test "each set has its own things, and the HUD has sets of its own" {
+    let (gpu, c, f) = sky()
+    f.begin(1.0)
+    f.sparks(0.0, 0.0, 20.0)
+    f.on(1)
+    f.dust(0.0, 0.0, 20.0)
+    f.hud()
+    f.coins(0.0, 0.0, 20.0)
+    f.on(1)
+    f.sparks(0.0, 0.0, 20.0)
+    for i in [0u64, 1, 16, 17] { assert f.sets[i].calls.things() > 5 }
+    c.begin(gpu, nullblood.r2d.Camera {})
+    f.draw(mut c, mut gpu)
+    f.draw(mut c, mut gpu, 1)
+    f.draw(mut c, mut gpu, 2)
+    c.hud()
+    f.draw(mut c, mut gpu)
+    c.end(mut gpu)
+    // A set with nothing in it, and one that nobody drew, cost no memory.
+    assert f.sets[1].room > 0 && f.sets[2].room == 0 && f.sets[16].room > 0 && f.sets[17].room == 0
+    f.begin(1.1)
+    assert f.set == 0
+}
+
+test "all things go away after their life, and at a time that goes back" {
+    let (_, _, f) = sky()
+    f.begin(1.0)
+    f.coins(0.0, 0.0, 50.0)
+    assert f.sets[0].calls.things() > 14
+    for i in 1..25 { f.begin(1.0 + i.to_f32() * 0.1) }
+    assert f.sets[0].calls.things() == 0
+    f.confetti(0.0, 0.0, 50.0)
+    f.begin(0.5)
+    assert f.sets[0].calls.things() == 0
+}
+
+test "up is up in the HUD, and the fall takes the size of the source" {
+    let (_, _, f) = sky()
+    assert f.above(1.0, 10.0, 3.0).y == 13.0
+    f.begin(1.0)
+    f.hud()
+    assert f.above(1.0, 10.0, 3.0).y == 7.0
+    f.burst(coin(), Source { at: xy(5.0, 100.0), size: 50.0, floor: 120.0 }, 1)
+    let c = f.sets[16].calls.crowds[0]
+    assert c.source.at.y == -100.0 && c.source.floor == -120.0 && coin().rise(50.0, f.sets[16].calls.scaled) == -490.0
+}
+
+test "a picture of the atlas has its place in the record, and the buffer grows with the things" {
+    let (gpu, c, f) = sky()
+    let gem = f.picture(nullblood.r2d.Sprite { at: 7, size: 0x0010_0010 }, 2, 2)
+    f.begin(1.0)
+    for i in 0..40 { f.burst(Puff { cell: gem, life: 1.0 + i.to_f32() }, Source { at: xy(0.0, 0.0) }, 2) }
+    c.begin(gpu, nullblood.r2d.Camera {})
+    f.draw(mut c, mut gpu)
+    assert f.kinds.len() == 40 * KIND && f.kinds[39 * KIND + IMAGE].to_bits() == 7 && f.kinds[39 * KIND + IMAGE + 1].to_bits() == 0x0010_0010
+    assert f.sets[0].first == 64 * KIND && f.sets[0].room == 64 * CROWD
+}
+
+/// The number of stops in the commands. A head has the code in its low 8 bits and the length with the head above them, and 31 is a stop.
+priv fn stops(gpu: nullblood.gfx.Gpu) -> u32 {
+    let (n, at) = (0u32, 0u64)
+    while at < gpu.words.len() {
+        if gpu.words[at] & 255 == 31 { n += 1 }
+        at += (gpu.words[at] >> 8).to_u64()
+    }
+    n
+}
+
+test "a puff with state stops a 2D game, also when nothing else is there" {
+    let plain = Puff { life: 1.0 }
+    let all = [Puff { noise: 1.0, ..plain }, Puff { whirl: 1.0, ..plain }, Puff { pulled: 1.0, ..plain }, Puff { hits: .Jump, ..plain }, Puff { child: Child { count: 1 }, ..plain }]
+    for puff in all {
+        for flows in [true, false] {
+            let (gpu, c, f) = sky()
+            f.begin(1.0)
+            if flows {
+                f.flow(puff, Source { at: xy(0.0, 0.0) }, 60.0)
+                f.begin(1.1)
+                f.flow(puff, Source { at: xy(0.0, 0.0) }, 60.0)
+            } else { f.burst(puff, Source { at: xy(0.0, 0.0) }, 3) }
+            c.begin(gpu, nullblood.r2d.Camera {})
+            f.draw(mut c, mut gpu)
+            assert stops(gpu) == 1
+        }
+    }
+}
+
+test "no ready effect of a 2D game has state or a picture that only 3D has" {
+    for pixel in [0.0f32, 2.0] {
+        let (gpu, c, f) = sky(pixel)
+        for i in 0..8 {
+            f.begin(1.0 + i.to_f32() * 0.1)
+            f.coins(0.0, 0.0, 20.0, 0.0)
+            f.engine(0.0, 0.0, xy(0.0, -1.0), 20.0)
+            f.dust(0.0, 0.0, 20.0)
+            f.sparks(0.0, 0.0, 20.0)
+            f.smoke(0.0, 0.0, 20.0)
+            f.fire(0.0, 0.0, 20.0)
+            f.rain(0.0, 0.0, 200.0, 100.0, 20.0)
+            f.confetti(0.0, 0.0, 20.0)
+            for k in f.sets[0].calls.kinds {
+                let cell = k.puff.cell
+                assert cell.page + cell.frames <= flat_book().pages || cell == COIN || cell == PAPER || cell == GLINT
+            }
+            c.begin(gpu, nullblood.r2d.Camera {})
+            f.draw(mut c, mut gpu)
+            c.end(mut gpu)
+            assert f.sets[0].calls.lost == 0 && f.sets[0].calls.things() > 50
+        }
+        assert stops(gpu) == 0
+    }
+}

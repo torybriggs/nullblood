@@ -1,0 +1,146 @@
+namespace nullblood.fx
+
+/// The places of all things of now, in their order.
+priv fn places(e: Calls) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for c in e.crowds {
+        for i in 0..c.count {
+            let m = thing_of(e.kinds[c.kind.to_u64()], c, i, e.now, e.scaled)
+            if m.t >= 0.0 { out.push(m.at) }
+        }
+    }
+    out
+}
+
+/// A source for 3 seconds with `rate` frames for each second, in a wind that changes at 2.0 s.
+priv fn run(frames: u32) -> Calls {
+    let e = Calls {}
+    for i in 0..frames * 3 + 1 {
+        let now = 1.0 + i.to_f32() / frames.to_f32()
+        let _ = e.begin(now, math.Vec3.X.scale(if now <= 2.0 { 1.0 } else { 6.0 }))
+        e.flow(Puff { life: 1.5, drift: 1.0, drag: 2.0, speed: 1.0, wide: 0.5 }, Source { at: math.Vec3.ZERO }, 40.0)
+    }
+    move e
+}
+
+test "the frame rate does not change the place of a thing, also in a new wind" {
+    let (slow, fast) = (run(20), run(120))
+    let (a, b) = (places(slow), places(fast))
+    assert a.len() > 40 && a.len() == b.len()
+    for i in 0..a.len() { assert a[i].distance(b[i]) < 0.06 }
+}
+
+test "a source that stands in a steady wind is one crowd, and its first things go away" {
+    let e = Calls {}
+    for i in 0..600 {
+        let _ = e.begin(5.0 + i.to_f32() / 60.0, math.Vec3.X)
+        for k in 0..20 { e.flow(Puff { drift: 1.0 }, Source { at: math.Vec3.X.scale(k.to_f32()) }, 90.0) }
+    }
+    assert e.crowds.len() == 20 && e.kinds.len() == 1
+    for c in e.crowds { assert c.count > 100 && c.count < 125 }
+}
+
+test "the way in a wind that changes is the sum of small steps" {
+    let puff = Puff { life: 9.0, vary: 0.0, drift: 0.8, drag: 1.3 }
+    let e = Calls {}
+    let _ = e.begin(1.0, math.Vec3.X)
+    e.burst(puff, Source { at: math.Vec3.ZERO }, 1)
+    let (at, speed) = (0.0f32, 0.0f32)
+    for i in 1..241 {
+        let now = 1.0 + i.to_f32() / 60.0
+        let wind = 3.0 + 4.0 * (now * 2.0).sin()
+        let _ = e.begin(now, math.Vec3.X.scale(wind))
+        for _ in 0..20 {
+            speed += (wind * 0.8 - speed) * 1.3 / 1200.0
+            at += speed / 1200.0
+        }
+    }
+    let m = thing_of(e.kinds[0], e.crowds[0], 0, e.now, false)
+    assert (m.at.x - at).abs() < 0.02 && (m.speed.x - speed).abs() < 0.02
+}
+
+test "a kind that nobody uses gives its place to a new one" {
+    let e = Calls {}
+    for i in 0..100 {
+        let _ = e.begin(1.0 + i.to_f32() * 0.1, math.Vec3.ZERO)
+        e.burst(Puff { life: 0.15, size: [i.to_f32(), 1.0, 1.0] }, Source { at: math.Vec3.ZERO }, 3)
+    }
+    assert e.kinds.len() <= 4
+}
+
+test "the records have the size that the shader reads" {
+    let e = Calls {}
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(Puff {}, Source { at: math.Vec3.ZERO }, 3)
+    e.burst(Puff { life: 2.0 }, Source { at: math.Vec3.ZERO }, 4)
+    let (kinds, crowds): (Vec<f32>, Vec<f32>) = ([], [])
+    assert e.pack(10, mut kinds, mut crowds, 12) == 12 && crowds.len() == CROWD
+    assert e.pack(10, mut kinds, mut crowds) == 17
+    assert kinds.len() == 2 * KIND && crowds.len() == 2 * CROWD && e.things() == 7
+    assert crowds[18].to_bits() == 10 && crowds[CROWD + 18].to_bits() == 13
+}
+
+test "random numbers are spread, and neighbors are not alike" {
+    let sums: [f32; 4] = [0.0; 4]
+    let near: f32 = 0.0
+    for n in 0u32..4000 {
+        let (a, b) = (some(n), some(n + 1))
+        for i in 0..4 { assert a[i] >= 0.0 && a[i] < 1.0; sums[i] += a[i] }
+        near += (a[0] - 0.5) * (b[0] - 0.5)
+    }
+    for s in sums { assert (s / 4000.0 - 0.5).abs() < 0.02 }
+    assert (near / 4000.0).abs() < 0.005
+}
+
+test "the middle of a life can come early, a thing can blink, and it can keep one picture of a flip-book" {
+    let e = Calls {}
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    let puff = Puff { life: 1.0, vary: 0.0, size: [0.0, 1.0, 0.0], peak: 0.2, blink: 1.0, still: true, cell: Cell { page: 3, frames: 4 } }
+    e.burst(puff, Source { at: math.Vec3.ZERO }, 40)
+    let seen: [bool; 4] = [false; 4]
+    let (low, high) = (1.0f32, 0.0f32)
+    for i in 0u32..40 {
+        let (early, late) = (thing_of(e.kinds[0], e.crowds[0], i, 1.2, false), thing_of(e.kinds[0], e.crowds[0], i, 1.6, false))
+        assert (early.size - 1.0).abs() < 0.001 && (late.size - 0.5).abs() < 0.001 && early.leaf == late.leaf
+        seen[early.leaf.to_u64()] = true
+        low = std.f32.min(low, early.color.w / puff.color[1].w)
+        high = std.f32.max(high, early.color.w / puff.color[1].w)
+    }
+    assert seen[0] && seen[1] && seen[2] && seen[3] && low < 0.1 && high > 0.9
+}
+
+test "a source that moves on a line is one crowd, and its things start on the line" {
+    let e = Calls {}
+    let puff = Puff { life: 1.0, vary: 0.0 }
+    for i in 0..61 {
+        let now = 1.0 + i.to_f32() / 60.0
+        let _ = e.begin(now, math.Vec3.ZERO)
+        e.flow(puff, Source { at: math.Vec3.X.scale(now * 6.0) }, 120.0)
+    }
+    // The first frame does not know the speed.
+    assert e.crowds.len() == 2 && (e.crowds[1].slide.x - 6.0).abs() < 0.01 && e.crowds[1].count > 100
+    let c = e.crowds[1]
+    for i in 0..c.count {
+        let born = c.start + i.to_f64() * c.gap()
+        let m = thing_of(e.kinds[0], c, i, e.now, false)
+        assert m.t < 0.0 || (m.at.x - born.to_f32() * 6.0).abs() < 0.1
+    }
+    // A jump to another place leaves no line of things.
+    let _ = e.begin(2.01, math.Vec3.ZERO)
+    e.flow(puff, Source { at: math.Vec3.X.scale(90.0) }, 120.0)
+    assert e.crowds[e.crowds.len() - 1].slide == math.Vec3.ZERO
+}
+
+test "a thing that came to rest does not slide or turn, and a thing that tumbles gets narrow" {
+    let e = Calls {}
+    let _ = e.begin(1.0, math.Vec3.ZERO)
+    e.burst(Puff { life: 9.0, vary: 0.0, speed: 3.0, wide: 0.5, lift: -9.8, bounce: 0.3, spin: 4.0, tumble: 5.0 }, Source { at: math.Vec3.Y, floor: 0.0 }, 9)
+    let least: f32 = 1.0
+    for i in 0u32..9 {
+        let (a, b) = (thing_of(e.kinds[0], e.crowds[0], i, 5.0, false), thing_of(e.kinds[0], e.crowds[0], i, 7.0, false))
+        assert a.at.y == 0.0 && a.at.distance(b.at) < 0.001 && (a.tilt - b.tilt).abs() < 0.001 && (a.flip - b.flip).abs() < 0.001
+        let q = quad_of(e.kinds[0], e.crowds[0], a, Eye {})
+        least = std.f32.min(least, q.side.length() / a.size)
+    }
+    assert least < 0.6
+}

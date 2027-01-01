@@ -10,29 +10,19 @@
 /// A call for each frame and a call for one time look the same: the comment of each one says which it is.
 namespace nullblood.fx
 
-priv const LONG_AGO: f32 = -1000.0
-
 pub struct Effects {
+    calls: Calls = Calls {}
+    /// The time of the frame, and the way that the wind went until now.
     now: f32 = 0.0
-    /// The time of the last frame. `LONG_AGO`: there was none.
-    last: f32 = LONG_AGO
-    started: bool = false
-    wind: math.Vec3 = math.Vec3.ZERO
-    /// The way that the wind went until now.
     blown: math.Vec3 = math.Vec3.ZERO
     eye: Eye = Eye {}
-    /// The part of all things that shows: fewer on a small device, and for a player who wants less motion.
-    share: f32 = 1.0
-    /// The number of calls in this frame, so that each source has its own random numbers.
-    calls: u32 = 0
-    crowds: Vec<Crowd> = []
     tails: Vec<Tail> = []
     heap: Heap
     layout: nullblood.gfx.BindLayout
     group: nullblood.gfx.BindGroup
     pipeline: nullblood.gfx.RenderPipeline
-    quads: nullblood.gfx.Buffer
-    cells: nullblood.gfx.TextureView
+    order: Order
+    cells: Cells
     sampler: nullblood.gfx.Sampler
     files: nullblood.gfx.Texture
     files_view: nullblood.gfx.TextureView
@@ -40,18 +30,25 @@ pub struct Effects {
     side: u32
     room: u32
     used: u32 = 0
+    /// The letters of the canvas of `words`, or `blank`.
     letters: nullblood.gfx.TextureView
+    blank: nullblood.gfx.Texture
     weather: Weather
 }
 
-/// `room` is the most pictures from files, and each one gets the size `side`.
-pub fn Effects.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, room: u32 = 0, side: u32 = 512) -> Effects {
+/// `room` is the most pictures from files, and each one gets the size `side`. `most` is the most things in one frame, and what is over it
+/// does not draw: the debug menu shows how many. Each thing needs 120 bytes of the GPU.
+/// `pool` is the room for the things that keep a state: a `Puff` with `noise`, `whirl`, `pulled`, `hits` or `child`. Each one needs 64 bytes more.
+pub fn Effects.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, room: u32 = 0, side: u32 = 512, most: u32 = 32768, pool: u32 = 0) -> Effects {
     let (corner, pixel) = (nullblood.gfx.STAGE_VERTEX, nullblood.gfx.STAGE_FRAGMENT)
     let layout = gpu.bind_layout("effects", [
         nullblood.gfx.Slot.texture(0, pixel, "float", "2d-array"), nullblood.gfx.Slot.sampler(1, pixel, "filtering")
         nullblood.gfx.Slot.texture(2, pixel, "float", "2d-array"), nullblood.gfx.Slot.texture(3, pixel, "float")
         nullblood.gfx.Slot.buffer(4, corner, "uniform"), nullblood.gfx.Slot.texture(5, corner, "unfilterable-float")
+        nullblood.gfx.Slot.buffer(6, corner, "read-only-storage")
     ])
+    // A thing with state must be in the list in each frame.
+    let most = std.num.max(most, pool)
     assert room <= 256          // The most layers of a texture on a phone.
     let files = nullblood.r3d.shelf(mut gpu, "rgba8unorm-srgb", if room > 0 { side } else { 1 }, std.num.max(room, 1))
     let blank = gpu.texture(nullblood.gfx.TextureDesc {
@@ -62,32 +59,43 @@ pub fn Effects.open(mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene, room
     s.over = true
     let deep = s.depth_copy(mut gpu) is .Some(_)
     let code = air_code(deep)
-    let look = s.own_look(mut gpu, "effects", "$code$QUAD_CODE", [quad_layout()], .Some(layout), "none", false, true)
+    let look = s.own_look(mut gpu, "effects", "$code$QUAD_CODE", [number_layout()], .Some(layout), "none", false, true)
     let e = Effects {
-        heap: Heap { words: [], far: [], eye: math.Vec3.ZERO, ahead: math.Vec3.ZERO }
+        heap: Heap { room: most }
         layout, group: nullblood.gfx.BindGroup { id: 0 }, pipeline: look.solid
-        quads: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects", size: ROOM * QUAD * 4, usage: nullblood.gfx.BUFFER_VERTEX | nullblood.gfx.BUFFER_COPY_DST })
-        cells: paint_cells(mut gpu), sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "effects", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
+        order: Order.open(mut gpu, s.frame_buffer(), most, pool)
+        cells: paint_cells(mut gpu, solid_book(gpu.graphics.level)), sampler: gpu.sampler(nullblood.gfx.SamplerDesc { label: "effects", address_mode_u: "clamp-to-edge", address_mode_v: "clamp-to-edge" })
         files, files_view: gpu.view(nullblood.gfx.ViewDesc { texture: files, dimension: "2d-array" }), mips: nullblood.gfx.Mips.open(mut gpu, "rgba8unorm-srgb")
-        side, room, letters: gpu.view(nullblood.gfx.ViewDesc { texture: blank }), weather: Weather.open(mut gpu)
+        side, room, letters: gpu.view(nullblood.gfx.ViewDesc { texture: blank }), blank, weather: Weather.open(mut gpu)
     }
     e.bind(mut gpu)
-    e.share = share_of(gpu)
+    e.calls.share = share_of(gpu)
+    e.calls.pool = pool
     gpu.lens.uses |= nullblood.debug.EFFECTS
     e
 }
 
-priv fn share_of(gpu: nullblood.gfx.Gpu) -> f32 { gpu.graphics.effects * gpu.graphics.live.effects * (0.4 + 0.6 * gpu.motion) }
+/// Gives its GPU memory back. Do not draw the scene again with an `Air` of it. The scene stays, and it keeps its copy of the depth and its pass
+/// after TAA for the next `Effects`.
+pub fn Effects.close(move e: Effects, mut gpu: nullblood.gfx.Gpu) {
+    for t in [e.cells.texture, e.files, e.blank, e.weather.tops] { gpu.destroy_texture(t) }
+    gpu.destroy_buffer(e.weather.falls)
+    e.order.close(mut gpu)
+}
+
+/// The part of all things that this device and this player want.
+fn share_of(gpu: nullblood.gfx.Gpu) -> f32 { gpu.graphics.effects * gpu.graphics.live.effects * (0.4 + 0.6 * gpu.motion) }
 
 fn air_code(deep: bool) -> str {
-    let code = AIR_CODE.replace("BEHIND", if deep { "behind(v.world, deep, v.edge.y)" } else { "1" }).replace("LETTER_STEP", "2.2727")
+    let code = "$CHIP_CODE$AIR_CODE".replace("BEHIND", if deep { "behind(v.world, deep, v.edge.y)" } else { "1" }).replace("LETTER_STEP", "2.2727")
     if deep { "$SOFT_DEPTH$code" } else { code }
 }
 
 priv fn Effects.bind(mut e: Effects, mut gpu: nullblood.gfx.Gpu) {
     e.group = gpu.bind_group("effects", e.layout, [
-        nullblood.gfx.Bind.view(0, e.cells), nullblood.gfx.Bind.sampler(1, e.sampler), nullblood.gfx.Bind.view(2, e.files_view), nullblood.gfx.Bind.view(3, e.letters)
+        nullblood.gfx.Bind.view(0, e.cells.view), nullblood.gfx.Bind.sampler(1, e.sampler), nullblood.gfx.Bind.view(2, e.files_view), nullblood.gfx.Bind.view(3, e.letters)
         nullblood.gfx.Bind.buffer(4, e.weather.falls, 0, FALL_BYTES), nullblood.gfx.Bind.view(5, e.weather.tops_view)
+        nullblood.gfx.Bind.buffer(6, e.order.quads, 0, e.order.room.to_u64() * QUAD * 4)
     ])
 }
 
@@ -102,62 +110,30 @@ pub fn Effects.picture(mut e: Effects, mut gpu: nullblood.gfx.Gpu, file: str, co
 
 /// Starts a frame. `seconds` can stop. When it goes back, all old things go away. `wind` is in meters for each second.
 pub fn Effects.begin(mut e: Effects, s: nullblood.r3d.Scene, seconds: f32, wind: math.Vec3 = math.Vec3.ZERO) {
-    // At the start of a pause the time between two ticks can go back a little. That is not a new run.
-    let seconds = if seconds < e.now && seconds > e.now - 0.05 { e.now } else { seconds }
-    // After a jump the sources start again as if they had burned all the time.
-    if seconds < e.now || seconds > e.now + 1.0 || !e.started {
-        e.crowds.clear()
+    let (now, jump) = e.calls.begin(seconds, wind)
+    if jump {
         e.tails.clear()
-        e.last = LONG_AGO
         e.blown = math.Vec3.ZERO
-        e.started = true
     } else {
-        e.last = e.now
-        let step = seconds - e.now
-        e.blown = e.blown.add(wind.scale(step))
-        for c in mut e.crowds { c.push(wind, step) }
-        e.tails.retain({ t => t.at.is_empty() || seconds - t.at[t.at.len() - 1].1 < t.ribbon.life })
+        e.blown = e.blown.add(wind.scale(now - e.now))
+        e.tails.retain({ t => t.at.is_empty() || now - t.at[t.at.len() - 1].1 < t.ribbon.life })
     }
-    e.now = seconds
-    e.wind = wind
-    e.calls = 0
-    let (right, up, ahead) = s.axes()
+    e.now = now
+    let (right, up, _) = s.axes()
     e.eye = Eye { at: s.camera.eye, right, up }
     e.heap.words.clear()
-    e.heap.far.clear()
+    e.heap.asked = 0
+    e.order.pool.pulls.clear()
+    e.order.pool.solids.clear()
     e.heap.eye = s.camera.eye
-    e.heap.ahead = ahead
     e.weather.list.clear()
-    e.crowds.retain({ c => c.end() > seconds })
 }
 
 /// Your own kind of thing, `rate` for each second at quality 2. Call it in each frame while the source runs.
-pub fn Effects.flow(mut e: Effects, puff: Puff, source: Source, rate: f32) {
-    let salt = e.salt()
-    let rate = rate * e.share
-    if rate <= 0.0 { return }
-    let part = (salt % 97).to_f64() / 97.0
-    let start = std.f32.max(e.last, e.now - puff.life * (1.0 + puff.vary))
-    // The number of each thing since the time 0.
-    let (from, to) = ((start.to_f64() * rate.to_f64() + part).floor() + 1.0, (e.now.to_f64() * rate.to_f64() + part).floor())
-    if to < from { return }
-    let count = std.num.min(to - from + 1.0, 2000.0)
-    let first = to - count + 1.0
-    e.crowds.push(Crowd { puff, source, seed: salt.wrapping_mul(1000).wrapping_add((first + 100000.0).to_u32()), start: ((first - part) / rate.to_f64()).to_f32(), rate, count: count.to_u32(), made: e.now, wind: e.wind })
-}
+pub fn Effects.flow(mut e: Effects, puff: Puff, source: Source, rate: f32) { e.calls.flow(puff, source, rate) }
 
 /// Your own kind of thing, `count` at one time.
-pub fn Effects.burst(mut e: Effects, puff: Puff, source: Source, count: u32) {
-    let salt = e.salt()
-    let count = (count.to_f32() * e.share).ceil().to_u32()
-    e.crowds.push(Crowd { puff, source, seed: salt.wrapping_mul(1000).wrapping_add((e.now * 240.0).to_u32().wrapping_mul(31)), start: e.now, rate: 0.0, count, made: e.now, wind: e.wind })
-}
-
-/// Another number for each call of a frame, and the same one in the next frame.
-priv fn Effects.salt(mut e: Effects) -> u32 {
-    e.calls += 1
-    (e.calls - 1).wrapping_mul(7919)
-}
+pub fn Effects.burst(mut e: Effects, puff: Puff, source: Source, count: u32) { e.calls.burst(puff, source, count) }
 
 /// A picture in the world that looks at the camera.
 @derive(Copy)
@@ -228,28 +204,30 @@ pub fn Effects.words(mut e: Effects, mut gpu: nullblood.gfx.Gpu, mut c: nullbloo
     }
 }
 
-/// What draws the effects of this frame.
+/// What draws the effects of this frame. `count` is the number of the things with a place in the list. `lost` had no room.
 @derive(Copy)
-pub struct Air { pipeline: nullblood.gfx.RenderPipeline, falling: nullblood.gfx.RenderPipeline, group: nullblood.gfx.BindGroup, quads: nullblood.gfx.Buffer, count: u32, falls: [u32; 3] }
+pub struct Air { pipeline: nullblood.gfx.RenderPipeline, falling: nullblood.gfx.RenderPipeline, group: nullblood.gfx.BindGroup, sorting: Sorting, count: u32, lost: u32, falls: [u32; 3] }
 
-/// Ends the list of this frame and sends it. Call it before the scene draws.
+/// Ends the list of this frame and sends it. Call it one time before the scene draws, and draw the scene one time with it.
 pub fn Effects.ready(mut e: Effects, mut gpu: nullblood.gfx.Gpu, mut s: nullblood.r3d.Scene) -> Air {
-    e.share = share_of(gpu)
+    e.calls.share = share_of(gpu)
     for t in e.tails { t.draw(e.now, mut e.heap) }
-    for c in e.crowds { c.draw(e.now, e.eye, mut e.heap) }
-    e.heap.upload(mut gpu, e.quads)
-    let falls = e.weather.send(mut gpu, mut s, e.layout, e.eye.at, e.now, e.wind, e.blown, e.share)
-    Air { pipeline: e.pipeline, falling: e.weather.pipeline, group: e.group, quads: e.quads, count: e.heap.far.len().to_u32(), falls }
+    if e.calls.lost > 0 && e.calls.pool == 0 { gpu.stop("fx: a `Puff` with `noise`, `whirl`, `pulled`, `hits` or `child` needs room. Give `Effects.open` a `pool`, for example 16384.") }
+    let asked = e.heap.asked.saturating_add(e.calls.things())
+    let count = e.order.send(mut gpu, e.heap.words, mut e.calls, e.weather.tops_view, e.weather.corner)
+    gpu.lens.particles = [count, e.order.room, (asked - count).saturating_add(e.calls.lost)]
+    let falls = e.weather.send(mut gpu, mut s, e.layout, e.eye.at, e.now, e.calls.wind, e.blown, e.calls.share)
+    Air { pipeline: e.pipeline, falling: e.weather.pipeline, group: e.group, sorting: e.order.sorting(e.calls), count, lost: (asked - count).saturating_add(e.calls.lost), falls }
 }
 
 /// The part of `Scene.draw_extra`.
 pub fn Air.part(a: Air, mut gpu: nullblood.gfx.Gpu, moment: nullblood.r3d.Moment) {
+    if moment is .Bend { a.sorting.run(mut gpu, a.count) }
     if !(moment is .Over) { return }
     gpu.bind(2, a.group)
     if a.count > 0 {
         gpu.use_render(a.pipeline)
-        gpu.vertex_buffer(0, a.quads)
-        gpu.draw(6, a.count)
+        a.sorting.draw(mut gpu, a.count)
     }
     for i in 0u32..3 {
         if a.falls[i.to_u64()] == 0 { continue }

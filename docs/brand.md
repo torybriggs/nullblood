@@ -135,6 +135,20 @@ A clever last line. Long dashes. Text that says how honest it is. Words such as 
 - Say "a modern iPhone", not the model.
 - Use they/them for people.
 
+## Names of the large systems
+
+Two systems have a name of their own, because a visitor can remember them and a page can show them. Both come from the idea of the brand: blood, gold, a label.
+
+| Name | What it is | Why this name |
+| --- | --- | --- |
+| **Platelet** | The particle system | Platelets are the smallest cells in blood, and one small drop has some hundred thousand of them |
+| **Tincture** | Shaders and special effects | In heraldry, a tincture is what covers a shield: a color, a metal such as gold, or a pattern. It is also a small bottle with a label |
+
+- The first time on each page, say what it is: "Platelet, the particle system". A heading with the name alone says nothing to a new visitor.
+- The names are for people: the site, the README and the headings of the guide. The code keeps its plain words (`nullblood.fx`, `Puff`, `look`), and a search for "particles" or "shader" must find the guide.
+- No other part gets a name without a reason of the same weight. If each part has a name, no name helps.
+- The rules for words and pictures of this page apply: no blood that drips, and each number has a source and its machine.
+
 ## Do not
 
 - Do not fill the sign with one color, turn it, or close the cut.

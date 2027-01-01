@@ -1,0 +1,394 @@
+/// The calls of `flow` and `burst`: which things are in the air, since when, and in which wind. It has no camera and no GPU, so 2D and 3D
+/// use the same one. `pack` gives the records that `MOTION_CODE` reads.
+namespace nullblood.fx
+
+/// Births further apart than this in a changing wind are not in one crowd: between its first and its last birth the wind is a line.
+priv const JOINT: f64 = 0.1
+/// A source that moves on a line is one crowd, until it is so far from the line, in the size of the source. A jump of `FAR` is not a movement.
+priv const NEAR: f32 = 0.05
+priv const FAR: f32 = 10.0
+priv const NEVER: f64 = -1000000000.0
+/// The floats of a `Kind` and of a `Crowd` in the buffer.
+const KIND: u64 = 52
+const CROWD: u64 = 44
+/// One buffer has room for these on each device.
+const MOST_CROWDS: u64 = 65536
+
+/// The steps of the things with state for each second, and the most in one frame. After a slow frame the steps are longer.
+const BEAT: f64 = 60.0
+const STEPS: u32 = 4
+/// The seconds of births that one crowd with state has room for.
+priv const BLOCK: f32 = 0.5
+
+/// A place in f64: the way of the wind is exact after hours.
+@derive(Copy)
+struct Far { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+fn Far.add(a: Far, b: math.Vec3) -> Far { Far { x: a.x + b.x.to_f64(), y: a.y + b.y.to_f64(), z: a.z + b.z.to_f64() } }
+fn Far.sub(a: Far, b: Far) -> math.Vec3 { math.Vec3.new((a.x - b.x).to_f32(), (a.y - b.y).to_f32(), (a.z - b.z).to_f32()) }
+
+/// The air at one time, for one kind: the way that it took an old thing since the start, and the speed that it gives.
+@derive(Copy)
+struct Gust { way: Far = Far {}, speed: math.Vec3 = math.Vec3.ZERO }
+
+fn Gust.mix(a: Gust, b: Gust, part: f32) -> Gust { Gust { way: a.way.add(b.way.sub(a.way).scale(part)), speed: a.speed.add(b.speed.sub(a.speed).scale(part)) } }
+
+/// A `Puff` in use, and the air as such a thing feels it: the drag pulls each thing to the speed of the wind.
+@derive(Copy)
+struct Kind {
+    puff: Puff
+    air: Gust
+    /// At the last frame.
+    old: Gust
+    /// `air.speed` does not change since this time.
+    calm: f64 = NEVER
+    /// How many crowds have this kind. With none, a new puff can take its place.
+    crowds: u32 = 0
+}
+
+fn Puff.pull(p: Puff) -> f32 { std.f32.max(p.drag, 0.05) }
+
+/// A new kind starts in a wind that was always as it is now.
+fn Kind.new(puff: Puff, wind: math.Vec3) -> Kind {
+    let air = Gust { speed: wind.scale(puff.drift) }
+    Kind { puff, air, old: air }
+}
+
+/// The wind of the `step` seconds until `now`.
+priv fn Kind.push(mut k: Kind, wind: math.Vec3, step: f32, now: f64) {
+    let drag = k.puff.pull()
+    let to = wind.scale(k.puff.drift)
+    let rest = k.air.speed.sub(to)
+    let keep = (0.0 - drag * step).exp()
+    k.old = k.air
+    k.air.way = k.air.way.add(to.scale(step).add(rest.scale((1.0 - keep) / drag)))
+    // `length` and `lerp` of the library are right for very large numbers too, and that is 5 KB of code.
+    let blows = rest.length_sq() > 0.00000025
+    if blows { k.calm = now }
+    k.air.speed = if blows { to.add(rest.scale(keep)) } else { to }
+}
+
+/// The air at the time `then`, which is in a calm or after the last frame.
+priv fn Kind.at(k: Kind, then: f64, last: f64, now: f64) -> Gust {
+    if then >= k.calm { return Gust { way: k.air.way.add(k.air.speed.scale((then - now).to_f32())), speed: k.air.speed } }
+    k.old.mix(k.air, ((then - last) / (now - last)).to_f32())
+}
+
+/// Things of one source that were born together, or one after the other with `rate` for each second.
+@derive(Copy)
+struct Crowd {
+    /// `at` is its place at the time `end`.
+    source: Source
+    /// How fast the source moves, so a trail has no holes, and its true place at the time `end`.
+    slide: math.Vec3 = math.Vec3.ZERO
+    real: math.Vec3
+    kind: u32
+    /// The number of its call in the frame, and of its first thing since the time 0.
+    call: u32
+    first: f64 = 0.0
+    count: u32
+    /// Things for each second, or 0 for one birth.
+    rate: f32 = 0.0
+    /// The time of the first birth and of the last call that added to it, and the air then.
+    start: f64
+    end: f64
+    from: Gust
+    to: Gust
+    /// With state: the place of its first thing in the pool, counted from the start, and the things that it has room for.
+    pool: u64 = 0
+    room: u32 = 0
+    /// Its things at the newest step. The state of the later ones is that of an old owner.
+    seen: u32 = 0
+    young: [Young; 2] = [Young {}; 2]
+}
+
+/// The children of each thing of a crowd. `each` is 0 with no child.
+@derive(Copy)
+struct Young { kind: u32 = 0, each: u32 = 0, share: f32 = 0.0 }
+
+/// The places in the pool for one thing with all its children.
+fn Crowd.family(c: Crowd) -> u32 { c.young[1].each.saturating_add(1).saturating_mul(c.young[0].each).saturating_add(1) }
+
+/// The things of one call have numbers in a row, and the next call is far away.
+@overflow(wrap)
+fn Crowd.seed(c: Crowd) -> u32 { c.call * 7919000 + (c.first + 100000.0).to_u64().to_u32() }
+
+fn Crowd.gap(c: Crowd) -> f64 { if c.rate > 0.0 { 1.0 / c.rate.to_f64() } else { 0.0 } }
+
+/// Takes away the things that are too old.
+priv fn Crowd.trim(mut c: Crowd, life: f64, now: f64) {
+    if c.rate <= 0.0 {
+        if now - c.start >= life { c.count = 0 }
+        return
+    }
+    let gone = std.num.min(((now - c.start - life) * c.rate.to_f64()).floor() + 1.0, c.count.to_f64())
+    if gone <= 0.0 { return }
+    let part = std.num.min(gone * c.gap() / std.num.max(c.end - c.start, 0.000001), 1.0).to_f32()
+    c.from = c.from.mix(c.to, part)
+    c.start += gone * c.gap()
+    c.first += gone
+    c.count -= gone.to_u32()
+}
+
+struct Calls {
+    now: f64 = 0.0
+    /// The time of the last frame. `NEVER`: there was none.
+    last: f64 = NEVER
+    wind: math.Vec3 = math.Vec3.ZERO
+    /// The part of all things that shows: fewer on a small device, and for a player who wants less motion.
+    share: f32 = 1.0
+    /// `Source.size` also multiplies a `lift` below 0: 2D, where it is the canvas units of a meter.
+    scaled: bool = false
+    /// The number of calls in this frame, so that each source has its own random numbers.
+    count: u32 = 0
+    kinds: Vec<Kind> = []
+    crowds: Vec<Crowd> = []
+    /// The newest crowd of each call, plus 1.
+    heads: Vec<u32> = []
+    /// The room for things with state, the next free place counted from the start, and the things of this frame that found none.
+    pool: u32 = 0
+    next: u64 = 1
+    lost: u32 = 0
+    /// The puffs of children.
+    children: Vec<Puff> = []
+    /// The time of the newest step in steps, and its number. The number never goes back in one run of the module, so old state does not count.
+    beat: f64 = 0.0
+    clock: u32 = 1
+}
+
+/// Starts a frame. The answer is the time that counts, and true after a jump: then all old things are gone.
+fn Calls.begin(mut e: Calls, seconds: f32, wind: math.Vec3) -> (f32, bool) {
+    let now = seconds.to_f64()
+    // At the start of a pause the time between two ticks can go back a little. That is not a new run.
+    if now < e.now && now > e.now - 0.05 { now = e.now }
+    // After a jump the sources start again as if they had burned all the time.
+    let jump = now < e.now || now > e.now + 1.0 || e.last == NEVER
+    if jump {
+        e.crowds.clear()
+        e.kinds.clear()
+        // The first frame has no frame before it, and the second one has.
+        e.last = NEVER * 0.5
+        e.next = 1
+        e.beat = (now * BEAT + 0.01).floor()
+        e.clock += 2
+    } else {
+        e.last = e.now
+        for k in mut e.kinds {
+            k.push(wind, (now - e.now).to_f32(), now)
+            k.crowds = 0
+        }
+    }
+    e.now = now
+    e.wind = wind
+    e.count = 0
+    e.lost = 0
+    for h in mut e.heads { h = 0 }
+    for c in mut e.crowds {
+        let life = e.kinds[c.kind.to_u64()].puff.most()
+        if c.room == 0 {
+            c.trim(life, now)
+            continue
+        }
+        // The places of a family are free when its last child is gone.
+        for y in c.young { if y.each > 0 { life += e.kinds[y.kind.to_u64()].puff.most() } }
+        if now - c.end > life + 0.1 { c.count = 0 }
+    }
+    e.crowds.retain({ c => c.count > 0 })
+    for i in 0..e.crowds.len() {
+        let c = e.crowds[i]
+        e.kinds[c.kind.to_u64()].crowds += 1
+        for y in c.young { if y.each > 0 { e.kinds[y.kind.to_u64()].crowds += 1 } }
+        if c.rate > 0.0 && c.call.to_u64() < e.heads.len() { e.heads[c.call.to_u64()] = i.to_u32() + 1 }
+    }
+    (now.to_f32(), jump)
+}
+
+/// The number of a puff. A game has few kinds, and most calls find theirs in the crowd before.
+priv fn Calls.kind(mut e: Calls, puff: Puff, near: u32) -> u32 {
+    if near.to_u64() < e.kinds.len() && e.kinds[near.to_u64()].puff == puff { return near }
+    let free: Option<u64> = .None
+    for i in 0..e.kinds.len() {
+        if e.kinds[i].puff == puff { return i.to_u32() }
+        if e.kinds[i].crowds == 0 { free = .Some(i) }
+    }
+    let new = Kind.new(puff, e.wind)
+    if free is .Some(i) {
+        e.kinds[i] = new
+        return i.to_u32()
+    }
+    e.kinds.push(new)
+    e.kinds.len().to_u32() - 1
+}
+
+/// `rate` for each second at quality 2, in each frame while the source runs.
+fn Calls.flow(mut e: Calls, puff: Puff, source: Source, rate: f32) {
+    let call = e.call()
+    let rate = rate * e.share
+    if rate <= 0.0 { return }
+    let head = e.heads[call.to_u64()].to_u64()
+    let kind = e.kind(puff, if head > 0 { e.crowds[head - 1].kind } else { 0 })
+    let part = (call * 61 % 97).to_f64() / 97.0
+    let fast = rate.to_f64()
+    let lives = puff.lives()
+    // A thing with state has no past. After a slow frame, one that is already old can still make children.
+    let start = if !lives { std.num.max(e.last, e.now - puff.most()) } else if e.last < 0.0 { e.now } else { e.last }
+    // The number of each thing since the time 0.
+    let (first, last) = ((start * fast + part).floor() + 1.0, (e.now * fast + part).floor())
+    if last < first { return }
+    let count = (last - first + 1.0).to_u32()
+    let k = e.kinds[kind.to_u64()]
+    let slide = math.Vec3.ZERO
+    if head > 0 && e.crowds[head - 1].first + e.crowds[head - 1].count.to_f64() == first {
+        let c = e.crowds[head - 1]
+        let step = (e.now - c.end).to_f32()
+        let at = c.source.at.add(c.slide.scale(step))
+        let same = c.kind == kind && c.rate == rate && Source { at: source.at, ..c.source } == source && at.distance_sq(source.at) <= (source.size * NEAR) * (source.size * NEAR)
+        if same && (if lives { c.count + count <= c.room } else { e.now - c.start <= JOINT || c.start >= k.calm }) {
+            e.crowds[head - 1] = Crowd { source: Source { at, ..source }, real: source.at, count: c.count + count, end: e.now, to: k.air, ..c }
+            return
+        }
+        let way = source.at.sub(c.real)
+        if step > 0.0 && way.length_sq() < (source.size * FAR) * (source.size * FAR) { slide = way.scale(1.0 / step) }
+    }
+    let born = (first - part) / fast
+    e.kinds[kind.to_u64()].crowds += 1
+    let c = Crowd { source, slide, real: source.at, kind, call, first, count, rate, start: born, end: e.now, from: k.at(born, e.last, e.now), to: k.air }
+    if lives && !e.settle(mut c, puff, std.num.max(count, (rate * BLOCK).ceil().to_u32())) { return }
+    e.crowds.push(c)
+    e.heads[call.to_u64()] = e.crowds.len().to_u32()
+}
+
+/// `count` at one time.
+fn Calls.burst(mut e: Calls, puff: Puff, source: Source, count: u32) {
+    let call = e.call()
+    let count = (count.to_f32() * e.share).ceil().to_u32()
+    if count == 0 { return }
+    let kind = e.kind(puff, 0)
+    let k = e.kinds[kind.to_u64()]
+    e.kinds[kind.to_u64()].crowds += 1
+    // Two bursts of one call at two times are not equal.
+    let c = Crowd { source, real: source.at, kind, call, first: (e.now * 240.0).floor() * 31.0, count, start: e.now, end: e.now, from: k.air, to: k.air }
+    if puff.lives() && !e.settle(mut c, puff, count) { return }
+    e.crowds.push(c)
+}
+
+/// Gives a crowd its block in the pool, for `room` things and all their children. The pool is a ring: the oldest crowd that lives ends the
+/// free part. So nothing on the GPU asks for a place, and each run gives the same ones. False: there is no room, also not for a part.
+priv fn Calls.settle(mut e: Calls, mut c: Crowd, puff: Puff, room: u32) -> bool {
+    // `Effects.ready` and `Flat.draw` stop the game then. A `Flat` does not know the children.
+    if e.pool == 0 {
+        e.lost = e.lost.saturating_add(c.count)
+        return false
+    }
+    let child = puff.child
+    for i in 0u64..2 {
+        if child.count == 0 { break }
+        let young = e.children[child.kind.to_u64()]
+        let kind = e.kind(young, 0)
+        e.kinds[kind.to_u64()].crowds += 1
+        c.young[i] = Young { kind, each: child.count, share: child.speed }
+        child = young.child
+    }
+    let first = e.next
+    for old in e.crowds { if old.room > 0 && old.pool < first { first = old.pool } }
+    let free = e.pool.to_u64() - (e.next - first)
+    c.room = std.num.min(room.to_u64(), free / c.family().to_u64()).to_u32()
+    if c.room < c.count {
+        e.lost = e.lost.saturating_add((c.count - c.room).saturating_mul(c.family()))
+        c.count = c.room
+    }
+    c.pool = e.next
+    e.next += c.room.to_u64() * c.family().to_u64()
+    c.count > 0
+}
+
+/// The number of a child. An equal puff has the same one.
+fn Calls.child(mut e: Calls, puff: Puff) -> u32 {
+    for i in 0..e.children.len() { if e.children[i] == puff { return i.to_u32() } }
+    e.children.push(puff)
+    e.children.len().to_u32() - 1
+}
+
+/// Another number for each call of a frame, and the same one in the next frame.
+priv fn Calls.call(mut e: Calls) -> u32 {
+    if e.heads.len() <= e.count.to_u64() { e.heads.push(0) }
+    e.count += 1
+    e.count - 1
+}
+
+/// All things of now, with those that are not born or too old by a part of their life.
+fn Calls.things(e: Calls) -> u32 {
+    let n: u32 = 0
+    for c in e.crowds { n = n.saturating_add(c.count.saturating_mul(c.family())) }
+    n
+}
+
+/// The things with state. They are the last ones in the list, and the others leave room for them: one that misses a step is lost.
+fn Calls.living(e: Calls) -> u32 {
+    let n: u32 = 0
+    for c in e.crowds { if c.room > 0 { n = n.saturating_add(c.count.saturating_mul(c.family())) } }
+    n
+}
+
+/// Writes the kinds and the crowds. The first thing gets the number `slot`. First come the crowds with no state, in the order of their birth, and
+/// then those with state, each one with its children behind it. The answer is the
+/// number after the last thing, `most` or less: the newest things have no room.
+fn Calls.pack(e: Calls, slot: u32, mut kinds: Vec<f32>, mut crowds: Vec<f32>, most: u32 = 0xffffffff) -> u32 {
+    kinds.clear()
+    crowds.clear()
+    for k in e.kinds { k.pack(mut kinds) }
+    let slot = slot
+    let old: u64 = 0
+    for c in e.crowds { if c.room > 0 { old += 3 } }
+    for lives in [false, true] {
+        let (most, records) = if lives { (most, MOST_CROWDS) } else { (most.saturating_sub(e.living()), MOST_CROWDS.saturating_sub(old)) }
+        for c in e.crowds {
+            if (c.room > 0) != lives { continue }
+            let (count, seen, pool, parent, block) = (c.count, c.seen, c.pool, 0u64, c.room.to_u64())
+            for i in 0u64..3 {
+                if slot >= most || crowds.len() >= CROWD * records { break }
+                let y = if i > 0 { c.young[i - 1] } else { Young { kind: c.kind, each: 1 } }
+                if y.each == 0 { break }
+                count *= y.each
+                seen *= y.each
+                block *= y.each.to_u64()
+                let ring = std.num.max(e.pool.to_u64(), 1)
+                let state = if lives { [(pool % ring).to_u32() + 1, (parent % ring).to_u32(), y.each, i.to_u32()] } else { [0u32, 0, 0, 0] }
+                Crowd { kind: y.kind, count, seen, ..c }.pack(e.kinds[y.kind.to_u64()], slot, e.now, e.scaled, state, y.share, mut crowds)
+                slot = std.num.min(slot.saturating_add(count), most)
+                parent = pool
+                pool += block
+            }
+        }
+    }
+    slot
+}
+
+/// The names and the order are in `MOTION_CODE`.
+priv fn Kind.pack(k: Kind, mut out: Vec<f32>) {
+    let (p, c, s, g, l) = (k.puff, k.puff.cell, k.puff.size, k.air.speed, k.puff.color)
+    for x in [
+        c.page.to_f32(), c.frames.to_f32(), c.columns.to_f32(), c.rows.to_f32(), p.life, p.vary, p.speed, p.wide
+        p.pull(), p.swirl, p.bounce, p.spin, p.lean, p.streak, p.soft, if p.flat { 1.0 } else { 0.0 }
+        s[0], s[1], s[2], std.f32.clamp(p.peak, 0.001, 0.999), p.shine, p.lit, p.blink, if p.still || p.cell.solid() { 1.0 } else { 0.0 }
+        g.x, g.y, g.z, p.tumble, l[0].x, l[0].y, l[0].z, l[0].w, l[1].x, l[1].y, l[1].z, l[1].w, l[2].x, l[2].y, l[2].z, l[2].w
+        p.noise, std.f32.max(p.grain, 0.001), p.whirl, p.pulled
+        match p.hits { .Through => 0.0f32, .Jump => 1.0, .Stay => 2.0, .End => 3.0 }, p.grip
+        if p.child.count == 0 { 0.0 } else if p.child.hit { 2.0 } else { 1.0 }, 0.0, 0.0, 0.0, 0.0, 0.0
+    ] { out.push(x) }
+}
+
+/// The lift of a thing of this source.
+fn Puff.rise(p: Puff, size: f32, scaled: bool) -> f32 { p.lift * if p.lift > 0.0 || scaled { size } else { 1.0 } }
+
+priv fn Crowd.pack(c: Crowd, k: Kind, slot: u32, now: f64, scaled: bool, state: [u32; 4], share: f32, mut out: Vec<f32>) {
+    let (s, w) = (c.source, c.source.way.normalize_or_zero())
+    let (b, e, g, h) = (k.air.way.sub(c.from.way), k.air.way.sub(c.to.way), c.from.speed, c.to.speed)
+    for x in [
+        s.at.x, s.at.y, s.at.z, s.size, w.x, w.y, w.z, s.floor
+        s.reach.x, s.reach.y, s.reach.z, (now - c.start).to_f32(), s.tint.x, s.tint.y, s.tint.z, c.gap().to_f32()
+        std.f32.from_bits(c.kind), std.f32.from_bits(c.seed().wrapping_add(state[3].wrapping_mul(2654435769))), std.f32.from_bits(slot), std.f32.from_bits(c.count)
+        b.x, b.y, b.z, (c.end - c.start).to_f32(), e.x, e.y, e.z, k.puff.rise(s.size, scaled), g.x, g.y, g.z, share, h.x, h.y, h.z, 0.0
+        c.slide.x, c.slide.y, c.slide.z, c.seen.to_f32()
+    ] { out.push(x) }
+    for x in state { out.push(std.f32.from_bits(x)) }
+}

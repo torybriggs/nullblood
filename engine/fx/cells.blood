@@ -1,4 +1,4 @@
-/// The baked pictures of the effects: a layer of 128 x 128 for each. Red is brightness (the heat of a flame), green and blue are the slope
+/// The baked pictures of the effects, made in code at the start: one layer for each. Red is brightness (the heat of a flame), green and blue are the slope
 /// of the surface to the right and up, and alpha is what it covers.
 namespace nullblood.fx
 
@@ -14,36 +14,56 @@ pub const LONG_LEAF: Cell = Cell { page: 7 }
 /// Flip-books: a cloud of smoke that breaks up, and a flame.
 pub const SMOKE: Cell = Cell { page: 8, frames: 16 }
 pub const FLAME: Cell = Cell { page: 24, frames: 16 }
-priv const CELLS: u32 = 40
+/// A flip-book of a ball of fire that gets cold and dark. For 3D only.
+pub const BALL: Cell = Cell { page: 40, frames: 16 }
+/// A flip-book of water that jumps up and breaks into drops. For 3D only.
+pub const SPRAY: Cell = Cell { page: 56, frames: 8 }
+/// A line with a hot head and a thin tail, for a thing with `streak`. For 3D only.
+pub const STREAK: Cell = Cell { page: 64 }
 
-fn paint_cells(mut gpu: nullblood.gfx.Gpu) -> nullblood.gfx.TextureView {
-    let (side, levels): (u32, u32) = (128, 6)
+/// The pictures that a game needs: `more` is the shader code of the pages from 8 up, and `pages` is the number of all pages.
+struct Book { more: str, pages: u32, side: u32, levels: u32 }
+
+/// A 2D game has small things: 40 pages in 3.5 MB.
+fn flat_book() -> Book { Book { more: FLAT_CELLS, pages: 40, side: 128, levels: 6 } }
+
+/// Near the camera a cloud of a 3D scene fills the picture. A phone has a quarter of the memory for it.
+fn solid_book(level: u32) -> Book { Book { more: SOLID_CELLS, pages: 65, side: if level < 2 { 128 } else { 256 }, levels: if level < 2 { 6 } else { 7 } } }
+
+/// The pages of a book. The texture is there so that `close` can destroy it.
+@derive(Copy)
+struct Cells { texture: nullblood.gfx.Texture, view: nullblood.gfx.TextureView }
+
+fn paint_cells(mut gpu: nullblood.gfx.Gpu, book: Book) -> Cells {
     let texture = gpu.texture(nullblood.gfx.TextureDesc {
-        label: "effects", size: nullblood.gfx.Extent { width: side, height: side, depth_or_array_layers: CELLS }, format: "rgba8unorm", mip_level_count: levels
+        label: "effects", size: nullblood.gfx.Extent { width: book.side, height: book.side, depth_or_array_layers: book.pages }, format: "rgba8unorm", mip_level_count: book.levels
         usage: nullblood.gfx.TEXTURE_BINDING | nullblood.gfx.TEXTURE_TARGET
     })
-    let module = gpu.shader("effects", CELL_CODE.clone())
-    let pipeline = gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
-        label: "effects", layout: gpu.pipeline_layout([]), vertex: nullblood.gfx.VertexState { module }
-        fragment: .Some(nullblood.gfx.FragmentState { module, targets: [nullblood.gfx.Target { format: "rgba8unorm" }] })
-    })
-    let mips = nullblood.gfx.Mips.open(mut gpu, "rgba8unorm")
-    for layer in 0..CELLS {
-        let to = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d", mip_level_count: .Some(1), base_array_layer: layer, array_layer_count: .Some(1) })
-        gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "effects", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }))
-        gpu.use_render(pipeline)
-        gpu.draw(3, 1, 0, layer)
-        gpu.end()
-        mips.fill(mut gpu, texture, levels, layer)
+    let module = gpu.shader("effects", "${book.more}$CELL_CODE")
+    let plain = gpu.pipeline_layout([])
+    let pipeline = nullblood.r2d.shape_pipeline(mut gpu, plain, module, "rgba8unorm", "vs", "fs", false)
+    // The shader draws the smaller levels too, so a 2D game does not need the code of `Mips`.
+    for page in 0..book.pages {
+        for level in 0..book.levels {
+            let to = gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d", base_mip_level: level, mip_level_count: .Some(1), base_array_layer: page, array_layer_count: .Some(1) })
+            gpu.begin(gpu.pass(nullblood.gfx.PassDesc { label: "effects", color_attachments: [nullblood.gfx.ColorAttachment { view: to }] }))
+            gpu.use_render(pipeline)
+            gpu.draw(3, 1, 0, page + level * 256)
+            gpu.end()
+        }
     }
-    gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" })
+    Cells { texture, view: gpu.view(nullblood.gfx.ViewDesc { texture, dimension: "2d-array" }) }
 }
 
+// The comments are out of the shader text, because a game downloads that text.
+// A smaller level takes 4 points for each pixel. The soft pages (from `SOFT_PAGES` to 63) cost more, and one point is enough for them.
+// `lumps` makes round lumps with dark creases. `POINTS` are the points of a maple leaf from its middle: the angle and the length.
+// Each picture is empty at its border, so that no cell shows its square. A drop has the sky at its foot, because a drop turns the picture over.
 const CELL_CODE: str = r"
-struct Varying { @builtin(position) clip: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) page: u32 }
-@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) page: u32) -> Varying {
+struct Varying { @builtin(position) clip: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) id: u32 }
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Varying {
     let uv = vec2f(f32((i << 1) & 2), f32(i & 2));
-    return Varying(vec4f(uv * 2 - 1, 0, 1), uv * 2 - 1, page);
+    return Varying(vec4f(uv * 2 - 1, 0, 1), uv * 2 - 1, id);
 }
 fn hash(p: vec3f) -> f32 {
     var q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
@@ -58,7 +78,6 @@ fn noise(p: vec3f) -> f32 {
     let b = mix(mix(hash(i + vec3f(0, 0, 1)), hash(i + vec3f(1, 0, 1)), u.x), mix(hash(i + vec3f(0, 1, 1)), hash(i + vec3f(1, 1, 1)), u.x), u.y);
     return mix(a, b, u.z);
 }
-/// Round lumps with dark creases, as a cloud has.
 fn lumps(p: vec3f) -> f32 {
     var sum = 0.0;
     var size = 0.55;
@@ -70,52 +89,51 @@ fn lumps(p: vec3f) -> f32 {
     }
     return sum;
 }
-/// How deep a place is in the cloud. Below 0 it is outside. `t` is the age from 0 to 1.
-fn cloud(p: vec2f, t: f32) -> f32 {
-    let far = length(p);
-    let q = vec3f(p * (1.75 - 0.35 * t), 4.3 + t * 1.5) + 0.35 * vec3f(noise(vec3f(p * 2, t * 1.4)), noise(vec3f(p.yx * 2 + 9, t * 1.4)), 0);
-    return 0.86 - 1.02 * far + 1.05 * (lumps(q) - 0.27) - 0.42 * t * noise(vec3f(p * 3.5, 9 + t * 2));
-}
-/// The five points of a maple leaf from its middle: the angle and the length.
 const POINTS = array<vec2f, 5>(vec2f(0, 1), vec2f(0.85, 0.88), vec2f(-0.85, 0.88), vec2f(1.85, 0.6), vec2f(-1.85, 0.6));
 @fragment fn fs(v: Varying) -> @location(0) vec4f {
-    let p = v.p;
+    let pixel = dpdx(v.p.x) * 0.5;
+    let page = v.id & 255;
+    if (v.id < 256 || (page >= SOFT_PAGES && page < 64)) { return cell(page, v.p); }
+    var sum = vec4f();
+    for (var i = 0u; i < 4; i++) { sum += cell(page, v.p + (vec2f(f32(i & 1), f32(i >> 1)) - 0.5) * pixel); }
+    return sum / 4;
+}
+fn cell(page: u32, p: vec2f) -> vec4f {
     let far = length(p);
     let round = saturate(1 - far * far);
-    // It is empty at the border, so that no cell shows its square.
     let border = smoothstep(1.0, 0.9, max(abs(p.x), abs(p.y)));
-    if (v.page == 0) { return vec4f(round * round, p * 0.5 + 0.5, round * round * round); }
-    if (v.page == 1) {
+    if (page == 0) { return vec4f(round * round, p * 0.5 + 0.5, round * round * round); }
+    if (page == 1) {
         let thin = saturate(1 - abs(p.x) / max(1 - abs(p.y), 0.02));
         return vec4f(0.3 + 0.7 * thin, p.x * 0.5 + 0.5, 0.5, thin * thin * border);
     }
-    if (v.page == 2) {
-        let edge = smoothstep(0.95, 0.75, far);
-        let glint = smoothstep(0.35, 0.1, length(p - vec2f(-0.3, 0.4)));
-        return vec4f(max(glint, 0.35 + 0.4 * smoothstep(0.4, 0.9, far)), p * 0.5 + 0.5, edge * (0.35 + 0.65 * max(glint, smoothstep(0.3, 0.9, far))));
+    if (page == 2) {
+        let glint = smoothstep(0.3, 0.1, length(p - vec2f(-0.3, 0.4)));
+        let low = smoothstep(0.35, -0.75, p.y);
+        return vec4f(0.18 + 0.5 * low + glint, p * 0.5 + 0.5, smoothstep(0.98, 0.7, far) * saturate(0.16 + 0.5 * low + 0.3 * smoothstep(0.55, 0.85, far) + glint));
     }
-    if (v.page == 3) {
+    if (page == 3) {
         let wave = 0.045 * (noise(vec3f(normalize(p + 1e-4) * 3, 2)) - 0.5);
         let line = exp(-pow((far - 0.8 + wave) * 14, 2.0)) + 0.35 * exp(-pow((far - 0.55 + wave) * 14, 2.0));
         return vec4f(line, normalize(p + 1e-4) * 0.25 + 0.5, line * border);
     }
-    if (v.page == 4) {
+    if (page == 4) {
         let a = saturate(1 - abs(p.x)) * saturate(1 - abs(p.x * p.y) * 60 - 0.06 * far) * saturate(1 - abs(p.y));
         let core = pow(round, 14.0);
         let s = max(a * a, core);
         return vec4f(s, 0.5, 0.5, s * border);
     }
-    if (v.page == 5) {
+    if (page == 5) {
         let turn = atan2(p.y, p.x);
         let six = pow(abs(cos(turn * 3)), 6.0);
         let s = saturate((0.42 + 0.5 * six - far) * 3) * (0.65 + 0.35 * six);
         return vec4f(0.9, p * 0.3 + 0.5, s * border);
     }
-    if (v.page == 6 || v.page == 7) {
+    if (page == 6 || page == 7) {
         var wide: f32;
         var t: f32;
         var y: f32;
-        if (v.page == 7) {
+        if (page == 7) {
             t = (p.y + 0.85) / 1.7;
             y = p.x + 0.1 * sin(t * 3);
             wide = 0.34 * sin(3.1416 * pow(saturate(t), 0.8));
@@ -135,16 +153,28 @@ const POINTS = array<vec2f, 5>(vec2f(0, 1), vec2f(0.85, 0.88), vec2f(-0.85, 0.88
         let vein = 0.25 * smoothstep(0.05, 0.0, abs(y));
         return vec4f(0.62 + 0.25 * t - vein, 0.5 + clamp(y * 1.4, -0.4, 0.4), 0.5, inside);
     }
-    if (v.page < 24) {
-        let t = f32(v.page - 8) / 15;
+    return more(page, p, border);
+}
+"
+
+// Smoke and a flame that cost little.
+const FLAT_CELLS: str = r"
+const SOFT_PAGES = 99u;
+fn cloud(p: vec2f, t: f32) -> f32 {
+    let far = length(p);
+    let q = vec3f(p * (1.75 - 0.35 * t), 4.3 + t * 1.5) + 0.35 * vec3f(noise(vec3f(p * 2, t * 1.4)), noise(vec3f(p.yx * 2 + 9, t * 1.4)), 0);
+    return 0.86 - 1.02 * far + 1.05 * (lumps(q) - 0.27) - 0.42 * t * noise(vec3f(p * 3.5, 9 + t * 2));
+}
+fn more(page: u32, p: vec2f, border: f32) -> vec4f {
+    if (page < 24) {
+        let t = f32(page - 8) / 15;
         let d = cloud(p, t);
         let e = 0.03;
         let slope = vec2f(cloud(p + vec2f(e, 0), t) - d, cloud(p + vec2f(0, e), t) - d) / e;
         let a = smoothstep(0.0, 0.45, d - 0.06 * t) * border;
         return vec4f(saturate(0.45 + d * 0.75), clamp(-slope * 0.34 + p * 0.18, vec2f(-0.68), vec2f(0.68)) * 0.72 + 0.5, a);
     }
-    // A flame: wide at the foot, with tongues that go up and come off.
-    let t = f32(v.page - 24) / 15;
+    let t = f32(page - 24) / 15;
     let k = (p.y + 0.95) / 1.85;
     let sway = (noise(vec3f(p.x * 1.3, p.y * 1.6 - t * 3.2, 3 + t)) - 0.5) * 0.9 * k;
     let tongue = noise(vec3f(p.x * 3.1 + sway * 2, p.y * 2.1 - t * 4.2, 8)) * 0.65 + noise(vec3f(p.x * 7, p.y * 4.5 - t * 7, 21)) * 0.35;
@@ -152,5 +182,104 @@ const POINTS = array<vec2f, 5>(vec2f(0, 1), vec2f(0.85, 0.88), vec2f(-0.85, 0.88
     let d = wide - abs(p.x + sway * 0.8) - (0.95 - tongue * 1.5) * (0.18 + 0.75 * k) * (0.55 + 0.75 * t) - 0.16 * t;
     let a = smoothstep(0.0, 0.16, d) * border * smoothstep(0.0, 0.12, k);
     return vec4f(saturate(0.25 + d * 2.1 - 0.15 * k), 0.5, 0.5, a);
+}
+"
+
+// `cloud` is how deep a place is in a cloud of round balls. Below 0 it is outside. With its age `t` the balls go away from each other, and air goes in.
+// `through` looks through the cloud: x is what it covers, y the mean height of what the eye sees, z how deep it is there between two lumps. `front` is the
+// slope of that height. At a thin edge the height is not sure, and the form of a ball is better.
+// Page 24: a flame, with dark gaps between its tongues. The film curve makes a bright color pale, so only its middle is hot.
+// Page 40: fire that rolls. The lumps get cold first, and the deep places between them stay hot for the longest time.
+// Page 56: a sheet of water from the side. It goes up in fingers, gets holes and breaks into drops. Page 64: a streak.
+const SOLID_CELLS: str = r"
+const SOFT_PAGES = 8u;
+var<private> BALLS: array<vec4f, 30>;
+fn ball(i: i32) -> vec4f {
+    let k = f32(i);
+    let turn = k * 2.39996;
+    let y = 1 - (k + 0.5) / 15;
+    let r = fract(sin(vec3f(k * 12.99 + 1, k * 78.23 + 4, k * 37.72 + 9)) * vec3f(43758.55, 22578.15, 19642.35));
+    let flat = sqrt(max(1 - y * y, 0));
+    return vec4f(vec3f(cos(turn) * flat, y, sin(turn) * flat) * (0.36 + 0.2 * r.x) + (r.yzx - 0.5) * 0.14, 0.17 + 0.15 * r.y * (1.25 - 0.5 * r.x));
+}
+fn cloud(p: vec3f, t: f32, torn: f32) -> f32 {
+    let q = p + (0.10 + 0.14 * t) * (vec3f(noise(p * 3 + 5), noise(p.yzx * 3 + 17), noise(p.zxy * 3 + 31)) - 0.5) * 2;
+    var most = 0.5 - 0.1 * t - length(q);
+    for (var i = 0; i < 30; i++) {
+        let b = BALLS[i];
+        let d = b.w * (1 - 0.12 * t) - length(q - b.xyz * (1 + 0.2 * t));
+        let h = saturate(0.5 + 0.5 * (d - most) / 0.05);
+        most = mix(most, d, h) + 0.05 * h * (1 - h);
+    }
+    let fine = noise(p * 5.5 + vec3f(3, 1, t * 1.5)) * 0.72 + noise(p * 13 + vec3f(9, 4, t * 2)) * 0.28;
+    return most + (0.13 + 0.08 * t) * (fine - 0.5) - torn * t * (0.02 + 0.27 * fine * noise(p * 2.4 + 7));
+}
+fn through(p: vec2f, t: f32, torn: f32, thick: f32) -> vec3f {
+    var clear = 1.0;
+    var sum = vec2f(0);
+    const STEPS = 22;
+    for (var i = 0; i < STEPS && clear > 0.02; i++) {
+        let z = 0.9 - 1.8 * (f32(i) + 0.5) / f32(STEPS);
+        let d = cloud(vec3f(p, z), t, torn);
+        let a = 1 - exp(-saturate(d * 4.5) * thick * 1.8 / f32(STEPS));
+        sum += clear * a * vec2f(z, d);
+        clear *= 1 - a;
+    }
+    let all = max(1 - clear, 1e-3);
+    return vec3f(1 - clear, sum / all);
+}
+fn front(p: vec2f, here: vec3f, t: f32, torn: f32, thick: f32) -> vec2f {
+    let e = 0.14;
+    let slope = vec2f(through(p + vec2f(e, 0), t, torn, thick).y, through(p + vec2f(0, e), t, torn, thick).y) - here.y;
+    return mix(p * 0.95, clamp(-slope / e * 0.42, vec2f(-0.75), vec2f(0.75)), 0.55 * smoothstep(0.1, 0.8, here.x));
+}
+fn more(page: u32, p: vec2f, border: f32) -> vec4f {
+    if (page < 24 || (page >= 40 && page < 56)) { for (var i = 0; i < 30; i++) { BALLS[i] = ball(i); } }
+    if (page < 24) {
+        let t = f32(page - 8) / 15;
+        let thick = mix(13.0, 4.0, t);
+        let s = through(p, t, 0.62, thick);
+        let light = 0.35 + 0.65 * smoothstep(-0.25, 0.7, s.y + 0.16 * (lumps(vec3f(p * 2.4, 4 + t)) - 0.27));
+        return vec4f(light, front(p, s, t, 0.62, thick) * 0.5 + 0.5, smoothstep(0.02, 0.95, s.x) * border);
+    }
+    if (page < 40) {
+        let t = f32(page - 24) / 15;
+        let k = (p.y + 0.95) / 1.85;
+        let q = vec2f(p.x * 1.5, p.y * 1.05 - t * 2.6);
+        let bend = vec2f(noise(vec3f(q * 1.5, 3 + t * 1.5)), noise(vec3f(q.yx * 1.5, 13 + t * 1.5))) - 0.5;
+        let x = p.x + bend.x * 0.85 * k;
+        let n = noise(vec3f(q * vec2f(2.1, 1.4) + bend * 1.5, t * 1.7)) * 0.6 + noise(vec3f(q * vec2f(5.3, 2.7) + bend * 3, 7 + t * 2)) * 0.28 + noise(vec3f(q * vec2f(11, 6), 17 + t * 2)) * 0.12;
+        let wide = 0.58 * sqrt(saturate(k * 3.2)) * pow(saturate(1.02 - k), 0.62);
+        let gap = pow(1 - abs(noise(vec3f(q * vec2f(3.4, 1.2) + bend * 2, 31 + t)) * 2 - 1), 3.0);
+        let d = wide - abs(x) + (n - 0.47) * (0.35 + 1.0 * k) - gap * (0.10 + 0.62 * k) - 0.3 * t * k;
+        let a = smoothstep(0.0, 0.11, d) * border * smoothstep(0.0, 0.16, k);
+        let heat = (1 - exp(-1.5 * max(0.24 + 1.5 * d + 0.5 * (n - 0.5), 0.0))) * (1.12 - 0.45 * k);
+        return vec4f(pow(heat, 3.0), 0.5, 0.5, a);
+    }
+    if (page < 56) {
+        let t = f32(page - 40) / 15;
+        let s = through(p, t * 0.7, 0.2, 9.0);
+        let deep = 1 - smoothstep(0.0, 0.62, lumps(vec3f(p * 1.7 + 0.5 * noise(vec3f(p * 2.4, t)), 6 + t * 1.4)) + 0.14 * (s.y - 0.4));
+        let heat = 1 - exp(-1.5 * max(1.05 - 0.62 * t + (deep - 0.6) * mix(0.5, 0.26, t), 0.0));
+        return vec4f(0.004 + 0.996 * pow(heat, 3.2), front(p, s, t * 0.7, 0.2, 9.0) * 0.5 + 0.5, smoothstep(0.02, 0.95, s.x) * border);
+    }
+    if (page < 64) {
+        let t = f32(page - 56) / 7;
+        let k = (p.y + 0.95) / 1.9;
+        let q = vec2f(p.x * (1.25 - 0.35 * k), k - t * 0.55);
+        let water = noise(vec3f(q.x * 6, q.y * 2.2, 3 + t)) * 0.55 + noise(vec3f(q.x * 15, q.y * 6.5, 9 + t * 2)) * 0.3 + noise(vec3f(q.x * 31, q.y * 21, 15 + t * 3)) * 0.15;
+        let finger = 0.45 + 0.55 * noise(vec3f(p.x * 4.5, 2, t * 0.4));
+        let inside = saturate(1.15 - k / max(finger * (1.05 + 0.35 * t), 0.05)) * saturate(1.25 - abs(p.x) * 1.35);
+        let d = water - (0.3 + 0.22 * t) - 0.5 * pow(1 - saturate(inside), 2.0);
+        let a = smoothstep(0.0, 0.07, d) * border * smoothstep(0.0, 0.1, k);
+        let e = 0.02;
+        let side = noise(vec3f((q.x + e) * 15, q.y * 6.5, 9 + t * 2)) - noise(vec3f((q.x - e) * 15, q.y * 6.5, 9 + t * 2));
+        return vec4f(0.22 + 0.78 * smoothstep(0.02, 0.16, d) * smoothstep(0.5, 0.68, noise(vec3f(q.x * 19, q.y * 8, 40))), clamp(-side * 1.2, -0.7, 0.7) * 0.5 + 0.5, 0.62, a * (0.5 + 0.5 * smoothstep(0.0, 0.2, d)));
+    }
+    let k = saturate(p.y * 0.5 + 0.5);
+    let wide = mix(0.06, 0.6, k * k * k) * sqrt(saturate((1 - p.y) * 5));
+    let x = p.x / max(wide, 0.01);
+    let line = exp(-x * x * 2.5) * smoothstep(0.0, 0.25, k);
+    return vec4f(saturate(0.2 + 0.8 * line * pow(k, 5.0)), 0.5, 0.5, line * (0.08 + 0.92 * k * k * k) * border);
 }
 "

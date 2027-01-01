@@ -19,7 +19,7 @@ tools/test knell
 | `world.blood` | the rules, the events and the state |
 | `bot.blood` | players for tests and clips |
 | `picture.blood` | the view: it turns events into effects |
-| `scene.blood`, `stars.blood`, `sky.blood`, `figures.blood`, `sparks.blood`, `hud.blood` | what is on the screen |
+| `scene.blood`, `stars.blood`, `sky.blood`, `figures.blood`, `hud.blood` | what is on the screen |
 | `voice.blood` | the sound (Audio thread) |
 
 ## Numbers that differ from the first direction

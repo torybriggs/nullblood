@@ -1,0 +1,342 @@
+/// The things that cannot use a formula: the air whirls them, points pull them, they hit things and make children. Each one keeps its place and
+/// its speed in a pool on the GPU, and `step` moves all of them by 1/60 s. `place` in `order.blood` then puts them in the one list.
+///
+/// The processor knows each birth, as for all things: `Calls.settle` gives a crowd its block of the pool. So the GPU counts nothing, and the same
+/// game gives the same picture. There are two buffers. A step reads the old one and writes the new one, so a child can read its parent.
+/// `State.mark` has the number of the step. A mark with another number is from a time that does not count: after a jump, a rewind or a new owner
+/// of the place, the thing is not there until its next birth.
+namespace nullblood.fx
+
+priv const MOST_SOLIDS: u64 = 16
+priv const MOST_PULLS: u64 = 8
+priv const WORLD: u64 = 256
+/// A mark has this much of the number of a step.
+const CLOCK: u32 = 0x1fff_ffff
+
+/// A place that pulls the things with `Puff.pulled`.
+@derive(Copy)
+struct Pull { at: math.Vec3, power: f32, reach: f32 }
+
+/// A round box that things with `Puff.hits` cannot go through. With no `half` it is a ball, and with one `half` it is a rod.
+@derive(Copy)
+pub struct Solid {
+    pub at: math.Vec3
+    pub half: math.Vec3 = math.Vec3.ZERO
+    pub round: f32 = 0.0
+    pub turn: math.Quat = math.Quat.IDENTITY
+}
+
+struct Pool {
+    room: u32
+    states: [nullblood.gfx.Buffer; 2]
+    groups: [nullblood.gfx.BindGroup; 2] = [nullblood.gfx.BindGroup { id: 0 }; 2]
+    layout: nullblood.gfx.BindLayout
+    beats: nullblood.gfx.Buffer
+    world: nullblood.gfx.Buffer
+    pass: nullblood.gfx.ComputePass
+    /// Nothing with no room: then the game does not pay for the shader.
+    pipeline: nullblood.gfx.ComputePipeline = nullblood.gfx.ComputePipeline { id: 0 }
+    pulls: Vec<Pull> = []
+    solids: Vec<Solid> = []
+    words: Vec<f32> = []
+}
+
+fn Pool.open(mut gpu: nullblood.gfx.Gpu, room: u32) -> Pool {
+    let (compute, storage, write) = (nullblood.gfx.STAGE_COMPUTE, nullblood.gfx.BUFFER_STORAGE, nullblood.gfx.BUFFER_COPY_DST)
+    assert room <= MOST
+    let size = std.num.max(room, 1).to_u64() * 32
+    let layout = gpu.bind_layout("effects step", [
+        nullblood.gfx.Slot.buffer(0, compute, "uniform", true), nullblood.gfx.Slot.buffer(1, compute, "uniform")
+        nullblood.gfx.Slot.buffer(2, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(3, compute, "read-only-storage")
+        nullblood.gfx.Slot.buffer(4, compute, "read-only-storage"), nullblood.gfx.Slot.buffer(5, compute, "storage")
+        nullblood.gfx.Slot.texture(6, compute, "unfilterable-float")
+    ])
+    let p = Pool {
+        room, layout, pass: gpu.compute_pass("effects step")
+        states: [
+            gpu.buffer(nullblood.gfx.BufferDesc { label: "effects state", size, usage: storage | nullblood.gfx.BUFFER_COPY_SRC })
+            gpu.buffer(nullblood.gfx.BufferDesc { label: "effects state", size, usage: storage | nullblood.gfx.BUFFER_COPY_SRC })
+        ]
+        beats: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects beats", size: STEPS.to_u64() * 256, usage: nullblood.gfx.BUFFER_UNIFORM | write })
+        world: gpu.buffer(nullblood.gfx.BufferDesc { label: "effects world", size: WORLD * 4, usage: nullblood.gfx.BUFFER_UNIFORM | write })
+    }
+    if room > 0 {
+        p.pipeline = gpu.compute_pipeline("effects step", gpu.pipeline_layout([layout]), gpu.shader("effects step", "$SOME$MOTION_CODE$CROWD_AT$STATE_CODE$STEP_CODE"), "step_all")
+        gpu.need(nullblood.gfx.RenderPipeline { id: p.pipeline.id })
+    }
+    p
+}
+
+fn Pool.bytes(p: Pool) -> u64 { std.num.max(p.room, 1).to_u64() * 32 }
+
+/// No step.
+fn Pool.still(p: Pool) -> Steps { Steps { pass: p.pass, pipeline: p.pipeline, groups: p.groups } }
+
+fn Pool.bind(mut p: Pool, mut gpu: nullblood.gfx.Gpu, kinds: (nullblood.gfx.Buffer, u64), crowds: (nullblood.gfx.Buffer, u64), tops: nullblood.gfx.TextureView) {
+    let size = p.bytes()
+    for i in 0u64..2 {
+        p.groups[i] = gpu.bind_group("effects step", p.layout, [
+            nullblood.gfx.Bind.buffer(0, p.beats, 0, 64), nullblood.gfx.Bind.buffer(1, p.world, 0, WORLD * 4)
+            nullblood.gfx.Bind.buffer(2, kinds.0, 0, kinds.1), nullblood.gfx.Bind.buffer(3, crowds.0, 0, crowds.1)
+            nullblood.gfx.Bind.buffer(4, p.states[i], 0, size), nullblood.gfx.Bind.buffer(5, p.states[1 - i], 0, size), nullblood.gfx.Bind.view(6, tops)
+        ])
+    }
+}
+
+/// The steps of one frame. `first` is the buffer that the first one reads.
+@derive(Copy)
+struct Steps { pass: nullblood.gfx.ComputePass, pipeline: nullblood.gfx.ComputePipeline, groups: [nullblood.gfx.BindGroup; 2], first: u32 = 0, count: u32 = 0, things: u32 = 0 }
+
+/// The steps from the last frame to this one, and their records. `slots` are the first thing with state, the end of the list, and the crowds.
+fn Pool.send(mut p: Pool, mut gpu: nullblood.gfx.Gpu, mut calls: Calls, slots: [u32; 3], corner: Option<(i32, i32)>) -> Steps {
+    let steps = p.still()
+    let beat = (calls.now * BEAT + 0.01).floor()
+    let beats = beat - calls.beat
+    if p.room == 0 || beats <= 0.0 { return steps }
+    steps = Steps { first: calls.clock % 2, count: std.num.min(beats, STEPS.to_f64()).to_u32(), things: slots[1] - slots[0], ..steps }
+    let long = beats / steps.count.to_f64() / BEAT
+    let (a, b) = corner ?? (0, 0)
+    for i in 0..steps.count {
+        let end = calls.beat / BEAT + long * (i + 1).to_f64()
+        gpu.write_u32(p.beats, i * 256, [
+            long.to_f32().to_bits(), (end - calls.now).to_f32().to_bits(), (end % 4096.0).to_f32().to_bits(), (calls.clock + i) & CLOCK
+            slots[0], slots[1], slots[2], p.room
+            p.solids.len().to_u32(), p.pulls.len().to_u32(), if corner is .Some(_) { 1 } else { 0 }, i
+            a.to_f32().to_bits(), b.to_f32().to_bits(), 0, 0
+        ])
+    }
+    calls.beat = beat
+    calls.clock += steps.count
+    for c in mut calls.crowds { c.seen = c.count }
+    p.words.clear()
+    for x in p.pulls { for v in [x.at.x, x.at.y, x.at.z, x.reach, x.power, 0.0, 0.0, 0.0] { p.words.push(v) } }
+    while p.words.len() < MOST_PULLS * 8 { p.words.push(0.0) }
+    for x in p.solids { for v in [x.at.x, x.at.y, x.at.z, x.round, x.half.x, x.half.y, x.half.z, 0.0, x.turn.x, x.turn.y, x.turn.z, x.turn.w] { p.words.push(v) } }
+    gpu.write_f32(p.world, 0, p.words)
+    steps
+}
+
+fn Steps.run(s: Steps, mut gpu: nullblood.gfx.Gpu) {
+    if s.count == 0 || s.things == 0 { return }
+    gpu.begin_compute(s.pass)
+    gpu.use_compute(s.pipeline)
+    for i in 0..s.count {
+        gpu.bind_at(0, s.groups[((s.first + i) % 2).to_u64()], i * 256)
+        gpu.dispatch((s.things + 63) / 64)
+    }
+    gpu.end()
+}
+
+/// Pulls each thing with `Puff.pulled` to `at`, and pushes with a `power` below 0. `power` is the speed that a thing gets in a second near `at`, and it
+/// goes down to 0 at `reach` meters. Call it in each frame, 8 times at most.
+pub fn Effects.pull(mut e: Effects, at: math.Vec3, power: f32, reach: f32) {
+    if e.order.pool.pulls.len() < MOST_PULLS { e.order.pool.pulls.push(Pull { at, power, reach: std.f32.max(reach, 0.001) }) }
+}
+
+/// A thing of the game that particles with `Puff.hits` cannot go through. Call it in each frame, 16 times at most.
+pub fn Effects.solid(mut e: Effects, s: Solid) { if e.order.pool.solids.len() < MOST_SOLIDS { e.order.pool.solids.push(s) } }
+
+/// What a thing makes: `count` of `puff` for each one, with the part `speed` of its speed. They come at its end, or at its first `hit`.
+///
+///     let chips = Puff { hits: .Jump, child: fx.child(dust_cloud(), 3, 0.0, true), ..spark() }
+pub fn Effects.child(mut e: Effects, puff: Puff, count: u32, speed: f32 = 0.0, hit: bool = false) -> Child { Child { kind: e.calls.child(puff), count, speed, hit } }
+
+/// The last crowd that starts at this number or before it.
+const CROWD_AT: str = r"
+fn crowd_at(slot: u32, count: u32) -> u32 {
+    var low = 0u;
+    var high = count;
+    while (high - low > 1) {
+        let mid = (low + high) / 2;
+        if (crowds[mid].ids.z <= slot) { low = mid; } else { high = mid; }
+    }
+    return low;
+}
+"
+
+/// `mark`: 1 a child can come now, 2 it touched a thing, 4 it lies still since the age `way.x`, and the number of the step from bit 3 on.
+/// An `age` below 0: it is gone, or it is `UNBORN`.
+const STATE_CODE: str = r"
+struct State { at: vec3f, age: f32, way: vec3f, mark: u32 }
+const BORN = 1u;
+const TOUCHED = 2u;
+const STILL = 4u;
+const UNBORN = -2.0;
+"
+
+priv const STEP_CODE: str = r"
+struct Beat {
+    long: f32, late: f32, time: f32, clock: u32,
+    first: u32, end: u32, crowds: u32, room: u32,
+    solids: u32, pulls: u32, map: u32, turn: u32,
+    corner: vec2f, free_b: vec2f,
+}
+struct Pull { at: vec3f, reach: f32, power: f32, free: f32, free_b: vec2f }
+struct Solid { at: vec3f, round: f32, half: vec3f, free: f32, turn: vec4f }
+struct World { pulls: array<Pull, 8>, solids: array<Solid, 16> }
+@group(0) @binding(0) var<uniform> beat: Beat;
+@group(0) @binding(1) var<uniform> world: World;
+@group(0) @binding(2) var<storage, read> kinds: array<Kind>;
+@group(0) @binding(3) var<storage, read> crowds: array<Crowd>;
+@group(0) @binding(4) var<storage, read> before: array<State>;
+@group(0) @binding(5) var<storage, read_write> after: array<State>;
+@group(0) @binding(6) var tops: texture_2d<f32>;
+
+/// Air that whirls and never meets in one point: each wave moves across its own direction.
+fn whirls(p: vec3f, time: f32) -> vec3f {
+    return vec3f(0.0, 0.8, 0.6) * sin(dot(p, vec3f(3.1, 1.2, -1.6)) + time * 0.9)
+        + vec3f(0.6, 0.0, -0.8) * sin(dot(p, vec3f(2.4, -2.9, 1.8)) - time * 1.1)
+        + vec3f(-0.8, 0.6, 0.0) * sin(dot(p, vec3f(1.8, 2.4, 2.7)) + time * 0.7)
+        + 0.5 * vec3f(0.0, -0.6, 0.8) * sin(dot(p, vec3f(-5.3, 4.8, 3.6)) + time * 1.9)
+        + 0.5 * vec3f(0.8, 0.0, 0.6) * sin(dot(p, vec3f(3.9, 6.1, -5.2)) - time * 1.7)
+        + 0.5 * vec3f(0.6, 0.8, 0.0) * sin(dot(p, vec3f(-6.4, 4.8, 2.9)) + time * 2.3);
+}
+fn turned(q: vec4f, v: vec3f) -> vec3f { return v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+
+/// The height of the map between four of its middles.
+fn top_at(p: vec2f) -> f32 {
+    let q = p / 0.5 - 0.5;
+    let a = vec2i(floor(q));
+    let f = fract(q);
+    let low = mix(textureLoad(tops, a & vec2i(63), 0).r, textureLoad(tops, (a + vec2i(1, 0)) & vec2i(63), 0).r, f.x);
+    let high = mix(textureLoad(tops, (a + vec2i(0, 1)) & vec2i(63), 0).r, textureLoad(tops, (a + vec2i(1, 1)) & vec2i(63), 0).r, f.x);
+    return mix(low, high, f.y);
+}
+
+@compute @workgroup_size(64) fn step_all(@builtin(global_invocation_id) id: vec3u) {
+    let slot = beat.first + id.x;
+    if (slot >= beat.end) { return; }
+    let c = crowds[crowd_at(slot, beat.crowds)];
+    let k = kinds[c.ids.x];
+    let i = slot - c.ids.z;
+    let own = (c.state.x - 1 + i) % beat.room;
+    let l = luck_of(c.ids.y + i);
+    var s = before[own];
+    // In the first step of a frame, the newest things have only the state of an old owner of their places.
+    let known = (s.mark >> 3) == beat.clock && (beat.turn > 0 || f32(i) < c.seen);
+    var flags = select(0u, s.mark & 6, known);
+    var dt = beat.long;
+    if (!known || s.age == UNBORN) {
+        s.age = UNBORN;
+        flags = 0;
+        if (c.state.w == 0) {
+            let after = f32(i) * c.gap;
+            let age = c.age + beat.late - after;
+            if (age >= 0) {
+                let b = birth_of(k, c, l, after);
+                s = State(b.at, 0, b.v, 0);
+                dt = min(age, dt);
+            }
+        } else {
+            let p = before[(c.state.y + i / c.state.z) % beat.room];
+            if (known && (p.mark & BORN) != 0) {
+                let b = birth_of(k, c, l, 0.0);
+                s = State(p.at, 0, select(p.way, vec3f(0), (p.mark & STILL) != 0) * c.gust.w + b.v, 0);
+            }
+        }
+    }
+    if (s.age >= 0) {
+        s.age += dt;
+        if ((flags & STILL) == 0) {
+            var air = k.gust;
+            var force = vec3f(0, c.lift, 0);
+            if (k.noise != 0) { air += whirls(s.at / k.grain, beat.time) * k.noise * 0.6; }
+            if (k.whirl != 0) {
+                let arm = s.at - c.at;
+                let out = arm - c.way * dot(arm, c.way);
+                let along = cross(c.way, out);
+                air += along * k.whirl;
+            }
+            if (k.pulled != 0) {
+                for (var n = 0u; n < beat.pulls; n++) {
+                    let to = world.pulls[n].at - s.at;
+                    let near = max(1 - length(to) / world.pulls[n].reach, 0.0);
+                    force += to_unit(to) * (world.pulls[n].power * k.pulled * near * near);
+                }
+            }
+            // The exact way in air that does not change, so a long step or a large drag is safe.
+            let keep = exp(-k.drag * dt);
+            let end = air + force / k.drag;
+            let old = s.at;
+            let way = s.way;
+            s.at += end * dt + (way - end) * ((1 - keep) / k.drag);
+            s.way = end + (way - end) * keep;
+            if (k.whirl != 0) {
+                // What goes around stays at its distance, and its speed turns with it. So a fast whirl is safe too.
+                let arm = old - c.at;
+                let out = arm - c.way * dot(arm, c.way);
+                let far = length(out);
+                if (far > 0.001) {
+                    let went = s.at - old;
+                    let a = out / far;
+                    let b = to_unit(out + went - c.way * dot(went, c.way));
+                    s.at = c.at + c.way * dot(s.at - c.at, c.way) + b * max(far + dot(went, a), 0.0);
+                    s.way += (b - a) * dot(s.way, a) + cross(c.way, b - a) * dot(s.way, cross(c.way, a));
+                }
+            }
+            if (k.hits > 0) {
+                let round = k.sizes.y * c.size * 0.5;
+                var n = vec3f(0);
+                if (c.floor > -100000 && s.at.y < c.floor + round) {
+                    s.at.y = c.floor + round;
+                    n = vec3f(0, 1, 0);
+                }
+                let cell = s.at.xz / 0.5 - beat.corner;
+                if (beat.map > 0 && all(cell > vec2f(1)) && all(cell < vec2f(63))) {
+                    let top = top_at(s.at.xz) + round;
+                    // Only from above: a fire under a roof is under the top of the map.
+                    if (s.at.y < top && old.y >= top_at(old.xz) + round - 0.05) {
+                        let slope = vec3f(top_at(s.at.xz - vec2f(0.25, 0)) - top_at(s.at.xz + vec2f(0.25, 0)), 0.5, top_at(s.at.xz - vec2f(0, 0.25)) - top_at(s.at.xz + vec2f(0, 0.25)));
+                        n = normalize(slope);
+                        // A wall is no slope: the thing stays in front of it.
+                        if (n.y < 0.5) {
+                            n = normalize(vec3f(slope.x, 0, slope.z));
+                            s.at = vec3f(old.x, s.at.y, old.z);
+                        } else { s.at.y = top; }
+                    }
+                }
+                for (var j = 0u; j < beat.solids; j++) {
+                    let b = world.solids[j];
+                    let back = vec4f(-b.turn.xyz, b.turn.w);
+                    let q = turned(back, s.at - b.at);
+                    let out = q - clamp(q, -b.half, b.half);
+                    let far = length(out);
+                    let thick = b.round + round;
+                    if (far >= thick && far > 0) { continue; }
+                    var side = out / max(far, 1e-6);
+                    var deep = thick - far;
+                    if (far < 1e-6) {
+                        // In the box: out through the nearest side.
+                        let left = b.half - abs(q);
+                        let least = min(left.x, min(left.y, left.z));
+                        side = select(vec3f(-1), vec3f(1), q >= vec3f(0)) * select(select(vec3f(0, 0, 1), vec3f(0, 1, 0), left.y == least), vec3f(1, 0, 0), left.x == least);
+                        deep = thick + least;
+                    }
+                    n = turned(b.turn, side);
+                    s.at += n * deep;
+                }
+                let hit = dot(s.way, n);
+                if (dot(n, n) > 0 && hit <= 0) {
+                    s.way = (s.way - n * hit) * (1 - k.grip) - n * hit * k.bounce;
+                    if (k.child == 2 && (flags & TOUCHED) == 0) { flags |= BORN; }
+                    flags |= TOUCHED;
+                    if (k.hits == 3) {
+                        s.age = -1;
+                        if (k.child == 1) { flags |= BORN; }
+                    } else if (k.hits == 2 || (n.y > 0.7 && length(s.way) < 0.25 * c.size)) {
+                        flags |= STILL;
+                        s.way = vec3f(s.age, 0, 0);
+                    }
+                }
+            }
+        }
+        if (s.age >= life_of(k, l)) {
+            s.age = -1;
+            if (k.child == 1) { flags |= BORN; }
+            if ((flags & STILL) != 0) { s.way = vec3f(0); }
+        }
+    }
+    s.mark = ((beat.clock + 1) << 3) | flags;
+    after[own] = s;
+}
+"

@@ -30,6 +30,7 @@ let width = c.text("NULLBLOOD", x, y, nullblood.r2d.Type { size: 40.0, weight: 0
 c.number(score, x, y, nullblood.r2d.Type {})                              // no allocation
 c.text_fit("NOUVEAU RECORD", x, y, room, t)                           // one line that gets smaller to fit
 let size = c.text_box(poem, x, top, room, t, 4)                       // wrapped lines, 4 at most. c.text_size only measures
+c.own(own, group, corners, [a, b, 0])                                 // your pipeline at this place, in the same layer, push, clip and group: `own.blood`
 c.cover(nullblood.r2d.Cover { shape: .Iris, amount: t, color: INK, edge: GOLD, x, y })     // the transition
 c.end(mut gpu)
 ```

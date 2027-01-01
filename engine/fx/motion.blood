@@ -1,0 +1,304 @@
+/// The motion of small things. A thing keeps only its birth, and a formula gives its place at each time. So a fire burns in the first
+/// frame, a slow frame changes nothing, and the same game gives the same picture.
+///
+/// The formula is here two times, line by line: `MOTION_CODE` for the GPU, and the same in Blood. The picture uses only the first one.
+/// The second one is for the tests, and a check on the GPU compares the two. Change both together.
+namespace nullblood.fx
+
+/// Four numbers from 0 to 1, without 1, that belong to `n`. The same bits as `some` in WGSL.
+@overflow(wrap)
+fn some(n: u32) -> [f32; 4] {
+    let x = n * 747796405 + 2891336453
+    x = ((x >> ((x >> 28) + 4)) ^ x) * 277803737
+    x = (x >> 22) ^ x
+    let y = x * 1597334677
+    let z = (y ^ (y >> 15)) * 3812015801
+    let w = (z ^ (z >> 13)) * 2798796415
+    [part(x), part(y), part(z), part(w)]
+}
+@inline
+priv fn part(x: u32) -> f32 { (x >> 8).to_f32() / 16777216.0 }
+
+const SOME: str = r"
+fn some(n: u32) -> vec4f {
+    var x = n * 747796405u + 2891336453u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    let y = x * 1597334677u;
+    let z = (y ^ (y >> 15u)) * 3812015801u;
+    let w = (z ^ (z >> 13u)) * 2798796415u;
+    return vec4f(vec4u(x, y, z, w) >> vec4u(8)) / 16777216.0;
+}
+"
+
+/// A thing at one time. `leaf` is its picture of a flip-book, and `flip` its angle around its long axis. `t` is its part of the life from 0 to 1, or below 0: it is not there.
+@derive(Copy)
+struct Thing { at: math.Vec3 = math.Vec3.ZERO, t: f32 = -1.0, speed: math.Vec3 = math.Vec3.ZERO, size: f32 = 0.0, color: math.Vec4 = math.Vec4.ZERO, tilt: f32 = 0.0, leaf: f32 = 0.0, flip: f32 = 0.0 }
+
+/// The camera of the frame.
+@derive(Copy)
+struct Eye { at: math.Vec3 = math.Vec3.ZERO, right: math.Vec3 = math.Vec3.X, up: math.Vec3 = math.Vec3.Y }
+
+@inline
+priv fn both(x: f32) -> f32 { x * 2.0 - 1.0 }
+
+/// The height above the floor and the speed of a thing that falls from `high` with the speed `v`, and jumps. The last number is `t`, or the time
+/// when it came to rest.
+fn hop(high: f32, v: f32, pull: f32, bounce: f32, t: f32) -> (f32, f32, f32) {
+    let hit = (v + (v * v + 2.0 * pull * std.f32.max(high, 0.0)).sqrt()) / pull
+    if t < hit { return (high + v * t - 0.5 * pull * t * t, v - pull * t, t) }
+    let left = t - hit
+    let up = (pull * hit - v) * bounce
+    for _ in 0..4 {
+        let long = 2.0 * up / pull
+        if left < long { return (up * left - 0.5 * pull * left * left, up - pull * left, t) }
+        left -= long
+        up *= bounce
+    }
+    (0.0, 0.0, t - left)
+}
+
+/// The thing `i` of a crowd at the time `now`.
+fn thing_of(k: Kind, c: Crowd, i: u32, now: f64, scaled: bool) -> Thing {
+    let (p, s) = (k.puff, c.source)
+    let n = c.seed().wrapping_add(i)
+    let (r, q, o) = (some(n), some(n ^ 0x5bd1e995), some(n.wrapping_add(0x9e3779b9)))
+    let after = i.to_f32() * c.gap().to_f32()
+    let age = (now - c.start).to_f32() - after
+    let t = age / (p.life * (1.0 + p.vary * both(r[0])))
+    if age < 0.0 || t >= 1.0 { return Thing {} }
+    let drag = p.pull()
+    let (rise, around, turn) = (both(r[1]), r[2] * 6.2831853, q[2] * 6.2831853)
+    let flat = (1.0 - rise * rise).sqrt()
+    let ball = math.Vec3.new(flat * around.cos(), rise, flat * around.sin())
+    let v = s.way.normalize_or_zero().lerp(ball, p.wide).normalize_or_zero().scale(p.speed * s.size * (1.0 + p.vary * both(q[0])))
+    let deep = r[3].sqrt()
+    let slid = c.slide.scale(after - (c.end - c.start).to_f32())
+    let at = s.at.add(slid).add(math.Vec3.new(turn.cos() * deep * s.reach.x, both(q[1]) * s.reach.y, turn.sin() * deep * s.reach.z))
+    let lift = p.rise(s.size, scaled)
+    let to = math.Vec3.Y.scale(lift / drag)
+    let slow = (0.0 - drag * age).exp()
+    let long = (1.0 - slow) / drag
+    // The air takes it from its birth on, and at its birth it has no part of the speed of the air.
+    let part = after / std.f32.max((c.end - c.start).to_f32(), 0.000001)
+    let born = c.from.speed.lerp(c.to.speed, part)
+    let blown = k.air.way.sub(c.from.way).lerp(k.air.way.sub(c.to.way), part).sub(born.scale(long))
+    let speed = to.add(v.sub(to).scale(slow)).add(k.air.speed.sub(born.scale(slow)))
+    let place = at.add(to.scale(age)).add(v.sub(to).scale(long))
+    // A thing at rest does not slide or turn.
+    let awake = age
+    if p.bounce > 0.0 && lift < 0.0 && s.floor > NO_FLOOR {
+        let (high, up, moved) = hop(at.y - s.floor, v.y, 0.0 - lift, p.bounce, age)
+        awake = moved
+        let went = (1.0 - (0.0 - drag * awake).exp()) / drag
+        place = math.Vec3.new(at.x + v.x * went, s.floor + high, at.z + v.z * went)
+        speed.y = up
+    }
+    place = place.add(blown)
+    if p.swirl > 0.0 {
+        let far = p.swirl * s.size * std.f32.min(age * 1.5, 1.0) * 0.6
+        place = place.add(math.Vec3.new((age * 2.1 + turn).sin() + 0.5 * (age * 4.7 + around).sin(), 0.4 * (age * 2.9 + turn).sin(), (age * 1.7 + around).cos() + 0.5 * (age * 5.3 + turn).cos()).scale(far))
+    }
+    let peak = std.f32.clamp(p.peak, 0.001, 0.999)
+    let (old, near) = if t >= peak { (1u64, (t - peak) / (1.0 - peak)) } else { (0u64, t / peak) }
+    let a = p.color[old].lerp(p.color[old + 1], near)
+    let blink = 1.0 - p.blink * (0.5 + 0.5 * ((age * (8.0 + 6.0 * o[2]) + o[3]) * 6.2831853).sin())
+    let frames = p.cell.frames.to_f32()
+    Thing {
+        at: place, t, speed, size: (p.size[old] + (p.size[old + 1] - p.size[old]) * near) * s.size * (1.0 + 0.6 * p.vary * both(q[3]))
+        color: math.Vec4 { x: a.x * s.tint.x, y: a.y * s.tint.y, z: a.z * s.tint.z, w: a.w * blink }
+        tilt: both(o[0]) * p.lean + p.spin * awake * if o[1] < 0.5 { -1.0 } else { 1.0 }
+        leaf: if p.still || p.cell.solid() { (o[2] * frames).floor() } else if p.cell.page >= FILES { std.f32.min(t * frames, frames - 1.0) } else { t * (frames - 1.0) }
+        flip: if p.tumble > 0.0 { p.tumble * awake + turn } else { 0.0 }
+    }
+}
+
+/// The picture of a thing. `MOTION_CODE` has the same with the camera as three vectors.
+fn quad_of(k: Kind, c: Crowd, m: Thing, eye: Eye) -> Quad {
+    let (p, s) = (k.puff, c.source)
+    let page = p.cell.page.to_f32() + m.leaf
+    let quad = if p.cell.solid() {
+        board(m.at, eye, m.size, m.size, 0.0, m.color, page)
+    } else if p.streak > 0.0 {
+        let long = m.speed.scale(p.streak)
+        let least = m.size * 2.0
+        if long.length() < least { long = long.normalize_or_zero().scale(least) }
+        let side = long.cross(eye.at.sub(m.at)).normalize_or_zero().scale(m.size)
+        Quad { from: m.at.sub(long), to: m.at, side, end_side: side, color: m.color, end_color: m.color, page }
+    } else if p.flat {
+        let (sn, cs) = m.tilt.sin_cos()
+        let (x, z) = (math.Vec3.new(cs * m.size, 0.0, sn * m.size), math.Vec3.new(0.0 - sn * m.size, 0.0, cs * m.size))
+        Quad { from: m.at.sub(z), to: m.at.add(z), side: x, end_side: x, color: m.color, end_color: m.color, page }
+    } else { board(m.at, eye, m.size * std.f32.max(m.flip.cos().abs(), 0.12), m.size, m.tilt, m.color, page) }
+    quad.shine = p.shine
+    quad.lit = p.lit
+    quad.soft = std.f32.max(p.soft * s.size, 0.01)
+    quad.floor = if p.flat { NO_FLOOR } else { s.floor }
+    if p.cell.page >= FILES { quad.leaf_through(p.cell, m.leaf) }
+    quad
+}
+
+/// The records of `calls.blood`, and two pure functions with no binding: `thing_of(kind, crowd, i)` gives the thing `i` of a crowd, and
+/// `quad_of` its picture. `Crowd.ids` is the kind, the seed, the slot of its first thing and the count. `Crowd.state` is the
+/// place of its first thing in the pool plus 1, that of its parents, the children for each parent and the level: all 0 with no state.
+/// 2D has pictures of its own, so it takes only `THING_CODE`.
+const MOTION_CODE: str = "$THING_CODE$LOOK_CODE"
+
+const THING_CODE: str = r"
+struct Kind {
+    cell: vec4f,
+    life: f32, vary: f32, speed: f32, wide: f32,
+    drag: f32, swirl: f32, bounce: f32, spin: f32,
+    lean: f32, streak: f32, soft: f32, flat: f32,
+    sizes: vec3f, peak: f32,
+    shine: f32, lit: f32, blink: f32, still: f32,
+    gust: vec3f, tumble: f32,
+    colors: array<vec4f, 3>,
+    noise: f32, grain: f32, whirl: f32, pulled: f32,
+    hits: f32, grip: f32, child: f32, rest: f32,
+    free: vec4f,
+}
+struct Crowd {
+    at: vec3f, size: f32,
+    way: vec3f, floor: f32,
+    reach: vec3f, age: f32,
+    tint: vec3f, gap: f32,
+    ids: vec4u,
+    blown: vec3f, span: f32,
+    blown_end: vec3f, lift: f32,
+    gust: vec4f,
+    gust_end: vec4f,
+    slide: vec3f, seen: f32,
+    state: vec4u,
+}
+struct Thing { at: vec3f, t: f32, speed: vec3f, size: f32, color: vec4f, tilt: f32, leaf: f32, flip: f32 }
+const TAU = 6.2831853;
+fn to_unit(v: vec3f) -> vec3f { return v / max(length(v), 1e-6); }
+
+fn hop(high: f32, v: f32, pull: f32, bounce: f32, t: f32) -> vec3f {
+    let hit = (v + sqrt(v * v + 2 * pull * max(high, 0.0))) / pull;
+    if (t < hit) { return vec3f(high + v * t - 0.5 * pull * t * t, v - pull * t, t); }
+    var left = t - hit;
+    var up = (pull * hit - v) * bounce;
+    for (var i = 0; i < 4; i++) {
+        let long = 2 * up / pull;
+        if (left < long) { return vec3f(up * left - 0.5 * pull * left * left, up - pull * left, t); }
+        left -= long;
+        up *= bounce;
+    }
+    return vec3f(0, 0, t - left);
+}
+
+/// The random numbers of a thing.
+struct Luck { r: vec4f, q: vec4f, o: vec4f }
+fn luck_of(n: u32) -> Luck { return Luck(some(n), some(n ^ 0x5bd1e995u), some(n + 0x9e3779b9u)); }
+fn life_of(k: Kind, l: Luck) -> f32 { return k.life * (1 + k.vary * (l.r.x * 2 - 1)); }
+/// The place and the speed at the birth, `after` seconds after the first thing of the crowd.
+struct Birth { at: vec3f, v: vec3f }
+fn birth_of(k: Kind, c: Crowd, l: Luck, after: f32) -> Birth {
+    let rise = l.r.y * 2 - 1;
+    let around = l.r.z * TAU;
+    let turn = l.q.z * TAU;
+    let ball = vec3f(sqrt(1 - rise * rise) * vec2f(cos(around), sin(around)), rise).xzy;
+    let v = to_unit(mix(c.way, ball, k.wide)) * (k.speed * c.size * (1 + k.vary * (l.q.x * 2 - 1)));
+    return Birth(c.at + vec3f(cos(turn) * sqrt(l.r.w), l.q.y * 2 - 1, sin(turn) * sqrt(l.r.w)) * c.reach + c.slide * (after - c.span), v);
+}
+/// A function, because Metal refuses a constant with this struct in the desktop host.
+fn no_thing() -> Thing { return Thing(vec3f(0), -1, vec3f(0), 0, vec4f(0), 0, 0, 0); }
+
+fn thing_of(k: Kind, c: Crowd, i: u32) -> Thing {
+    let l = luck_of(c.ids.y + i);
+    let after = f32(i) * c.gap;
+    let age = c.age - after;
+    if (age < 0 || age >= life_of(k, l)) { return no_thing(); }
+    let b = birth_of(k, c, l, after);
+    let at = b.at;
+    let v = b.v;
+    let to = vec3f(0, c.lift / k.drag, 0);
+    let slow = exp(-k.drag * age);
+    let long = (1 - slow) / k.drag;
+    let part = after / max(c.span, 1e-6);
+    let born = mix(c.gust.xyz, c.gust_end.xyz, part);
+    var speed = to + (v - to) * slow + k.gust - born * slow;
+    var place = at + to * age + (v - to) * long;
+    var awake = age;
+    if (k.bounce > 0 && c.lift < 0 && c.floor > -100000) {
+        let high = hop(at.y - c.floor, v.y, -c.lift, k.bounce, age);
+        awake = high.z;
+        place = at + v * ((1 - exp(-k.drag * awake)) / k.drag);
+        place.y = c.floor + high.x;
+        speed.y = high.y;
+    }
+    place += mix(c.blown, c.blown_end, part) - born * long;
+    return look_of(k, c, l, age, awake, place, speed);
+}
+
+/// How a thing of this age looks at this place. `awake` is the time until it came to rest.
+fn look_of(k: Kind, c: Crowd, l: Luck, age: f32, awake: f32, at: vec3f, speed: vec3f) -> Thing {
+    let t = age / life_of(k, l);
+    let q = l.q;
+    let o = l.o;
+    let around = l.r.z * TAU;
+    let turn = q.z * TAU;
+    var place = at;
+    if (k.swirl > 0) {
+        place += vec3f(sin(age * 2.1 + turn) + 0.5 * sin(age * 4.7 + around), 0.4 * sin(age * 2.9 + turn), cos(age * 1.7 + around) + 0.5 * cos(age * 5.3 + turn))
+            * (k.swirl * c.size * min(age * 1.5, 1.0) * 0.6);
+    }
+    let old = t >= k.peak;
+    let near = select(t / k.peak, (t - k.peak) / (1 - k.peak), old);
+    let size = mix(select(k.sizes.x, k.sizes.y, old), select(k.sizes.y, k.sizes.z, old), near);
+    let color = mix(select(k.colors[0], k.colors[1], old), select(k.colors[1], k.colors[2], old), near);
+    let blink = 1 - k.blink * (0.5 + 0.5 * sin((age * (8 + 6 * o.z) + o.w) * TAU));
+    var leaf = t * (k.cell.y - 1);
+    if (k.cell.x >= 1000) { leaf = min(t * k.cell.y, k.cell.y - 1); }
+    if (k.still > 0) { leaf = floor(o.z * k.cell.y); }
+    return Thing(place, t, speed, size * c.size * (1 + 0.6 * k.vary * (q.w * 2 - 1)), color * vec4f(c.tint, blink),
+        (o.x * 2 - 1) * k.lean + k.spin * awake * select(1.0, -1.0, o.y < 0.5), leaf, select(0.0, k.tumble * awake + turn, k.tumble > 0));
+}
+"
+
+const LOOK_CODE: str = r"
+// The packed places are whole numbers: as a float, some of them are no number, and a GPU can change those.
+struct Quad { a: vec4f, b: vec4f, side: vec3f, first: u32, end: vec3f, last: u32, color: vec4f, end_color: vec4f, next: u32, page: f32, shine: f32, lit: f32 }
+fn quad_of(k: Kind, c: Crowd, m: Thing, eye: vec3f, right: vec3f, up: vec3f) -> Quad {
+    let sn = sin(m.tilt);
+    let cs = cos(m.tilt);
+    var side = (right * cs - up * sn) * (m.size * max(abs(cos(m.flip)), 0.12));
+    var long = (up * cs + right * sn) * m.size;
+    var to = m.at + long;
+    var ground = c.floor;
+    if (k.streak > 0) {
+        long = m.speed * k.streak * 0.5;
+        if (length(long) < m.size) { long = to_unit(long) * m.size; }
+        side = to_unit(cross(long, eye - m.at)) * m.size;
+        to = m.at;
+    } else if (k.flat > 0) {
+        side = vec3f(cs, 0, sn) * m.size;
+        long = vec3f(-sn, 0, cs) * m.size;
+        to = m.at + long;
+    }
+    if (k.flat > 0) { ground = -100000.0; }
+    var rect = vec4f(0, 1, 1, 0);
+    if (k.cell.x >= 500 && k.cell.x < 800) {
+        // A solid chip: the quad looks at the eye, and the pixel shader turns what is in it.
+        side = right * m.size;
+        long = up * m.size;
+        to = m.at + long;
+        rect = fract(vec2f(m.tilt, m.flip) / TAU).xyxy;
+    }
+    var next = vec2f(0);
+    var page = k.cell.x + m.leaf;
+    if (k.cell.x >= 1000) {
+        let one = floor(m.leaf);
+        let two = min(one + 1, k.cell.y - 1);
+        let size = 1 / k.cell.zw;
+        let place = vec2f(one % k.cell.z, floor(one / k.cell.z)) * size;
+        rect = vec4f(place.x, place.y + size.y, place.x + size.x, place.y);
+        next = vec2f(two % k.cell.z, floor(two / k.cell.z) + 1) * size;
+        page = k.cell.x + min(m.leaf - one, 0.99);
+    }
+    return Quad(vec4f(to - long * 2, ground), vec4f(to, max(k.soft * c.size, 0.01)), side, pack2x16unorm(rect.xy), side, pack2x16unorm(rect.zw),
+        m.color, m.color, pack2x16unorm(next), page, k.shine, k.lit);
+}
+"

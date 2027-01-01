@@ -1,0 +1,190 @@
+/// The shader of `Flat`. A corner finds its crowd and its thing in the crowd, and `thing_of` in `motion.blood` gives the place.
+namespace nullblood.fx
+
+/// `PIXEL`, `SOME` and `THING_CODE` come before this text. The comments are in Blood, because a comment in WGSL goes into the download.
+const FLAT_CODE: str = "$FLAT_BINDINGS$FLAT_CORNERS$FLAT_PAINT"
+
+/// The bindings of group 0 match those of the canvas. Of a `Varying`:
+/// - `p` is the place on the thing from -1 to 1. With `PIXEL` it is the place on the layer.
+/// - `look` is the page with the part of the next one, the shine, the light that it takes, and the width of a thing that tumbles.
+/// - `rect` is the picture on the atlas: left and top, then the size. `next` is the left and the top of the next one. With `PIXEL`, `next` is the middle of the thing.
+/// - `axes` go to the right and up in the thing, divided by the square of their length.
+const FLAT_BINDINGS: str = r"
+struct Frame { size: vec2f, lights: f32, air: f32, ambient: vec4f, sun_dir: vec4f, sun: vec4f }
+struct Layer { m: vec4f, t: vec2f, px: f32, up: f32 }
+struct Inst { pos: vec2f, ext: u32, ax: u32, by: u32, crowds: u32, fill: vec2u, more: array<vec2u, 4> }
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> layer: Layer;
+@group(0) @binding(2) var<storage, read> insts: array<Inst>;
+@group(0) @binding(4) var smooth_sampler: sampler;
+@group(0) @binding(5) var atlas: texture_2d<f32>;
+@group(0) @binding(7) var light_color: texture_2d<f32>;
+@group(0) @binding(8) var light_dir: texture_2d<f32>;
+@group(1) @binding(0) var<storage, read> kinds: array<Kind>;
+@group(1) @binding(1) var<storage, read> crowds: array<Crowd>;
+@group(1) @binding(2) var cells: texture_2d_array<f32>;
+struct Varying {
+    @builtin(position) clip: vec4f,
+    @location(0) p: vec2f,
+    @location(1) @interpolate(flat) color: vec4f,
+    @location(2) @interpolate(flat) look: vec4f,
+    @location(3) @interpolate(flat) rect: vec4f,
+    @location(4) @interpolate(flat) next: vec2f,
+    @location(5) @interpolate(flat) axes: vec4f,
+}
+"
+
+/// Six corners for each thing. In the order of the text:
+/// - `thing_of` starts the things in a disk, and from the side a disk is thick in its middle. So `wide` starts them equally over the width.
+/// - A thing smaller than a pixel gets weaker, not smaller, so it does not blink. A paper (901) is not a square.
+/// - A coin at rest shows its face.
+/// - A line is never longer than its way, so it does not start behind its source.
+/// - The canvas has no light in the HUD. There `up` is -1, and a hot color goes to white and keeps its hue, because the HUD has no light above 1.
+/// - With `PIXEL` the grid of the art needs room for half a pixel at each border.
+const FLAT_CORNERS: str = r"
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) id: u32) -> Varying {
+    let i = insts[id];
+    let n = v / 6;
+    var low = 0u;
+    var high = i.crowds;
+    while (high - low > 1) {
+        let mid = (low + high) / 2;
+        if (crowds[mid].ids.z <= n) { low = mid; } else { high = mid; }
+    }
+    var o: Varying;
+    o.clip = vec4f(2, 2, 0, 1);
+    let k = kinds[crowds[low].ids.x];
+    var crowd = crowds[low];
+    let number = n - crowd.ids.z;
+    let wide = crowd.reach.x;
+    crowd.reach.x = 0;
+    var m = thing_of(k, crowd, number);
+    if (m.t < 0) { return o; }
+    if (k.bounce > 0 && m.speed.y == 0) { m.flip = round(m.flip * 2 / TAU) * TAU / 2; }
+    let up = layer.up;
+    let middle_up = m.at.xy + vec2f((some(crowd.ids.y + number + 7919u).x * 2 - 1) * wide, 0);
+
+    let scale = layer.px * length(unpack2x16float(i.ax));
+    let half = max(m.size, select(0.6 / scale, PIXEL * 0.5, PIXEL > 0));
+    var color = vec4f(m.color.rgb, m.color.a * select(min(m.size / half, 1.0), 1.0, PIXEL > 0));
+    var place = middle_up;
+    var y = vec2f(sin(m.tilt), cos(m.tilt)) * half;
+    var x = vec2f(y.y, -y.x) * max(abs(cos(m.flip)), 0.14);
+    if (k.cell.x == 901) { x *= 0.62; }
+    if (k.flat > 0) { x = vec2f(half, 0); y = vec2f(0, half * 0.3); }
+    if (k.streak > 0) {
+        let long = length(m.speed.xy) * min(k.streak, m.t * k.life);
+        let dir = select(vec2f(0, 1), m.speed.xy / max(length(m.speed.xy), 1e-6), long > 0);
+        y = dir * max(long, half * 2) * 0.5;
+        x = vec2f(dir.y, -dir.x) * half;
+        place -= y;
+    }
+    o.look = vec4f(k.cell.x + m.leaf, k.shine, k.lit * step(0, up), cos(m.flip));
+
+    if (k.cell.x >= 1000) {
+        let all = vec2f(textureDimensions(atlas));
+        let image = bitcast<vec4u>(k.free);
+        let part = vec2f(vec2u(image.y & 0xffff, image.y >> 16)) / k.cell.zw;
+        let corner = vec2f(vec2u(image.x & 0xffff, image.x >> 16));
+        let one = floor(m.leaf);
+        let two = min(one + 1, k.cell.y - 1);
+        o.rect = vec4f(corner + vec2f(one % k.cell.z, floor(one / k.cell.z)) * part, part) / all.xyxy;
+        o.next = (corner + vec2f(two % k.cell.z, floor(two / k.cell.z)) * part) / all;
+        o.look.x = 1000 + min(m.leaf - one, 0.99);
+        x *= part.x / part.y;
+    }
+
+    let c = vec2f(f32((0x32u >> (v % 6)) & 1), f32((0x2cu >> (v % 6)) & 1)) * 2 - 1;
+    x.y *= up; y.y *= up; place.y *= up;
+    o.axes = vec4f(x / dot(x, x), y / dot(y, y));
+    let more = select(vec2f(0), PIXEL / vec2f(length(x), length(y)), PIXEL > 0);
+    let q = place + x * c.x * (1 + more.x) + y * c.y * (1 + more.y);
+    o.p = c;
+    if (PIXEL > 0) { o.p = q; o.next = place; }
+    let p = i.pos + unpack2x16float(i.ax) * q.x + unpack2x16float(i.by) * q.y;
+    o.clip = vec4f(layer.m.xy * p.x + layer.m.zw * p.y + layer.t, 0, 1);
+    let top = max(max(color.r, color.g), color.b);
+    if (up < 0 && top > 1) { color = vec4f(mix(color.rgb / top, vec3f(1), 0.5 * (1 - 1 / top)), color.a); }
+    o.color = color * vec4f(unpack2x16float(i.fill.x), unpack2x16float(i.fill.y));
+    return o;
+}
+"
+
+/// - A page from 1000 is a picture of the atlas. 900 is a coin: a bright rim, a dark step around a flat middle, and light from above. 901 is paper, and 902 a glint.
+/// - The side of a coin that looks to the light is brighter, and a glint goes over it when it turns through the light.
+/// - The weak colors of a flame go away first at its cool edge, and its hot middle goes from orange to yellow. White would make it pink.
+/// - Old smoke (the pages 8 to 23) has soft edges: it comes from a smaller level.
+/// - Pixel art has few steps: flat bands in a cloud and in a fade.
+const FLAT_PAINT: str = r"
+@fragment fn fs(v: Varying) -> @location(0) vec4f {
+    var p = v.p;
+    if (PIXEL > 0) {
+        let d = (floor(v.p / PIXEL) + 0.5) * PIXEL - v.next;
+        p = vec2f(dot(d, v.axes.xy), dot(d, v.axes.zw));
+    }
+    let uv = vec2f(p.x, -p.y) * 0.5 + 0.5;
+    let gx = dpdx(uv);
+    let gy = dpdy(uv);
+    if (PIXEL > 0 && any(abs(p) >= vec2f(1))) { return vec4f(0); }
+    let page = v.look.x;
+    var rgb = v.color.rgb;
+    var a = v.color.a;
+    var slope = vec2f(0);
+    if (page >= 1000) {
+        let all = vec2f(textureDimensions(atlas));
+        if (PIXEL > 0) {
+            let c = textureLoad(atlas, vec2u((v.rect.xy + uv * v.rect.zw) * all), 0);
+            rgb *= c.rgb; a *= c.a;
+        } else {
+            let inside = clamp(uv * v.rect.zw, 0.5 / all, v.rect.zw - 0.5 / all);
+            var c = textureSampleGrad(atlas, smooth_sampler, v.rect.xy + inside, gx * v.rect.zw, gy * v.rect.zw);
+            if (fract(page) > 0) { c = mix(c, textureSampleGrad(atlas, smooth_sampler, v.next + inside, gx * v.rect.zw, gy * v.rect.zw), fract(page)); }
+            rgb *= c.rgb; a *= c.a;
+        }
+    } else if (page >= 900) {
+        let soft = max(length(vec2f(gx.x, gy.x)), length(vec2f(gx.y, gy.y))) * 2;
+        var d = 1 - max(abs(p.x), abs(p.y));
+        var tone = 1.0;
+        if (page > 901) {
+            let arms = sqrt(abs(p.x)) + sqrt(abs(p.y));
+            d = 1 - arms * arms;
+            a *= saturate(d * 1.6);
+            tone = 1 + d;
+        } else if (page < 901) {
+            d = 1 - length(p);
+            tone = 0.78 + 0.3 * p.y + 0.45 * smoothstep(0.2, 0.14, d) * (0.6 + 0.6 * p.y) - 0.35 * smoothstep(0.07, 0.0, abs(d - 0.24));
+        }
+        a *= select(saturate(d / max(soft, 1e-3)), 1.0, PIXEL > 0 && d > 0);
+        let c = v.look.w;
+        let glint = p.x * 0.5 + p.y * 0.85 + 6 - 7 * c;
+        rgb = rgb * (tone * (0.5 + 0.5 * abs(c)) * select(0.7, 1.0, c > 0)) + (rgb + 0.35) * 1.1 * exp(-glint * glint * 14) * step(page, 900.5);
+    } else {
+        let n = u32(page);
+        let old = select(0.0, (page - 8) / 15, page >= 8 && page < 24);
+        let blur = max(exp2(3.5 * old - 6.5) / max(max(length(gx), length(gy)), 1e-6), 1.0);
+        var c = textureSampleGrad(cells, smooth_sampler, uv, n, gx * blur, gy * blur);
+        if (fract(page) > 0) { c = mix(c, textureSampleGrad(cells, smooth_sampler, uv, n + 1, gx * blur, gy * blur), fract(page)); }
+        if (PIXEL > 0) { c.r = floor(c.r * 5 + 0.5) / 5; }
+        a *= c.a;
+        slope = c.gb * 2 - 1;
+        let top = max(max(rgb.r, max(rgb.g, rgb.b)), 1e-3);
+        let hue = rgb / top;
+        let hot = top * mix(hue, sqrt(hue), smoothstep(0.5, 1.0, c.r)) * pow(vec3f(max(c.r, 1e-3)), 1 + 1.6 * (1 - hue));
+        rgb = mix(rgb * (0.55 + 0.45 * c.r), hot, v.look.y);
+    }
+    if (a < 0.002) { return vec4f(0); }
+    if (v.look.z > 0) {
+        let tilt = normalize(v.axes.xy) * slope.x + normalize(v.axes.zw) * slope.y;
+        let n = vec3f(tilt, sqrt(max(1 - dot(tilt, tilt), 0.04)));
+        var light = frame.ambient.rgb + frame.sun.rgb * max(dot(n, frame.sun_dir.xyz), 0);
+        if (frame.lights > 0) {
+            let at = v.clip.xy / frame.size;
+            let w = textureSampleLevel(light_dir, smooth_sampler, at, 0);
+            light += textureSampleLevel(light_color, smooth_sampler, at, 0).rgb * max(dot(n, w.xyw) / max(w.z, 1e-4), 0);
+        }
+        rgb *= mix(vec3f(1), light, v.look.z);
+    }
+    if (PIXEL > 0) { a = floor(a * 4 + 0.5) / 4; }
+    return vec4f(rgb * a, a * (1 - v.look.y));
+}
+"

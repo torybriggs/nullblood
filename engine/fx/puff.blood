@@ -1,9 +1,8 @@
-/// How small things in the air move and look. A thing keeps only its birth, and a formula gives its place at each time. So a fire burns in
-/// the first frame, a slow frame changes nothing, and the same game gives the same picture.
+/// How small things in the air move and look: the words that a game writes. `motion.blood` has the formula.
 namespace nullblood.fx
 
 /// One kind of small thing in the air. A list has the value at the birth, in the middle and at the end of the life. Lengths are for a source of size 1.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Puff {
     pub cell: Cell = SMOKE
     /// Seconds.
@@ -14,6 +13,12 @@ pub struct Puff {
     pub size: [f32; 3] = [0.1, 0.2, 0.3]
     /// Linear color, and `w` is how much it covers. A light can be above 1.
     pub color: [math.Vec4; 3] = [math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.0 }, math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }, math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.0 }]
+    /// The part of the life where the middle value is. A flash, dust and smoke start fast: 0.08 to 0.2.
+    pub peak: f32 = 0.5
+    /// How much it goes weak and strong by itself, from 0 to 1, about ten times each second: glitter and embers.
+    pub blink: f32 = 0.0
+    /// With a flip-book, each thing keeps one picture of it by chance, and does not play it.
+    pub still: bool = false
     /// 1 adds light, as fire. 0 covers, as smoke.
     pub shine: f32 = 0.0
     /// How much it takes the light and the shadow of the scene, from 0 to 1.
@@ -32,6 +37,8 @@ pub struct Puff {
     /// Its turn in radians each second, to a random side, and the most that it leans at its birth.
     pub spin: f32 = 0.0
     pub lean: f32 = 3.14
+    /// Its turn in radians each second around its long axis, as a coin or a paper in the air.
+    pub tumble: f32 = 0.0
     /// It is a line along its way, as long as it goes in these seconds.
     pub streak: f32 = 0.0
     /// Meters of its edge that go away where it touches a thing.
@@ -40,10 +47,45 @@ pub struct Puff {
     pub bounce: f32 = 0.0
     /// It lies on the ground, as a ring on water.
     pub flat: bool = false
+    // A thing with one of these keeps its place from step to step on the GPU. They need the room `pool` of `Effects.open`.
+    /// Meters for each second of small whirls of the air, and how large the whirls are, in meters. `drag` says how fast a thing follows.
+    pub noise: f32 = 0.0
+    pub grain: f32 = 1.0
+    /// How fast the air turns around the line through the source along its `way`, in radians for each second.
+    pub whirl: f32 = 0.0
+    /// How much `Effects.pull` takes it.
+    pub pulled: f32 = 0.0
+    /// What it does at the floor of its source, at the heights of `Effects.shelter`, and at a `Solid`.
+    pub hits: Hit = .Through
+    /// The part of its speed along a surface that a hit takes away.
+    pub grip: f32 = 0.3
+    /// What it makes at its end, or at its first hit: `Effects.child`.
+    pub child: Child = Child {}
 }
 
+/// `Jump` keeps the part `bounce` of its speed. `Stay` stops there until the end of its life. `End` ends there.
+@derive(Copy, Eq)
+pub enum Hit { Through, Jump, Stay, End }
+
+/// The things that a thing makes, for each one. Children can have children, and those have none.
+@derive(Copy, Eq)
+pub struct Child {
+    /// The number of the puff, from `Effects.child`.
+    kind: u32 = 0
+    pub count: u32 = 0
+    /// The part of the speed of the parent that a child gets, beside its own `speed`.
+    pub speed: f32 = 0.0
+    /// At the first hit, and not at the end.
+    pub hit: bool = false
+}
+
+/// It needs its last place to find the next one, so a formula is not enough.
+fn Puff.lives(p: Puff) -> bool { p.noise != 0.0 || p.whirl != 0.0 || p.pulled != 0.0 || p.hits != .Through || p.child.count > 0 }
+
+fn Puff.most(p: Puff) -> f64 { (p.life * (1.0 + p.vary)).to_f64() }
+
 /// Where they start.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Source {
     pub at: math.Vec3
     /// The main direction.
@@ -55,137 +97,4 @@ pub struct Source {
     pub tint: math.Vec3 = math.Vec3.ONE
     /// The height of the ground, for `bounce` and for a soft edge at each quality.
     pub floor: f32 = NO_FLOOR
-}
-
-/// Things of one source that were born together, or one after the other with `rate` for each second.
-@derive(Copy)
-struct Crowd {
-    puff: Puff, source: Source, seed: u32, start: f32, rate: f32, count: u32
-    /// The time of the call and the wind then. After it the wind can change: `blown` is the way that it took them since then, and `gust` its speed.
-    made: f32, wind: math.Vec3
-    blown: math.Vec3 = math.Vec3.ZERO
-    gust: math.Vec3 = math.Vec3.ZERO
-}
-
-/// The wind of the next `step` seconds.
-fn Crowd.push(mut c: Crowd, wind: math.Vec3, step: f32) {
-    let drag = std.f32.max(c.puff.drag, 0.05)
-    let to = wind.scale(c.puff.drift)
-    let rest = c.gust.sub(to)
-    let keep = (0.0 - drag * step).exp()
-    c.blown = c.blown.add(to.scale(step)).add(rest.scale((1.0 - keep) / drag))
-    c.gust = to.add(rest.scale(keep))
-}
-
-fn Crowd.end(c: Crowd) -> f32 { c.start + (if c.rate > 0.0 { c.count.to_f32() / c.rate } else { 0.0 }) + c.puff.life * (1.0 + c.puff.vary) }
-
-/// The camera of the frame.
-@derive(Copy)
-struct Eye { at: math.Vec3 = math.Vec3.ZERO, right: math.Vec3 = math.Vec3.X, up: math.Vec3 = math.Vec3.Y }
-
-@inline
-priv fn keys(k: [f32; 3], t: f32) -> f32 { if t < 0.5 { k[0] + (k[1] - k[0]) * t * 2.0 } else { k[1] + (k[2] - k[1]) * (t * 2.0 - 1.0) } }
-
-/// The way that a thing goes in `t` seconds with the speed `v`, when the air pulls it to the speed `to`.
-@inline
-priv fn way_in(v: f32, to: f32, drag: f32, t: f32) -> f32 { to * t + (v - to) * (1.0 - (0.0 - drag * t).exp()) / drag }
-
-/// The height above the floor and the speed of a thing that falls from `high` with the speed `v`, and jumps.
-fn hop(high: f32, v: f32, pull: f32, bounce: f32, t: f32) -> (f32, f32) {
-    let hit = (v + (v * v + 2.0 * pull * std.f32.max(high, 0.0)).sqrt()) / pull
-    if t < hit { return (high + v * t - 0.5 * pull * t * t, v - pull * t) }
-    let left = t - hit
-    let up = (pull * hit - v) * bounce
-    for _ in 0..4 {
-        let long = 2.0 * up / pull
-        if left < long { return (up * left - 0.5 * pull * left * left, up - pull * left) }
-        left -= long
-        up *= bounce
-    }
-    (0.0, 0.0)
-}
-
-/// Writes the quads of a crowd at the time `now`.
-fn Crowd.draw(c: Crowd, now: f32, eye: Eye, mut heap: Heap) {
-    let (p, s) = (c.puff, c.source)
-    let drag = std.f32.max(p.drag, 0.05)
-    let along = s.way.normalize_or_zero()
-    for i in 0..c.count {
-        let r = nullblood.feel.Rand.stream(c.seed.wrapping_add(i), 81)
-        let age = now - c.start - if c.rate > 0.0 { i.to_f32() / c.rate } else { 0.0 }
-        let life = p.life * (1.0 + p.vary * r.range(-1.0, 1.0))
-        if age < 0.0 || age >= life { continue }
-        let t = age / life
-        let (rise, around) = (r.range(-1.0, 1.0), r.range(0.0, 6.2831853))
-        let flat = (1.0 - rise * rise).sqrt()
-        let ball = math.Vec3.new(flat * around.cos(), rise, flat * around.sin())
-        let deep = r.unit().sqrt()
-        let v = along.lerp(ball, p.wide).normalize_or_zero().scale(p.speed * s.size * (1.0 + p.vary * r.range(-1.0, 1.0)))
-        let (far, turn) = (r.unit(), r.range(0.0, 6.2831853))
-        let at = s.at.add(math.Vec3.new(turn.cos() * deep * s.reach.x, (far * 2.0 - 1.0) * s.reach.y, turn.sin() * deep * s.reach.z))
-        let lift = if p.lift > 0.0 { p.lift * s.size } else { p.lift }
-        let to = math.Vec3.Y.scale(lift / drag)
-        let slow = (0.0 - drag * age).exp()
-        // The first wind took it from its birth to the call, and that speed goes away since then.
-        let before = std.f32.max(c.made - (now - age), 0.0)
-        let (first, since) = (c.wind.scale(p.drift), now - c.made)
-        let taken = first.scale(1.0 - (0.0 - drag * before).exp())
-        let blown = first.scale(before).sub(taken.scale(1.0 / drag)).add(taken.scale((1.0 - (0.0 - drag * since).exp()) / drag)).add(c.blown)
-        let speed = to.add(v.sub(to).scale(slow)).add(taken.scale((0.0 - drag * since).exp())).add(c.gust)
-        let (dx, dz) = (way_in(v.x, to.x, drag, age), way_in(v.z, to.z, drag, age))
-        let y = at.y + way_in(v.y, to.y, drag, age)
-        if p.bounce > 0.0 && lift < 0.0 {
-            let (high, up) = hop(at.y - s.floor, v.y, 0.0 - lift, p.bounce, age)
-            y = s.floor + high
-            speed.y = up
-        }
-        let place = math.Vec3.new(at.x + dx, y, at.z + dz).add(blown)
-        if p.swirl > 0.0 {
-            let k = p.swirl * s.size * std.f32.min(age * 1.5, 1.0)
-            place = place.add(math.Vec3.new((age * 2.1 + turn).sin() + 0.5 * (age * 4.7 + around).sin(), 0.4 * (age * 2.9 + turn).sin(), (age * 1.7 + around).cos() + 0.5 * (age * 5.3 + turn).cos()).scale(k * 0.6))
-        }
-        let size = keys(p.size, t) * s.size * (1.0 + 0.6 * p.vary * r.range(-1.0, 1.0))
-        let a = if t < 0.5 { p.color[0].lerp(p.color[1], t * 2.0) } else { p.color[1].lerp(p.color[2], t * 2.0 - 1.0) }
-        let color = math.Vec4 { x: a.x * s.tint.x, y: a.y * s.tint.y, z: a.z * s.tint.z, w: a.w }
-        let tilt = r.range(-1.0, 1.0) * p.lean + p.spin * age * if r.unit() < 0.5 { -1.0 } else { 1.0 }
-        let page = p.cell.page.to_f32() + if p.cell.frames > 1 { t * (p.cell.frames - 1).to_f32() } else { 0.0 }
-        let quad = if p.streak > 0.0 {
-            let long = speed.scale(p.streak)
-            let least = size * 2.0
-            if long.length() < least { long = long.normalize_or_zero().scale(least) }
-            let side = long.cross(eye.at.sub(place)).normalize_or_zero().scale(size)
-            Quad { from: place.sub(long), to: place, side, end_side: side, color, end_color: color, page }
-        } else if p.flat {
-            let (sn, cs) = tilt.sin_cos()
-            let (x, z) = (math.Vec3.new(cs * size, 0.0, sn * size), math.Vec3.new(0.0 - sn * size, 0.0, cs * size))
-            Quad { from: place.sub(z), to: place.add(z), side: x, end_side: x, color, end_color: color, page }
-        } else { board(place, eye, size, size, tilt, color, page) }
-        quad.shine = p.shine
-        quad.lit = p.lit
-        quad.soft = std.f32.max(p.soft * s.size, 0.01)
-        quad.floor = if p.flat { NO_FLOOR } else { s.floor }
-        if p.cell.page >= FILES { quad.leaf_through(p.cell, t * p.cell.frames.to_f32()) }
-        heap.put(quad)
-    }
-}
-
-/// A quad that looks at the camera. `wide` and `high` are half sizes.
-fn board(at: math.Vec3, eye: Eye, wide: f32, high: f32, tilt: f32, color: math.Vec4, page: f32) -> Quad {
-    let (sn, cs) = tilt.sin_cos()
-    let up = eye.up.scale(cs).add(eye.right.scale(sn)).scale(high)
-    let side = eye.right.scale(cs).sub(eye.up.scale(sn)).scale(wide)
-    Quad { from: at.sub(up), to: at.add(up), side, end_side: side, color, end_color: color, page }
-}
-
-/// Selects the frame `f` of a picture from a file, and the part of the next one. Frames go from left to right, and then down.
-fn Quad.leaf_through(mut q: Quad, cell: Cell, f: f32) {
-    let last = (cell.frames - 1).to_f32()
-    let at = std.f32.clamp(f, 0.0, last)
-    let i = at.floor().to_u32()
-    let (w, h) = (1.0 / cell.columns.to_f32(), 1.0 / cell.rows.to_f32())
-    let next = std.num.min(i + 1, cell.frames - 1)
-    let (x, y) = ((i % cell.columns).to_f32() * w, (i / cell.columns).to_f32() * h)
-    q.rect = [x, y + h, x + w, y]
-    q.next = [(next % cell.columns).to_f32() * w, (next / cell.columns).to_f32() * h + h]
-    q.page = cell.page.to_f32() + if cell.frames > 1 { std.f32.min(at - at.floor(), 0.99) } else { 0.0 }
 }

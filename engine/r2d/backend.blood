@@ -14,6 +14,7 @@ struct Backend {
     points: nullblood.gfx.Buffer
     point_room: u64
     sampler: nullblood.gfx.Sampler
+    sheet: nullblood.gfx.Texture
     atlas: nullblood.gfx.TextureView
     letters: Letters
     layout: nullblood.gfx.BindLayout
@@ -82,7 +83,8 @@ fn Backend.open(mut gpu: nullblood.gfx.Gpu, atlas: Atlas, mut font: Font, over: 
     ])
     let pipes = gpu.pipeline_layout([layout])
     let shapes = gpu.shader("r2d shapes", SHAPES_WGSL.clone())
-    let atlas_view = upload_atlas(mut gpu, atlas)
+    let sheet = upload_atlas(mut gpu, atlas)
+    let atlas_view = gpu.view(nullblood.gfx.ViewDesc { texture: sheet })
     let letters = Letters.make(mut gpu, font.rows)
     letters.write(mut gpu, mut font)
     // With `over`, only the HUD draws. Each pipeline costs load time.
@@ -100,7 +102,7 @@ fn Backend.open(mut gpu: nullblood.gfx.Gpu, atlas: Atlas, mut font: Font, over: 
     let quads = if over { none } else { shape_pipeline(mut gpu, pipes, gpu.shader("r2d quads", QUADS_WGSL.clone()), HDR, "vs", "fs") }
     let screen = Screen.make(mut gpu, over)
     let b = Backend {
-        frame, layers, instances, instance_room, points, point_room, sampler, atlas: atlas_view
+        frame, layers, instances, instance_room, points, point_room, sampler, sheet, atlas: atlas_view
         letters, layout, group: nullblood.gfx.BindGroup { id: 0 }, ways, hud, air, cover, quads, batches: [], lamps: Lamps.open(mut gpu, over)
         hud_pass: gpu.pass(nullblood.gfx.PassDesc {
             label: "2D HUD", color_attachments: [nullblood.gfx.ColorAttachment { view: nullblood.gfx.CANVAS, load_op: "load" }]
@@ -111,11 +113,26 @@ fn Backend.open(mut gpu: nullblood.gfx.Gpu, atlas: Atlas, mut font: Font, over: 
     b
 }
 
-fn Backend.resize(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
-    gpu.destroy_texture(b.screen.hdr)
-    gpu.destroy_texture(b.screen.light.color)
-    gpu.destroy_texture(b.screen.light.dir)
+/// Gives the GPU memory of the canvas back, also during a load. Nobody can draw with it after that.
+/// A plate and a mesh are yours, so free them with `Plate.free` and `Mesh.free`.
+pub fn Canvas.close(move c: Canvas, mut gpu: nullblood.gfx.Gpu) {
+    for ask in c.script.asked { let _ = gpu.result(ask.read) }
+    let b = move c.gl
+    b.free_screen(mut gpu)
+    b.post.close(mut gpu)
+    for t in [b.sheet, b.letters.texture] { gpu.destroy_texture(t) }
+    for own in [b.frame, b.layers, b.instances, b.points, b.lamps.view, b.lamps.lights, b.lamps.occluders, b.lamps.reach] { gpu.destroy_buffer(own) }
+    for crowd in b.batches { if crowd.room > 0 { gpu.destroy_buffer(crowd.buffer) } }
+}
+
+/// Destroys what depends on the size of the canvas.
+priv fn Backend.free_screen(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
+    for t in [b.screen.hdr, b.screen.light.color, b.screen.light.dir] { gpu.destroy_texture(t) }
     b.free_layers(mut gpu)
+}
+
+fn Backend.resize(mut b: Backend, mut gpu: nullblood.gfx.Gpu) {
+    b.free_screen(mut gpu)
     b.screen = Screen.make(mut gpu, b.over)
     b.post.resize(mut gpu, b.screen.view)
     b.rebind(mut gpu)
@@ -211,7 +228,7 @@ fn Canvas.new_letters(mut c: Canvas, mut gpu: nullblood.gfx.Gpu) {
     c.gl.letters.write(mut gpu, mut c.font)
 }
 
-priv fn upload_atlas(mut gpu: nullblood.gfx.Gpu, atlas: Atlas) -> nullblood.gfx.TextureView {
+priv fn upload_atlas(mut gpu: nullblood.gfx.Gpu, atlas: Atlas) -> nullblood.gfx.Texture {
     let t = texture(mut gpu, "r2d atlas${atlas.notes}", atlas.side, atlas.side, "rgba8unorm-srgb", ATLAS_MIPS, if atlas.files.len() > 0 { nullblood.gfx.TEXTURE_TARGET } else { 0 })
     let side = atlas.side
     gpu.write_texture(t, 0, 0, nullblood.gfx.Extent { width: side, height: side }, side * 4, atlas.texels)
@@ -222,7 +239,7 @@ priv fn upload_atlas(mut gpu: nullblood.gfx.Gpu, atlas: Atlas) -> nullblood.gfx.
         level = halve(level, side)
     }
     for f in atlas.files { put_file(mut gpu, t, atlas.side, f) }
-    gpu.view(nullblood.gfx.ViewDesc { texture: t })
+    t
 }
 
 priv fn over() -> nullblood.gfx.BlendPart { nullblood.gfx.BlendPart { src_factor: "one", dst_factor: "one-minus-src-alpha" } }
@@ -230,14 +247,14 @@ priv fn over() -> nullblood.gfx.BlendPart { nullblood.gfx.BlendPart { src_factor
 fn blending(mix: bool) -> Option<nullblood.gfx.Blend> { if mix { .Some(nullblood.gfx.Blend { color: over(), alpha: over() }) } else { .None } }
 
 /// Premultiplied alpha. A shape that adds light writes alpha 0, so both blend modes share one pipeline.
-fn shape_pipeline(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, format: str, vertex: str, fragment: str, mix: bool = true) -> nullblood.gfx.RenderPipeline {
+fn shape_pipeline(mut gpu: nullblood.gfx.Gpu, layout: nullblood.gfx.PipelineLayout, module: nullblood.gfx.Shader, format: str, vertex: str, fragment: str, mix: bool = true, topology: str = "triangle-strip") -> nullblood.gfx.RenderPipeline {
     gpu.render_pipeline(nullblood.gfx.RenderPipelineDesc {
         label: "r2d shapes", layout
         vertex: nullblood.gfx.VertexState { module, entry_point: vertex.clone() }
         fragment: .Some(nullblood.gfx.FragmentState {
             module, entry_point: fragment.clone(), targets: [nullblood.gfx.Target { format: format.clone(), blend: blending(mix) }]
         })
-        primitive: nullblood.gfx.Primitive { topology: "triangle-strip" }
+        primitive: nullblood.gfx.Primitive { topology: topology.clone() }
     })
 }
 

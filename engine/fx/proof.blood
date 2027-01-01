@@ -1,0 +1,183 @@
+/// Does the GPU give the same things as the formula in Blood, and is its list in order? `labgfx` asks one time at its start.
+/// The tests of Blood run no shader, so they cannot see a fault in WGSL.
+namespace nullblood.fx
+
+pub struct Proof { calls: Calls, eye: Eye, own: Vec<f32>, total: u32, quads: nullblood.gfx.Readback, sorted: nullblood.gfx.Readback, counted: nullblood.gfx.Readback, got: Vec<Vec<u32>> = [] }
+
+priv const PROOF_ROOM: u32 = 8192
+priv const AHEAD: math.Vec3 = math.Vec3.Z
+
+pub fn Proof.start(mut gpu: nullblood.gfx.Gpu) -> Proof {
+    let frame = gpu.buffer(nullblood.gfx.BufferDesc { label: "proof frame", size: nullblood.r3d.FRAME_BYTES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let eye = Eye { at: math.Vec3.new(0.5, 1.5, -9.0) }
+    let (e, r, u) = (eye.at, eye.right, eye.up)
+    // After the six matrices.
+    gpu.write_f32(frame, 384, [e.x, e.y, e.z, 1.0, r.x, r.y, r.z, 0.0, u.x, u.y, u.z, 0.0, AHEAD.x, AHEAD.y, AHEAD.z, 0.0])
+
+    let calls = busy()
+    let heap = Heap { room: PROOF_ROOM }
+    for i in 0..300 { heap.put(board(math.Vec3.Z.scale((i * 37 % 300).to_f32() * 0.05), eye, 0.1, 0.2, 0.3, math.Vec4.ONE, 2.0)) }
+    let order = Order.open(mut gpu, frame, PROOF_ROOM, 0)
+    let tops = Weather.open(mut gpu).tops_view
+    let total = order.send(mut gpu, heap.words, mut calls, tops)
+    order.sorting(calls).run(mut gpu, total)
+    Proof {
+        calls: move calls, eye, own: move heap.words, total
+        quads: gpu.read(order.quads, 0, total * QUAD.to_u32() * 4), sorted: gpu.read(order.sorted, 0, total * 4), counted: gpu.read(order.calls, 0, 16)
+    }
+}
+
+/// Two seconds of things with state, then a rewind and the same two seconds in the same pool. The bits must be the same, and nothing may be in a
+/// solid or below the floor. `clocks` is the number of the last step of each run: a place with another number is not in use.
+pub struct Steady { reads: [nullblood.gfx.Readback; 2], clocks: [u32; 2], got: Vec<Vec<u32>> = [], round: f32, solid: Solid }
+
+pub fn Steady.start(mut gpu: nullblood.gfx.Gpu) -> Steady {
+    let frame = gpu.buffer(nullblood.gfx.BufferDesc { label: "proof frame", size: nullblood.r3d.FRAME_BYTES, usage: nullblood.gfx.BUFFER_UNIFORM | nullblood.gfx.BUFFER_COPY_DST })
+    let tops = Weather.open(mut gpu).tops_view
+    let solid = Solid { at: math.Vec3.new(0.0, 1.0, 0.0), half: math.Vec3.new(0.5, 0.3, 0.5), round: 0.1, turn: math.Quat.from_axis_angle(math.Vec3.Z, 0.5) }
+    let (order, e) = (Order.open(mut gpu, frame, 4096, 4096), Calls { pool: 4096 })
+    let (one, first) = (two_seconds(mut gpu, mut order, mut e, tops, solid), e.clock)
+    let two = two_seconds(mut gpu, mut order, mut e, tops, solid)
+    Steady { reads: [one, two], clocks: [first, e.clock], round: 0.05, solid }
+}
+
+priv fn two_seconds(mut gpu: nullblood.gfx.Gpu, mut order: Order, mut e: Calls, tops: nullblood.gfx.TextureView, solid: Solid) -> nullblood.gfx.Readback {
+    let chip = Child { kind: e.child(Puff { life: 1.0, hits: .Stay, lift: -9.8, size: [0.1, 0.1, 0.1] }), count: 2, speed: 0.5, hit: true }
+    let puff = Puff { life: 1.5, speed: 2.0, wide: 1.0, lift: -9.8, drag: 0.5, bounce: 0.5, hits: .Jump, noise: 0.5, pulled: 1.0, size: [0.1, 0.1, 0.1], child: chip }
+    for i in 0..120 {
+        let _ = e.begin(3.0 + i.to_f32() / 60.0, math.Vec3.X)
+        e.flow(puff, Source { at: math.Vec3.new(0.0, 3.0, 0.0), reach: math.Vec3.new(0.4, 0.1, 0.4), floor: 0.0 }, 300.0)
+        // High over the others, a whirl so fast that a simple step would throw its things away.
+        e.flow(Puff { life: 1.5, drag: 10.0, whirl: 40.0 }, Source { at: math.Vec3.Y.scale(8.0), reach: math.Vec3.new(1.0, 0.0, 1.0) }, 100.0)
+        order.pool.pulls = [Pull { at: math.Vec3.ONE, power: 5.0, reach: 3.0 }]
+        order.pool.solids = [solid]
+        let total = order.send(mut gpu, [], mut e, tops)
+        order.sorting(e).run(mut gpu, total)
+    }
+    gpu.read(order.pool.states[(e.clock % 2).to_u64()], 0, 4096 * 32)
+}
+
+pub fn Steady.poll(mut p: Steady, mut gpu: nullblood.gfx.Gpu) -> Option<str> {
+    if p.got.len() == 2 { return .None }
+    if gpu.result(p.reads[p.got.len()]) is .Some(words) { p.got.push(move words) }
+    if p.got.len() < 2 { return .None }
+    .Some(p.verdict(p.got[0], p.got[1]))
+}
+
+priv fn Steady.verdict(p: Steady, a: [u32], b: [u32]) -> str {
+    let (live, still) = (0u32, 0u32)
+    for i in 0..a.len() / 8 {
+        let (x, y) = (a[i * 8 + 7], b[i * 8 + 7])
+        let here = x >> 3 == p.clocks[0]
+        if here != (y >> 3 == p.clocks[1]) || (here && x & 7 != y & 7) { return "fault: after a rewind the place $i has another mark" }
+        for j in 0u64..7 { if here && a[i * 8 + j] != b[i * 8 + j] { return "fault: after a rewind the thing $i differs at word $j" } }
+    }
+    let back = math.Quat { x: 0.0 - p.solid.turn.x, y: 0.0 - p.solid.turn.y, z: 0.0 - p.solid.turn.z, w: p.solid.turn.w }
+    for i in 0..a.len() / 8 {
+        let f = [std.f32.from_bits(a[i * 8]), std.f32.from_bits(a[i * 8 + 1]), std.f32.from_bits(a[i * 8 + 2]), std.f32.from_bits(a[i * 8 + 3])]
+        if a[i * 8 + 7] >> 3 != p.clocks[0] || f[3] < 0.0 { continue }
+        live += 1
+        if a[i * 8 + 7] & 4 != 0 { still += 1 }
+        if !(f[1] >= p.round - 0.001 && f[1] < 9.0) { return "fault: the thing $i is at the height ${f[1]}" }
+        if f[1] > 7.0 && !(f[0] * f[0] + f[2] * f[2] < 1.01) { return "fault: the thing $i left its whirl" }
+        let q = back.mul_vec3(math.Vec3.new(f[0], f[1], f[2]).sub(p.solid.at))
+        let h = p.solid.half
+        let out = math.Vec3.new(std.f32.max(q.x.abs() - h.x, 0.0), std.f32.max(q.y.abs() - h.y, 0.0), std.f32.max(q.z.abs() - h.z, 0.0))
+        if out.length() < p.solid.round + p.round - 0.002 { return "fault: the thing $i is in the solid" }
+    }
+    // About 300 parents and 130 things in the whirl live, and only children lie still so early.
+    if live < 480 || still < 50 { return "fault: $live things live, and $still lie still" }
+    "ok, $live things with state, $still lie still"
+}
+
+/// Each field of a puff, in a wind that changes.
+priv fn busy() -> Calls {
+    let c = Calls {}
+    let near = Source { at: math.Vec3.new(0.0, 1.0, 0.0), reach: math.Vec3.new(1.0, 0.3, 0.6), way: math.Vec3.new(0.4, 1.0, 0.2), size: 1.3, floor: 0.0, tint: math.Vec3.new(0.5, 0.8, 1.0) }
+    let puffs = [
+        Puff { life: 1.5, drift: 0.7, swirl: 0.4, spin: 2.0, lift: 0.8 }
+        Puff { life: 1.2, speed: 4.0, streak: 0.05, lift: -9.8, bounce: 0.5, shine: 1.0, blink: 0.8 }
+        Puff { life: 2.0, flat: true, wide: 0.0, speed: 0.3, peak: 0.1 }
+        Puff { life: 1.0, cell: Cell { page: FILES + 1, frames: 7, columns: 4, rows: 2 }, soft: 0.4, lit: 1.0 }
+        Puff { life: 1.0, cell: Cell { page: 3, frames: 3 }, still: true, tumble: 5.0, lift: -6.0, bounce: 0.3, speed: 2.0, spin: 3.0, vary: 0.8 }
+    ]
+    for i in 0..61 {
+        let now = 40.0 + i.to_f32() / 60.0
+        let _ = c.begin(now, math.Vec3.new((now * 3.0).sin() * 3.0, 0.0, 1.0))
+        for p in puffs { c.flow(p, near, 700.0) }
+        c.flow(puffs[0], Source { at: math.Vec3.X.scale(now * 4.0 - 160.0) }, 200.0)
+        if i == 20 { for p in puffs { c.burst(p, near, 200) } }
+    }
+    c
+}
+
+/// Nothing until the GPU answers. Then a line that starts with "ok", or the fault.
+pub fn Proof.poll(mut p: Proof, mut gpu: nullblood.gfx.Gpu) -> Option<str> {
+    if p.got.len() == 3 { return .None }
+    let next = [p.quads, p.sorted, p.counted][p.got.len()]
+    if gpu.result(next) is .Some(words) { p.got.push(move words) }
+    if p.got.len() < 3 { return .None }
+    .Some(p.verdict(p.got[0], p.got[1], p.got[2][1].to_u64()))
+}
+
+priv fn Proof.verdict(p: Proof, quads: [u32], sorted: [u32], live: u64) -> str {
+    let first = p.own.len() / QUAD
+    let (slot, there, far, bad) = (first, first, 0u32, "")
+    let expected: Vec<bool> = Vec.filled<bool>(p.total.to_u64(), true)
+    // The two languages round in their own way, so some things at the edge of a life or of a picture differ.
+    let few = p.total / 200
+    for c in p.calls.crowds {
+        let k = p.calls.kinds[c.kind.to_u64()]
+        for i in 0..c.count {
+            if slot >= p.total.to_u64() { break }
+            let m = thing_of(k, c, i, p.calls.now, false)
+            expected[slot] = m.t >= 0.0
+            if m.t >= 0.0 {
+                there += 1
+                let one = Heap { room: 1 }
+                one.put(quad_of(k, c, m, p.eye))
+                let part = differs(one.words, quads[slot * QUAD..slot * QUAD + QUAD])
+                if part is .Some(j) {
+                    far += 1
+                    bad = "slot $slot, float $j: ${one.words[j]} and ${std.f32.from_bits(quads[slot * QUAD + j])}"
+                }
+            }
+            slot += 1
+        }
+    }
+    if far > few { return "fault: $far of $there things differ. $bad" }
+    if live > p.total.to_u64() || (live.to_i64() - there.to_i64()).abs() > few.to_i64() { return "fault: the GPU has $live things and Blood $there" }
+    let wrong: u32 = 0
+    let seen: Vec<bool> = Vec.filled<bool>(expected.len(), false)
+    for i in 0..live {
+        let word = sorted[i]
+        // The number is the last part of the word, so each word is larger than the one before, and no number comes two times.
+        if i > 0 && word <= sorted[i - 1] { return "fault: the order breaks at $i" }
+        let at = (word & 0xfffff).to_u64()
+        if at >= expected.len() { return "fault: the number $at is not in the list" }
+        if seen[at] { return "fault: the number $at comes two times" }
+        seen[at] = true
+        if !expected[at] { wrong += 1 }
+        let from = at * QUAD
+        let deep = (std.f32.from_bits(quads[from + 2]) + std.f32.from_bits(quads[from + 6])) * 0.5 - p.eye.at.z
+        let step = std.f32.clamp((std.f32.max(deep, 0.1) * 10.0).ln() * 400.0, 1.0, 4095.0)
+        if ((4095 - (word >> 20)).to_f32() + 0.5 - step).abs() > 1.5 { return "fault: the word of $at has the wrong depth" }
+    }
+    if wrong > few { return "fault: $wrong things draw that are not there" }
+    for i in live..p.total.to_u64() { if sorted[i] != 0xffffffff { return "fault: a thing is behind the end at $i" } }
+    "ok, $live things of ${p.total}, $far at an edge"
+}
+
+/// The first float that is not the same.
+priv fn differs(a: [f32], b: [u32]) -> Option<u64> {
+    for j in 0..QUAD {
+        if j == 11 || j == 15 || j == 24 {
+            let x = a[j].to_bits()
+            for at in [0u32, 16u32] { if (((x >> at) & 0xffff).to_i32() - ((b[j] >> at) & 0xffff).to_i32()).abs() > 1 { return .Some(j) } }
+        } else {
+            let y = std.f32.from_bits(b[j])
+            if !((a[j] - y).abs() <= 0.001 + 0.0005 * a[j].abs()) { return .Some(j) }
+        }
+    }
+    .None
+}
